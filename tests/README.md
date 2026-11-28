@@ -6,7 +6,7 @@ Brimstone uses a variety of testing strategies all located in this directory.
 
 A simple, generic snapshot test runner is found in the `snapshot` directory. This runner is used to run the following snapshot test suites:
 
-All snapshot tests are run with `cargo test`.
+All snapshot tests are run with `cargo test`. The `error` and `bytecode` suites are currently failing on `master` (pre-existing failures).
 
 - `bytecode` contains snapshot tests for bytecode generation.
 - `error` contains snapshot tests for error messages.
@@ -95,12 +95,14 @@ Miri checks the unsafe code for undefined behavior. It needs nightly Rust, so us
 
 ```
 ./tools/miri.sh -- rust::parser   # fast subset, run in CI
-./tools/miri.sh -- rust::         # all Rust tests that build a Context
+./tools/miri.sh -- rust::         # all 19 Rust tests (parser + embed; embed is blocked)
 ```
 
 Only the `tests` package is a Miri target (`-p brimstone_tests --test tests`). The integration
 harness (`threadpool`), the perf harness (`std::process::Command`), and the fuzzer (libFuzzer FFI)
 are not interpreted.
+
+Always pass a test-name filter: running the whole test binary under Miri includes the two pre-existing snapshot failures and hides the Miri result. The `miri` CI job currently runs only `rust::parser` and is allowed to fail while it stabilizes. The nightly is pinned in both `tools/miri.sh` and `.github/workflows/ci.yml`; update both together.
 
 ## Scope
 

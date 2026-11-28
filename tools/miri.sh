@@ -14,7 +14,7 @@ set -euo pipefail
 
 MIRI_NIGHTLY="${MIRI_NIGHTLY:-nightly-2026-11-18}"
 
-if ! rustup run "$MIRI_NIGHTLY" cargo --version >/dev/null 2>&1; then
+if ! rustup run "$MIRI_NIGHTLY" cargo miri --version >/dev/null 2>&1; then
   rustup toolchain install "$MIRI_NIGHTLY" --profile minimal --component miri
 fi
 
