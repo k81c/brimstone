@@ -88,3 +88,41 @@ The fuzzer can be built and run with:
 # Other Rust Tests
 
 Other unit, integration, etc tests written in rust are in the `rust` directory. These are run by `cargo test`.
+
+# Miri
+
+Miri checks the unsafe code for undefined behavior. It needs nightly Rust, so use the wrapper:
+
+```
+./tools/miri.sh -- rust::parser   # fast subset, run in CI
+./tools/miri.sh -- rust::         # all Rust tests that build a Context
+```
+
+Only the `tests` package is a Miri target (`-p brimstone_tests --test tests`). The integration
+harness (`threadpool`), the perf harness (`std::process::Command`), and the fuzzer (libFuzzer FFI)
+are not interpreted.
+
+## Scope
+
+- `rust::parser` — six parser tests. No garbage collector is involved. Green today.
+- `rust::embed` — thirteen embed tests that build a full `Context`. Blocked; see below.
+- `snapshot::*` — needs `-Zmiri-disable-isolation` because the runner reads directories, files,
+  and the `RECORD` environment variable.
+
+## Known blockers
+
+| Blocker | Location | Status |
+| --- | --- | --- |
+| Heap is allocated with 4 GiB alignment; Miri's maximum is 2^29 | `src/js/runtime/gc/heap.rs:57,68` with `src/js/common/constants.rs:17` | Needs `cfg(miri)` heap size cap |
+| `HandleContext::init` reads uninitialized memory via `mem::replace` | `src/js/runtime/gc/handle.rs:327` | UB; replace with `ptr::write` |
+| Handle block aliasing violates Stacked Borrows | `src/js/runtime/gc/handle.rs:273-274` | Clears under `-Zmiri-tree-borrows` |
+| `HandleContents = usize` loses provenance on typed load | `src/js/runtime/gc/handle.rs:16`, `src/js/runtime/gc/pointer.rs:48-54` | Needs pointer-typed handle slots |
+| Tree Borrows violation in `HandleScope::exit_non_consuming` | `src/js/runtime/gc/handle.rs:165` | Unresolved |
+
+## Flags
+
+- `MIRIFLAGS` in `.cargo/config.toml` supplies the default; an exported `MIRIFLAGS` wins.
+- `-Zmiri-tree-borrows` is required for anything that touches the handle blocks.
+- `-Zmiri-permissive-provenance` silences integer-to-pointer warnings. The engine stores heap
+  pointers as integers in `Value` and in handle slots, so these warnings are expected.
+- `-Zmiri-strict-provenance` cannot be used until `Value` stops packing pointers into `u64`.

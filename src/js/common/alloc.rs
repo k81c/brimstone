@@ -1,4 +1,9 @@
-#[cfg(all(feature = "jemalloc", not(feature = "no_jemalloc"), not(target_env = "msvc")))]
+#[cfg(all(
+    feature = "jemalloc",
+    not(feature = "no_jemalloc"),
+    not(target_env = "msvc"),
+    not(miri)
+))]
 mod jemalloc {
     use tikv_jemallocator::Jemalloc;
 

@@ -42,6 +42,22 @@ cargo btest
 
 Unit and snapshot tests can be run with `cargo test`.
 
+### Miri
+
+Parts of the engine are checked for undefined behavior with [Miri](https://github.com/rust-lang/miri).
+Miri only exists on nightly Rust, so it cannot use the toolchain pinned in `rust-toolchain.toml`.
+Run it through the wrapper, which pins a known-good nightly:
+
+```
+./tools/miri.sh -- rust::parser
+```
+
+`rust::parser` is the subset CI gates on. The engine tests (`rust::embed`) do not run under Miri
+yet; the current blockers are tracked in the [testing README](./tests/README.md#miri).
+
+Miri flags default to `MIRIFLAGS="-Zmiri-backtrace=full"` (`.cargo/config.toml`). Override them
+from the environment when needed, e.g. `MIRIFLAGS="-Zmiri-tree-borrows" ./tools/miri.sh -- rust::parser`.
+
 Fuzz testing can be run with `./tests/fuzz/run.sh`.
 
 For more information on testing see the [testing README](./tests/README.md).
