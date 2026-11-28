@@ -547,6 +547,12 @@ impl GarbageCollector {
             next_finalization_registry = finalization_registry.next_finalization_registry();
 
             for cell in finalization_registry.cells().iter_mut_gc_unsafe().flatten() {
+                // Cells whose target was cleared to empty in a prior GC are no longer
+                // ephemerons; skip them so visit_ephemeron's pointer assertion holds.
+                if !cell.target.is_pointer() {
+                    continue;
+                }
+
                 found_new_live_unregister_token |=
                     self.visit_ephemeron(&mut cell.target, cell.unregister_token.as_mut());
             }
@@ -607,24 +613,51 @@ impl GarbageCollector {
         while let Some(finalization_registry) = next_finalization_registry {
             next_finalization_registry = finalization_registry.next_finalization_registry();
 
+            let mut found_dead_target = false;
+
             for cell_opt in finalization_registry.cells().iter_mut_gc_unsafe() {
                 if let Some(cell) = cell_opt {
-                    debug_assert!(cell.target.is_pointer());
+                    // A cell whose target was cleared to empty in a prior GC is already awaiting
+                    // its cleanup job; leave it untouched.
+                    if !cell.target.is_pointer() {
+                        continue;
+                    }
 
-                    // Target was garbage collected so enqueue the cleanup callback, passing in
-                    // the held value, then remove the cell from the registry.
+                    // Target was garbage collected. Per spec, only clear the target to empty and
+                    // keep the cell in [[Cells]]. The cleanup job removes the cell and invokes the
+                    // callback later, which gives user code a chance to unregister the token in
+                    // between.
                     if let WeakResolution::Dead = self.resolve_weak(cell.target.as_pointer()) {
-                        cx.task_queue().enqueue_callback_1_task(
-                            finalization_registry.cleanup_callback().into(),
-                            cell.held_value,
-                        );
+                        cell.target = Value::undefined();
+                        found_dead_target = true;
 
-                        finalization_registry.cells().remove_cell(cell_opt);
+                        // The ephemeron pass does not visit the unregister token of a cell with a
+                        // dead target, so resolve it explicitly here. Otherwise a dangling token
+                        // would break SameValue in FinalizationRegistry.prototype.unregister.
+                        if let Some(unregister_token) = cell.unregister_token {
+                            if unregister_token.is_pointer() {
+                                match self.resolve_weak(unregister_token.as_pointer()) {
+                                    WeakResolution::Live(new_location) => {
+                                        cell.unregister_token =
+                                            Some(Value::heap_item(new_location));
+                                    }
+                                    WeakResolution::Dead => {
+                                        cell.unregister_token = None;
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     // Note that live targets were already updated to point to their new locations
                     // when ephemerons were processed.
                 }
+            }
+
+            // Enqueue a single cleanup job for this registry if any cell became empty.
+            if found_dead_target {
+                cx.task_queue()
+                    .enqueue_cleanup_finalization_registry_task(finalization_registry);
             }
         }
     }

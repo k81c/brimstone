@@ -203,6 +203,33 @@ impl FinalizationRegistryCells {
         self.num_deleted += 1;
     }
 
+    /// Take the first cell whose target has been cleared to empty (i.e. collected). Returns the
+    /// cell's held value and removes the cell from the registry. Returns `None` when no cell has
+    /// an empty target.
+    pub fn take_next_empty_target(&mut self) -> Option<Value> {
+        let mut index_to_remove = None;
+        let mut held_value = None;
+
+        for i in 0..self.num_cells_used() {
+            if let Some(cell) = self.cells.get_unchecked(i) {
+                if !cell.target.is_pointer() {
+                    held_value = Some(cell.held_value);
+                    index_to_remove = Some(i);
+                    break;
+                }
+            }
+        }
+
+        if let Some(i) = index_to_remove {
+            let cell_ref = self.cells.get_unchecked_mut(i);
+            *cell_ref = None;
+            self.num_occupied -= 1;
+            self.num_deleted += 1;
+        }
+
+        held_value
+    }
+
     pub fn iter_mut_gc_unsafe(&mut self) -> slice::IterMut<'_, Option<FinalizationRegistryCell>> {
         let num_cells_used = self.num_cells_used();
         let used_slice = &mut self.cells.as_mut_slice()[0..num_cells_used];

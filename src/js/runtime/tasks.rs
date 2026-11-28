@@ -9,6 +9,7 @@ use crate::{
         builtin_generator::BuiltinGenerator,
         gc::{AnyHeapItem, HeapVisitor},
         generator_object::{GeneratorCompletionType, GeneratorObject},
+        intrinsics::finalization_registry_object::FinalizationRegistryObject,
         intrinsics::promise_constructor::execute_then,
         object_value::ObjectValue,
         promise_object::{PromiseCapability, PromiseObject, PromiseReactionKind},
@@ -24,6 +25,7 @@ pub enum Task {
     AwaitResume(AwaitResumeTask),
     PromiseThenReaction(PromiseThenReactionTask),
     PromiseThenSettle(PromiseThenSettleTask),
+    CleanupFinalizationRegistry(CleanupFinalizationRegistryTask),
 }
 
 impl TaskQueue {
@@ -76,6 +78,15 @@ impl TaskQueue {
         )));
     }
 
+    pub fn enqueue_cleanup_finalization_registry_task(
+        &mut self,
+        registry: HeapPtr<FinalizationRegistryObject>,
+    ) {
+        self.enqueue(Task::CleanupFinalizationRegistry(CleanupFinalizationRegistryTask::new(
+            registry,
+        )));
+    }
+
     pub fn visit_roots(&mut self, visitor: &mut impl HeapVisitor) {
         for task in &mut self.tasks {
             match task {
@@ -110,6 +121,10 @@ impl TaskQueue {
                     visitor.visit_pointer(promise);
                     visitor.visit_pointer(realm);
                 }
+                Task::CleanupFinalizationRegistry(CleanupFinalizationRegistryTask { registry }) => {
+                    // The job closure strongly holds the registry, matching the spec.
+                    visitor.visit_pointer(registry);
+                }
             }
         }
     }
@@ -128,6 +143,7 @@ impl Context {
                     Task::AwaitResume(task) => task.execute(*self),
                     Task::PromiseThenReaction(task) => task.execute(*self),
                     Task::PromiseThenSettle(task) => task.execute(*self),
+                    Task::CleanupFinalizationRegistry(task) => task.execute(*self),
                 }
             })?;
         }
@@ -322,6 +338,42 @@ impl PromiseThenSettleTask {
             let promise = self.promise.to_handle();
 
             execute_then(cx, then_function, resolution, promise)?;
+
+            Ok(())
+        })
+    }
+}
+
+/// Run the cleanup job for a finalization registry: remove each cell whose target was cleared to
+/// empty during GC and invoke the cleanup callback with its held value.
+pub struct CleanupFinalizationRegistryTask {
+    /// The registry whose cells are being cleaned up. Held strongly, like the spec's job closure.
+    registry: HeapPtr<FinalizationRegistryObject>,
+}
+
+impl CleanupFinalizationRegistryTask {
+    fn new(registry: HeapPtr<FinalizationRegistryObject>) -> Self {
+        Self { registry }
+    }
+
+    fn execute(&self, mut cx: Context) -> EvalResult<()> {
+        let registry = self.registry.to_handle();
+        let default_realm = cx.initial_realm_ptr();
+
+        cx.with_initial_realm_stack_frame(default_realm, |cx| {
+            loop {
+                // Re-fetch the cells on every iteration: the callback may run arbitrary JS,
+                // including a GC that moves the cells object.
+                let held_value = match registry.cells().take_next_empty_target() {
+                    Some(held_value) => held_value,
+                    None => break,
+                };
+
+                // Handle the held value before invoking user code, which may allocate.
+                let held_value = held_value.to_handle(cx);
+                let callback = registry.cleanup_callback().to_handle();
+                call_object(cx, callback, cx.undefined(), &[held_value])?;
+            }
 
             Ok(())
         })

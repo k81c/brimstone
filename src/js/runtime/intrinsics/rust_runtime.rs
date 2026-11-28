@@ -275,6 +275,7 @@ rust_runtime_functions!(
     (BigIntConstructor_construct, BigIntConstructor::construct),
     (BigIntConstructor_as_int_n, BigIntConstructor::as_int_n),
     (BigIntConstructor_as_uint_n, BigIntConstructor::as_uint_n),
+    (BigIntPrototype_to_locale_string, BigIntPrototype::to_locale_string),
     (BigIntPrototype_to_string, BigIntPrototype::to_string),
     (BigIntPrototype_value_of, BigIntPrototype::value_of),
     (BigUInt64ArrayConstructor_construct, BigUInt64ArrayConstructor::construct),
