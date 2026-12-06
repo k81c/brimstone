@@ -48,6 +48,9 @@ zerovec.workspace = true
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 tikv-jemallocator = "0.6"
 
+[target.'cfg(all(target_os = "windows", target_arch = "x86_64"))'.dependencies]
+dynasmrt = "5.1"
+
 [features]
 default = ["jemalloc"]
 # Enable Annex B extensions by default

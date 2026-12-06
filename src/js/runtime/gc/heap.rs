@@ -1,4 +1,8 @@
-use std::{alloc::Layout, mem::size_of, ops::Range, ptr::NonNull};
+use std::{mem::size_of, ops::Range, ptr::NonNull};
+
+#[path = "heap_allocation.rs"]
+mod heap_allocation;
+use heap_allocation::HeapAllocation;
 
 #[cfg(feature = "alloc_error")]
 use crate::runtime::alloc_error::AllocError;
@@ -25,7 +29,7 @@ use crate::{
 /// Permanent is an optional region used for objects that are never collected such as some builtins.
 /// The rest of the heap is split into two semispaces which are used as the main heap.
 ///
-/// Heap is aligned to a 1GB boundary and contains a reference to the context. This allows any heap
+/// Heap is aligned to a 4 GiB boundary and contains a reference to the context. This allows any heap
 /// pointer to be masked to find the start of the heap along with its context.
 pub struct Heap {
     /// Pointer to the start of the heap, where HeapInfo is stored
@@ -46,7 +50,7 @@ pub struct Heap {
     next_heap_start: *const u8,
     // Pointer to the end of the next semispace
     next_heap_end: *const u8,
-    layout: Layout,
+    _allocation: HeapAllocation,
 
     #[cfg(feature = "gc_stress_test")]
     pub gc_stress_test: bool,
@@ -65,8 +69,8 @@ impl Heap {
     pub fn new(initial_size: usize) -> Heap {
         // Create uninitialized buffer of memory for heap
         unsafe {
-            let layout = Layout::from_size_align(initial_size, HEAP_ALIGNMENT).unwrap();
-            let heap_start = std::alloc::alloc(layout);
+            let allocation = HeapAllocation::new(initial_size, HEAP_ALIGNMENT);
+            let heap_start = allocation.as_ptr();
             let heap_end = heap_start.add(initial_size);
 
             HeapInfo::from_raw_heap_ptr(heap_start).init();
@@ -77,7 +81,7 @@ impl Heap {
                 // Permanent region is empty to start
                 permanent_start: NonNull::dangling().as_ptr(),
                 permanent_end: NonNull::dangling().as_ptr(),
-                layout,
+                _allocation: allocation,
                 // Semispaces initialized below
                 start: std::ptr::null(),
                 current: std::ptr::null(),
@@ -394,12 +398,6 @@ impl Heap {
     }
 }
 
-impl Drop for Heap {
-    fn drop(&mut self) {
-        unsafe { std::alloc::dealloc(self.heap_start as *mut u8, self.layout) };
-    }
-}
-
 // Align a number up, rounding down to zero
 fn align_up(ptr_bits: usize, alignment: usize) -> usize {
     (ptr_bits + (alignment - 1)) & !(alignment - 1)
@@ -417,6 +415,26 @@ fn align_pointer_up(ptr: *const u8, alignment: usize) -> *const u8 {
 
 fn is_heap_item_aligned(ptr: *const u8) -> bool {
     ptr.cast::<HeapItemAlignmentType>().is_aligned()
+}
+
+#[cfg(all(test, windows))]
+mod allocation_tests {
+    use super::{HEAP_ALIGNMENT, Heap};
+
+    #[test]
+    fn resized_heap_has_independent_aligned_backing() {
+        let mut old = Heap::new(65536);
+        old.mark_current_semispace_as_permanent();
+        let new = Heap::new_for_resize(&old, 131072);
+        assert_eq!(old.heap_size(), 65536);
+        assert_eq!(new.heap_size(), 131072);
+        assert_eq!(old.heap_start().addr() % HEAP_ALIGNMENT, 0);
+        assert_eq!(new.heap_start().addr() % HEAP_ALIGNMENT, 0);
+        assert_ne!(old.heap_start(), new.heap_start());
+        drop(old);
+        assert_eq!(new.heap_size(), 131072);
+        assert!(new.current_heap_bounds().start < new.current_heap_bounds().end);
+    }
 }
 
 /// Heap data stored at the beginning of the heap

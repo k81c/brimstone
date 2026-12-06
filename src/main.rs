@@ -70,6 +70,18 @@ fn main() {
     cx.execute_then_drop(|cx| {
         let result = evaluate(cx, &args);
 
+        if args.jit_stats {
+            let mut cx = cx;
+            eprintln!("{:?}", cx.vm().jit_stats());
+            eprintln!("{:?}", cx.vm().jit_backoff_stats());
+            for row in cx.vm().jit_method_call_profiles() {
+                eprintln!("{:?}", row);
+            }
+            for row in cx.vm().jit_exit_profiles() {
+                eprintln!("{:?}", row);
+            }
+        }
+
         #[cfg(feature = "handle_stats")]
         println!("{:?}", cx.heap.info().handle_context().handle_stats());
 

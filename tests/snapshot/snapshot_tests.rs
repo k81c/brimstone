@@ -30,7 +30,7 @@ static DIRECTORY_PREFIX_PATH: LazyLock<String> = LazyLock::new(|| {
         .parent()
         .unwrap()
         .to_string_lossy()
-        .to_string()
+        .replace(std::path::MAIN_SEPARATOR, "/")
         + "/"
 });
 
@@ -101,6 +101,17 @@ fn print_error(path: &str) -> GenericResult<String> {
             Ok(_) => return Err(format!("{path}: Expected an error").into()),
             Err(err) => err.format(cx, &FormatOptions::default()),
         };
+
+        // Dynamic imports resolve these fixture paths through filesystem canonicalization,
+        // which produces native (and on Windows, verbatim) paths in the stack trace.
+        let mut err_string = err_string;
+        for relative in [
+            "stack_trace/top_level_await_module.js",
+            "stack_trace/script_top_level_error.js",
+        ] {
+            let canonical = get_test_root("error").join(relative).canonicalize()?;
+            err_string = err_string.replace(&*canonical.to_string_lossy(), relative);
+        }
 
         // Remove the directory prefix to make paths relative to the test directory
         Ok(err_string.replace("tests/snapshot/error/", ""))
@@ -320,17 +331,23 @@ fn process_snapshot_test_file(
     path: &Path,
     test_fn: &mut impl FnMut(&str) -> GenericResult<String>,
 ) -> GenericResult<()> {
-    let path_str = path.to_str().unwrap();
+    // Normalize the source path only; backslashes in snapshot values are meaningful.
+    let path_str = path
+        .to_str()
+        .unwrap()
+        .replace(std::path::MAIN_SEPARATOR, "/");
     let exp_path = path.with_extension("exp");
 
-    let actual = test_fn(path_str)?;
+    let actual = test_fn(&path_str)?;
 
     // Remove the directory prefix from the actual output to make any paths in the snapshots
     // relative to the test directory.
-    let actual = actual.replace(&*DIRECTORY_PREFIX_PATH, "");
+    let actual = actual
+        .replace(&*DIRECTORY_PREFIX_PATH, "")
+        .replace("\r\n", "\n");
 
     let expected = if exp_path.exists() {
-        fs::read_to_string(&exp_path)?
+        fs::read_to_string(&exp_path)?.replace("\r\n", "\n")
     } else {
         String::new()
     };

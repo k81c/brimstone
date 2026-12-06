@@ -14,10 +14,65 @@ use crate::common::{
     serialized_heap::{SerializedHeap, get_default_serialized_heap},
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum JitReadTier {
+    Own,
+    OwnNull,
+    ArrayLength,
+    DenseIndex,
+    DenseMul,
+    DenseMulNot,
+    StringOwn,
+    StringOwnMulImm,
+    MethodNull,
+    MethodProto,
+    MethodCall,
+    MethodBitAnd,
+    MethodSmiCompare,
+}
+
+fn parse_method_call_site(value: &str) -> Result<(usize, usize), String> {
+    let (start, pc) = value.split_once(':').ok_or("expected START:PC")?;
+    Ok((
+        start.parse().map_err(|_| "invalid source start")?,
+        pc.parse().map_err(|_| "invalid bytecode PC")?,
+    ))
+}
+
 /// Raw command line arguments.
 #[derive(Parser)]
 #[command(about)]
 pub struct Args {
+    /// Enable the experimental x86-64 Windows JIT.
+    #[arg(long, default_value_t = false)]
+    pub jit: bool,
+    /// Resume native code after a successful named-property store helper when safe.
+    #[arg(long, default_value_t = false)]
+    pub jit_set_named_property_resume: bool,
+    /// Combine the named-property hit and miss helpers into one call.
+    #[arg(long, default_value_t = false)]
+    pub jit_set_named_property_combined: bool,
+    /// Probe polymorphic own data stores in the split named-store path.
+    #[arg(long, default_value_t = false)]
+    pub jit_polymorphic_own_store: bool,
+    /// Increase retry delays after repeated short JIT exits.
+    #[arg(long, default_value_t = false)]
+    pub jit_adaptive_backoff: bool,
+    /// Force a collection at JIT budget safepoints.
+    #[arg(long, default_value_t = false)]
+    pub jit_gc_stress: bool,
+    /// Collect at native budget exits and after a native property helper throws.
+    #[arg(long, default_value_t = false)]
+    pub jit_direct_gc_stress: bool,
+    /// Enable experimental own reads, optionally null comparisons, array length, or dense indices.
+    #[arg(long, value_enum)]
+    pub jit_read_tier: Option<JitReadTier>,
+    /// Measurement selector: function source start byte and bytecode PC (START:PC).
+    #[arg(long, value_parser = parse_method_call_site)]
+    pub jit_method_call_site: Option<(usize, usize)>,
+    /// Print experimental JIT counters.
+    #[arg(long, default_value_t = false)]
+    pub jit_stats: bool,
     /// Parse as module instead of script
     #[arg(short, long, default_value_t = false)]
     pub module: bool,
@@ -88,6 +143,16 @@ pub struct Args {
 
 /// Options passed throughout the program.
 pub struct Options {
+    pub jit_method_call_site: Option<(usize, usize)>,
+    pub jit_read_tier: Option<JitReadTier>,
+    pub jit: bool,
+    pub jit_set_named_property_resume: bool,
+    pub jit_set_named_property_combined: bool,
+    pub jit_polymorphic_own_store: bool,
+    pub jit_adaptive_backoff: bool,
+    pub jit_gc_stress: bool,
+    pub jit_direct_gc_stress: bool,
+    pub jit_stats: bool,
     /// Whether Annex B extensions are enabled
     pub annex_b: bool,
 
@@ -163,6 +228,16 @@ impl OptionsBuilder {
     /// Create new options with default values.
     pub fn new() -> Self {
         Self(Options {
+            jit_method_call_site: None,
+            jit_read_tier: None,
+            jit: false,
+            jit_set_named_property_resume: false,
+            jit_set_named_property_combined: false,
+            jit_polymorphic_own_store: false,
+            jit_adaptive_backoff: false,
+            jit_gc_stress: false,
+            jit_direct_gc_stress: false,
+            jit_stats: false,
             annex_b: cfg!(feature = "annex_b"),
             print_ast: false,
             print_bytecode: false,
@@ -191,6 +266,16 @@ impl OptionsBuilder {
             .map(PathBuf::from);
 
         OptionsBuilder::new()
+            .jit(args.jit)
+            .jit_read_tier(args.jit_read_tier)
+            .jit_method_call_site(args.jit_method_call_site)
+            .jit_set_named_property_resume(args.jit_set_named_property_resume)
+            .jit_set_named_property_combined(args.jit_set_named_property_combined)
+            .jit_polymorphic_own_store(args.jit_polymorphic_own_store)
+            .jit_adaptive_backoff(args.jit_adaptive_backoff)
+            .jit_gc_stress(args.jit_gc_stress)
+            .jit_direct_gc_stress(args.jit_direct_gc_stress)
+            .jit_stats(args.jit_stats)
             .annex_b(args.annex_b)
             .print_ast(args.print_ast)
             .print_bytecode(args.print_bytecode)
@@ -215,6 +300,56 @@ impl OptionsBuilder {
     }
 
     fn validate(&self) -> Result<(), OptionCreationError> {
+        if self.0.jit && !cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+            return Err(OptionCreationError::new("JIT requires x86-64 Windows".into()));
+        }
+        if (self.0.jit_read_tier.is_some()
+            || self.0.jit_adaptive_backoff
+            || self.0.jit_gc_stress
+            || self.0.jit_direct_gc_stress
+            || self.0.jit_stats
+            || self.0.jit_set_named_property_resume
+            || self.0.jit_set_named_property_combined
+            || self.0.jit_polymorphic_own_store)
+            && !self.0.jit
+        {
+            return Err(OptionCreationError::new("JIT options require --jit".into()));
+        }
+        if self.0.jit_method_call_site.is_some()
+            && !matches!(
+                self.0.jit_read_tier,
+                Some(
+                    JitReadTier::MethodCall
+                        | JitReadTier::MethodBitAnd
+                        | JitReadTier::MethodSmiCompare
+                )
+            )
+        {
+            return Err(OptionCreationError::new(
+                "--jit-method-call-site requires a method-call, method-bit-and, or method-smi-compare tier".into(),
+            ));
+        }
+        if self.0.jit_set_named_property_combined && !self.0.jit_set_named_property_resume {
+            return Err(OptionCreationError::new(
+                "--jit-set-named-property-combined requires --jit-set-named-property-resume".into(),
+            ));
+        }
+        if self.0.jit_polymorphic_own_store && !self.0.jit_set_named_property_resume {
+            return Err(OptionCreationError::new(
+                "--jit-polymorphic-own-store requires --jit-set-named-property-resume".into(),
+            ));
+        }
+        if self.0.jit_polymorphic_own_store && self.0.jit_set_named_property_combined {
+            return Err(OptionCreationError::new(
+                "--jit-polymorphic-own-store does not support --jit-set-named-property-combined"
+                    .into(),
+            ));
+        }
+        if self.0.jit_gc_stress && self.0.jit_direct_gc_stress {
+            return Err(OptionCreationError::new(
+                "JIT GC stress modes are mutually exclusive".into(),
+            ));
+        }
         validate_max_heap_size_arg(self.0.max_heap_size).map_err(OptionCreationError::new)?;
         validate_min_heap_size_arg(self.0.min_heap_size).map_err(OptionCreationError::new)?;
 
@@ -231,6 +366,49 @@ impl OptionsBuilder {
 
     pub fn annex_b(mut self, annex_b: bool) -> Self {
         self.0.annex_b = annex_b;
+        self
+    }
+
+    pub fn jit_method_call_site(mut self, site: Option<(usize, usize)>) -> Self {
+        self.0.jit_method_call_site = site;
+        self
+    }
+
+    pub fn jit_read_tier(mut self, tier: Option<JitReadTier>) -> Self {
+        self.0.jit_read_tier = tier;
+        self
+    }
+
+    pub fn jit(mut self, enabled: bool) -> Self {
+        self.0.jit = enabled;
+        self
+    }
+    pub fn jit_set_named_property_resume(mut self, enabled: bool) -> Self {
+        self.0.jit_set_named_property_resume = enabled;
+        self
+    }
+    pub fn jit_set_named_property_combined(mut self, enabled: bool) -> Self {
+        self.0.jit_set_named_property_combined = enabled;
+        self
+    }
+    pub fn jit_polymorphic_own_store(mut self, enabled: bool) -> Self {
+        self.0.jit_polymorphic_own_store = enabled;
+        self
+    }
+    pub fn jit_adaptive_backoff(mut self, enabled: bool) -> Self {
+        self.0.jit_adaptive_backoff = enabled;
+        self
+    }
+    pub fn jit_gc_stress(mut self, enabled: bool) -> Self {
+        self.0.jit_gc_stress = enabled;
+        self
+    }
+    pub fn jit_direct_gc_stress(mut self, enabled: bool) -> Self {
+        self.0.jit_direct_gc_stress = enabled;
+        self
+    }
+    pub fn jit_stats(mut self, enabled: bool) -> Self {
+        self.0.jit_stats = enabled;
         self
     }
 

@@ -7,6 +7,7 @@ pub mod generator;
 pub mod graphviz;
 pub mod instruction;
 mod instruction_traits;
+pub mod jit;
 mod operand;
 mod register_allocator;
 pub mod source_map;
