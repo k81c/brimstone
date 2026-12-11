@@ -33,6 +33,17 @@ pub struct JitExitProfile {
     pub native_backedges_to_entry: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct JitOpcodeStats {
+    pub guard_exits: u64,
+    pub unsupported_exits: u64,
+    /// Any compile rejection, attributed to the attempted entry opcode.
+    pub rejected_compilations: u64,
+    /// Successful effectful bytecodes, including those that continue in native code.
+    pub effect_completions: u64,
+    pub effect_resumes: u64,
+}
+
 /// Successful native method calls, identified without retaining managed pointers.
 #[derive(Clone, Debug)]
 pub struct JitMethodCallProfile {
@@ -96,6 +107,11 @@ pub(super) enum JitExitKind {
     Completed = 6,
     Throw = 7,
     Alloc = 8,
+    FrameHandoff = 9,
+    DispatchReturn = 10,
+    Return = 11,
+    Raise = 12,
+    Suspend = 13,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -107,6 +123,16 @@ pub(super) enum JitExitControl {
     ThrowAtOffset,
     /// Propagate allocation failure without resuming bytecode execution.
     AllocTerminal,
+    /// A new VM frame owns execution; the packed offset is diagnostic only.
+    FrameHandoff,
+    /// Return to outer dispatch; the packed offset is diagnostic only.
+    DispatchReturn,
+    /// Complete the pending Ret after leaving native code; offset identifies Ret.
+    Return,
+    /// Execute the pending exception instruction in the interpreter's dispatch.
+    Raise,
+    /// Let the VM execute the pending generator or async suspension instruction.
+    Suspend,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -122,8 +148,7 @@ pub(super) struct DecodedJitExit {
 /// Decode the packed native result and apply bytecode accounting. The entry
 /// budget is charged before each instruction: unexecuted exits subtract the
 /// attempted instruction; successful operations and throws count it completed.
-/// A throw is counted because the store operation already ran and must not be
-/// replayed; this accounting choice is independent of its after-PC throw handoff.
+/// Terminal requests charge their instruction here and complete in the VM.
 pub(super) fn decode_jit_exit(result: u64, entry_budget: u32) -> DecodedJitExit {
     assert!(entry_budget > 0, "JIT entry budget must be nonzero");
     let offset = result as u32;
@@ -139,6 +164,11 @@ pub(super) fn decode_jit_exit(result: u64, entry_budget: u32) -> DecodedJitExit 
         6 => JitExitKind::Completed,
         7 => JitExitKind::Throw,
         8 => JitExitKind::Alloc,
+        9 => JitExitKind::FrameHandoff,
+        10 => JitExitKind::DispatchReturn,
+        11 => JitExitKind::Return,
+        12 => JitExitKind::Raise,
+        13 => JitExitKind::Suspend,
         _ => panic!("JIT returned invalid exit kind {raw_kind}"),
     };
     assert!(
@@ -152,12 +182,24 @@ pub(super) fn decode_jit_exit(result: u64, entry_budget: u32) -> DecodedJitExit 
         | JitExitKind::Unsupported
         | JitExitKind::PropertyCacheMiss
         | JitExitKind::PreflightMiss => Some(delta - 1),
-        JitExitKind::Budget | JitExitKind::Completed | JitExitKind::Throw => Some(delta),
+        JitExitKind::Budget
+        | JitExitKind::Completed
+        | JitExitKind::Throw
+        | JitExitKind::FrameHandoff
+        | JitExitKind::DispatchReturn
+        | JitExitKind::Return
+        | JitExitKind::Raise
+        | JitExitKind::Suspend => Some(delta),
         JitExitKind::Alloc => None,
     };
     let control = match kind {
         JitExitKind::Throw => JitExitControl::ThrowAtOffset,
         JitExitKind::Alloc => JitExitControl::AllocTerminal,
+        JitExitKind::FrameHandoff => JitExitControl::FrameHandoff,
+        JitExitKind::DispatchReturn => JitExitControl::DispatchReturn,
+        JitExitKind::Return => JitExitControl::Return,
+        JitExitKind::Raise => JitExitControl::Raise,
+        JitExitKind::Suspend => JitExitControl::Suspend,
         _ => JitExitControl::ResumeAtOffset,
     };
     DecodedJitExit { kind, offset, remaining, completed, control }
@@ -205,7 +247,14 @@ impl Backoff {
             }
             self.generation = self.generation.wrapping_add(1);
         }
-        if (reason == 3 || reason == 4 || reason == 5) && completed <= 8 {
+        let boundary = reason == JitExitKind::FrameHandoff as u32
+            || reason == JitExitKind::DispatchReturn as u32;
+        let progress = if boundary {
+            completed.saturating_sub(1)
+        } else {
+            completed
+        };
+        if (reason == 3 || reason == 4 || reason == 5 || boundary) && progress <= 8 {
             let key = (pc, reason);
             let same = self.last == Some(key);
             if adaptive && retry && same {
@@ -240,9 +289,19 @@ impl Backoff {
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 pub(super) const BUDGET: u32 = 1024;
 
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[derive(Clone, Copy)]
+#[repr(u32)]
+pub(super) enum JitNumericOp {
+    ToNumeric,
+    ToNumber,
+    Negate,
+}
+
 /// Helper-only success status. Generated code consumes it before packing a native exit.
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-pub(super) const JIT_RESUME_NAMED_STORE: u32 = 9;
+// Helper-only status, kept outside the byte-sized packed exit kind range.
+pub(super) const JIT_RESUME_NATIVE: u32 = 1 << u8::BITS;
 
 // Combined helper site layout: cache index (32 bits), bytecode PC (16 bits),
 // and resume state in the remaining high bits.
@@ -269,6 +328,29 @@ mod windows {
     use dynasmrt::{
         DynasmApi, DynasmLabelApi, ExecutableBuffer, VecAssembler, dynasm, mmap::MutableBuffer,
     };
+    include!(concat!(env!("OUT_DIR"), "/jit_stencils.rs"));
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Codegen {
+        A,
+        B,
+        C,
+    }
+
+    // Copies a build-time template and applies little-endian immediate patches.
+    fn stencil(
+        ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>,
+        bytes: &[u8],
+        patches: &[(usize, &[u8])],
+    ) {
+        let mut copy = [0u8; 128];
+        let copy = &mut copy[..bytes.len()];
+        copy.copy_from_slice(bytes);
+        for &(offset, value) in patches {
+            copy[offset..offset + value.len()].copy_from_slice(value);
+        }
+        ops.extend(copy.iter().copied());
+    }
 
     use super::super::{
         function::BytecodeFunction,
@@ -276,7 +358,7 @@ mod windows {
         vm::{JitHelperResult, VM},
     };
     use super::{
-        JitExitKind, JitNamedStoreResume, NAMED_STORE_PC_BITS, NAMED_STORE_PC_SHIFT,
+        JitExitKind, JitNamedStoreResume, JitNumericOp, NAMED_STORE_PC_BITS, NAMED_STORE_PC_SHIFT,
         NAMED_STORE_RESUME_SHIFT,
     };
     use crate::runtime::HeapPtr;
@@ -286,41 +368,63 @@ mod windows {
         Value::bool(!to_boolean(Value::from_raw_bits(bits))).as_raw_bits()
     }
 
+    unsafe extern "C" fn jit_truthiness(bits: u64) -> u32 {
+        to_boolean(Value::from_raw_bits(bits)) as u32
+    }
+
+    unsafe extern "C" fn jit_number_binary(left: u64, right: u64, op: u32) -> u64 {
+        let left = Value::from_raw_bits(left);
+        let right = Value::from_raw_bits(right);
+        if !left.is_number() || !right.is_number() {
+            return Value::empty().as_raw_bits();
+        }
+        let (left, right) = (left.as_number(), right.as_number());
+        let result = match op {
+            0 => left / right,
+            1 => left % right,
+            2 => crate::runtime::numeric_operations::number_exponentiate(left, right),
+            _ => unreachable!(),
+        };
+        Value::number(result).as_raw_bits()
+    }
+
     fn dense_index(tier: Option<crate::common::options::JitReadTier>) -> bool {
         use crate::common::options::JitReadTier::*;
-        matches!(
-            tier,
-            Some(
-                DenseIndex
-                    | DenseMul
-                    | DenseMulNot
-                    | StringOwn
-                    | StringOwnMulImm
-                    | MethodNull
-                    | MethodProto
-                    | MethodCall
-                    | MethodBitAnd
-                    | MethodSmiCompare
+        tier.is_none()
+            || matches!(
+                tier,
+                Some(
+                    DenseIndex
+                        | DenseMul
+                        | DenseMulNot
+                        | StringOwn
+                        | StringOwnMulImm
+                        | MethodNull
+                        | MethodProto
+                        | MethodCall
+                        | MethodBitAnd
+                        | MethodSmiCompare
+                )
             )
-        )
     }
 
     fn dense_mul(tier: Option<crate::common::options::JitReadTier>) -> bool {
         use crate::common::options::JitReadTier::*;
-        matches!(
-            tier,
-            Some(
-                DenseMul
-                    | DenseMulNot
-                    | StringOwn
-                    | StringOwnMulImm
-                    | MethodNull
-                    | MethodProto
-                    | MethodCall
-                    | MethodBitAnd
-                    | MethodSmiCompare
+        tier.is_none()
+            || matches!(
+                tier,
+                Some(
+                    DenseMul
+                        | DenseMulNot
+                        | StringOwn
+                        | StringOwnMulImm
+                        | MethodNull
+                        | MethodProto
+                        | MethodCall
+                        | MethodBitAnd
+                        | MethodSmiCompare
+                )
             )
-        )
     }
 
     #[link(name = "kernel32")]
@@ -395,115 +499,334 @@ mod windows {
         }
     }
 
-    fn supports_fallthrough(
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Route {
+        SlotAccess,
+        ScopeOp,
+        CheckEmpty,
+        Compare,
+        StrictCompare,
+        Call,
+        GeneralCall,
+        Return,
+        Raise,
+        Suspend,
+        Store,
+        Effectful,
+        Mov,
+        Immediate,
+        Literal,
+        Numeric,
+        NumberBinary,
+        BitNot,
+        Bitwise,
+        IncDec,
+        AddSub,
+        Mul,
+        LogNot,
+        Relational,
+        Jump,
+        Branch,
+        TruthinessBranch,
+        Vm,
+    }
+
+    impl Route {
+        fn falls_through(self) -> bool {
+            !matches!(self, Self::Vm | Self::Jump | Self::Return | Self::Raise | Self::Suspend)
+        }
+
+        fn uses_helper(self) -> bool {
+            match self {
+                Self::SlotAccess
+                | Self::ScopeOp
+                | Self::Compare
+                | Self::StrictCompare
+                | Self::Call
+                | Self::GeneralCall
+                | Self::Store
+                | Self::Effectful
+                | Self::Numeric
+                | Self::NumberBinary
+                | Self::TruthinessBranch
+                | Self::LogNot => true,
+                Self::Mov
+                | Self::Immediate
+                | Self::Literal
+                | Self::CheckEmpty
+                | Self::BitNot
+                | Self::Bitwise
+                | Self::IncDec
+                | Self::AddSub
+                | Self::Mul
+                | Self::Relational
+                | Self::Jump
+                | Self::Return
+                | Self::Raise
+                | Self::Suspend
+                | Self::Branch
+                | Self::Vm => false,
+            }
+        }
+    }
+
+    // This exhaustive classification is the single admission policy for emission,
+    // resumption and helper-frame selection.
+    fn route(
         instr: &dyn Instruction,
         tier: Option<crate::common::options::JitReadTier>,
         pc: usize,
         allowed_call_pc: Option<usize>,
-    ) -> bool {
-        use crate::common::options::JitReadTier;
+    ) -> Route {
+        use crate::common::options::JitReadTier::*;
+        use OpCode::*;
         let opcode = instr.opcode();
-        if opcode == OpCode::CallWithReceiver {
-            return matches!(
-                tier,
-                Some(
-                    JitReadTier::MethodCall
-                        | JitReadTier::MethodBitAnd
-                        | JitReadTier::MethodSmiCompare
-                )
-            ) && allowed_call_pc.is_none_or(|allowed| pc == allowed)
-                && instr.get_raw_operand_unsigned(4) == 0;
+        match opcode {
+            GetNamedProperty => Route::SlotAccess,
+            GetProperty => {
+                if dense_index(tier) {
+                    Route::SlotAccess
+                } else {
+                    Route::Vm
+                }
+            }
+            LoadFromScope | StoreToScope | LoadConstant | LoadGlobal | LoadGlobalOrUnresolved => {
+                Route::SlotAccess
+            }
+            LoadFromModule
+            | StoreToModule
+            | PopScope
+            | CheckIteratorResultObject
+            | TypeOf
+            | GetSuperConstructor => Route::ScopeOp,
+            CheckTdz | CheckThisInitialized | CheckSuperAlreadyCalled => Route::CheckEmpty,
+            ToNumber | ToNumeric | Neg => Route::Numeric,
+            BitNot => Route::BitNot,
+            LooseEqual | LooseNotEqual => {
+                if tier.is_none()
+                    || matches!(
+                        tier,
+                        Some(
+                            OwnNull
+                                | MethodNull
+                                | MethodProto
+                                | MethodCall
+                                | MethodBitAnd
+                                | MethodSmiCompare
+                        )
+                    )
+                {
+                    Route::Compare
+                } else {
+                    Route::Vm
+                }
+            }
+            CallWithReceiver => {
+                if tier == Some(MethodProto)
+                    || (tier.is_some() && allowed_call_pc.is_some_and(|allowed| pc != allowed))
+                {
+                    Route::Vm
+                } else if matches!(tier, Some(MethodCall | MethodBitAnd | MethodSmiCompare))
+                    && instr.get_raw_operand_unsigned(4) == 0
+                {
+                    Route::Call
+                } else {
+                    Route::GeneralCall
+                }
+            }
+            Call | CallVarargs | CallMaybeEval | CallMaybeEvalVarargs | Construct
+            | ConstructVarargs | DefaultSuperCall => Route::GeneralCall,
+            Ret => Route::Return,
+            Throw | Rethrow | ErrorConst | ThrowNewError => Route::Raise,
+            GeneratorStart | Yield | Await => Route::Suspend,
+            SetNamedProperty => Route::Store,
+            ToString
+            | ToPropertyKey
+            | ToObject
+            | NewObject
+            | NewArray
+            | NewRegExp
+            | NewClosure
+            | NewAsyncClosure
+            | SetProperty
+            | DefineProperty
+            | DefineNamedProperty
+            | SetArrayProperty
+            | DeleteProperty
+            | CopyDataProperties
+            | NewForInIterator
+            | ForInNext
+            | GetIterator
+            | IteratorNext
+            | IteratorUnpackResult
+            | IteratorClose
+            | In
+            | InstanceOf
+            | GetMethod
+            | SetPrototypeOf
+            | GetSuperProperty
+            | GetNamedSuperProperty
+            | SetSuperProperty
+            | GetPrivateProperty
+            | SetPrivateProperty
+            | DefinePrivateProperty
+            | StoreGlobal
+            | LoadDynamic
+            | LoadDynamicOrUnresolved
+            | StoreDynamic
+            | DeleteBinding
+            | PushLexicalScope
+            | PushFunctionScope
+            | PushWithScope
+            | DupScope
+            | NewMappedArguments
+            | NewUnmappedArguments
+            | RestParameter
+            | NewClass
+            | NewAccessor
+            | NewPrivateSymbol
+            | ImportMeta
+            | DynamicImport
+            | NewGenerator
+            | NewAsyncGenerator
+            | GetAsyncIterator
+            | AsyncIteratorCloseStart
+            | AsyncIteratorCloseFinish
+            | NewPromise
+            | ResolvePromise
+            | RejectPromise => Route::Effectful,
+            Mov => Route::Mov,
+            LoadImmediate => Route::Immediate,
+            LoadTrue | LoadFalse | LoadUndefined | LoadNull | LoadEmpty => Route::Literal,
+            BitAnd
+            | BitAndImm
+            | BitOr
+            | BitOrImm
+            | BitXor
+            | BitXorImm
+            | ShiftLeft
+            | ShiftLeftImm
+            | ShiftRightArithmetic
+            | ShiftRightArithmeticImm
+            | ShiftRightLogical
+            | ShiftRightLogicalImm => {
+                if tier.is_none() || matches!(tier, Some(MethodBitAnd | MethodSmiCompare)) {
+                    Route::Bitwise
+                } else {
+                    Route::Vm
+                }
+            }
+            Inc | Dec => Route::IncDec,
+            Add | Sub | AddImm | SubImm => Route::AddSub,
+            Div | DivImm | Rem | RemImm | Exp => Route::NumberBinary,
+            Mul => {
+                if dense_mul(tier) {
+                    Route::Mul
+                } else {
+                    Route::Vm
+                }
+            }
+            MulImm => {
+                if dense_mul(tier)
+                    && (tier.is_none()
+                        || matches!(
+                            tier,
+                            Some(
+                                StringOwnMulImm
+                                    | MethodNull
+                                    | MethodProto
+                                    | MethodCall
+                                    | MethodBitAnd
+                                    | MethodSmiCompare
+                            )
+                        ))
+                {
+                    Route::Mul
+                } else {
+                    Route::Vm
+                }
+            }
+            LogNot => {
+                if tier.is_none()
+                    || matches!(
+                        tier,
+                        Some(
+                            DenseMulNot
+                                | StringOwn
+                                | StringOwnMulImm
+                                | MethodNull
+                                | MethodProto
+                                | MethodCall
+                                | MethodBitAnd
+                                | MethodSmiCompare
+                        )
+                    )
+                {
+                    Route::LogNot
+                } else {
+                    Route::Vm
+                }
+            }
+            LessThan | LessThanOrEqual | GreaterThan | GreaterThanOrEqual => Route::Relational,
+            StrictEqual | StrictNotEqual => Route::StrictCompare,
+            Jump | JumpConstant => Route::Jump,
+            JumpTrue
+            | JumpFalse
+            | JumpTrueConstant
+            | JumpFalseConstant
+            | JumpNotUndefined
+            | JumpNotUndefinedConstant
+            | JumpNullish
+            | JumpNullishConstant
+            | JumpNotNullish
+            | JumpNotNullishConstant => Route::Branch,
+            JumpToBooleanTrue
+            | JumpToBooleanFalse
+            | JumpToBooleanTrueConstant
+            | JumpToBooleanFalseConstant => Route::TruthinessBranch,
+            WidePrefix | ExtraWidePrefix => Route::Vm,
         }
-        if opcode == OpCode::GetNamedProperty {
-            return tier.is_some();
-        }
-        if opcode == OpCode::GetProperty {
-            return dense_index(tier);
-        }
-        if matches!(opcode, OpCode::LooseEqual | OpCode::LooseNotEqual) {
-            return matches!(
-                tier,
-                Some(
-                    JitReadTier::OwnNull
-                        | JitReadTier::MethodNull
-                        | JitReadTier::MethodProto
-                        | JitReadTier::MethodCall
-                        | JitReadTier::MethodBitAnd
-                        | JitReadTier::MethodSmiCompare
-                )
-            );
-        }
-        if opcode == OpCode::BitAnd {
-            return matches!(tier, Some(JitReadTier::MethodBitAnd | JitReadTier::MethodSmiCompare));
-        }
-        if opcode == OpCode::Mul {
-            return dense_mul(tier);
-        }
-        if opcode == OpCode::MulImm {
-            return matches!(
-                tier,
-                Some(
-                    JitReadTier::StringOwnMulImm
-                        | JitReadTier::MethodNull
-                        | JitReadTier::MethodProto
-                        | JitReadTier::MethodCall
-                        | JitReadTier::MethodBitAnd
-                        | JitReadTier::MethodSmiCompare
-                )
-            );
-        }
-        if opcode == OpCode::LogNot {
-            return matches!(
-                tier,
-                Some(
-                    JitReadTier::DenseMulNot
-                        | JitReadTier::StringOwn
-                        | JitReadTier::StringOwnMulImm
-                        | JitReadTier::MethodNull
-                        | JitReadTier::MethodProto
-                        | JitReadTier::MethodCall
-                        | JitReadTier::MethodBitAnd
-                        | JitReadTier::MethodSmiCompare
-                )
-            );
-        }
-        matches!(
-            opcode,
-            OpCode::Mov
-                | OpCode::SetNamedProperty
-                | OpCode::LoadImmediate
-                | OpCode::LoadTrue
-                | OpCode::LoadFalse
-                | OpCode::LoadUndefined
-                | OpCode::LoadNull
-                | OpCode::Inc
-                | OpCode::Dec
-                | OpCode::Add
-                | OpCode::Sub
-                | OpCode::AddImm
-                | OpCode::SubImm
-                | OpCode::LessThan
-                | OpCode::LessThanOrEqual
-                | OpCode::GreaterThan
-                | OpCode::GreaterThanOrEqual
-                | OpCode::JumpTrue
-                | OpCode::JumpFalse
-                | OpCode::JumpToBooleanTrue
-                | OpCode::JumpToBooleanFalse
-                | OpCode::JumpTrueConstant
-                | OpCode::JumpFalseConstant
-                | OpCode::JumpToBooleanTrueConstant
-                | OpCode::JumpToBooleanFalseConstant
-        )
     }
 
-    // Return: bits 0..32 = next bytecode offset, 32..40 = exit kind
-    // (1 guard, 2 budget, 3 unsupported, 4 property cache miss,
-    // 6 completed, 7 throw, 8 allocation failure),
-    // 40..64 = remaining instruction budget. Non-budget exits charge the
+    // The helper returns its status in EAX. Its caller has restored EDX from
+    // the saved budget. Only a preflight miss can replay the bytecode.
+    fn emit_effect_exit(
+        ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>,
+        successor: Option<dynasmrt::DynamicLabel>,
+        retry_pc: Option<u32>,
+        after_pc: i32,
+        handoff_pc: Option<i32>,
+    ) {
+        if let Some(successor) = successor {
+            dynasm!(ops ; cmp eax, super::JIT_RESUME_NATIVE as i32
+                ; jne >effect_exit ; mov rcx, QWORD [rsp+40] ; jmp =>successor
+                ; effect_exit:);
+        }
+        if let Some(pc) = retry_pc {
+            let retry = ((JitExitKind::PreflightMiss as u64) << 32 | u64::from(pc)) as i64;
+            dynasm!(ops ; cmp eax, JitExitKind::PreflightMiss as i32 ; jne >committed
+                ; mov rax, QWORD retry ; jmp >exit ; committed:);
+        }
+        if let Some(pc) = handoff_pc {
+            dynasm!(ops ; cmp eax, JitExitKind::FrameHandoff as i32 ; jne >ordinary_exit
+                ; shl rax, BYTE 32 ; or rax, pc ; jmp >exit
+                ; ordinary_exit:);
+        }
+        dynasm!(ops ; shl rax, BYTE 32 ; or rax, after_pc ; jmp >exit);
+    }
+
+    // Result: bits 0..32 contain the continuation offset for ordinary exits,
+    // or the source instruction offset for frame handoff and terminal requests;
+    // 32..40 contain JitExitKind and 40..64 the remaining instruction budget.
+    // Non-budget exits charge the
     // current instruction, whether or not the operation completed.
     // Only trusted, internally generated bytecode may be compiled. Compilation
     // may not run the managed collector.
+    // Stitch contract: generated code keeps the frame pointer in RCX and the
+    // remaining bytecode budget in EDX; helper tiers reserve a 72-byte Win64
+    // frame (shadow space plus saved arguments) so RSP is 16-byte aligned at
+    // calls and described by the registered unwind record. Leaf tiers do not
+    // adjust RSP. Emitter branches must preserve this contract across exits.
     pub fn compile(
         function: HeapPtr<BytecodeFunction>,
         entry: usize,
@@ -512,7 +835,13 @@ mod windows {
         collect_stats: bool,
         read_helper: unsafe extern "C" fn(*mut VM, i32, i32, u32) -> u32,
         index_helper: unsafe extern "C" fn(*mut VM, i32, i32, i32) -> u32,
+        scope_helper: unsafe extern "C" fn(*mut VM, i32, u32, u32) -> u32,
+        store_scope_helper: unsafe extern "C" fn(*mut VM, i32, u32, u32) -> u32,
+        numeric_helper: unsafe extern "C" fn(*mut VM, i32, i32, JitNumericOp) -> u32,
+        constant_helper: unsafe extern "C" fn(*mut VM, i32, u32, u32) -> u32,
+        global_helper: unsafe extern "C" fn(*mut VM, i32, u32, u32) -> u32,
         compare_helper: unsafe extern "C" fn(*mut VM, i32, u64, u32) -> u32,
+        strict_compare_helper: unsafe extern "C" fn(*mut VM, i32, u64, u32) -> u32,
         direct_gc: bool,
         resume_named_store: bool,
         combined_named_store: bool,
@@ -533,6 +862,14 @@ mod windows {
         ) -> u32,
         id: u64,
     ) -> Option<Code> {
+        let timing = std::env::var_os("BRIMSTONE_JIT_TIMING").map(|_| std::time::Instant::now());
+        let codegen = match std::env::var("BRIMSTONE_JIT_CODEGEN").as_deref() {
+            Ok("b") => Codegen::B,
+            Ok("c") => Codegen::C,
+            Ok("a") => Codegen::A,
+            _ => Codegen::C,
+        };
+        let mut stencil_count = 0usize;
         // The generated increments address the per-activation diagnostic field.
         let backedges_offset =
             i32::try_from(std::mem::offset_of!(JitHelperResult, native_backedges)).ok()?;
@@ -555,21 +892,29 @@ mod windows {
         if bytes.len() > 16 * 1024 || bytes.len() > (1usize << NAMED_STORE_PC_BITS) {
             return None;
         }
-        let instructions: Vec<_> = InstructionIterator::new(bytes).collect();
+        let instructions: Vec<_> = InstructionIterator::new(bytes)
+            .map(|(instr, pc)| (instr, pc, route(instr, tier, pc, allowed_call_pc)))
+            .collect();
         if instructions.len() > 4096 {
             return None;
         }
+        let entry_index = instructions
+            .binary_search_by_key(&entry, |(_, pc, _)| *pc)
+            .ok()?;
+        if instructions[entry_index].2 == Route::Vm {
+            return None;
+        }
         // Supported operations other than an unconditional jump can fall through.
-        // A well-formed function ends in a return/throw (unsupported here), or a
-        // jump. Reject any stream that could fall off the generated code.
+        // A well-formed function ends with a control transfer. Reject any
+        // stream that could fall off the generated code.
         if instructions
             .last()
-            .is_none_or(|(instr, pc)| supports_fallthrough(*instr, tier, *pc, allowed_call_pc))
+            .is_none_or(|(_, _, route)| route.falls_through())
         {
             return None;
         }
         // Limit tier-up to loop headers targeted by a backwards bytecode jump.
-        if !instructions.iter().any(|(instr, pc)| {
+        if !instructions.iter().any(|(instr, pc, _)| {
             get_jump_offset(function, *instr)
                 .is_some_and(|delta| delta < 0 && pc.checked_add_signed(delta) == Some(entry))
         }) {
@@ -578,46 +923,22 @@ mod windows {
         // All label relocations below are PC-relative jumps within this buffer;
         // no relocation depends on the eventual mapped address. This permits
         // resolving into a Vec at base zero before allocating executable memory.
-        let has_helper = instructions.iter().any(|(instr, pc)| match instr.opcode() {
-            OpCode::SetNamedProperty => true,
-            OpCode::CallWithReceiver => supports_fallthrough(*instr, tier, *pc, allowed_call_pc),
-            OpCode::GetNamedProperty => tier.is_some(),
-            OpCode::GetProperty => dense_index(tier),
-            OpCode::LogNot => matches!(
-                tier,
-                Some(
-                    crate::common::options::JitReadTier::DenseMulNot
-                        | crate::common::options::JitReadTier::StringOwn
-                        | crate::common::options::JitReadTier::StringOwnMulImm
-                        | crate::common::options::JitReadTier::MethodNull
-                        | crate::common::options::JitReadTier::MethodProto
-                        | crate::common::options::JitReadTier::MethodCall
-                        | crate::common::options::JitReadTier::MethodBitAnd
-                        | crate::common::options::JitReadTier::MethodSmiCompare
-                )
-            ),
-            OpCode::LooseEqual | OpCode::LooseNotEqual => {
-                matches!(
-                    tier,
-                    Some(
-                        crate::common::options::JitReadTier::OwnNull
-                            | crate::common::options::JitReadTier::MethodNull
-                            | crate::common::options::JitReadTier::MethodProto
-                            | crate::common::options::JitReadTier::MethodCall
-                            | crate::common::options::JitReadTier::MethodBitAnd
-                            | crate::common::options::JitReadTier::MethodSmiCompare
-                    )
-                )
-            }
-            _ => false,
-        });
+        let has_helper = instructions.iter().any(|(_, _, route)| route.uses_helper());
         let nonleaf = direct_gc || has_helper || collect_stats;
         let mut ops = VecAssembler::<dynasmrt::x64::X64Relocation>::new(0);
         let labels: HashMap<usize, _> = instructions
             .iter()
-            .map(|(_, p)| (*p, ops.new_dynamic_label()))
+            .map(|(_, p, _)| (*p, ops.new_dynamic_label()))
             .collect();
         let entry_label = *labels.get(&entry)?;
+        let can_resume_at = |instr: &dyn Instruction, pc: usize, route: Route| {
+            route.falls_through()
+                || route == Route::Suspend
+                || (route == Route::Jump
+                    && get_jump_offset(function, instr)
+                        .and_then(|delta| pc.checked_add_signed(delta))
+                        .is_some_and(|target| labels.contains_key(&target)))
+        };
         if nonleaf {
             // Win64: shadow space + local slots, with 16-byte alignment at call.
             // The four-byte stack adjustment is the sole unwind operation.
@@ -625,7 +946,7 @@ mod windows {
         } else {
             dynasm!(ops ; .arch x64 ; jmp =>entry_label);
         }
-        for (index, &(instr, pc)) in instructions.iter().enumerate() {
+        for (index, &(instr, pc, route)) in instructions.iter().enumerate() {
             let label = labels[&pc];
             let budget = ops.new_dynamic_label();
             let fallback = ops.new_dynamic_label();
@@ -636,70 +957,160 @@ mod windows {
             };
             let tag = Value::raw_smi(0).as_raw_bits() as i64;
             let smi_tag = (Value::raw_smi(0).as_raw_bits() >> 48) as i32;
-            macro_rules! load_smi { ($offset:expr, $reg:ident) => { dynasm!(ops
+            macro_rules! load_smi {
+                ($offset:expr, $reg:ident) => { load_smi!($offset, $reg, fallback); };
+                ($offset:expr, $reg:ident, $miss:ident) => { dynasm!(ops
                 ; mov rax, QWORD [rcx + $offset]
                 ; mov r8, rax
                 ; shr r8, BYTE 48
                 ; cmp r8d, smi_tag
-                ; jne =>fallback
+                ; jne =>$miss
                 ; mov $reg, eax
             ); }; }
-            match instr.opcode() {
-                OpCode::GetProperty if dense_index(tier) => {
-                    let dest = reg(0)?;
-                    let object = reg(1)?;
-                    let key = reg(2)?;
-                    let helper = index_helper as *const () as i64;
-                    let read_miss = ops.new_dynamic_label();
-                    dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
-                        ; mov rcx, QWORD [rsp+32] ; mov edx, dest ; mov r8d, object ; mov r9d, key
-                        ; mov rax, QWORD helper ; call rax
-                        ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
-                        ; test eax, eax ; jz =>read_miss ; jmp >index_done
-                        ; =>read_miss ; mov rax, QWORD ((4u64 << 32) | pc as u64) as i64 ; jmp >exit
-                        ; index_done:);
+            match route {
+                Route::CheckEmpty => {
+                    let slot = reg(0)?;
+                    let empty = Value::empty().as_raw_bits() as i64;
+                    dynasm!(ops ; mov rax, QWORD empty ; cmp QWORD [rcx+slot], rax);
+                    if instr.opcode() == OpCode::CheckSuperAlreadyCalled {
+                        dynasm!(ops ; jne =>fallback);
+                    } else {
+                        dynasm!(ops ; je =>fallback);
+                    }
                 }
-                OpCode::GetNamedProperty if tier.is_some() => {
+                Route::ScopeOp => {
+                    let (a, b, c, helper) = match instr.opcode() {
+                        OpCode::LoadFromModule | OpCode::StoreToModule => (
+                            reg(0)?,
+                            u32::try_from(instr.get_raw_operand_unsigned(1)).ok()? as i32,
+                            u32::try_from(instr.get_raw_operand_unsigned(2)).ok()? as i32,
+                            if instr.opcode() == OpCode::LoadFromModule {
+                                super::super::vm::jit_load_module as *const () as i64
+                            } else {
+                                super::super::vm::jit_store_module as *const () as i64
+                            },
+                        ),
+                        OpCode::PopScope => {
+                            (0, 0, 0, super::super::vm::jit_pop_scope as *const () as i64)
+                        }
+                        OpCode::TypeOf | OpCode::GetSuperConstructor => (
+                            reg(0)?,
+                            reg(1)?,
+                            i32::from(instr.opcode() == OpCode::GetSuperConstructor),
+                            super::super::vm::jit_type_or_super as *const () as i64,
+                        ),
+                        OpCode::CheckIteratorResultObject => (
+                            reg(0)?,
+                            0,
+                            0,
+                            super::super::vm::jit_check_iterator_object as *const () as i64,
+                        ),
+                        _ => unreachable!(),
+                    };
+                    if codegen == Codegen::C {
+                        stencil_count += 1;
+                        c_read(&mut ops, a, b, c, helper, fallback);
+                    } else {
+                        dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
+                            ; mov rcx, QWORD [rsp+32] ; mov edx, a ; mov r8d, b ; mov r9d, c
+                            ; mov rax, QWORD helper ; call rax
+                            ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
+                            ; test eax, eax ; jz =>fallback);
+                    }
+                }
+                Route::SlotAccess => {
                     let dest = reg(0)?;
-                    let object = reg(1)?;
-                    let cache = i32::try_from(instr.get_raw_operand_unsigned(3)).ok()?;
-                    let helper = read_helper as *const () as i64;
+                    let (object, key, helper) = match instr.opcode() {
+                        OpCode::GetProperty => (reg(1)?, reg(2)?, index_helper as *const () as i64),
+                        OpCode::GetNamedProperty => (
+                            reg(1)?,
+                            i32::try_from(instr.get_raw_operand_unsigned(3)).ok()?,
+                            read_helper as *const () as i64,
+                        ),
+                        OpCode::LoadFromScope => (
+                            u32::try_from(instr.get_raw_operand_unsigned(1)).ok()? as i32,
+                            u32::try_from(instr.get_raw_operand_unsigned(2)).ok()? as i32,
+                            scope_helper as *const () as i64,
+                        ),
+                        OpCode::StoreToScope => (
+                            u32::try_from(instr.get_raw_operand_unsigned(1)).ok()? as i32,
+                            u32::try_from(instr.get_raw_operand_unsigned(2)).ok()? as i32,
+                            store_scope_helper as *const () as i64,
+                        ),
+                        OpCode::LoadConstant => (
+                            u32::try_from(instr.get_raw_operand_unsigned(1)).ok()? as i32,
+                            0,
+                            constant_helper as *const () as i64,
+                        ),
+                        OpCode::LoadGlobal | OpCode::LoadGlobalOrUnresolved => (
+                            u32::try_from(instr.get_raw_operand_unsigned(2)).ok()? as i32,
+                            0,
+                            global_helper as *const () as i64,
+                        ),
+                        _ => unreachable!(),
+                    };
                     let read_miss = ops.new_dynamic_label();
-                    dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
-                        ; mov rcx, QWORD [rsp+32] ; mov edx, dest ; mov r8d, object ; mov r9d, cache
-                        ; mov rax, QWORD helper ; call rax
-                        ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
-                        ; test eax, eax ; jz =>read_miss ; jmp >read_done
+                    match codegen {
+                        Codegen::A => {
+                            dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
+                            ; mov rcx, QWORD [rsp+32] ; mov edx, dest ; mov r8d, object ; mov r9d, key
+                            ; mov rax, QWORD helper ; call rax
+                            ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48] ; test eax, eax)
+                        }
+                        Codegen::B => {
+                            stencil_count += 1;
+                            stencil(
+                                &mut ops,
+                                B_READ_CALL,
+                                &[
+                                    (15, &dest.to_le_bytes()),
+                                    (21, &object.to_le_bytes()),
+                                    (27, &key.to_le_bytes()),
+                                    (33, &helper.to_le_bytes()),
+                                ],
+                            );
+                        }
+                        Codegen::C => {
+                            stencil_count += 1;
+                            c_read(&mut ops, dest, object, key, helper, read_miss);
+                        }
+                    }
+                    if codegen != Codegen::C {
+                        dynasm!(ops ; jz =>read_miss);
+                    }
+                    dynasm!(ops ; jmp >read_done
                         ; =>read_miss ; mov rax, QWORD ((4u64 << 32) | pc as u64) as i64 ; jmp >exit
                         ; read_done:);
                 }
-                OpCode::LooseEqual | OpCode::LooseNotEqual
-                    if matches!(
-                        tier,
-                        Some(
-                            crate::common::options::JitReadTier::OwnNull
-                                | crate::common::options::JitReadTier::MethodNull
-                                | crate::common::options::JitReadTier::MethodProto
-                                | crate::common::options::JitReadTier::MethodCall
-                                | crate::common::options::JitReadTier::MethodBitAnd
-                                | crate::common::options::JitReadTier::MethodSmiCompare
-                        )
-                    ) =>
-                {
+                Route::Compare | Route::StrictCompare => {
                     let dest = reg(0)?;
                     let operands = ((reg(2)? as u32 as u64) << 32 | reg(1)? as u32 as u64) as i64;
-                    let negate = i32::from(instr.opcode() == OpCode::LooseNotEqual);
-                    let helper = compare_helper as *const () as i64;
+                    let negate = i32::from(matches!(
+                        instr.opcode(),
+                        OpCode::LooseNotEqual | OpCode::StrictNotEqual
+                    ));
+                    let helper = if route == Route::StrictCompare {
+                        strict_compare_helper
+                    } else {
+                        compare_helper
+                    } as *const () as i64;
                     let compare_done = ops.new_dynamic_label();
-                    if tier == Some(crate::common::options::JitReadTier::MethodSmiCompare) {
+                    if route == Route::StrictCompare
+                        || tier.is_none()
+                        || tier == Some(crate::common::options::JitReadTier::MethodSmiCompare)
+                    {
                         let slow = ops.new_dynamic_label();
                         let l = reg(1)?;
                         let r = reg(2)?;
-                        dynasm!(ops ; mov rax, QWORD [rcx+l] ; mov r8, rax
-                            ; shr r8, BYTE 48 ; cmp r8d, smi_tag ; jne =>slow
-                            ; mov r9d, eax ; mov rax, QWORD [rcx+r] ; mov r8, rax
-                            ; shr r8, BYTE 48 ; cmp r8d, smi_tag ; jne =>slow
-                            ; cmp r9d, eax);
+                        if codegen == Codegen::C {
+                            stencil_count += 1;
+                            c_compare_load(&mut ops, l, r, smi_tag, slow);
+                            dynasm!(ops ; cmp r9d, r10d);
+                        } else {
+                            load_smi!(l, r9d, slow);
+                            load_smi!(r, r10d, slow);
+                            dynasm!(ops ; cmp r9d, r10d);
+                        }
                         if negate == 0 {
                             dynasm!(ops ; sete r9b);
                         } else {
@@ -716,18 +1127,29 @@ mod windows {
                         ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
                         ; test eax, eax ; jz =>fallback ; =>compare_done);
                 }
-                OpCode::CallWithReceiver
-                    if supports_fallthrough(instr, tier, pc, allowed_call_pc) =>
-                {
-                    let (successor, successor_pc) = *instructions.get(index + 1)?;
+                Route::Return | Route::Raise | Route::Suspend => {
+                    let kind = match route {
+                        Route::Return => JitExitKind::Return,
+                        Route::Raise => JitExitKind::Raise,
+                        Route::Suspend => JitExitKind::Suspend,
+                        _ => unreachable!(),
+                    };
+                    let result = ((kind as u64) << 32 | pc as u64) as i64;
+                    dynasm!(ops ; mov rax, QWORD result ; jmp >exit);
+                }
+                Route::Call | Route::GeneralCall | Route::Effectful => {
+                    let successor = instructions.get(index + 1).copied();
                     let can_resume =
-                        supports_fallthrough(successor, tier, successor_pc, allowed_call_pc)
-                            || (matches!(successor.opcode(), OpCode::Jump | OpCode::JumpConstant)
-                                && get_jump_offset(function, successor)
-                                    .and_then(|delta| successor_pc.checked_add_signed(delta))
-                                    .is_some_and(|target| labels.contains_key(&target)));
+                        successor.is_some_and(|(instr, pc, route)| can_resume_at(instr, pc, route));
+                    let successor_pc = successor.map_or(pc, |(_, pc, _)| pc);
                     let after_pc = i32::try_from(successor_pc).ok()?;
-                    let call = call_helper as *const () as i64;
+                    let call = match route {
+                        Route::Call => call_helper as *const () as i64,
+                        Route::GeneralCall => {
+                            super::super::vm::jit_call_bytecode as *const () as i64
+                        }
+                        _ => super::super::vm::jit_effectful_bytecode as *const () as i64,
+                    };
                     dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx);
                     if can_resume {
                         dynasm!(ops ; mov r9d, JitNamedStoreResume::Eligible as i32
@@ -739,30 +1161,24 @@ mod windows {
                     dynasm!(ops ; mov rcx, QWORD [rsp+32] ; mov edx, pc as i32
                         ; mov r8, QWORD [rsp+56] ; mov rax, QWORD call ; call rax
                         ; mov edx, DWORD [rsp+48]);
-                    if can_resume {
-                        let successor_label = labels[&successor_pc];
-                        dynasm!(ops ; cmp eax, super::JIT_RESUME_NAMED_STORE as i32
-                            ; jne >call_exit ; mov rcx, QWORD [rsp+40] ; jmp =>successor_label
-                            ; call_exit:);
-                    }
-                    dynasm!(ops ; cmp eax, JitExitKind::PreflightMiss as i32 ; jne >call_completed
-                        ; mov rax, QWORD ((JitExitKind::PreflightMiss as u64) << 32 | pc as u64) as i64
-                        ; jmp >exit ; call_completed:
-                        ; shl rax, BYTE 32 ; or rax, after_pc ; jmp >exit);
+                    emit_effect_exit(
+                        &mut ops,
+                        can_resume.then(|| labels[&successor_pc]),
+                        Some(pc as u32),
+                        after_pc,
+                        (route == Route::GeneralCall).then_some(pc as i32),
+                    );
                 }
-                OpCode::SetNamedProperty => {
+                Route::Store => {
                     let object = reg(0)?;
                     let value = reg(2)?;
                     let cache = i32::try_from(instr.get_raw_operand_unsigned(3)).ok()?;
                     let helper = property_helper as *const () as i64;
                     let effectful = effectful_helper as *const () as i64;
-                    let (successor, successor_pc) = *instructions.get(index + 1)?;
+                    let (successor, successor_pc, successor_route) =
+                        *instructions.get(index + 1)?;
                     let can_resume = resume_named_store
-                        && (supports_fallthrough(successor, tier, successor_pc, allowed_call_pc)
-                            || (matches!(successor.opcode(), OpCode::Jump | OpCode::JumpConstant)
-                                && get_jump_offset(function, successor)
-                                    .and_then(|delta| successor_pc.checked_add_signed(delta))
-                                    .is_some_and(|target| labels.contains_key(&target))));
+                        && can_resume_at(successor, successor_pc, successor_route);
                     let after_pc = i32::try_from(successor_pc).ok()?;
                     let miss = ops.new_dynamic_label();
                     let done = ops.new_dynamic_label();
@@ -809,134 +1225,302 @@ mod windows {
                         ; mov rax, QWORD effectful ; call rax
                         ; mov edx, DWORD [rsp+48]);
                     }
-                    if can_resume {
-                        let successor_label = labels[&successor_pc];
-                        let exit = ops.new_dynamic_label();
-                        dynasm!(ops
-                            ; cmp eax, super::JIT_RESUME_NAMED_STORE as i32 ; jne =>exit
-                            ; mov rcx, QWORD [rsp+40] ; jmp =>successor_label
-                            ; =>exit);
-                    }
-                    dynasm!(ops ; shl rax, BYTE 32 ; or rax, after_pc ; jmp >exit ; =>done);
+                    emit_effect_exit(
+                        &mut ops,
+                        can_resume.then(|| labels[&successor_pc]),
+                        None,
+                        after_pc,
+                        None,
+                    );
+                    dynasm!(ops ; =>done);
                     if combined_named_store {
                         dynasm!(ops ; mov rcx, QWORD [rsp+40]);
                     }
                 }
-                OpCode::Mov => {
+                Route::Mov => {
                     let d = reg(0)?;
                     let s = reg(1)?;
                     dynasm!(ops ; mov rax, QWORD [rcx+s] ; mov QWORD [rcx+d], rax);
                 }
-                OpCode::LoadImmediate => {
+                Route::Immediate => {
                     let d = reg(0)?;
                     let v =
                         Value::raw_smi(instr.get_raw_operand_signed(1) as i32).as_raw_bits() as i64;
                     dynasm!(ops ; mov rax, QWORD v ; mov QWORD [rcx+d], rax);
                 }
-                OpCode::LoadTrue | OpCode::LoadFalse | OpCode::LoadUndefined | OpCode::LoadNull => {
+                Route::Literal => {
                     let d = reg(0)?;
                     let v = match instr.opcode() {
                         OpCode::LoadTrue => Value::bool(true),
                         OpCode::LoadFalse => Value::bool(false),
                         OpCode::LoadNull => Value::null(),
+                        OpCode::LoadEmpty => Value::empty(),
                         _ => Value::undefined(),
                     }
                     .as_raw_bits() as i64;
                     dynasm!(ops ; mov rax, QWORD v ; mov QWORD [rcx+d], rax);
                 }
-                OpCode::BitAnd
-                    if matches!(
-                        tier,
-                        Some(
-                            crate::common::options::JitReadTier::MethodBitAnd
-                                | crate::common::options::JitReadTier::MethodSmiCompare
-                        )
-                    ) =>
-                {
+                Route::Numeric => {
                     let d = reg(0)?;
-                    let l = reg(1)?;
-                    let r = reg(2)?;
-                    load_smi!(l, r9d);
-                    load_smi!(r, r10d);
-                    dynasm!(ops ; and r9d, r10d ; mov rax, QWORD tag ; or rax, r9 ; mov QWORD [rcx+d], rax);
-                }
-                OpCode::Inc | OpCode::Dec => {
-                    let d = reg(0)?;
-                    load_smi!(d, r9d);
-                    if instr.opcode() == OpCode::Inc {
-                        dynasm!(ops ; add r9d, BYTE 1);
-                    } else {
-                        dynasm!(ops ; sub r9d, BYTE 1);
+                    let s = reg(1)?;
+                    let operation = match instr.opcode() {
+                        OpCode::ToNumeric => JitNumericOp::ToNumeric,
+                        OpCode::ToNumber => JitNumericOp::ToNumber,
+                        OpCode::Neg => JitNumericOp::Negate,
+                        _ => unreachable!(),
+                    };
+                    let slow = ops.new_dynamic_label();
+                    let done = ops.new_dynamic_label();
+                    if !matches!(operation, JitNumericOp::Negate) {
+                        load_smi!(s, r9d, slow);
+                        if d != s {
+                            dynasm!(ops ; mov QWORD [rcx+d], rax);
+                        }
+                        dynasm!(ops ; jmp =>done ; =>slow);
                     }
-                    dynasm!(ops ; jo =>fallback ; mov rax, QWORD tag ; or rax, r9 ; mov QWORD [rcx+d], rax);
+                    let operation = operation as i32;
+                    let helper = numeric_helper as *const () as i64;
+                    if codegen == Codegen::C {
+                        stencil_count += 1;
+                        c_read(&mut ops, d, s, operation, helper, fallback);
+                    } else {
+                        dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
+                            ; mov rcx, QWORD [rsp+32] ; mov edx, d ; mov r8d, s ; mov r9d, operation
+                            ; mov rax, QWORD helper ; call rax
+                            ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
+                            ; test eax, eax ; jz =>fallback);
+                    }
+                    dynasm!(ops ; =>done);
                 }
-                OpCode::Add | OpCode::Sub | OpCode::AddImm | OpCode::SubImm => {
+                Route::NumberBinary => {
                     let d = reg(0)?;
                     let l = reg(1)?;
-                    load_smi!(l, r9d);
-                    if matches!(instr.opcode(), OpCode::Add | OpCode::Sub) {
+                    let immediate = matches!(instr.opcode(), OpCode::DivImm | OpCode::RemImm);
+                    let op = match instr.opcode() {
+                        OpCode::Div | OpCode::DivImm => 0,
+                        OpCode::Rem | OpCode::RemImm => 1,
+                        _ => 2,
+                    };
+                    let helper = jit_number_binary as *const () as i64;
+                    dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
+                        ; mov rax, QWORD [rcx+l]);
+                    if immediate {
+                        let bits = Value::number(instr.get_raw_operand_signed(2) as i32)
+                            .as_raw_bits() as i64;
+                        dynasm!(ops ; mov rdx, QWORD bits);
+                    } else {
                         let r = reg(2)?;
-                        load_smi!(r, r10d);
-                    } else {
-                        let v = instr.get_raw_operand_signed(2) as i32;
-                        dynasm!(ops ; mov r10d, v);
+                        dynasm!(ops ; mov rdx, QWORD [rcx+r]);
                     }
-                    if matches!(instr.opcode(), OpCode::Add | OpCode::AddImm) {
-                        dynasm!(ops ; add r9d, r10d);
-                    } else {
-                        dynasm!(ops ; sub r9d, r10d);
-                    }
-                    dynasm!(ops ; jo =>fallback ; mov rax, QWORD tag ; or rax, r9 ; mov QWORD [rcx+d], rax);
+                    let empty = Value::empty().as_raw_bits() as i64;
+                    dynasm!(ops ; mov rcx, rax ; mov r8d, op ; mov rax, QWORD helper ; call rax
+                        ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
+                        ; mov r8, QWORD empty ; cmp rax, r8 ; je =>fallback
+                        ; mov QWORD [rcx+d], rax);
                 }
-                OpCode::Mul | OpCode::MulImm
-                    if dense_mul(tier)
-                        && (instr.opcode() == OpCode::Mul
-                            || matches!(
-                                tier,
-                                Some(
-                                    crate::common::options::JitReadTier::StringOwnMulImm
-                                        | crate::common::options::JitReadTier::MethodNull
-                                        | crate::common::options::JitReadTier::MethodProto
-                                        | crate::common::options::JitReadTier::MethodCall
-                                        | crate::common::options::JitReadTier::MethodBitAnd
-                                        | crate::common::options::JitReadTier::MethodSmiCompare
-                                )
-                            )) =>
-                {
+                Route::BitNot => {
+                    let d = reg(0)?;
+                    let s = reg(1)?;
+                    load_smi!(s, r9d);
+                    dynasm!(ops ; not r9d ; mov rax, QWORD tag ; or rax, r9 ; mov QWORD [rcx+d], rax);
+                }
+                Route::Bitwise => {
                     let d = reg(0)?;
                     let l = reg(1)?;
-                    load_smi!(l, r9d);
-                    if instr.opcode() == OpCode::Mul {
-                        let r = reg(2)?;
-                        load_smi!(r, r10d);
+                    let immediate = matches!(
+                        instr.opcode(),
+                        OpCode::BitAndImm
+                            | OpCode::BitOrImm
+                            | OpCode::BitXorImm
+                            | OpCode::ShiftLeftImm
+                            | OpCode::ShiftRightArithmeticImm
+                            | OpCode::ShiftRightLogicalImm
+                    );
+                    let r = if immediate {
+                        instr.get_raw_operand_signed(2) as i32
                     } else {
-                        let v = instr.get_raw_operand_signed(2) as i32;
-                        dynasm!(ops ; mov r10d, v);
+                        reg(2)?
+                    };
+                    if codegen == Codegen::C {
+                        stencil_count += 1;
+                        let emit = match instr.opcode() {
+                            OpCode::BitAnd => c_and_reg,
+                            OpCode::BitAndImm => c_and_imm,
+                            OpCode::BitOr => c_or_reg,
+                            OpCode::BitOrImm => c_or_imm,
+                            OpCode::BitXor => c_xor_reg,
+                            OpCode::BitXorImm => c_xor_imm,
+                            OpCode::ShiftLeft => c_shl_reg,
+                            OpCode::ShiftLeftImm => c_shl_imm,
+                            OpCode::ShiftRightArithmetic => c_sar_reg,
+                            OpCode::ShiftRightArithmeticImm => c_sar_imm,
+                            OpCode::ShiftRightLogical => c_shr_reg,
+                            OpCode::ShiftRightLogicalImm => c_shr_imm,
+                            _ => unreachable!(),
+                        };
+                        emit(&mut ops, d, l, r, smi_tag, tag, fallback);
+                    } else {
+                        load_smi!(l, r9d);
+                        if immediate {
+                            dynasm!(ops ; mov r10d, r);
+                        } else {
+                            load_smi!(r, r10d);
+                        }
+                        match instr.opcode() {
+                            OpCode::BitAnd | OpCode::BitAndImm => dynasm!(ops ; and r9d, r10d),
+                            OpCode::BitOr | OpCode::BitOrImm => dynasm!(ops ; or r9d, r10d),
+                            OpCode::BitXor | OpCode::BitXorImm => dynasm!(ops ; xor r9d, r10d),
+                            opcode => {
+                                dynasm!(ops ; mov r11, rcx ; mov ecx, r10d);
+                                match opcode {
+                                    OpCode::ShiftLeft | OpCode::ShiftLeftImm => {
+                                        dynasm!(ops ; shl r9d, cl)
+                                    }
+                                    OpCode::ShiftRightArithmetic
+                                    | OpCode::ShiftRightArithmeticImm => dynasm!(ops ; sar r9d, cl),
+                                    _ => dynasm!(ops ; shr r9d, cl),
+                                }
+                                dynasm!(ops ; mov rcx, r11);
+                                if matches!(
+                                    opcode,
+                                    OpCode::ShiftRightLogical | OpCode::ShiftRightLogicalImm
+                                ) {
+                                    dynasm!(ops ; test r9d, r9d ; js =>fallback);
+                                }
+                            }
+                        }
+                        dynasm!(ops ; mov rax, QWORD tag ; or rax, r9 ; mov QWORD [rcx+d], rax);
                     }
-                    // A zero product with opposite signs is negative zero in JS.
-                    let nonzero = ops.new_dynamic_label();
-                    dynasm!(ops ; mov r11d, r9d ; xor r11d, r10d
+                }
+                Route::IncDec => {
+                    let d = reg(0)?;
+                    if codegen == Codegen::C {
+                        stencil_count += 1;
+                        if instr.opcode() == OpCode::Inc {
+                            c_add_imm(&mut ops, d, d, 1, smi_tag, tag, fallback);
+                        } else {
+                            c_sub_imm(&mut ops, d, d, 1, smi_tag, tag, fallback);
+                        }
+                    } else {
+                        load_smi!(d, r9d);
+                        if instr.opcode() == OpCode::Inc {
+                            dynasm!(ops ; add r9d, BYTE 1);
+                        } else {
+                            dynasm!(ops ; sub r9d, BYTE 1);
+                        }
+                        dynasm!(ops ; jo =>fallback ; mov rax, QWORD tag ; or rax, r9 ; mov QWORD [rcx+d], rax);
+                    }
+                }
+                Route::AddSub => {
+                    let d = reg(0)?;
+                    let l = reg(1)?;
+                    if codegen == Codegen::C {
+                        stencil_count += 1;
+                        let immediate = matches!(instr.opcode(), OpCode::AddImm | OpCode::SubImm);
+                        let r = if immediate {
+                            instr.get_raw_operand_signed(2) as i32
+                        } else {
+                            reg(2)?
+                        };
+                        match instr.opcode() {
+                            OpCode::Add => c_add_reg(&mut ops, d, l, r, smi_tag, tag, fallback),
+                            OpCode::Sub => c_sub_reg(&mut ops, d, l, r, smi_tag, tag, fallback),
+                            OpCode::AddImm => c_add_imm(&mut ops, d, l, r, smi_tag, tag, fallback),
+                            _ => c_sub_imm(&mut ops, d, l, r, smi_tag, tag, fallback),
+                        }
+                    } else if codegen == Codegen::B {
+                        stencil_count += 1;
+                        let immediate = matches!(instr.opcode(), OpCode::AddImm | OpCode::SubImm);
+                        let template = match instr.opcode() {
+                            OpCode::Add => B_BINARY_ADD_REG,
+                            OpCode::Sub => B_BINARY_SUB_REG,
+                            OpCode::AddImm => B_BINARY_ADD_IMM,
+                            _ => B_BINARY_SUB_IMM,
+                        };
+                        let mut scratch = [0u8; 128];
+                        let bytes = &mut scratch[..template.len()];
+                        bytes.copy_from_slice(template);
+                        let mut patch = |at: usize, value: &[u8]| {
+                            bytes[at..at + value.len()].copy_from_slice(value)
+                        };
+                        patch(3, &l.to_le_bytes());
+                        patch(17, &smi_tag.to_le_bytes());
+                        if immediate {
+                            patch(32, &(instr.get_raw_operand_signed(2) as i32).to_le_bytes());
+                        } else {
+                            patch(33, &reg(2)?.to_le_bytes());
+                            patch(47, &smi_tag.to_le_bytes());
+                        }
+                        let overflow = if immediate { 39 } else { 63 };
+                        let store = overflow + 6;
+                        patch(store + 2, &tag.to_le_bytes());
+                        patch(store + 16, &d.to_le_bytes());
+                        ops.extend(bytes[..21].iter().copied());
+                        dynasm!(ops ; jne =>fallback);
+                        if immediate {
+                            ops.extend(bytes[27..overflow].iter().copied());
+                        } else {
+                            ops.extend(bytes[27..51].iter().copied());
+                            dynasm!(ops ; jne =>fallback);
+                            ops.extend(bytes[57..overflow].iter().copied());
+                        }
+                        dynasm!(ops ; jo =>fallback);
+                        ops.extend(bytes[store..].iter().copied());
+                    } else {
+                        load_smi!(l, r9d);
+                        if matches!(instr.opcode(), OpCode::Add | OpCode::Sub) {
+                            let r = reg(2)?;
+                            load_smi!(r, r10d);
+                        } else {
+                            let v = instr.get_raw_operand_signed(2) as i32;
+                            dynasm!(ops ; mov r10d, v);
+                        }
+                        if matches!(instr.opcode(), OpCode::Add | OpCode::AddImm) {
+                            dynasm!(ops ; add r9d, r10d);
+                        } else {
+                            dynasm!(ops ; sub r9d, r10d);
+                        }
+                        dynasm!(ops ; jo =>fallback ; mov rax, QWORD tag ; or rax, r9 ; mov QWORD [rcx+d], rax);
+                    }
+                }
+                Route::Mul => {
+                    let d = reg(0)?;
+                    let l = reg(1)?;
+                    if codegen == Codegen::C {
+                        stencil_count += 1;
+                        if instr.opcode() == OpCode::Mul {
+                            c_mul_reg(&mut ops, d, l, reg(2)?, smi_tag, tag, fallback);
+                        } else {
+                            c_mul_imm(
+                                &mut ops,
+                                d,
+                                l,
+                                instr.get_raw_operand_signed(2) as i32,
+                                smi_tag,
+                                tag,
+                                fallback,
+                            );
+                        }
+                    } else {
+                        load_smi!(l, r9d);
+                        if instr.opcode() == OpCode::Mul {
+                            let r = reg(2)?;
+                            load_smi!(r, r10d);
+                        } else {
+                            let v = instr.get_raw_operand_signed(2) as i32;
+                            dynasm!(ops ; mov r10d, v);
+                        }
+                        // A zero product with opposite signs is negative zero in JS.
+                        let nonzero = ops.new_dynamic_label();
+                        dynasm!(ops ; mov r11d, r9d ; xor r11d, r10d
                         ; imul r9d, r10d ; jo =>fallback
                         ; test r9d, r9d ; jnz =>nonzero
                         ; test r11d, r11d ; js =>fallback
                         ; =>nonzero ; mov rax, QWORD tag ; or rax, r9
                         ; mov QWORD [rcx+d], rax);
+                    }
                 }
-                OpCode::LogNot
-                    if matches!(
-                        tier,
-                        Some(
-                            crate::common::options::JitReadTier::DenseMulNot
-                                | crate::common::options::JitReadTier::StringOwn
-                                | crate::common::options::JitReadTier::StringOwnMulImm
-                                | crate::common::options::JitReadTier::MethodNull
-                                | crate::common::options::JitReadTier::MethodProto
-                                | crate::common::options::JitReadTier::MethodCall
-                                | crate::common::options::JitReadTier::MethodBitAnd
-                                | crate::common::options::JitReadTier::MethodSmiCompare
-                        )
-                    ) =>
-                {
+                Route::LogNot => {
                     let d = reg(0)?;
                     let source = reg(1)?;
                     let helper = jit_log_not as *const () as i64;
@@ -945,26 +1529,46 @@ mod windows {
                         ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
                         ; mov QWORD [rcx+d], rax);
                 }
-                OpCode::LessThan
-                | OpCode::LessThanOrEqual
-                | OpCode::GreaterThan
-                | OpCode::GreaterThanOrEqual => {
+                Route::Relational => {
                     let d = reg(0)?;
                     let l = reg(1)?;
                     let r = reg(2)?;
-                    load_smi!(l, r9d);
-                    load_smi!(r, r10d);
+                    if codegen == Codegen::A {
+                        load_smi!(l, r9d);
+                        load_smi!(r, r10d);
+                    } else if codegen == Codegen::C {
+                        stencil_count += 1;
+                        c_compare_load(&mut ops, l, r, smi_tag, fallback);
+                    } else {
+                        stencil_count += 1;
+                        let (load, left, right) = (B_LOAD, B_LEFT, B_RIGHT);
+                        stencil(
+                            &mut ops,
+                            load,
+                            &[(3, &l.to_le_bytes()), (17, &smi_tag.to_le_bytes())],
+                        );
+                        dynasm!(ops ; jne =>fallback);
+                        stencil(&mut ops, left, &[]);
+                        stencil(
+                            &mut ops,
+                            load,
+                            &[(3, &r.to_le_bytes()), (17, &smi_tag.to_le_bytes())],
+                        );
+                        dynasm!(ops ; jne =>fallback);
+                        stencil(&mut ops, right, &[]);
+                    }
                     dynasm!(ops ; cmp r9d, r10d);
                     match instr.opcode() {
                         OpCode::LessThan => dynasm!(ops ; setl r9b),
                         OpCode::LessThanOrEqual => dynasm!(ops ; setle r9b),
                         OpCode::GreaterThan => dynasm!(ops ; setg r9b),
-                        _ => dynasm!(ops ; setge r9b),
+                        OpCode::GreaterThanOrEqual => dynasm!(ops ; setge r9b),
+                        _ => unreachable!(),
                     }
                     let false_bits = Value::bool(false).as_raw_bits() as i64;
                     dynasm!(ops ; movzx r9d, r9b ; mov rax, QWORD false_bits ; or rax, r9 ; mov QWORD [rcx+d], rax);
                 }
-                OpCode::Jump | OpCode::JumpConstant => {
+                Route::Jump => {
                     let target = pc.checked_add_signed(get_jump_offset(function, instr)?)?;
                     if let Some(target_label) = labels.get(&target) {
                         if collect_stats && target < pc {
@@ -978,30 +1582,104 @@ mod windows {
                         dynasm!(ops ; jmp =>fallback);
                     }
                 }
-                OpCode::JumpTrue
-                | OpCode::JumpFalse
-                | OpCode::JumpToBooleanTrue
-                | OpCode::JumpToBooleanFalse
-                | OpCode::JumpTrueConstant
-                | OpCode::JumpFalseConstant
-                | OpCode::JumpToBooleanTrueConstant
-                | OpCode::JumpToBooleanFalseConstant => {
+                Route::Branch | Route::TruthinessBranch => {
                     let c = reg(0)?;
                     let target = pc.checked_add_signed(get_jump_offset(function, instr)?)?;
                     let backwards = target < pc;
                     let to_entry = target == entry;
                     let target = *labels.get(&target)?;
                     let fallthrough = ops.new_dynamic_label();
+                    let false_value = ops.new_dynamic_label();
                     let false_bits = Value::bool(false).as_raw_bits() as i64;
                     let true_bits = Value::bool(true).as_raw_bits() as i64;
-                    dynasm!(ops ; mov rax, QWORD [rcx+c] ; mov r8, QWORD false_bits ; cmp rax, r8 ; je >false_value ; mov r8, QWORD true_bits ; cmp rax, r8 ; jne =>fallback);
+                    let nullish_branch = matches!(
+                        instr.opcode(),
+                        OpCode::JumpNotUndefined
+                            | OpCode::JumpNotUndefinedConstant
+                            | OpCode::JumpNullish
+                            | OpCode::JumpNullishConstant
+                            | OpCode::JumpNotNullish
+                            | OpCode::JumpNotNullishConstant
+                    );
                     let jump_on_true = matches!(
                         instr.opcode(),
                         OpCode::JumpTrue
                             | OpCode::JumpToBooleanTrue
                             | OpCode::JumpTrueConstant
                             | OpCode::JumpToBooleanTrueConstant
+                            | OpCode::JumpNotUndefined
+                            | OpCode::JumpNotUndefinedConstant
+                            | OpCode::JumpNullish
+                            | OpCode::JumpNullishConstant
+                            | OpCode::JumpNotNullish
+                            | OpCode::JumpNotNullishConstant
                     );
+                    if nullish_branch {
+                        let undefined_bits = Value::undefined().as_raw_bits() as i64;
+                        let null_bits = Value::null().as_raw_bits() as i64;
+                        if codegen == Codegen::C {
+                            stencil_count += 1;
+                            match instr.opcode() {
+                                OpCode::JumpNotUndefined | OpCode::JumpNotUndefinedConstant => {
+                                    c_not_undefined(&mut ops, c, undefined_bits, false_value)
+                                }
+                                OpCode::JumpNullish | OpCode::JumpNullishConstant => {
+                                    c_nullish(&mut ops, c, undefined_bits, null_bits, false_value)
+                                }
+                                _ => c_not_nullish(
+                                    &mut ops,
+                                    c,
+                                    undefined_bits,
+                                    null_bits,
+                                    false_value,
+                                ),
+                            }
+                        } else {
+                            dynasm!(ops ; mov rax, QWORD [rcx+c] ; mov r8, QWORD undefined_bits ; cmp rax, r8);
+                            match instr.opcode() {
+                                OpCode::JumpNotUndefined | OpCode::JumpNotUndefinedConstant => {
+                                    dynasm!(ops ; je =>false_value);
+                                }
+                                OpCode::JumpNullish | OpCode::JumpNullishConstant => {
+                                    let is_nullish = ops.new_dynamic_label();
+                                    dynasm!(ops ; je =>is_nullish ; mov r8, QWORD null_bits
+                                    ; cmp rax, r8 ; jne =>false_value ; =>is_nullish);
+                                }
+                                _ => {
+                                    dynasm!(ops ; je =>false_value ; mov r8, QWORD null_bits
+                                    ; cmp rax, r8 ; je =>false_value);
+                                }
+                            }
+                        }
+                    } else if route == Route::TruthinessBranch {
+                        let truthy = ops.new_dynamic_label();
+                        let helper = jit_truthiness as *const () as i64;
+                        dynasm!(ops ; mov rax, QWORD [rcx+c] ; mov r8, QWORD false_bits
+                            ; cmp rax, r8 ; je =>false_value ; mov r8, QWORD true_bits
+                            ; cmp rax, r8 ; je =>truthy
+                            ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
+                            ; mov rcx, rax ; mov rax, QWORD helper ; call rax
+                            ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
+                            ; test eax, eax ; jz =>false_value ; =>truthy);
+                    } else if codegen == Codegen::A {
+                        dynasm!(ops ; mov rax, QWORD [rcx+c] ; mov r8, QWORD false_bits ; cmp rax, r8 ; je =>false_value ; mov r8, QWORD true_bits ; cmp rax, r8 ; jne =>fallback);
+                    } else if codegen == Codegen::C {
+                        stencil_count += 1;
+                        c_branch(&mut ops, c, false_bits, true_bits, false_value, fallback);
+                    } else {
+                        stencil_count += 1;
+                        let template = B_BRANCH;
+                        let mut scratch = [0u8; 128];
+                        let bytes = &mut scratch[..template.len()];
+                        bytes.copy_from_slice(template);
+                        bytes[3..7].copy_from_slice(&c.to_le_bytes());
+                        bytes[9..17].copy_from_slice(&false_bits.to_le_bytes());
+                        bytes[28..36].copy_from_slice(&true_bits.to_le_bytes());
+                        ops.extend(bytes[..20].iter().copied());
+                        dynasm!(ops ; je =>false_value);
+                        ops.extend(bytes[26..39].iter().copied());
+                        dynasm!(ops ; jne =>fallback);
+                    }
                     if jump_on_true {
                         if collect_stats && backwards {
                             dynasm!(ops ; mov r8, QWORD [rsp+56] ; inc QWORD [r8 + backedges_offset]);
@@ -1013,7 +1691,7 @@ mod windows {
                     } else {
                         dynasm!(ops ; jmp =>fallthrough);
                     }
-                    dynasm!(ops ; false_value:);
+                    dynasm!(ops ; =>false_value);
                     if !jump_on_true {
                         if collect_stats && backwards {
                             dynasm!(ops ; mov r8, QWORD [rsp+56] ; inc QWORD [r8 + backedges_offset]);
@@ -1025,11 +1703,7 @@ mod windows {
                     }
                     dynasm!(ops ; =>fallthrough);
                 }
-                _ => {
-                    // Use the emitter's own opcode dispatch as the support check.
-                    if pc == entry {
-                        return None;
-                    }
+                Route::Vm => {
                     dynasm!(ops ; jmp =>unsupported);
                 }
             }
@@ -1058,7 +1732,32 @@ mod windows {
         // The final instruction cannot fall through, as checked above. Trap if
         // this invariant is ever broken instead of retrying a completed opcode.
         dynasm!(ops ; ud2);
-        publish_with_frame(ops.finalize().ok()?, if nonleaf { Some(72) } else { None }, id, entry)
+        let code = ops.finalize().ok()?;
+        static DUMPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if std::env::var_os("BRIMSTONE_JIT_DUMP").is_some()
+            && DUMPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8
+        {
+            eprintln!(
+                "jit-code id={id} entry={entry} codegen={} stencils={stencil_count} bytes={:02x?}",
+                match codegen {
+                    Codegen::A => "a",
+                    Codegen::B => "b",
+                    Codegen::C => "c",
+                },
+                code
+            );
+        }
+        let generated = timing.map(|start| start.elapsed());
+        let published = timing.map(|_| std::time::Instant::now());
+        let result = publish_with_frame(code, if nonleaf { Some(72) } else { None }, id, entry);
+        if let (Some(generated), Some(published)) = (generated, published) {
+            eprintln!(
+                "jit-timing id={id} generation_ns={} publication_ns={} stencils={stencil_count}",
+                generated.as_nanos(),
+                published.elapsed().as_nanos()
+            );
+        }
+        result
     }
 
     /// Finish the buffer and register unwind data before it becomes callable.

@@ -208,6 +208,10 @@ macro_rules! define_instructions {
             $($short_name,)*
         }
 
+        impl OpCode {
+            pub(super) const ALL: &'static [Self] = &[$(Self::$short_name,)*];
+        }
+
         /// Instruction writing with minimum width in bytecode builder.
         impl BytecodeWriter {
             $(

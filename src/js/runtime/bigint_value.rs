@@ -50,6 +50,10 @@ impl BigIntValue {
         // Recreate BigInt from stored raw parts
         BigInt::from_slice(self.sign, self.digits.as_slice())
     }
+
+    pub fn is_zero(&self) -> bool {
+        self.sign == Sign::NoSign
+    }
 }
 
 impl DebugPrint for HeapPtr<BigIntValue> {

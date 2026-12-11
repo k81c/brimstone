@@ -74,6 +74,9 @@ fn main() {
             let mut cx = cx;
             eprintln!("{:?}", cx.vm().jit_stats());
             eprintln!("{:?}", cx.vm().jit_backoff_stats());
+            for (opcode, stats) in cx.vm().jit_opcode_stats() {
+                eprintln!("{opcode:?}: {stats:?}");
+            }
             for row in cx.vm().jit_method_call_profiles() {
                 eprintln!("{:?}", row);
             }

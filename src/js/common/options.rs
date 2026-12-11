@@ -64,7 +64,7 @@ pub struct Args {
     /// Collect at native budget exits and after a native property helper throws.
     #[arg(long, default_value_t = false)]
     pub jit_direct_gc_stress: bool,
-    /// Enable experimental own reads, optionally null comparisons, array length, or dense indices.
+    /// Select an experimental comparison tier for Baseline JIT.
     #[arg(long, value_enum)]
     pub jit_read_tier: Option<JitReadTier>,
     /// Measurement selector: function source start byte and bytecode PC (START:PC).

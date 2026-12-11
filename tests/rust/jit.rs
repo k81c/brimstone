@@ -9,7 +9,7 @@ use brimstone_core::{
     parser::source::Source,
     runtime::{
         Context, ContextBuilder,
-        bytecode::jit::JitStats,
+        bytecode::{instruction::OpCode, jit::JitStats},
         gc::{GcType, Heap},
     },
 };
@@ -75,6 +75,238 @@ fn eval_checked(mut cx: Context, script: &str) {
         Rc::new(Source::new_for_string("<jit test>", Wtf8String::from_str(script)).unwrap());
     if let Err(error) = cx.evaluate_script(source) {
         panic!("{}", error.format(cx, &FormatOptions::default()));
+    }
+}
+
+#[test]
+fn expanded_jit_load_compare_and_nullish_branch_opcodes_match_interpreter() {
+    let script = r#"
+        let captured = 13;
+        function readScope(n) {
+            let total = 0;
+            for (let i = 0; i < n; i++) total += captured;
+            return total;
+        }
+        function readConstant(n) {
+            let total = 0;
+            for (let i = 0; i < n; i++) if ('stable-string' === 'stable-string') total++;
+            return total;
+        }
+        function readGlobal(n) {
+            let total = 0;
+            for (let i = 0; i < n; i++) if (Math.PI > 3) total++;
+            return total;
+        }
+        let globalGetterCalls = 0;
+        Object.defineProperty(globalThis, 'jitGlobalGetterProbe', {
+            configurable: true,
+            get() { globalGetterCalls++; return 17; }
+        });
+        function readGlobalGetter(n) {
+            let total = 0;
+            for (let i = 0; i < n; i++) total += jitGlobalGetterProbe;
+            return total;
+        }
+        function readUnresolved(n) {
+            let total = 0;
+            for (let i = 0; i < n; i++) if (typeof jitNameThatDoesNotExist === 'undefined') total++;
+            return total;
+        }
+        function strictEqual(a, b, n) {
+            let total = 0;
+            for (let i = 0; i < n; i++) if (a === b) total++;
+            return total;
+        }
+        function strictNotEqual(a, b, n) {
+            let total = 0;
+            for (let i = 0; i < n; i++) if (a !== b) total++;
+            return total;
+        }
+        function nullishPick(value, n) {
+            let total = 0;
+            for (let i = 0; i < n; i++) total += (value ?? 5);
+            return total;
+        }
+        function optionalRead(value, n) {
+            let total = 0;
+            for (let i = 0; i < n; i++) total += (value?.x ?? 0);
+            return total;
+        }
+        function notNullishPick(value, n) {
+            let total = 0;
+            for (let i = 0; i < n; i++) total += (value != null ? 1 : 0);
+            return total;
+        }
+        function shortDestructure(holder, n) {
+            let total = 0;
+            for (let i = 0; i < n; i++) {
+                const { value = 23 } = holder;
+                total += value;
+            }
+            return total;
+        }
+        function longDestructure(holder, k, n) {
+            let total = 0;
+            for (let i = 0; i < n; i++) {
+                const { value = k + k + k + k + k + k + k + k + k + k +
+                    k + k + k + k + k + k + k + k + k + k +
+                    k + k + k + k + k + k + k + k + k + k +
+                    k + k + k + k + k + k + k + k + k + k } = holder;
+                total += value;
+            }
+            return total;
+        }
+        function longNullishRhs(value, k, n) {
+            let total = 0;
+            for (let i = 0; i < n; i++) {
+                total += value ?? (k + k + k + k + k + k + k + k + k + k +
+                    k + k + k + k + k + k + k + k + k + k +
+                    k + k + k + k + k + k + k + k + k + k +
+                    k + k + k + k + k + k + k + k + k + k);
+            }
+            return total;
+        }
+        function longOptionalKey(obj, k, n) {
+            let total = 0;
+            for (let i = 0; i < n; i++) {
+                const value = obj?.[k + k + k + k + k + k + k + k + k + k +
+                    k + k + k + k + k + k + k + k + k + k +
+                    k + k + k + k + k + k + k + k + k + k +
+                    k + k + k + k + k + k + k + k + k + k];
+                total += value ?? 0;
+            }
+            return total;
+        }
+
+        if (readScope(1100) !== 14300) throw Error('scope load expected value');
+        if (readConstant(1100) !== 1100) throw Error('constant load expected value');
+        if (readGlobal(1100) !== 1100) throw Error('global load expected value');
+        if (readGlobalGetter(1100) !== 18700 || globalGetterCalls !== 1100)
+            throw Error('global getter fallback effects');
+        if (readUnresolved(1100) !== 1100) throw Error('unresolved global expected value');
+        const object = {};
+        if (strictEqual(object, object, 1100) !== 1100) throw Error('strict equal object identity');
+        if (strictEqual({}, {}, 1100) !== 0) throw Error('strict equal distinct objects');
+        if (strictEqual(7, 7, 1100) !== 1100 || strictEqual(7, 8, 1100) !== 0)
+            throw Error('strict equal Smi values');
+        if (strictEqual(NaN, NaN, 1100) !== 0 || strictEqual(0, -0, 1100) !== 1100)
+            throw Error('strict equal NaN/signed zero');
+        function concatenate(left, right) { return left + right; }
+        const prefix = 'prefix-'.repeat(16);
+        const flatString = 'prefix-'.repeat(17);
+        const rope = concatenate(prefix, 'prefix-');
+        if (strictEqual(flatString, rope, 1100) !== 1100 ||
+            strictEqual(flatString, 'prefix-'.repeat(17), 1100) !== 1100 ||
+            strictEqual(rope, rope, 1100) !== 1100 ||
+            strictEqual(rope, concatenate(prefix, 'other-'), 1100) !== 0 ||
+            strictEqual(BigInt('9007199254740993'), BigInt('9007199254740993'), 1100) !== 1100 ||
+            strictEqual(3n, 3, 1100) !== 0) throw Error('strict string or BigInt equality');
+        if (strictNotEqual(object, {}, 1100) !== 1100) throw Error('strict not equal object identity');
+        if (strictNotEqual(9, 9, 1100) !== 0) throw Error('strict not equal numbers');
+        if (strictNotEqual(7, 8, 1100) !== 1100 || strictNotEqual(NaN, NaN, 1100) !== 1100 ||
+            strictNotEqual(0, -0, 1100) !== 0) throw Error('strict not equal Smi/NaN/signed zero');
+        if (nullishPick(null, 1100) !== 5500 || nullishPick(undefined, 1100) !== 5500)
+            throw Error('nullish branch null/undefined');
+        if (nullishPick(7, 1100) !== 7700) throw Error('nullish branch non-null');
+        if (optionalRead(null, 1100) !== 0 || optionalRead({x: 4}, 1100) !== 4400)
+            throw Error('optional nullish branch');
+        if (notNullishPick(null, 1100) !== 0 || notNullishPick(undefined, 1100) !== 0 ||
+            notNullishPick(0, 1100) !== 1100) throw Error('not-nullish branch');
+        if (shortDestructure({value: undefined}, 1100) !== 25300 ||
+            shortDestructure({value: 2}, 1100) !== 2200)
+            throw Error('undefined branch');
+        if (longDestructure({value: undefined}, 1, 1100) !== 44000 ||
+            longDestructure({value: 17}, 1, 1100) !== 18700) throw Error('long undefined branch');
+        if (longNullishRhs(null, 1, 1100) !== 44000 ||
+            longNullishRhs(undefined, 2, 1100) !== 88000 ||
+            longNullishRhs(3, 1, 1100) !== 3300) throw Error('long nullish RHS');
+        const computedKeyObject = new Array(41).fill(6);
+        if (longOptionalKey(computedKeyObject, 1, 1100) !== 6600 ||
+            longOptionalKey(null, 1, 1100) !== 0) throw Error('long optional computed key');
+
+    "#;
+
+    // JS-side assertions above provide the independent expected values in both
+    // interpreter and JIT modes. The dump ties each requested opcode to this
+    // fixture instead of treating unrelated native loop traffic as evidence.
+    run(script, false, false);
+    brimstone_serialized_heap::init();
+    let options = Rc::new(
+        OptionsBuilder::new()
+            .jit(true)
+            .jit_stats(true)
+            .print_bytecode(true)
+            .dump_buffer(Some(Mutex::new(String::new())))
+            .build()
+            .unwrap(),
+    );
+    let cx = ContextBuilder::new()
+        .set_options(options.clone())
+        .build()
+        .unwrap();
+    let source = Rc::new(
+        Source::new_for_string("<jit opcode expansion>", Wtf8String::from_str(script)).unwrap(),
+    );
+    let (result, stats) = cx.execute_then_drop(|mut cx| {
+        let result = cx
+            .evaluate_script(source)
+            .map_err(|e| e.format(cx, &FormatOptions::default()));
+        (result, cx.vm().jit_stats())
+    });
+    assert!(result.is_ok(), "JIT fixture failed: {result:?}");
+    assert!(stats.native_entries > 0, "no native entry: {stats:?}");
+    assert!(stats.native_instructions > 0, "no native instructions: {stats:?}");
+    let dump = options.dump_buffer().unwrap().clone();
+    let has_opcode = |opcode: &str| {
+        dump.lines().any(|line| {
+            line.split_once(": ").is_some_and(|(_, instruction)| {
+                instruction.split_whitespace().next() == Some(opcode)
+            })
+        })
+    };
+    for opcode in [
+        "LoadFromScope",
+        "LoadConstant",
+        "LoadGlobal",
+        "LoadGlobalOrUnresolved",
+        "StrictEqual",
+        "StrictNotEqual",
+        "JumpNotUndefined",
+        "JumpNullish",
+        "JumpNotNullish",
+    ] {
+        assert!(has_opcode(opcode), "fixture did not generate {opcode}: {dump}");
+    }
+    for opcode in [
+        "JumpNotUndefinedConstant",
+        "JumpNullishConstant",
+        "JumpNotNullishConstant",
+    ] {
+        assert!(has_opcode(opcode), "long target fixture did not generate {opcode}: {dump}");
+    }
+
+    // Only one hot function runs per context, so its backedges demonstrate
+    // that the native trace reached the comparison or branch inside the loop.
+    let declarations = script.split("if (readScope(1100)").next().unwrap();
+    for (name, invocation) in [
+        ("JumpNotUndefined", "shortDestructure({value: undefined}, 1100)"),
+        ("JumpNotUndefinedConstant", "longDestructure({value: 17}, 1, 1100)"),
+        ("JumpNullish", "optionalRead(null, 1100)"),
+        ("JumpNullishConstant", "longOptionalKey(null, 1, 1100)"),
+        ("JumpNotNullish", "nullishPick(7, 1100)"),
+        ("JumpNotNullishConstant", "longNullishRhs(3, 1, 1100)"),
+        (
+            "StrictEqual on flat strings",
+            "strictEqual('abc'.repeat(9), 'abc'.repeat(9), 1100)",
+        ),
+    ] {
+        with_test_context(OptionsBuilder::new().jit(true).jit_stats(true), |mut cx| {
+            eval_checked(cx, &format!("{declarations}\n{invocation};"));
+            assert!(
+                cx.vm().jit_backoff_stats().native_backedges > 0,
+                "{name} did not reach a native backedge"
+            );
+        });
     }
 }
 
@@ -224,69 +456,77 @@ fn polymorphic_own_store_option_requires_jit_and_resume() {
 #[test]
 fn repeated_short_unsupported_exit_is_suppressed_and_retried() {
     let setup = r#"
-        function run(note) { for (let i = 0; i < 2000; i++) note(i); }
+        function run(object, key) {
+            for (let i = 0; i < 2000; i++) if (object[key] !== i) throw Error('missing value');
+        }
         let calls = 0;
-        function note(i) { if (i !== calls++) throw Error('skipped or repeated call'); }
+        const object = { get value() { return calls++; } };
     "#;
-    let check = "calls = 0; run(note); if (calls !== 2000) throw Error('call count');";
+    let check = "calls = 0; run(object, 'value'); if (calls !== 2000) throw Error('getter count');";
 
     for profile in [false, true] {
-        with_test_context(OptionsBuilder::new().jit(true).jit_stats(profile), |mut cx| {
-            eval_checked(cx, setup);
-            eval_checked(cx, check);
+        with_test_context(
+            OptionsBuilder::new()
+                .jit(true)
+                .jit_stats(profile)
+                .jit_read_tier(Some(JitReadTier::Own)),
+            |mut cx| {
+                eval_checked(cx, setup);
+                eval_checked(cx, check);
 
-            let stats = cx.vm().jit_stats();
-            let backoff = cx.vm().jit_backoff_stats();
-            assert!(stats.unsupported_exits > 8 && stats.native_entries < 400, "{stats:?}");
-            assert!(backoff.suppressed_entries > 1000 && backoff.retries > 1, "{backoff:?}");
-            if !profile {
-                assert!(cx.vm().jit_exit_profiles().is_empty());
-                return;
-            }
+                let stats = cx.vm().jit_stats();
+                let backoff = cx.vm().jit_backoff_stats();
+                assert!(stats.unsupported_exits > 8 && stats.native_entries < 400, "{stats:?}");
+                assert!(backoff.suppressed_entries > 1000 && backoff.retries > 1, "{backoff:?}");
+                if !profile {
+                    assert!(cx.vm().jit_exit_profiles().is_empty());
+                    return;
+                }
 
-            let row = cx
-                .vm()
-                .jit_exit_profiles()
-                .iter()
-                .find(|row| row.opcode.starts_with("Call") && row.exits > 8)
-                .expect("missing repeated call exit profile")
-                .clone();
-            assert_eq!(row.reason, 3);
-            assert!(row.exit_pc > row.entry_pc);
-            assert!(row.completed_bytecodes > 0 && row.completed_bytecodes <= 8 * row.exits);
+                let row = cx
+                    .vm()
+                    .jit_exit_profiles()
+                    .iter()
+                    .find(|row| row.opcode == "GetProperty" && row.exits > 8)
+                    .expect("missing repeated GetProperty exit profile")
+                    .clone();
+                assert_eq!(row.reason, 3);
+                assert!(row.exit_pc > row.entry_pc);
+                assert!(row.completed_bytecodes > 0 && row.completed_bytecodes <= 8 * row.exits);
 
-            Heap::run_gc(cx, GcType::Normal);
-            assert!(cx.vm().jit_stats().cache_invalidations > stats.cache_invalidations);
-            eval_checked(cx, check);
-            let profiles = cx.vm().jit_exit_profiles();
-            let old = profiles
-                .iter()
-                .find(|old| old.code_id == row.code_id && old.exit_pc == row.exit_pc)
-                .expect("lost exit profile after GC");
-            assert_eq!(old.exits, row.exits);
-            assert!(profiles.iter().any(|new| {
-                new.code_id != row.code_id
-                    && new.entry_pc == row.entry_pc
-                    && new.exit_pc == row.exit_pc
-                    && new.opcode == row.opcode
-                    && new.reason == row.reason
-            }));
-        });
+                Heap::run_gc(cx, GcType::Normal);
+                assert!(cx.vm().jit_stats().cache_invalidations > stats.cache_invalidations);
+                eval_checked(cx, check);
+                let profiles = cx.vm().jit_exit_profiles();
+                let old = profiles
+                    .iter()
+                    .find(|old| old.code_id == row.code_id && old.exit_pc == row.exit_pc)
+                    .expect("lost exit profile after GC");
+                assert_eq!(old.exits, row.exits);
+                assert!(profiles.iter().any(|new| {
+                    new.code_id != row.code_id
+                        && new.entry_pc == row.entry_pc
+                        && new.exit_pc == row.exit_pc
+                        && new.opcode == row.opcode
+                        && new.reason == row.reason
+                }));
+            },
+        );
     }
 }
 
 #[test]
 fn adaptive_backoff_recovers_after_same_entry_short_unsupported_exits() {
-    // A one-iteration loop reaches the same unsupported Ret after no native
+    // A one-iteration loop reaches the same unsupported GetProperty after no native
     // backedge. Increasing the trip count to two preserves the bytecode entry
     // and exit but makes a successful attempt execute one native backedge.
     let setup = r#"
-        function recover(n) {
+        function recover(n, object, key) {
             let i = 0;
             while (i < n) {
                 i++;
             }
-            return i;
+            return i + (object[key] ? 1 : 0);
         }
     "#;
     let mut lag = [0_u64; 2];
@@ -298,19 +538,26 @@ fn adaptive_backoff_recovers_after_same_entry_short_unsupported_exits() {
             OptionsBuilder::new()
                 .jit(true)
                 .jit_stats(true)
+                .jit_read_tier(Some(JitReadTier::Own))
                 .jit_adaptive_backoff(adaptive),
             |mut cx| {
-                eval_checked(cx, setup);
+                eval_checked(
+                    cx,
+                    &format!("const object = {{ get value() {{ return true; }} }};\n{setup}"),
+                );
                 for _ in 0..973 {
-                    eval_checked(cx, "if (recover(1) !== 1) throw Error('short miss');");
+                    eval_checked(
+                        cx,
+                        "if (recover(1, object, 'value') !== 2) throw Error('short miss');",
+                    );
                 }
                 let before = cx.vm().jit_stats();
                 let before_backoff = cx.vm().jit_backoff_stats();
                 let profiles = cx.vm().jit_exit_profiles();
                 let row = profiles
                     .iter()
-                    .find(|row| row.opcode == "Ret" && row.reason == 3)
-                    .unwrap_or_else(|| panic!("short loop did not produce the expected Ret exit: {profiles:?}; {before:?}"));
+                    .find(|row| row.opcode == "GetProperty" && row.reason == 3)
+                    .unwrap_or_else(|| panic!("short loop did not produce the expected GetProperty exit: {profiles:?}; {before:?}"));
                 assert!(row.exits > 8 && row.completed_bytecodes <= 8 * row.exits, "{row:?}");
                 let entry_pc = row.entry_pc;
                 let code_id = row.code_id;
@@ -322,7 +569,10 @@ fn adaptive_backoff_recovers_after_same_entry_short_unsupported_exits() {
                 // measure recovery lag instead of inferring a retry from policy.
                 let mut recovered = false;
                 for call in 1..=1400 {
-                    eval_checked(cx, "if (recover(2) !== 2) throw Error('productive loop');");
+                    eval_checked(
+                        cx,
+                        "if (recover(2, object, 'value') !== 3) throw Error('productive loop');",
+                    );
                     let current = cx.vm().jit_backoff_stats();
                     if current.native_backedges > before_backoff.native_backedges {
                         // Count every suppressed candidate and every admitted
@@ -350,7 +600,7 @@ fn adaptive_backoff_recovers_after_same_entry_short_unsupported_exits() {
                     .vm()
                     .jit_exit_profiles()
                     .iter()
-                    .find(|row| row.opcode == "Ret" && row.reason == 3)
+                    .find(|row| row.opcode == "GetProperty" && row.reason == 3)
                     .expect("recovery lost the original entry/exit profile");
                 assert_eq!(recovered_row.entry_pc, entry_pc);
                 assert_eq!(recovered_row.code_id, code_id, "entry was recompiled");
@@ -375,79 +625,92 @@ fn adaptive_backoff_recovers_after_same_entry_short_unsupported_exits() {
 
 #[test]
 fn rare_unsupported_exit_preserves_native_budget_progress() {
-    with_test_context(OptionsBuilder::new().jit(true).jit_stats(true), |mut cx| {
-        eval_checked(
-            cx,
-            r#"
-            function run(note) {
+    with_test_context(
+        OptionsBuilder::new()
+            .jit(true)
+            .jit_stats(true)
+            .jit_read_tier(Some(JitReadTier::Own)),
+        |mut cx| {
+            eval_checked(
+                cx,
+                r#"
+            function run(note, key) {
                 let total = 0;
                 for (let i = 0; i < 10000; i++) {
                     total += i;
-                    if (i >= 9999) note(i);
+                    if (i >= 9999) total += note[key];
                 }
                 return total;
             }
-            let calls = 0;
-            function note(i) { if (i !== 9999) throw Error('wrong call'); calls++; }
-            if (run(note) !== 49995000 || calls !== 1) throw Error('numeric loop');
+            const note = { get value() { return 1; } };
+            if (run(note, 'value') !== 49995001) throw Error('numeric loop');
         "#,
-        );
-        let stats = cx.vm().jit_stats();
-        assert!(stats.native_instructions > 10000 && stats.budget_exits > 1, "{stats:?}");
-        assert!(
-            cx.vm()
-                .jit_exit_profiles()
-                .iter()
-                .any(|row| { row.reason == 3 && row.opcode.starts_with("Call") && row.exits == 1 })
-        );
-        assert_eq!(cx.vm().jit_backoff_stats().suppressed_entries, 0);
-    });
+            );
+            let stats = cx.vm().jit_stats();
+            assert!(stats.native_instructions > 10000 && stats.budget_exits > 1, "{stats:?}");
+            assert!(
+                cx.vm().jit_exit_profiles().iter().any(|row| {
+                    row.reason == 3 && row.opcode == "GetProperty" && row.exits == 1
+                })
+            );
+            assert_eq!(cx.vm().jit_backoff_stats().suppressed_entries, 0);
+        },
+    );
 }
 
 #[test]
 fn unsupported_loop_entry_is_rejected_without_disabling_other_entries_in_function() {
-    with_test_context(OptionsBuilder::new().jit(true).jit_stats(true), |mut cx| {
-        eval_checked(
-            cx,
-            r#"
-            function mixedEntries(object, unsupported) {
+    with_test_context(
+        OptionsBuilder::new()
+            .jit(true)
+            .jit_stats(true)
+            .jit_read_tier(Some(JitReadTier::Own)),
+        |mut cx| {
+            eval_checked(
+                cx,
+                r#"
+            function mixedEntries(object, unsupported, key) {
                 let i = 0, total = 0;
                 if (unsupported) {
-                    // The loop header starts at GetNamedProperty. This offset
+                    // The loop header starts at GetProperty. This offset
                     // must be rejected before the other loop in this function runs.
-                    while (object.limit > i) i++;
+                    while (object[key] > i) i++;
                 } else {
                     // This distinct header starts at LoadImmediate and remains eligible.
                     while (i < 2000) { total += i; i++; }
                 }
                 return total;
             }
-            if (mixedEntries({ limit: 2000 }, true) !== 0) throw Error('unsupported loop');
+            if (mixedEntries({ limit: 2000 }, true, 'limit') !== 0) throw Error('unsupported loop');
         "#,
-        );
+            );
 
-        let unsupported = cx.vm().jit_stats();
-        assert_eq!(
-            unsupported.native_entries, 0,
-            "unsupported loop entered native code: {unsupported:?}"
-        );
-        assert_eq!(
-            unsupported.rejected_compilations, 1,
-            "unsupported entry was not rejected once: {unsupported:?}"
-        );
+            let unsupported = cx.vm().jit_stats();
+            assert_eq!(
+                unsupported.native_entries, 0,
+                "unsupported loop entered native code: {unsupported:?}"
+            );
+            assert_eq!(
+                unsupported.rejected_compilations, 1,
+                "unsupported entry was not rejected once: {unsupported:?}"
+            );
 
-        eval_checked(cx, "if (mixedEntries({}, false) !== 1999000) throw Error('supported loop');");
-        let mixed = cx.vm().jit_stats();
-        assert!(mixed.native_entries > 0, "supported loop entry was disabled: {mixed:?}");
-        assert!(
-            mixed.native_instructions > 0,
-            "supported loop made no native progress: {mixed:?}"
-        );
-        assert_eq!(
-            mixed.rejected_compilations, 1,
-            "other entry was poisoned by rejection: {mixed:?}"
-        );
-    });
+            eval_checked(
+                cx,
+                "if (mixedEntries({}, false, 'limit') !== 1999000) throw Error('supported loop');",
+            );
+            let mixed = cx.vm().jit_stats();
+            assert!(mixed.native_entries > 0, "supported loop entry was disabled: {mixed:?}");
+            assert!(
+                mixed.native_instructions > 0,
+                "supported loop made no native progress: {mixed:?}"
+            );
+            assert_eq!(
+                mixed.rejected_compilations, 1,
+                "other entry was poisoned by rejection: {mixed:?}"
+            );
+        },
+    );
 }
 
 #[test]
@@ -466,7 +729,14 @@ fn backedge_entry_handles_fused_loops_and_call_returns() {
         "#,
         );
         let calls = cx.vm().jit_stats();
-        assert!(calls.native_entries > 0 && calls.unsupported_exits > 0, "{calls:?}");
+        assert!(calls.native_entries > 0, "{calls:?}");
+        let exits = cx.vm().jit_exit_profiles();
+        assert!(
+            exits
+                .iter()
+                .any(|row| row.opcode == "Call" && row.reason == 9),
+            "missing call frame handoff: {exits:?}"
+        );
         assert_eq!(calls.rejected_compilations, 0, "non-loop entry attempted: {calls:?}");
 
         eval_checked(
@@ -1272,9 +1542,9 @@ fn native_named_store_hit_at_budget_boundary_preserves_progress() {
                 );
                 assert!(
                     exits.iter().any(|row| {
-                        row.reason == 3 && row.opcode == "Ret" && row.completed_bytecodes > 0
+                        row.reason == 9 && row.opcode == "Ret" && row.completed_bytecodes > 0
                     }),
-                    "terminal Ret was not reported as unsupported: {exits:?}"
+                    "caller Ret was not reported as a frame exit: {exits:?}"
                 );
             },
         );
@@ -2325,6 +2595,52 @@ fn method_proto_tier_stops_before_call_and_method_call_resumes_same_site() {
 }
 
 #[test]
+fn immediate_masks_and_dense_reads_stitch_across_the_loop() {
+    let script = r#"
+        function scan(values, n) {
+            let sum = 0;
+            for (let i = 0; i < n; i++) sum += values[i & 3] & -257;
+            return sum;
+        }
+        // After clearing bit 8 the four elements are 1, 2, -258 and 65539.
+        if (scan([1, 258, -2, 65539], 4000) !== 65284000)
+            throw Error('wrong dense slot or signed mask');
+
+        function mask(value, n) {
+            let result;
+            for (let i = 0; i < n; i++) result = value & -65537;
+            return result;
+        }
+        if (mask(-1, 1000) !== -65537) throw Error('extra-wide mask');
+        let conversions = 0;
+        const object = { valueOf() { conversions++; return 65539; } };
+        if (mask(object, 100) !== 3 || conversions !== 100)
+            throw Error('mask coercion was lost or repeated');
+    "#;
+    run(script, false, false);
+    with_test_context(
+        OptionsBuilder::new()
+            .jit(true)
+            .jit_stats(true)
+            .jit_read_tier(Some(JitReadTier::MethodSmiCompare)),
+        |mut cx| {
+            eval_checked(cx, script);
+            let stats = cx.vm().jit_backoff_stats();
+            assert!(stats.native_dense_index_hits > 0, "{stats:?}");
+            assert!(stats.native_backedges > 0, "{stats:?}");
+            assert!(cx.vm().jit_stats().budget_exits > 0);
+            let exits = cx.vm().jit_exit_profiles();
+            assert!(
+                exits
+                    .iter()
+                    .any(|row| row.opcode == "BitAndImm" && row.reason == 1),
+                "non-Smi operand did not reach the mask guard: {exits:?}"
+            );
+        },
+    );
+}
+
+#[test]
 fn method_smi_tiers_preserve_bitwise_and_comparison_fallbacks() {
     let script = r#"
         function bitAnd(a, b, n) {
@@ -2465,6 +2781,283 @@ fn method_smi_compare_tier_admits_only_its_comparison_loop() {
 }
 
 #[test]
+fn numeric_expansion_opcodes_match_interpreter_and_jit() {
+    let script = r#"
+        function ops(a, b) {
+            return [+a, -a, ~a, a | b, a ^ b, a << b, a >> b, a >>> b,
+                a | 3, a ^ 3, a << 3, a >> 3, a >>> 3];
+        }
+        const values = ops(-2147483648, 33);
+        const expected = [ -2147483648, 2147483648, 2147483647,
+            -2147483615, -2147483615, 0, -1073741824, 1073741824,
+            -2147483645, -2147483645, 0, -268435456, 268435456 ];
+        for (let i = 0; i < expected.length; i++)
+            if (!Object.is(values[i], expected[i])) throw Error('numeric op ' + i + ': ' + values[i]);
+        if (!Object.is(+(-0), -0) || !Object.is(ops(0, 1)[1], -0)) throw Error('signed zero');
+        if ((-1 >>> 0) !== 4294967295 || (1 << -32) !== 1 || (-8 >> 33) !== -4 || (1 >>> -1) !== 0)
+            throw Error('shift count/sign');
+
+        let conversions = 0;
+        const coercible = { [Symbol.toPrimitive]() { conversions++; return 4; } };
+        function post(value) { return value++; }
+        if (post(coercible) !== 4 || conversions !== 1) throw Error('postfix conversion once');
+        const throwing = { [Symbol.toPrimitive]() { throw 73; } };
+        let writes = 0;
+        const holder = { get value() { return throwing; }, set value(v) { writes++; } };
+        try { holder.value++; throw Error('expected conversion throw'); } catch (e) { if (e !== 73) throw e; }
+        let stored = 9;
+        try { stored = throwing++; throw Error('expected postfix throw'); } catch (e) { if (e !== 73) throw e; }
+        if (stored !== 9 || writes !== 0) throw Error('write occurred after conversion throw');
+
+        function makePostScope() {
+            let x = 0;
+            return function inner(n) { let total = 0; for (let i = 0; i < n; i++) total += x++; return total; };
+        }
+        const postScope = makePostScope();
+        function bitOrLoop(n) { let x = 0; for (let i = 0; i < n; i++) x = x | 7; return x; }
+        function shiftLoop(n) { let x = -1; for (let i = 0; i < n; i++) x = x >>> 1; return x; }
+        if (postScope(1400) !== 979300 || bitOrLoop(1400) !== 7 || shiftLoop(1400) !== 0)
+            throw Error('hot numeric loop');
+    "#;
+    run(script, false, false);
+    brimstone_serialized_heap::init();
+    let options = Rc::new(
+        OptionsBuilder::new()
+            .jit(true)
+            .jit_stats(true)
+            .print_bytecode(true)
+            .dump_buffer(Some(Mutex::new(String::new())))
+            .build()
+            .unwrap(),
+    );
+    let cx = ContextBuilder::new()
+        .set_options(options.clone())
+        .build()
+        .unwrap();
+    let source = Rc::new(
+        Source::new_for_string("<numeric expansion>", Wtf8String::from_str(script)).unwrap(),
+    );
+    let (result, stats, backedges) = cx.execute_then_drop(|mut cx| {
+        let result = cx
+            .evaluate_script(source)
+            .map_err(|e| e.format(cx, &FormatOptions::default()));
+        (result, cx.vm().jit_stats(), cx.vm().jit_backoff_stats().native_backedges)
+    });
+    assert!(result.is_ok(), "numeric JIT fixture failed: {result:?}");
+    assert!(stats.native_entries > 0 && stats.native_instructions > 0, "{stats:?}");
+    assert!(backedges > 0, "numeric hot loops made no native progress");
+    let dump = options.dump_buffer().unwrap().clone();
+    for opcode in [
+        "ToNumeric",
+        "ToNumber",
+        "Neg",
+        "BitNot",
+        "StoreToScope",
+        "BitOr",
+        "BitXor",
+        "BitOrImm",
+        "BitXorImm",
+        "ShiftLeft",
+        "ShiftRightArithmetic",
+        "ShiftRightLogical",
+        "ShiftLeftImm",
+        "ShiftRightArithmeticImm",
+        "ShiftRightLogicalImm",
+    ] {
+        assert!(
+            dump.lines().any(|line| line
+                .split_once(": ")
+                .is_some_and(|(_, ins)| ins.split_whitespace().next() == Some(opcode))),
+            "fixture did not generate {opcode}: {dump}"
+        );
+    }
+    // Attribute native progress to each route rather than a different hot loop.
+    for (opcode, expression, expected) in [
+        ("ToNumber", "+value", "0"),
+        ("Neg", "-value", "-0"),
+        ("BitNot", "~value", "-1"),
+        ("BitOr", "value | count", "33"),
+        ("BitOrImm", "value | -65537", "-65537"),
+        ("BitXor", "value ^ count", "33"),
+        ("BitXorImm", "value ^ 7", "7"),
+        ("ShiftLeft", "(value + 1) << count", "2"),
+        ("ShiftLeftImm", "(value + 1) << -31", "2"),
+        ("ShiftRightArithmetic", "(value - 8) >> count", "-4"),
+        ("ShiftRightArithmeticImm", "(value - 8) >> 33", "-4"),
+        ("ShiftRightLogical", "(value - 8) >>> count", "2147483644"),
+        ("ShiftRightLogicalImm", "(value - 8) >>> -31", "2147483644"),
+    ] {
+        with_test_context(OptionsBuilder::new().jit(true).jit_stats(true), |mut cx| {
+            eval_checked(
+                cx,
+                &format!(
+                    "function f(value, count) {{
+                            let result;
+                            for (let i = 0; i < 1400; i++) result = {expression};
+                            return result;
+                        }}
+                        if (!Object.is(f(0, 33), {expected})) throw Error('{opcode}');"
+                ),
+            );
+            assert!(
+                cx.vm().jit_backoff_stats().native_backedges > 0,
+                "{opcode} loop made no native progress"
+            );
+        });
+    }
+    with_test_context(OptionsBuilder::new().jit(true).jit_stats(true), |mut cx| {
+        eval_checked(
+            cx,
+            r#"
+                function make() {
+                    // A captured let emits CheckTdz before ToNumeric in this loop.
+                    var value = 0;
+                    return function(n) {
+                        let sum = 0;
+                        for (let i = 0; i < n; i++) sum += value++;
+                        return sum;
+                    };
+                }
+                if (make()(1400) !== 979300) throw Error('scope');
+            "#,
+        );
+        assert!(cx.vm().jit_backoff_stats().native_backedges > 0, "scope postfix");
+        eval_checked(
+            cx,
+            r#"
+                function post(input, n) {
+                    let result;
+                    for (let i = 0; i < n; i++) { let value = input; result = value++; }
+                    return result;
+                }
+                if (post(4, 300) !== 4 || post(4n, 120) !== 4n ||
+                    post(null, 120) !== 0 || post(true, 120) !== 1)
+                    throw Error('postfix primitive types');
+                let calls = 0;
+                const object = { valueOf() { if (++calls === 8) throw 73; return 4; } };
+                try { post(object, 120); throw Error('missing conversion exception'); }
+                catch (e) { if (e !== 73) throw e; }
+                if (calls !== 8) throw Error('conversion replay');
+            "#,
+        );
+        assert!(
+            cx.vm()
+                .jit_exit_profiles()
+                .iter()
+                .any(|row| row.opcode == "ToNumeric"
+                    && row.reason == 1
+                    && row.instruction_pc == row.exit_pc)
+        );
+    });
+
+    with_test_context(
+        OptionsBuilder::new()
+            .jit(true)
+            .jit_stats(true)
+            .jit_read_tier(Some(JitReadTier::MethodSmiCompare)),
+        |mut cx| {
+            eval_checked(
+                cx,
+                r#"
+                    function variable(n, input, count) {
+                        let result;
+                        for (let i = 0; i < n; i++) result = input >>> count;
+                        return result;
+                    }
+                    function immediate(n, input) {
+                        let result;
+                        for (let i = 0; i < n; i++) result = input >>> 0;
+                        return result;
+                    }
+                    function number(n, input, last) {
+                        let result;
+                        for (let i = 0; i < n; i++) result = +(i === 1399 ? last : input);
+                        return result;
+                    }
+                    if (variable(1400, -1, 32) !== 4294967295 ||
+                        immediate(1400, -1) !== 4294967295 ||
+                        !Object.is(number(1400, -0, -0), -0)) throw Error('numeric fallback');
+                    try { number(1400, 0, 1n); throw Error('expected BigInt TypeError'); }
+                    catch (e) { if (!(e instanceof TypeError)) throw e; }
+                "#,
+            );
+            let exits = cx.vm().jit_exit_profiles();
+            for opcode in ["ShiftRightLogical", "ShiftRightLogicalImm", "ToNumber"] {
+                assert!(
+                    exits.iter().any(|row| row.opcode == opcode
+                        && row.reason == 1
+                        && row.instruction_pc == row.exit_pc),
+                    "{opcode} did not guard before writing its destination"
+                );
+            }
+        },
+    );
+}
+
+#[test]
+fn default_jit_executes_multiply_loose_compare_and_log_not_loop() {
+    let script = r#"
+        function arithmetic(a, b, flag, n) {
+            let total = 0;
+            for (let i = 0; i < n; i++) {
+                total += a * b;
+                total += b * 3;
+                if (a == b) total++;
+                if (a != b) total += 2;
+                if (!flag) total += 4;
+            }
+            return total;
+        }
+        if (arithmetic(7, 8, false, 1200) !== 103200)
+            throw Error('register multiply / loose compare / not result');
+        if (arithmetic(8, 8, true, 1200) !== 106800)
+            throw Error('immediate multiply / equal SMI result');
+    "#;
+    run(script, false, false);
+
+    brimstone_serialized_heap::init();
+    let options = Rc::new(
+        OptionsBuilder::new()
+            .jit(true)
+            .jit_stats(true)
+            .print_bytecode(true)
+            .dump_buffer(Some(Mutex::new(String::new())))
+            .build()
+            .unwrap(),
+    );
+    let cx = ContextBuilder::new()
+        .set_options(options.clone())
+        .build()
+        .unwrap();
+    let source = Rc::new(
+        Source::new_for_string("<default arithmetic JIT>", Wtf8String::from_str(script)).unwrap(),
+    );
+    let (result, stats, backoff) = cx.execute_then_drop(|mut cx| {
+        let result = cx
+            .evaluate_script(source)
+            .map_err(|e| e.format(cx, &FormatOptions::default()));
+        (result, cx.vm().jit_stats(), cx.vm().jit_backoff_stats())
+    });
+    assert!(result.is_ok(), "default JIT fixture failed: {result:?}");
+    assert!(stats.native_entries > 0, "no native entry: {stats:?}");
+    assert!(stats.native_instructions > 0, "no native instructions: {stats:?}");
+    assert_eq!(stats.unsupported_exits, 0, "positive loop bailed out: {stats:?}");
+    assert!(backoff.native_backedges > 0, "loop made no native progress: {backoff:?}");
+
+    let dump = options.dump_buffer().unwrap().clone();
+    for opcode in ["Mul", "MulImm", "LooseEqual", "LooseNotEqual", "LogNot"] {
+        assert!(
+            dump.lines().any(|line| {
+                line.split_once(": ").is_some_and(|(_, instruction)| {
+                    instruction.split_whitespace().next() == Some(opcode)
+                })
+            }),
+            "fixture did not generate {opcode}: {dump}"
+        );
+    }
+}
+
+#[test]
 fn method_call_fallback_runs_getters_throws_and_reentrant_effects_once() {
     let script = r#"
         let getterCalls = 0, methodCalls = 0, callbackCalls = 0, reentries = 0;
@@ -2550,7 +3143,7 @@ fn recursive_method_calls_fall_back_without_accumulating_native_dispatch_frames(
 }
 
 #[test]
-fn nonzero_argument_method_call_is_rejected_before_runtime_helper_activation() {
+fn nonzero_argument_method_call_uses_general_frame_handoff() {
     with_test_context(
         OptionsBuilder::new()
             .jit(true)
@@ -2568,7 +3161,7 @@ fn nonzero_argument_method_call_is_rejected_before_runtime_helper_activation() {
                     return total;
                 }
                 if (drive(receiver, 1200) !== 720600 || calls !== 1200)
-                    throw Error('nonzero-argument method call fallback');
+                    throw Error('nonzero-argument method call');
                 "#,
             );
             let stats = cx.vm().jit_stats();
@@ -2577,7 +3170,14 @@ fn nonzero_argument_method_call_is_rejected_before_runtime_helper_activation() {
             assert_eq!(backoff.method_call_completions, 0, "{backoff:?}");
             assert_eq!(
                 backoff.method_call_unexecuted, 0,
-                "nonzero-argc site entered helper: {backoff:?}"
+                "nonzero-argc site entered the specialized helper: {backoff:?}"
+            );
+            let exits = cx.vm().jit_exit_profiles();
+            assert!(
+                exits
+                    .iter()
+                    .any(|row| row.opcode == "CallWithReceiver" && row.reason == 9),
+                "missing method call frame handoff: {exits:?}"
             );
         },
     );
@@ -2681,4 +3281,953 @@ fn method_call_collection_invalidates_native_resume_after_completed_call() {
             );
         },
     );
+}
+
+#[test]
+fn jit_call_family_hands_frames_to_vm_without_replaying_effects() {
+    let script = r#"
+            let effects = 0, throwCount = 0, proxyCount = 0;
+            function add(a, b) { effects++; return a + b; }
+            const receiver = { base: 4, add(value) { effects++; return this.base + value; } };
+            function C(value) { effects++; this.value = value; }
+            class A { constructor() { effects++; this.value = 6; } }
+            class B extends A {}
+            const thrown = {};
+            function mayThrow(i) { throwCount++; if (i === 84) throw thrown; return i; }
+            const proxy = new Proxy(function() {}, { apply(target, receiver, args) {
+                proxyCount++;
+                if (args[0] === 84) throw thrown;
+            } });
+            function plainCalls(n) { let sum = 0; for (let i = 0; i < n; i++) sum += add(i, 1); return sum; }
+            function varargCalls(n) { let sum = 0; for (let i = 0; i < n; i++) sum += add(...[i, 2]); return sum; }
+            function evalCalls(n) { for (let i = 0; i < n; i++) eval('effects++'); return n; }
+            function evalVarargCalls(n) { for (let i = 0; i < n; i++) eval(...['effects++']); return n; }
+            function constructCalls(n) { let last; for (let i = 0; i < n; i++) last = new C(i); return last.value; }
+            function constructVarargCalls(n) { let last; for (let i = 0; i < n; i++) last = new C(...[i]); return last.value; }
+            function finish(n) { let sum = 0; for (let i = 0; i < n; i++) sum += i; return sum; }
+            function caughtCalls(target, n) {
+                let caught = 0;
+                for (let i = 0; i < n; i++) try { target(i); }
+                catch (error) { if (error !== thrown) throw error; caught++; }
+                return caught;
+            }
+            function caughtProxyCalls(target, n) {
+                let caught = 0;
+                for (let i = 0; i < n; i++) try { target(i); }
+                catch (error) { if (error !== thrown) throw error; caught++; }
+                return caught;
+            }
+            if (plainCalls(1200) !== 720600 || varargCalls(1200) !== 721800 ||
+                evalCalls(1200) !== 1200 || evalVarargCalls(1200) !== 1200 ||
+                constructCalls(1200) !== 1199 ||
+                constructVarargCalls(1200) !== 1199 || finish(1200) !== 719400 ||
+                [1200].map(finish)[0] !== 719400 || caughtCalls(mayThrow, 1200) !== 1 ||
+                caughtProxyCalls(proxy, 1200) !== 1 || proxyCount !== 1200 ||
+                receiver.add(5) !== 9 || new B().value !== 6 || effects !== 7202 ||
+                throwCount !== 1200)
+                throw Error('call family side effects/result');
+            "#;
+    run(script, false, false);
+    let options = OptionsBuilder::new()
+        .jit(true)
+        .jit_stats(true)
+        .jit_direct_gc_stress(true);
+    with_test_context(options, |mut cx| {
+        eval_checked(cx, script);
+        let stats = cx.vm().jit_stats();
+        assert!(stats.native_instructions > 0, "{stats:?}");
+        let exits = cx.vm().jit_exit_profiles();
+        assert!(
+            exits.iter().any(|row| row.reason == 9
+                && row.opcode == "Call"
+                && row.exit_pc == row.instruction_pc),
+            "call did not publish the callee frame at its origin PC: {exits:?}"
+        );
+        assert!(
+            exits
+                .iter()
+                .any(|row| row.reason == 10 && row.opcode == "Ret"),
+            "hot function Ret did not return to outer dispatch: {exits:?}"
+        );
+        assert!(
+            exits
+                .iter()
+                .any(|row| row.reason == 9 && row.opcode == "Ret"),
+            "hot function Ret did not hand execution to its VM caller: {exits:?}"
+        );
+        assert!(
+            exits.iter().any(|row| row.reason == 7
+                && row.opcode == "Call"
+                && row.exit_pc > row.instruction_pc),
+            "missing native proxy throw handoff: {exits:?}"
+        );
+        let opcodes = cx.vm().jit_opcode_stats().collect::<Vec<_>>();
+        // Spread arguments run an iterator loop before reaching the call.
+        assert!(
+            opcodes
+                .iter()
+                .any(|(opcode, row)| *opcode == OpCode::Construct && row.effect_resumes > 0),
+            "Construct did not complete through the nested VM dispatcher: {opcodes:?}"
+        );
+    });
+}
+
+#[test]
+fn jit_exception_instructions_transfer_to_vm_once() {
+    let script = r#"
+        let cleanups = 0;
+        const marker = {message: "identity"};
+        function terminal(value) {
+            let i = 0;
+            while (i < 100) i++;
+            throw value;
+        }
+        function finalize(value) {
+            try { throw value; }
+            finally {
+                for (let i = 0; i < 100; i++) cleanups++;
+            }
+        }
+        function constError() {
+            const binding = 3;
+            let i = 0;
+            while (i < 100) i++;
+            binding = 4;
+        }
+        class Base {}
+        class Child extends Base {
+            fail() {
+                let i = 0;
+                while (i < 100) i++;
+                delete super.x;
+            }
+        }
+        try { terminal(marker); throw Error("missing throw"); }
+        catch (error) { if (error !== marker) throw error; }
+        try { finalize(marker); throw Error("missing rethrow"); }
+        catch (error) { if (error !== marker || cleanups !== 100) throw error; }
+        try { constError(); throw Error("missing const error"); }
+        catch (error) { if (!(error instanceof TypeError)) throw error; }
+        try { new Child().fail(); throw Error("missing reference error"); }
+        catch (error) { if (!(error instanceof ReferenceError)) throw error; }
+    "#;
+    run(script, false, false);
+
+    let options = OptionsBuilder::new()
+        .jit(true)
+        .jit_stats(true)
+        .jit_direct_gc_stress(true)
+        .serialized_heap(None);
+    with_test_context(options, |mut cx| {
+        eval_checked(cx, script);
+        let exits = cx.vm().jit_exit_profiles();
+        for opcode in ["Throw", "Rethrow", "ErrorConst", "ThrowNewError"] {
+            assert!(
+                exits.iter().any(|row| row.opcode == opcode
+                    && row.reason == 7
+                    && row.exit_pc > row.instruction_pc),
+                "{opcode} did not hand its exception to the VM at after-PC: {exits:?}"
+            );
+        }
+        assert!(cx.vm().jit_stats().gc_safepoints >= 4);
+    });
+}
+
+#[test]
+fn expanded_number_arithmetic_and_truthiness_loops_match_interpreter() {
+    let script = r#"
+        function div(n, a, b) { let x; for (let i = 0; i < n; i++) x = a / b; return x; }
+        function divImm(n, a) { let x; for (let i = 0; i < n; i++) x = a / -2; return x; }
+        function rem(n, a, b) { let x; for (let i = 0; i < n; i++) x = a % b; return x; }
+        function remImm(n, a) { let x; for (let i = 0; i < n; i++) x = a % -3; return x; }
+        function exp(n, a, b) { let x; for (let i = 0; i < n; i++) x = a ** b; return x; }
+        function truth(n, value, want) {
+            let hits = 0;
+            for (let i = 0; i < n; i++) if (value) hits++;
+            return hits === (want ? n : 0);
+        }
+        if (!Object.is(div(1400, -0, 2), -0) || div(1400, 1, 0) !== Infinity ||
+            !Object.is(divImm(1400, -0), 0) || !Object.is(divImm(1400, 0), -0)) throw Error('division');
+        if (!Object.is(rem(1400, -0, 3), -0) || !Number.isNaN(rem(1400, 5, 0)) ||
+            !Object.is(remImm(1400, -0), -0) || !Object.is(remImm(1400, 0), 0)) throw Error('remainder');
+        if (exp(1400, -0, -3) !== -Infinity || exp(1400, 2, 3) !== 8) throw Error('exponent');
+        if (!truth(1400, 'x', true) || !truth(1400, 0n, false) ||
+            !truth(1400, 1n, true) || !truth(1400, NaN, false)) throw Error('truthiness');
+        let conversions = 0;
+        const numeric = { valueOf() { conversions++; return 8; } };
+        if (div(40, 8, 2) !== 4 || div(120, numeric, 2) !== 4 || conversions !== 120)
+            throw Error('numeric fallback effects');
+    "#;
+    run(script, false, false);
+    with_test_context(OptionsBuilder::new().jit(true).jit_stats(true), |mut cx| {
+        eval_checked(cx, script);
+        assert!(
+            cx.vm()
+                .jit_exit_profiles()
+                .iter()
+                .any(|row| row.opcode == "Div"
+                    && row.reason == 1
+                    && row.instruction_pc == row.exit_pc)
+        );
+    });
+    for (name, body) in [
+        (
+            "Div",
+            "function f(n,a,b){let x;for(let i=0;i<n;i++)x=a/b;return x;} if(!Object.is(f(1400,-0,2),-0))throw Error('Div');",
+        ),
+        (
+            "DivImm",
+            "function f(n,a){let x;for(let i=0;i<n;i++)x=a/-2;return x;} if(!Object.is(f(1400,0),-0))throw Error('DivImm');",
+        ),
+        (
+            "Rem",
+            "function f(n,a,b){let x;for(let i=0;i<n;i++)x=a%b;return x;} if(!Object.is(f(1400,-0,3),-0))throw Error('Rem');",
+        ),
+        (
+            "RemImm",
+            "function f(n,a){let x;for(let i=0;i<n;i++)x=a%-3;return x;} if(!Object.is(f(1400,-0),-0))throw Error('RemImm');",
+        ),
+        (
+            "Exp",
+            "function f(n,a,b){let x;for(let i=0;i<n;i++)x=a**b;return x;} if(f(1400,-0,-3)!==-Infinity)throw Error('Exp');",
+        ),
+        (
+            "TypeOf",
+            "function f(n,v){let x;for(let i=0;i<n;i++)x=typeof v;return x;} if(f(1400,3)!=='number')throw Error('TypeOf');",
+        ),
+        (
+            "JumpToBooleanTrue",
+            "function f(n,v){let x=0;for(let i=0;i<n;i++)v || x++;return x;} if(f(1400,1n)!==0)throw Error('truthy');",
+        ),
+        (
+            "JumpToBooleanFalse",
+            "function f(n,v){let x=0;for(let i=0;i<n;i++)if(v)x++;return x;} if(f(1400,0n)!==0)throw Error('falsy');",
+        ),
+    ] {
+        with_test_context(
+            OptionsBuilder::new()
+                .jit(true)
+                .jit_stats(true)
+                .jit_read_tier(Some(JitReadTier::MethodSmiCompare)),
+            |mut cx| {
+                eval_checked(cx, body);
+                let stats = cx.vm().jit_stats();
+                assert!(stats.native_instructions > 0, "{name}: {stats:?}");
+                assert!(
+                    cx.vm().jit_backoff_stats().native_backedges > 0,
+                    "{name} made no native progress: {stats:?}"
+                );
+            },
+        );
+    }
+}
+
+#[test]
+fn long_truthiness_branches_use_constant_targets_in_native_loops() {
+    // The right-hand side exceeds the short forward offset in both cases.
+    let rhs = std::iter::repeat_n("a", 40).collect::<Vec<_>>().join(" + ");
+    for (operator, opcode, nonzero, zero) in [
+        ("||", "JumpToBooleanTrueConstant", 3, 80),
+        ("&&", "JumpToBooleanFalseConstant", 80, 0),
+    ] {
+        let script = format!(
+            "function f(value, a) {{
+                let result;
+                for (let i = 0; i < 1400; i++) result = value {operator} ({rhs});
+                return result;
+            }}
+            if (f(3, 2) !== {nonzero} || f(0, 2) !== {zero}) throw Error('{opcode}');"
+        );
+        let dump = Rc::new(
+            OptionsBuilder::new()
+                .jit(true)
+                .jit_stats(true)
+                .print_bytecode(true)
+                .dump_buffer(Some(Mutex::new(String::new())))
+                .build()
+                .unwrap(),
+        );
+        brimstone_serialized_heap::init();
+        let cx = ContextBuilder::new()
+            .set_options(dump.clone())
+            .build()
+            .unwrap();
+        cx.execute_then_drop(|mut cx| {
+            eval_checked(cx, &script);
+            assert!(cx.vm().jit_backoff_stats().native_backedges > 0, "{opcode}");
+        });
+        let instructions = dump.dump_buffer().unwrap();
+        assert!(instructions.contains(&format!(": {opcode} ")), "{instructions}");
+    }
+}
+
+#[test]
+fn captured_tdz_and_truthiness_branches_reach_native_backedges() {
+    with_test_context(
+        OptionsBuilder::new()
+            .jit(true)
+            .jit_stats(true)
+            .jit_read_tier(Some(JitReadTier::MethodSmiCompare)),
+        |mut cx| {
+            eval_checked(
+                cx,
+                r#"
+                    function make() {
+                        let x = 0;
+                        return function(n) {
+                            let s = 0;
+                            for (let i = 0; i < n; i++) s += x++;
+                            return s;
+                        };
+                    }
+                    function failTdz() {
+                        function inner() {
+                            for (let i = 0; i < 1400; i++) if (i === 64 && shouldFail) return x;
+                        }
+                        let shouldFail = false;
+                        inner();
+                        shouldFail = true;
+                        try { inner(); throw Error('missing TDZ'); }
+                        catch (e) { if (!(e instanceof ReferenceError)) throw e; }
+                        let x = 1;
+                    }
+                    function branch(n, value, expected) {
+                        let hits = 0;
+                        for (let i = 0; i < n; i++) if (value) hits++;
+                        return hits === expected * n;
+                    }
+                    const postfix = make();
+                    if (postfix(1400) !== 979300 || postfix(1400) !== 2939300 ||
+                        failTdz() !== undefined || !branch(1400, {}, 1) ||
+                        !branch(1400, '', 0) || !branch(1400, 0n, 0) ||
+                        !branch(1400, 1n, 1)) throw Error('scope/truth branch');
+                "#,
+            );
+            assert!(
+                cx.vm().jit_backoff_stats().native_backedges > 0,
+                "scope and truthiness loops made no native progress"
+            );
+            let profile = cx.vm().jit_exit_profiles().iter().find(|row| {
+                row.opcode == "CheckTdz" && row.reason == 1 && row.instruction_pc == row.exit_pc
+            });
+            assert!(
+                profile.is_some(),
+                "hot TDZ did not exit at its original PC: {:?}",
+                cx.vm().jit_exit_profiles()
+            );
+        },
+    );
+}
+
+#[test]
+fn effectful_for_in_helper_resumes_in_native_loop() {
+    with_test_context(OptionsBuilder::new().jit(true).jit_stats(true), |mut cx| {
+        eval_checked(
+            cx,
+            r#"
+                    const source = { 2: true, b: true, 1: true, a: true };
+                    for (let i = 0; i < 76; i++) source['k' + i] = i + 1;
+                    function collectOwnKeys(object, keys, rounds) {
+                        let count = 0;
+                        for (let round = 0; round < rounds; round++) {
+                            for (var key in object) keys[count++] = key;
+                        }
+                        return count;
+                    }
+                    const keys = [];
+                    const firstKeys = ['1', '2', 'b', 'a'];
+                    const count = collectOwnKeys(source, keys, 40);
+                    if (count !== 3200 || keys.length !== count) throw Error('for-in cardinality');
+                    for (let i = 0; i < count; i++) {
+                        const index = i % 80;
+                        if (keys[i] !== (index < 4 ? firstKeys[index] : 'k' + (index - 4)))
+                            throw Error('for-in order');
+                    }
+                "#,
+        );
+        let stats = cx.vm().jit_opcode_stats().collect::<Vec<_>>();
+        for wanted in [OpCode::NewForInIterator, OpCode::ForInNext] {
+            assert!(
+                stats
+                    .iter()
+                    .any(|(opcode, row)| *opcode == wanted && row.effect_resumes > 0),
+                "{wanted:?} did not resume native execution: {stats:?}"
+            );
+        }
+        assert!(cx.vm().jit_backoff_stats().native_backedges > 0);
+    });
+}
+
+#[test]
+fn sync_iterator_expansion_resumes_without_replaying_effects() {
+    let script = r#"
+        const thrown = {};
+        const closeThrown = {};
+        function makeSequence(count, throwNextAt, throwReturn = false) {
+            const state = { next: 0, returns: 0 };
+            const iterable = {
+                [Symbol.iterator]() {
+                    let next = 0;
+                    return {
+                        next() {
+                            const index = next++;
+                            state.next++;
+                            if (index === throwNextAt) throw thrown;
+                            return index < count ? { value: index, done: false } : { done: true };
+                        },
+                        return() {
+                            state.returns++;
+                            if (throwReturn) throw closeThrown;
+                            return { done: true };
+                        }
+                    };
+                }
+            };
+            return { state, iterable };
+        }
+        function drain(iterable, rounds) {
+            let sum = 0;
+            for (let round = 0; round < rounds; round++)
+                for (const value of iterable) sum += value;
+            return sum;
+        }
+        function stop(iterable, rounds) {
+            for (let round = 0; round < rounds; round++) for (const value of iterable) break;
+        }
+        function failBody(iterable, rounds) {
+            let caught = 0;
+            for (let round = 0; round < rounds; round++) {
+                try { for (const value of iterable) throw thrown; }
+                catch (error) { if (error !== thrown) throw error; caught++; }
+            }
+            return caught;
+        }
+        function failBodyWithThrowingReturn(iterable) {
+            try { for (const value of iterable) throw thrown; }
+            catch (error) { if (error !== thrown) throw error; return error; }
+        }
+        function stopWithThrowingReturn(iterable, rounds) {
+            let caught = 0;
+            for (let round = 0; round < rounds; round++) {
+                try { for (const value of iterable) break; }
+                catch (error) { if (error !== closeThrown) throw error; caught++; }
+            }
+            return caught;
+        }
+        function drainThrowingNext(iterable, rounds) {
+            let caught = 0;
+            for (let round = 0; round < rounds; round++) {
+                try { for (const value of iterable) { /* consume */ } }
+                catch (error) { if (error !== thrown) throw error; caught++; }
+            }
+            return caught;
+        }
+        const normal = makeSequence(2, -1);
+        if (drain(normal.iterable, 1200) !== 1200 || normal.state.next !== 3600 || normal.state.returns !== 0)
+            throw Error('normal iterator counts');
+        const broken = makeSequence(3, -1);
+        stop(broken.iterable, 1200);
+        if (broken.state.next !== 1200 || broken.state.returns !== 1200) throw Error('break iterator counts');
+        const throwing = makeSequence(3, -1);
+        if (failBody(throwing.iterable, 1200) !== 1200 || throwing.state.next !== 1200 || throwing.state.returns !== 1200)
+            throw Error('throw iterator counts');
+        const nextThrows = makeSequence(3, 0);
+        if (drainThrowingNext(nextThrows.iterable, 1200) !== 1200 ||
+            nextThrows.state.next !== 1200 || nextThrows.state.returns !== 0)
+            throw Error('next throw iterator counts');
+        const returnThrows = makeSequence(3, -1, true);
+        if (failBodyWithThrowingReturn(returnThrows.iterable) !== thrown ||
+            returnThrows.state.next !== 1 || returnThrows.state.returns !== 1)
+            throw Error('throw completion did not win over return throw');
+        const breakThenThrow = makeSequence(3, -1, true);
+        if (stopWithThrowingReturn(breakThenThrow.iterable, 200) !== 200 ||
+            breakThenThrow.state.next !== 200 || breakThenThrow.state.returns !== 200)
+            throw Error('throwing return() replay/count');
+    "#;
+    run(script, false, false);
+    with_test_context(OptionsBuilder::new().jit(true).jit_stats(true), |mut cx| {
+        eval_checked(cx, script);
+        let rows = cx.vm().jit_opcode_stats().collect::<Vec<_>>();
+        // Synchronous for-of combines result unpacking into IteratorNext;
+        // IteratorUnpackResult is generated by for-await and is unreachable here.
+        for wanted in [
+            OpCode::GetIterator,
+            OpCode::IteratorNext,
+            OpCode::IteratorClose,
+        ] {
+            assert!(
+                rows.iter().any(|(opcode, row)| *opcode == wanted
+                    && (row.effect_resumes > 0 || row.effect_completions > 0)),
+                "{wanted:?} had no JIT effect evidence: {rows:?}"
+            );
+        }
+        let exits = cx.vm().jit_exit_profiles();
+        assert!(
+            exits.iter().any(|row| row.opcode == "IteratorClose"
+                && row.reason == 7
+                && row.exit_pc > row.instruction_pc),
+            "missing native IteratorClose throw handoff: {exits:?}"
+        );
+    });
+}
+
+#[test]
+fn in_proxy_has_throw_is_not_replayed_in_native_loop() {
+    let script = r#"
+        const thrown = {};
+        let hasCalls = 0, caught = 0;
+        const target = {};
+        const proxy = new Proxy(target, { has(_target, key) {
+            hasCalls++;
+            if (key === '84') throw thrown;
+            return true;
+        } });
+        function probe() {
+            for (let i = 0; i < 1200; i++) {
+                try { if (!(String(i) in proxy)) throw Error('missing key'); }
+                catch (error) { if (error !== thrown || i !== 84) throw error; caught++; }
+            }
+        }
+        probe();
+        if (hasCalls !== 1200 || caught !== 1) throw Error('Proxy.has replay/count');
+    "#;
+    run(script, false, false);
+    with_test_context(OptionsBuilder::new().jit(true).jit_stats(true), |mut cx| {
+        eval_checked(cx, script);
+        let rows = cx.vm().jit_opcode_stats().collect::<Vec<_>>();
+        assert!(
+            rows.iter().any(|(opcode, row)| *opcode == OpCode::In
+                && (row.effect_resumes > 0 || row.effect_completions > 0)),
+            "In had no JIT effect evidence: {rows:?}"
+        );
+        let exits = cx.vm().jit_exit_profiles();
+        assert!(
+            exits.iter().any(|row| row.opcode == "In"
+                && row.reason == 7
+                && row.exit_pc > row.instruction_pc),
+            "missing native Proxy.has throw handoff: {exits:?}"
+        );
+    });
+}
+
+#[test]
+fn object_creation_and_property_store_helpers_resume_in_native_loops() {
+    with_test_context(OptionsBuilder::new().jit(true).jit_stats(true), |mut cx| {
+        eval_checked(
+            cx,
+            r#"
+                    function makeRecords(rounds) {
+                        let last;
+                        for (let i = 0; i < rounds; i++) last = { value: i };
+                        return last;
+                    }
+                    function storeProperty(target, rounds) {
+                        for (let i = 0; i < rounds; i++) target[i] = i;
+                        return target[rounds - 1];
+                    }
+                    let getterCount = 0, keyCount = 0;
+                    const key = { [Symbol.toPrimitive]() { keyCount++; return 'dynamic'; } };
+                    const source = { get copied() {
+                        getterCount++;
+                        if (keyCount !== getterCount) throw Error('spread order');
+                        return getterCount;
+                    } };
+                    function spreadRecords(rounds) {
+                        let record;
+                        for (let i = 0; i < rounds; i++) record = { [key]: i, ...source };
+                        return record;
+                    }
+                    const last = makeRecords(1600);
+                    const target = {};
+                    if (last.value !== 1599 || storeProperty(target, 1600) !== 1599 ||
+                        target[1599] !== 1599) throw Error('creation/store result');
+                    const spread = spreadRecords(1200);
+                    if (getterCount !== 1200 || keyCount !== 1200 || spread.copied !== 1200 ||
+                        spread.dynamic !== 1199) throw Error('spread result');
+                "#,
+        );
+        let stats = cx.vm().jit_opcode_stats().collect::<Vec<_>>();
+        for wanted in [
+            OpCode::NewObject,
+            OpCode::DefineNamedProperty,
+            OpCode::SetProperty,
+            OpCode::DefineProperty,
+            OpCode::CopyDataProperties,
+        ] {
+            assert!(
+                stats
+                    .iter()
+                    .any(|(opcode, row)| *opcode == wanted && row.effect_resumes > 0),
+                "{wanted:?} did not resume native execution: {stats:?}"
+            );
+        }
+    });
+}
+
+#[test]
+fn effectful_key_and_setter_are_not_replayed_after_gc_or_throw() {
+    with_test_context(
+        OptionsBuilder::new()
+            .jit(true)
+            .jit_stats(true)
+            .jit_direct_gc_stress(true)
+            .serialized_heap(None)
+            .expose_gc(true),
+        |mut cx| {
+            eval_checked(
+                cx,
+                r#"
+                let conversions = 0, writes = 0, last = -1;
+                let fail = false;
+                const thrown = { message: "setter threw" };
+                const key = { [Symbol.toPrimitive]() { conversions++; return "x"; } };
+                const target = {
+                    set x(value) {
+                        writes++;
+                        last = value;
+                        if (writes === 84) gc.run();
+                        if (fail && writes === 584) throw thrown;
+                    }
+                };
+                function drive(object, property, n) {
+                    for (let i = 0; i < n; i++) object[property] = i;
+                    return n;
+                }
+                if (drive(target, key, 500) !== 500 || writes !== 500 || last !== 499 || conversions !== 500)
+                    throw Error('write or key replay after GC');
+                fail = true;
+                try { drive(target, key, 500); throw Error('missing setter throw'); }
+                catch (error) { if (error !== thrown || error.message !== 'setter threw') throw error; }
+                if (writes !== 584 || last !== 83 || conversions !== 584)
+                    throw Error('write or key replay after throw');
+            "#,
+            );
+            assert!(
+                cx.vm()
+                    .jit_opcode_stats()
+                    .any(|(opcode, row)| opcode == OpCode::SetProperty
+                        && row.effect_completions > row.effect_resumes)
+            );
+            let exits = cx.vm().jit_exit_profiles();
+            for reason in [6, 7] {
+                assert!(
+                    exits.iter().any(|row| row.opcode == "SetProperty"
+                        && row.reason == reason
+                        && row.exit_pc > row.instruction_pc),
+                    "{exits:?}"
+                );
+            }
+            assert!(cx.vm().jit_stats().cache_invalidations > 0);
+            assert_eq!(cx.vm().jit_backoff_stats().set_named_property_post_throw_gc, 0);
+        },
+    );
+}
+
+#[test]
+fn global_and_with_scope_effects_resume_in_native_loops() {
+    let script = r#"
+        globalThis.jitEffectGlobal = 0;
+        function writeGlobal(rounds) {
+            for (let i = 0; i < rounds; i++) jitEffectGlobal = i + 1;
+            return jitEffectGlobal;
+        }
+
+        let getterCalls = 0, setterCalls = 0, unresolvedChecks = 0;
+        const scope = {
+            value: 3,
+            removable: 1,
+            hidden: 1000,
+            get observed() { getterCalls++; return this.value; },
+            set observed(v) { setterCalls++; this.value = v; }
+        };
+        // An own unscopables entry makes `hidden` resolve outside the with
+        // object; other names still exercise dynamic read/write/delete.
+        scope[Symbol.unscopables] = { hidden: true };
+        let hidden = 5;
+        function withEffects(rounds) {
+            let total = 0, deletes = 0;
+            for (let i = 0; i < rounds; i++) {
+                with (scope) {
+                    total += observed;
+                    observed = i;
+                    if (delete removable) deletes++;
+                    total += hidden;
+                    if (typeof phase2Missing === 'undefined') unresolvedChecks++;
+                }
+            }
+            return [total, deletes];
+        }
+        if (writeGlobal(1200) !== 1200 || jitEffectGlobal !== 1200)
+            throw Error('global store result');
+        const result = withEffects(1200);
+        if (result[0] !== 1200 * 5 + 3 + (1198 * 1199 / 2) || result[1] !== 1200 ||
+            getterCalls !== 1200 || setterCalls !== 1200 || scope.value !== 1199 ||
+            unresolvedChecks !== 1200 || 'removable' in scope)
+            throw Error('with dynamic effects');
+        delete globalThis.jitEffectGlobal;
+    "#;
+    run(script, false, false);
+    with_test_context(OptionsBuilder::new().jit(true).jit_stats(true), |mut cx| {
+        eval_checked(cx, script);
+        let rows = cx.vm().jit_opcode_stats().collect::<Vec<_>>();
+        for wanted in [
+            OpCode::StoreGlobal,
+            OpCode::PushWithScope,
+            OpCode::LoadDynamic,
+            OpCode::LoadDynamicOrUnresolved,
+            OpCode::StoreDynamic,
+            OpCode::DeleteBinding,
+        ] {
+            assert!(
+                rows.iter()
+                    .any(|(opcode, row)| *opcode == wanted && row.effect_resumes > 0),
+                "{wanted:?} did not resume native execution: {rows:?}"
+            );
+        }
+    });
+}
+
+#[test]
+fn captured_iteration_class_and_arguments_effects_match_interpreter() {
+    let script = r#"
+        function collect(rounds) {
+            const readers = [];
+            for (let i = 0; i < rounds; i++) {
+                readers[i] = () => i;
+            }
+            return readers;
+        }
+        function makeClasses(rounds) {
+            const values = [];
+            for (let i = 0; i < rounds; i++) {
+                class Local {
+                    #value = i;
+                    get #privateValue() { return this.#value; }
+                    set #privateValue(next) { this.#value = next; }
+                    get value() { return this.#privateValue; }
+                    set value(next) { this.#privateValue = next; }
+                    static get tag() { return i; }
+                }
+                values[i] = Local;
+            }
+            return values;
+        }
+        function sloppyAlias(a) {
+            a = 41;
+            return arguments[0];
+        }
+        function strictAlias(a) {
+            'use strict';
+            a = 42;
+            return arguments[0];
+        }
+        function restValues(...values) { return values; }
+        const readers = collect(1200);
+        if (readers.length !== 1200 || readers[0]() !== 0 || readers[1199]() !== 1199)
+            throw Error('per-iteration closure binding');
+        const classes = makeClasses(1200);
+        const first = new classes[0](), last = new classes[1199]();
+        first.value = 7;
+        if (classes[0] === classes[1] || classes[0].tag !== 0 || classes[1199].tag !== 1199 ||
+            first.value !== 7 || last.value !== 1199)
+            throw Error('class/accessor/private identity');
+        if (sloppyAlias(1) !== 41 || strictAlias(1) !== 1)
+            throw Error('mapped and unmapped arguments');
+        const rest = restValues(2, 3, 4);
+        if (rest.length !== 3 || rest[0] !== 2 || rest[2] !== 4)
+            throw Error('rest parameters');
+    "#;
+    run(script, false, false);
+    with_test_context(OptionsBuilder::new().jit(true).jit_stats(true), |mut cx| {
+        eval_checked(cx, script);
+        let rows = cx.vm().jit_opcode_stats().collect::<Vec<_>>();
+        // These are inside hot loops and therefore prove native helper
+        // completion/resumption. arguments/rest creation is prologue-only and
+        // is covered above by interpreter/JIT semantic parity.
+        for wanted in [OpCode::NewClosure, OpCode::NewClass, OpCode::NewAccessor] {
+            assert!(
+                rows.iter()
+                    .any(|(opcode, row)| *opcode == wanted && row.effect_resumes > 0),
+                "{wanted:?} did not resume native execution: {rows:?}"
+            );
+        }
+    });
+}
+
+#[test]
+fn generator_and_async_yield_handoffs_match_interpreter() {
+    let script = r#"
+        let finallyCount = 0;
+        function* values(n) {
+            try {
+                for (let i = 0; i < n; i++) {
+                    const incoming = yield i;
+                    if (incoming !== i + 10) throw Error('generator sent value');
+                }
+            } finally { finallyCount++; }
+        }
+        function advance(generator, n) {
+            let step = generator.next();
+            for (let i = 0; i < n; i++) {
+                if (step.value !== i || step.done) throw Error('generator yield sequence');
+                step = generator.next(i + 10);
+            }
+            return step;
+        }
+        const g = values(140);
+        const completed = advance(g, 140);
+        if (!completed.done || finallyCount !== 1 || g.next().done !== true || finallyCount !== 1)
+            throw Error('generator next/finally');
+        const throwing = values(1000);
+        advance(throwing, 120);
+        let thrown;
+        try { throwing.throw('sentinel'); } catch (error) { thrown = error; }
+        if (thrown !== 'sentinel' || finallyCount !== 2 || throwing.next().done !== true || finallyCount !== 2)
+            throw Error('generator throw/finally');
+        const returning = values(1000);
+        advance(returning, 120);
+        const returned = returning.return(9);
+        if (returned.value !== 9 || !returned.done || finallyCount !== 3 ||
+            returning.next().done !== true || finallyCount !== 3) throw Error('generator return/finally');
+
+        let closeCount = 0;
+        const iterable = {
+            [Symbol.asyncIterator]() {
+                let i = 0;
+                return {
+                    next() { return Promise.resolve({value: ++i, done: false}); },
+                    return() { closeCount++; return Promise.resolve({done: true}); }
+                };
+            }
+        };
+        async function consume() {
+            let count = 0;
+            for await (const value of iterable) {
+                count += value;
+                if (count > 0) break;
+            }
+            return count;
+        }
+        async function loop(input, n) {
+            let sum = 0;
+            for (let i = 0; i < n; i++) sum += await input;
+            return sum;
+        }
+        async function rejection() {
+            try { await Promise.reject('reject-sentinel'); }
+            catch (error) { return error; }
+        }
+        const ready = Promise.resolve(1);
+        let asyncDone = false;
+        async function exerciseAsync() {
+            const value = await consume();
+            if (value !== 1 || closeCount !== 1) throw Error('for-await close');
+            const loopValue = await loop(ready, 96);
+            if (loopValue !== 96) throw Error('async await result');
+            const rejected = await rejection();
+            if (rejected !== 'reject-sentinel') throw Error('async rejection');
+            asyncDone = true;
+        }
+        exerciseAsync();
+    "#;
+    for jit in [false, true] {
+        with_test_context(
+            OptionsBuilder::new()
+                .jit(jit)
+                .jit_stats(jit)
+                .jit_set_named_property_resume(jit),
+            |mut cx| {
+                eval_checked(cx, script);
+                // Promise jobs may span script evaluation, so check completion with a
+                // follow-up evaluation in both interpreter and JIT contexts.
+                eval_checked(
+                    cx,
+                    "if (!asyncDone || closeCount !== 1) throw Error('async completion');",
+                );
+                if !jit {
+                    return;
+                }
+                let exits = cx.vm().jit_exit_profiles();
+                assert!(
+                    exits.iter().any(|row| {
+                        row.opcode == "Yield"
+                            && matches!(row.reason, 9 | 10)
+                            && row.instruction_pc == row.exit_pc
+                    }),
+                    "generator Yield did not hand off: {exits:?}"
+                );
+                assert!(
+                    exits.iter().any(|row| {
+                        row.opcode == "Await"
+                            && matches!(row.reason, 9 | 10)
+                            && row.instruction_pc == row.exit_pc
+                    }),
+                    "async Await did not hand off: {exits:?}"
+                );
+                assert!(
+                    cx.vm().jit_stats().native_entries > 0,
+                    "hot generator/async loops never entered native code: {:?}",
+                    cx.vm().jit_stats()
+                );
+            },
+        );
+    }
+}
+
+#[test]
+fn async_await_constructor_getter_throw_is_handed_off_once() {
+    let script = r#"
+        const marker = {};
+        const ready = Promise.resolve(1);
+        let constructorGets = 0;
+        let caught;
+        let done = false;
+        Object.defineProperty(ready, 'constructor', {
+            get() {
+                constructorGets++;
+                if (constructorGets === 37) throw marker;
+                return Promise;
+            }
+        });
+        async function exercise() {
+            let sum = 0;
+            try {
+                for (let i = 0; i < 100; i++) {
+                    sum += i;
+                    await ready;
+                }
+            } catch (error) {
+                caught = error;
+            }
+            return sum;
+        }
+        exercise().then(() => { done = true; });
+    "#;
+    for jit in [false, true] {
+        let mut options = OptionsBuilder::new()
+            .jit(jit)
+            .jit_stats(jit)
+            .jit_set_named_property_resume(jit)
+            .serialized_heap(None);
+        if jit {
+            options = options.jit_direct_gc_stress(true);
+        }
+        with_test_context(options, |mut cx| {
+            eval_checked(cx, script);
+            eval_checked(
+                cx,
+                "if (!done || caught !== marker || constructorGets !== 37) throw Error('constructor getter throw was replayed or lost');",
+            );
+            if !jit {
+                return;
+            }
+            let exits = cx.vm().jit_exit_profiles();
+            assert!(
+                exits.iter().any(|row| {
+                    row.opcode == "Await" && row.reason == 7 && row.exit_pc > row.instruction_pc
+                }),
+                "Await did not hand the constructor getter exception to the VM at after-PC: {exits:?}"
+            );
+        });
+    }
 }

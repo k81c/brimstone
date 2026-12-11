@@ -121,7 +121,7 @@ pub fn to_boolean(value: Value) -> bool {
     if value.is_pointer() {
         match value.as_pointer().shape().kind() {
             HeapItemKind::StringValue => !value.as_string().is_empty(),
-            HeapItemKind::BigIntValue => value.as_bigint().bigint().ne(&BigInt::default()),
+            HeapItemKind::BigIntValue => !value.as_bigint().is_zero(),
             // Objects and symbols
             _ => true,
         }

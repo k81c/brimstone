@@ -1,0 +1,292 @@
+// Experimental, deliberately small stencil generator. B is an x64 byte
+// template; C lowers a restricted operation description to the same ABI.
+use std::{env, fs, path::PathBuf};
+
+#[derive(Default)]
+struct Emitter {
+    bytes: Vec<u8>,
+    holes: Vec<(&'static str, usize, usize)>,
+    branches: Vec<(&'static str, usize)>,
+}
+impl Emitter {
+    fn bytes(&mut self, bytes: &[u8]) {
+        self.bytes.extend_from_slice(bytes);
+    }
+    fn hole(&mut self, name: &'static str, width: usize) {
+        self.holes.push((name, self.bytes.len(), width));
+        self.bytes.resize(self.bytes.len() + width, 0);
+    }
+    fn i32(&mut self, name: &'static str) {
+        self.hole(name, 4);
+    }
+    fn i64(&mut self, name: &'static str) {
+        self.hole(name, 8);
+    }
+    fn branch(&mut self, condition: &str, label: &'static str) {
+        self.bytes(&[
+            0x0f,
+            match condition {
+                "jne" => 0x85,
+                "je" => 0x84,
+                "jo" => 0x80,
+                "jnz" => 0x85,
+                "js" => 0x88,
+                "jz" => 0x84,
+                _ => unreachable!(),
+            },
+        ]);
+        self.branches.push((label, self.bytes.len()));
+        self.bytes.extend([0; 4]);
+    }
+    fn local_branch(&mut self, condition: &str) -> usize {
+        self.branch(condition, "local");
+        self.branches.pop().unwrap().1
+    }
+    fn bind_here(&mut self, field: usize) {
+        let displacement = i32::try_from(self.bytes.len() - (field + 4)).unwrap();
+        self.bytes[field..field + 4].copy_from_slice(&displacement.to_le_bytes());
+    }
+    fn finish(&self) -> String {
+        let mut out = format!("let mut bytes = {:?};\n", self.bytes);
+        for &(name, offset, width) in &self.holes {
+            out.push_str(&format!(
+                "let patch: [u8; {width}] = {name}.to_le_bytes();\nbytes[{offset}..{}].copy_from_slice(&patch);\n",
+                offset + width
+            ));
+        }
+        out.push_str("ops.extend(bytes);\n");
+        for &(label, field) in &self.branches {
+            let offset = u8::try_from(self.bytes.len() - field).unwrap();
+            let reference = offset - 4;
+            out.push_str(&format!("ops.dynamic_relocation({label}, 0, {offset}, {reference}, <dynasmrt::x64::X64Relocation as dynasmrt::relocations::Relocation>::from_size(dynasmrt::relocations::RelocationKind::Relative, dynasmrt::relocations::RelocationSize::DWord));\n"));
+        }
+        out
+    }
+    fn load(&mut self, offset: &'static str, save: &[u8]) {
+        self.bytes(&[0x48, 0x8b, 0x81]);
+        self.i32(offset);
+        self.bytes(&[0x49, 0x89, 0xc0, 0x49, 0xc1, 0xe8, 48, 0x41, 0x81, 0xf8]);
+        self.i32("smi_tag");
+        self.branch("jne", "fallback");
+        self.bytes(save);
+    }
+    fn store(&mut self) {
+        self.bytes(&[0x48, 0xb8]);
+        self.i64("tag");
+        self.bytes(&[0x4c, 0x09, 0xc8, 0x48, 0x89, 0x81]);
+        self.i32("dest");
+    }
+}
+fn typed_emitters() -> String {
+    let mut out = String::new();
+    let args = "ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>";
+    let label = "dynasmrt::DynamicLabel";
+    for (name, opcode, immediate, overflow) in [
+        ("add_reg", 0x01, false, true),
+        ("sub_reg", 0x29, false, true),
+        ("add_imm", 0x01, true, true),
+        ("sub_imm", 0x29, true, true),
+        ("and_reg", 0x21, false, false),
+        ("and_imm", 0x21, true, false),
+        ("or_reg", 0x09, false, false),
+        ("or_imm", 0x09, true, false),
+        ("xor_reg", 0x31, false, false),
+        ("xor_imm", 0x31, true, false),
+    ] {
+        let mut e = Emitter::default();
+        e.load("left", &[0x41, 0x89, 0xc1]);
+        if immediate {
+            e.bytes(&[0x41, 0xba]);
+            e.i32("right");
+        } else {
+            e.load("right", &[0x41, 0x89, 0xc2]);
+        }
+        e.bytes(&[0x45, opcode, 0xd1]);
+        if overflow {
+            e.branch("jo", "fallback");
+        }
+        e.store();
+        out.push_str(&format!("fn c_{name}({args}, dest: i32, left: i32, right: i32, smi_tag: i32, tag: i64, fallback: {label}) {{ {} }}\n", e.finish()));
+    }
+    for (name, operation, immediate, logical) in [
+        ("shl_reg", 0xe1, false, false),
+        ("shl_imm", 0xe1, true, false),
+        ("sar_reg", 0xf9, false, false),
+        ("sar_imm", 0xf9, true, false),
+        ("shr_reg", 0xe9, false, true),
+        ("shr_imm", 0xe9, true, true),
+    ] {
+        let mut e = Emitter::default();
+        e.load("left", &[0x41, 0x89, 0xc1]);
+        if immediate {
+            e.bytes(&[0x41, 0xba]);
+            e.i32("right");
+        } else {
+            e.load("right", &[0x41, 0x89, 0xc2]);
+        }
+        // Save the frame before using CL; restore it before any exit or store.
+        e.bytes(&[
+            0x49, 0x89, 0xcb, 0x44, 0x89, 0xd1, 0x41, 0xd3, operation, 0x4c, 0x89, 0xd9,
+        ]);
+        if logical {
+            e.bytes(&[0x45, 0x85, 0xc9]);
+            e.branch("js", "fallback");
+        }
+        e.store();
+        out.push_str(&format!("fn c_{name}({args}, dest: i32, left: i32, right: i32, smi_tag: i32, tag: i64, fallback: {label}) {{ {} }}\n", e.finish()));
+    }
+    for (name, immediate) in [("mul_reg", false), ("mul_imm", true)] {
+        let mut e = Emitter::default();
+        e.load("left", &[0x41, 0x89, 0xc1]);
+        if immediate {
+            e.bytes(&[0x41, 0xba]);
+            e.i32("right");
+        } else {
+            e.load("right", &[0x41, 0x89, 0xc2]);
+        }
+        e.bytes(&[0x45, 0x89, 0xcb, 0x45, 0x31, 0xd3, 0x45, 0x0f, 0xaf, 0xca]);
+        e.branch("jo", "fallback");
+        e.bytes(&[0x45, 0x85, 0xc9]);
+        let nonzero = e.local_branch("jnz");
+        e.bytes(&[0x45, 0x85, 0xdb]);
+        e.branch("js", "fallback");
+        e.bind_here(nonzero);
+        e.store();
+        out.push_str(&format!("fn c_{name}({args}, dest: i32, left: i32, right: i32, smi_tag: i32, tag: i64, fallback: {label}) {{ {} }}\n", e.finish()));
+    }
+    let mut e = Emitter::default();
+    e.load("left", &[0x41, 0x89, 0xc1]);
+    e.load("right", &[0x41, 0x89, 0xc2]);
+    out.push_str(&format!("fn c_compare_load({args}, left: i32, right: i32, smi_tag: i32, fallback: {label}) {{ {} }}\n", e.finish()));
+    let mut e = Emitter::default();
+    e.bytes(&[
+        0x48, 0x89, 0x4c, 0x24, 0x28, 0x89, 0x54, 0x24, 0x30, 0x48, 0x8b, 0x4c, 0x24, 0x20, 0xba,
+    ]);
+    e.i32("dest");
+    e.bytes(&[0x41, 0xb8]);
+    e.i32("object");
+    e.bytes(&[0x41, 0xb9]);
+    e.i32("key");
+    e.bytes(&[0x48, 0xb8]);
+    e.i64("helper");
+    e.bytes(&[
+        0xff, 0xd0, 0x48, 0x8b, 0x4c, 0x24, 0x28, 0x8b, 0x54, 0x24, 0x30, 0x85, 0xc0,
+    ]);
+    e.branch("jz", "read_miss");
+    out.push_str(&format!("fn c_read({args}, dest: i32, object: i32, key: i32, helper: i64, read_miss: {label}) {{ {} }}\n", e.finish()));
+    let mut e = Emitter::default();
+    e.bytes(&[0x48, 0x8b, 0x81]);
+    e.i32("condition");
+    e.bytes(&[0x49, 0xb8]);
+    e.i64("false_bits");
+    e.bytes(&[0x4c, 0x39, 0xc0]);
+    e.branch("je", "false_value");
+    e.bytes(&[0x49, 0xb8]);
+    e.i64("true_bits");
+    e.bytes(&[0x4c, 0x39, 0xc0]);
+    e.branch("jne", "fallback");
+    out.push_str(&format!("fn c_branch({args}, condition: i32, false_bits: i64, true_bits: i64, false_value: {label}, fallback: {label}) {{ {} }}\n", e.finish()));
+    for name in ["not_undefined", "nullish", "not_nullish"] {
+        let mut e = Emitter::default();
+        e.bytes(&[0x48, 0x8b, 0x81]);
+        e.i32("condition");
+        e.bytes(&[0x49, 0xb8]);
+        e.i64("undefined_bits");
+        e.bytes(&[0x4c, 0x39, 0xc0]);
+        if name == "nullish" {
+            let is_nullish = e.local_branch("je");
+            e.bytes(&[0x49, 0xb8]);
+            e.i64("null_bits");
+            e.bytes(&[0x4c, 0x39, 0xc0]);
+            e.branch("jne", "false_value");
+            e.bind_here(is_nullish);
+        } else {
+            e.branch("je", "false_value");
+            if name == "not_nullish" {
+                e.bytes(&[0x49, 0xb8]);
+                e.i64("null_bits");
+                e.bytes(&[0x4c, 0x39, 0xc0]);
+                e.branch("je", "false_value");
+            }
+        }
+        let null_arg = if name == "not_undefined" {
+            ""
+        } else {
+            ", null_bits: i64"
+        };
+        out.push_str(&format!("fn c_{name}({args}, condition: i32, undefined_bits: i64{null_arg}, false_value: {label}) {{ {} }}\n", e.finish()));
+    }
+    out
+}
+
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    let b: &[(&str, &[u8])] = &[
+        (
+            "LOAD",
+            &[
+                0x48, 0x8b, 0x81, 0, 0, 0, 0, 0x49, 0x89, 0xc0, 0x49, 0xc1, 0xe8, 48, 0x41, 0x81,
+                0xf8, 0, 0, 0, 0,
+            ],
+        ),
+        ("LEFT", &[0x41, 0x89, 0xc1]),
+        ("RIGHT", &[0x41, 0x89, 0xc2]),
+        ("IMM", &[0x41, 0xba, 0, 0, 0, 0]),
+        ("ADD", &[0x45, 0x01, 0xd1]),
+        ("SUB", &[0x45, 0x29, 0xd1]),
+        (
+            "STORE",
+            &[
+                0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0x4c, 0x09, 0xc8, 0x48, 0x89, 0x81, 0, 0, 0, 0,
+            ],
+        ),
+    ];
+    let mut generated = String::new();
+    for (name, bytes) in b {
+        if matches!(*name, "LOAD" | "LEFT" | "RIGHT") {
+            generated.push_str(&format!("const B_{name}: &[u8] = &{bytes:?};\n"));
+        }
+    }
+    // Win64 helper call: save frame/budget, pass VM and three u32 operands,
+    // call the existing read helper, restore frame/budget, test its result.
+    let read: &[u8] = &[
+        0x48, 0x89, 0x4c, 0x24, 0x28, 0x89, 0x54, 0x24, 0x30, 0x48, 0x8b, 0x4c, 0x24, 0x20, 0xba,
+        0, 0, 0, 0, 0x41, 0xb8, 0, 0, 0, 0, 0x41, 0xb9, 0, 0, 0, 0, 0x48, 0xb8, 0, 0, 0, 0, 0, 0,
+        0, 0, 0xff, 0xd0, 0x48, 0x8b, 0x4c, 0x24, 0x28, 0x8b, 0x54, 0x24, 0x30, 0x85, 0xc0,
+    ];
+    generated.push_str(&format!("const B_READ_CALL: &[u8] = &{read:?};\n"));
+    let branch: &[u8] = &[
+        0x48, 0x8b, 0x81, 0, 0, 0, 0, 0x49, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0x4c, 0x39, 0xc0, 0x0f,
+        0x84, 0, 0, 0, 0, 0x49, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0x4c, 0x39, 0xc0, 0x0f, 0x85, 0, 0,
+        0, 0,
+    ];
+    generated.push_str(&format!("const B_BRANCH: &[u8] = &{branch:?};\n"));
+    for (name, subtract, immediate_rhs) in [
+        ("ADD_REG", false, false),
+        ("SUB_REG", true, false),
+        ("ADD_IMM", false, true),
+        ("SUB_IMM", true, true),
+    ] {
+        let get = |key| b.iter().find(|(name, _)| *name == key).unwrap().1;
+        let mut handwritten = get("LOAD").to_vec();
+        handwritten.extend([0x0f, 0x85, 0, 0, 0, 0]);
+        handwritten.extend(get("LEFT"));
+        if immediate_rhs {
+            handwritten.extend(get("IMM"));
+        } else {
+            handwritten.extend(get("LOAD"));
+            handwritten.extend([0x0f, 0x85, 0, 0, 0, 0]);
+            handwritten.extend(get("RIGHT"));
+        }
+        handwritten.extend(get(if subtract { "SUB" } else { "ADD" }));
+        handwritten.extend([0x0f, 0x80, 0, 0, 0, 0]);
+        handwritten.extend(get("STORE"));
+        generated.push_str(&format!("const B_BINARY_{name}: &[u8] = &{handwritten:?};\n"));
+    }
+    generated.push_str(&typed_emitters());
+    fs::write(
+        PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("jit_stencils.rs"),
+        generated,
+    )
+    .unwrap();
+}

@@ -162,6 +162,7 @@ pub struct VM {
 
     jit_stats: super::jit::JitStats,
     jit_backoff_stats: super::jit::JitBackoffStats,
+    jit_opcode_stats: Option<Box<[super::jit::JitOpcodeStats; OpCode::ALL.len()]>>,
     jit_exit_profiles: Vec<super::jit::JitExitProfile>,
     jit_method_call_profiles: Vec<super::jit::JitMethodCallProfile>,
     jit_next_code_id: u64,
@@ -169,6 +170,8 @@ pub struct VM {
     jit_named_store_helper_depth: usize,
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     jit_method_call_depth: usize,
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    jit_effectful_depth: usize,
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     jit_code_epoch: u64,
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
@@ -288,6 +291,158 @@ unsafe extern "C" fn jit_set_named_property<const POLYMORPHIC: bool>(
         vm.jit_backoff_stats.native_set_named_property_hits += 1;
     }
     1
+}
+
+// These helpers use live frame state and neither allocate nor call JavaScript.
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+unsafe extern "C" fn jit_load_scope(vm: *mut VM, dest: i32, index: u32, depth: u32) -> u32 {
+    let vm = unsafe { &mut *vm };
+    let value = vm.load_from_scope_at_depth(index as usize, depth as usize);
+    unsafe { *(vm.fp().cast::<u8>().offset(dest as isize) as *mut Value) = value };
+    1
+}
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+unsafe extern "C" fn jit_store_scope(vm: *mut VM, source: i32, index: u32, depth: u32) -> u32 {
+    let vm = unsafe { &mut *vm };
+    let value = unsafe { *(vm.fp().cast::<u8>().offset(source as isize) as *const Value) };
+    vm.store_to_scope_at_depth(index as usize, depth as usize, value);
+    1
+}
+
+// These operations use the active frame and do not allocate or reenter JS.
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+pub(super) unsafe extern "C" fn jit_load_module(
+    vm: *mut VM,
+    dest: i32,
+    index: u32,
+    depth: u32,
+) -> u32 {
+    let vm = unsafe { &mut *vm };
+    let value = vm
+        .load_from_module_scope_at_depth(index as usize, depth as usize)
+        .get();
+    if value.is_empty() {
+        return 0;
+    }
+    unsafe { *(vm.fp().cast::<u8>().offset(dest as isize) as *mut Value) = value };
+    1
+}
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+pub(super) unsafe extern "C" fn jit_store_module(
+    vm: *mut VM,
+    source: i32,
+    index: u32,
+    depth: u32,
+) -> u32 {
+    let vm = unsafe { &mut *vm };
+    let value = unsafe { *(vm.fp().cast::<u8>().offset(source as isize) as *const Value) };
+    vm.load_from_module_scope_at_depth(index as usize, depth as usize)
+        .set(value);
+    1
+}
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+pub(super) unsafe extern "C" fn jit_pop_scope(vm: *mut VM, _: i32, _: u32, _: u32) -> u32 {
+    let vm = unsafe { &mut *vm };
+    let parent = vm.scope().parent_ptr();
+    *vm.stack_frame().scope_mut() = parent;
+    1
+}
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+pub(super) unsafe extern "C" fn jit_check_iterator_object(
+    vm: *mut VM,
+    source: i32,
+    _: u32,
+    _: u32,
+) -> u32 {
+    let vm = unsafe { &mut *vm };
+    let value = unsafe { *(vm.fp().cast::<u8>().offset(source as isize) as *const Value) };
+    u32::from(value.is_object())
+}
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+pub(super) unsafe extern "C" fn jit_type_or_super(
+    vm: *mut VM,
+    dest: i32,
+    source: i32,
+    operation: u32,
+) -> u32 {
+    let vm = unsafe { &mut *vm };
+    let value = unsafe { *(vm.fp().cast::<u8>().offset(source as isize) as *const Value) };
+    let result = if operation == 0 {
+        *eval_typeof(vm.cx(), value).as_value()
+    } else {
+        if !value.is::<ClosureObject>() {
+            return 0;
+        }
+        value
+            .as_object()
+            .prototype()
+            .map(|o| o.as_value())
+            .unwrap_or(Value::null())
+    };
+    unsafe { *(vm.fp().cast::<u8>().offset(dest as isize) as *mut Value) = result };
+    1
+}
+
+// No allocation or observable conversion occurs on this path. A miss leaves
+// the destination untouched so the interpreter can execute the original PC.
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+unsafe extern "C" fn jit_numeric(
+    vm: *mut VM,
+    dest: i32,
+    source: i32,
+    operation: super::jit::JitNumericOp,
+) -> u32 {
+    use super::jit::JitNumericOp;
+    let vm = unsafe { &mut *vm };
+    let fp = vm.fp().cast::<u8>();
+    let value = unsafe { *(fp.offset(source as isize) as *const Value) };
+    let result = if matches!(operation, JitNumericOp::Negate) {
+        if !value.is_number() {
+            return 0;
+        }
+        Value::number(-value.as_number())
+    } else if value.is_number()
+        || (matches!(operation, JitNumericOp::ToNumeric) && value.is_bigint())
+    {
+        value
+    } else if value.is_bool() {
+        Value::smi(i32::from(value.as_bool()))
+    } else if value.is_null() {
+        Value::smi(0)
+    } else if value.is_undefined() {
+        Value::number(f64::NAN)
+    } else {
+        return 0;
+    };
+    unsafe { *(fp.offset(dest as isize) as *mut Value) = result };
+    1
+}
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+unsafe extern "C" fn jit_load_constant(vm: *mut VM, dest: i32, index: u32, _: u32) -> u32 {
+    let vm = unsafe { &mut *vm };
+    let value = vm.constant_table().get_constant(index as usize);
+    unsafe { *(vm.fp().cast::<u8>().offset(dest as isize) as *mut Value) = value };
+    1
+}
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+unsafe extern "C" fn jit_load_global(vm: *mut VM, dest: i32, index: u32, _: u32) -> u32 {
+    let vm = unsafe { &mut *vm };
+    if let Cache::GlobalProperty(cache) = vm.caches().get(index as usize) {
+        if let GlobalPropertyCacheResult::Data(property) = cache.try_match_load() {
+            unsafe {
+                *(vm.fp().cast::<u8>().offset(dest as isize) as *mut Value) = property.value()
+            };
+            return 1;
+        }
+    }
+    0
 }
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
@@ -464,6 +619,34 @@ unsafe extern "C" fn jit_get_dense_index<const STATS: bool>(
 }
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+unsafe extern "C" fn jit_strict_compare(vm: *mut VM, dest: i32, operands: u64, negate: u32) -> u32 {
+    let vm = unsafe { &mut *vm };
+    let fp = vm.fp() as *mut u8;
+    let left = unsafe { *(fp.offset(operands as u32 as i32 as isize) as *const Value) };
+    let right = unsafe { *(fp.offset((operands >> 32) as u32 as i32 as isize) as *const Value) };
+    let equal = if left.is_number() {
+        right.is_number() && left.as_number() == right.as_number()
+    } else if right.is_number() {
+        false
+    } else {
+        if left.as_raw_bits() != right.as_raw_bits() {
+            // Comparing distinct BigInts through the shared routine copies
+            // their digits. String comparisons there require flat inputs.
+            if (left.is_bigint() && right.is_bigint())
+                || (left.is_string()
+                    && right.is_string()
+                    && (!left.as_string().is_flat() || !right.as_string().is_flat()))
+            {
+                return 0;
+            }
+        }
+        crate::runtime::type_utilities::same_value_non_numeric_non_allocating(left, right)
+    };
+    unsafe { *(fp.offset(dest as isize) as *mut Value) = Value::bool(equal ^ (negate != 0)) };
+    1
+}
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 unsafe extern "C" fn jit_null_compare<const STATS: bool>(
     vm: *mut VM,
     dest: i32,
@@ -530,6 +713,12 @@ unsafe extern "C" fn jit_set_named_property_combined(
     unsafe { jit_set_named_property_miss(vm, offset, result, resume) }
 }
 
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+enum JitDispatchOutcome {
+    Continue { pc: *const u8, reason: u32 },
+    Return,
+}
+
 /// Error storage for one activation. Thrown values escape to the dispatch scope.
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 #[repr(C)]
@@ -539,8 +728,123 @@ pub(super) struct JitHelperResult {
     code_epoch: u64,
     code_id: u64,
     instruction_offset: Option<u32>,
-    is_method_call: bool,
+    instruction_opcode: Option<OpCode>,
+    origin: JitEffectOrigin,
     error: Option<EvalError>,
+}
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JitEffectOrigin {
+    NamedStore,
+    MethodCall,
+    Bytecode,
+}
+
+/// Integer identities only: a nested dispatch can move managed objects and invalidate code.
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[derive(Clone, Copy)]
+struct JitEffectActivation {
+    fp: usize,
+    sp: usize,
+    bytecode: usize,
+}
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+impl JitEffectActivation {
+    fn capture(vm: &VM, bytecode: *const u8) -> Self {
+        Self {
+            fp: vm.fp().addr(),
+            sp: vm.sp().addr(),
+            bytecode: bytecode.addr(),
+        }
+    }
+
+    fn can_resume(self, vm: &VM, epoch: u64, after_pc: usize) -> bool {
+        vm.jit_code_epoch == epoch
+            && vm.fp().addr() == self.fp
+            && vm.sp().addr() == self.sp
+            && vm.published_pc().addr() == after_pc
+            && vm
+                .stack_frame()
+                .closure()
+                .function_ptr()
+                .bytecode()
+                .as_ptr()
+                .addr()
+                == self.bytecode
+    }
+}
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JitEffectOutcome {
+    Retry,
+    Resume,
+    Completed,
+    Invalidated,
+    BudgetExhausted,
+    Throw,
+    #[cfg(feature = "alloc_error")]
+    Alloc,
+}
+
+/// The only retry is before an effect. Once committed, every exit records the
+/// original site and carries any error out through the activation's rooted result.
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+fn jit_finish_effect(
+    vm: &VM,
+    result: &mut JitHelperResult,
+    offset: u32,
+    origin: JitEffectOrigin,
+    resume: super::jit::JitNamedStoreResume,
+    activation: JitEffectActivation,
+    completion: Option<EvalResult<usize>>,
+) -> JitEffectOutcome {
+    use super::jit::JitNamedStoreResume;
+    debug_assert!(result.instruction_offset.is_none() && result.error.is_none());
+    let outcome = match completion {
+        None => return JitEffectOutcome::Retry,
+        Some(Ok(after_pc)) => match resume {
+            JitNamedStoreResume::Eligible
+                if activation.can_resume(vm, result.code_epoch, after_pc) =>
+            {
+                return JitEffectOutcome::Resume;
+            }
+            JitNamedStoreResume::Eligible => JitEffectOutcome::Invalidated,
+            JitNamedStoreResume::BudgetExhausted => JitEffectOutcome::BudgetExhausted,
+            JitNamedStoreResume::Ineligible => JitEffectOutcome::Completed,
+        },
+        Some(Err(error)) => {
+            let outcome = match &error {
+                EvalError::Value(_) => JitEffectOutcome::Throw,
+                #[cfg(feature = "alloc_error")]
+                EvalError::Alloc(_) => JitEffectOutcome::Alloc,
+            };
+            result.error = Some(error);
+            outcome
+        }
+    };
+    result.origin = origin;
+    result.instruction_offset = Some(offset);
+    outcome
+}
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+impl JitEffectOutcome {
+    fn status(self) -> u32 {
+        use super::jit::{JIT_RESUME_NATIVE, JitExitKind};
+        match self {
+            Self::Retry => JitExitKind::PreflightMiss as u32,
+            Self::Resume => JIT_RESUME_NATIVE,
+            Self::Completed | Self::Invalidated | Self::BudgetExhausted => {
+                JitExitKind::Completed as u32
+            }
+            Self::Throw => JitExitKind::Throw as u32,
+            #[cfg(feature = "alloc_error")]
+            Self::Alloc => JitExitKind::Alloc as u32,
+        }
+    }
 }
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
@@ -550,11 +854,7 @@ unsafe extern "C" fn jit_set_named_property_miss(
     result: *mut JitHelperResult,
     resume: super::jit::JitNamedStoreResume,
 ) -> u32 {
-    use super::{
-        instruction::decode_width_and_opcode_at_index,
-        jit::{JIT_RESUME_NAMED_STORE, JitExitKind, JitNamedStoreResume},
-        width::WidthEnum,
-    };
+    use super::{instruction::decode_width_and_opcode_at_index, width::WidthEnum};
 
     let (width, operands, activation) = {
         let vm = unsafe { &mut *vm };
@@ -566,8 +866,7 @@ unsafe extern "C" fn jit_set_named_property_miss(
         let operands = unsafe { bytes.as_ptr().add(decoded.opcode_index + 1) };
         // Keep the frame identity and function address as integers across the
         // call. The epoch check precedes any post-call bytecode access.
-        let activation = (resume == JitNamedStoreResume::Eligible)
-            .then(|| (vm.fp().addr(), vm.sp().addr(), bytes.as_ptr().addr()));
+        let activation = JitEffectActivation::capture(vm, bytes.as_ptr());
         vm.jit_backoff_stats.property_cache_misses += 1;
         if vm.jit_named_store_helper_depth > 0 {
             vm.jit_backoff_stats.set_named_property_reentrant_calls += 1;
@@ -586,42 +885,348 @@ unsafe extern "C" fn jit_set_named_property_miss(
     vm.jit_named_store_helper_depth -= 1;
     let result = unsafe { &mut *result };
     debug_assert!(result.instruction_offset.is_none() && result.error.is_none());
-    let (error, kind) = match completion {
-        Ok(after_pc) => {
-            if let Some((fp, sp, bytecode)) = activation {
-                if vm.jit_code_epoch == result.code_epoch
-                    && vm.fp().addr() == fp
-                    && vm.sp().addr() == sp
-                    && vm.published_pc().addr() == after_pc
-                    && vm
-                        .stack_frame()
-                        .closure()
-                        .function_ptr()
-                        .bytecode()
-                        .as_ptr()
-                        .addr()
-                        == bytecode
-                {
-                    vm.jit_backoff_stats.set_named_property_resumes += 1;
-                    return JIT_RESUME_NAMED_STORE;
-                }
-                vm.jit_backoff_stats.set_named_property_resume_invalidations += 1;
-            } else if resume == JitNamedStoreResume::BudgetExhausted {
-                vm.jit_backoff_stats.set_named_property_resume_budget_exits += 1;
-            }
-            result.instruction_offset = Some(offset);
-            return JitExitKind::Completed as u32;
+    let outcome = jit_finish_effect(
+        vm,
+        result,
+        offset,
+        JitEffectOrigin::NamedStore,
+        resume,
+        activation,
+        Some(completion),
+    );
+    match outcome {
+        JitEffectOutcome::Resume => vm.jit_backoff_stats.set_named_property_resumes += 1,
+        JitEffectOutcome::Invalidated => {
+            vm.jit_backoff_stats.set_named_property_resume_invalidations += 1
         }
-        Err(error @ EvalError::Value(_)) => {
-            vm.jit_backoff_stats.set_named_property_throws += 1;
-            (error, JitExitKind::Throw)
+        JitEffectOutcome::BudgetExhausted => {
+            vm.jit_backoff_stats.set_named_property_resume_budget_exits += 1
         }
-        #[cfg(feature = "alloc_error")]
-        Err(error @ EvalError::Alloc(_)) => (error, JitExitKind::Alloc),
+        JitEffectOutcome::Throw => vm.jit_backoff_stats.set_named_property_throws += 1,
+        _ => {}
+    }
+    outcome.status()
+}
+
+/// Execute one supported effectful instruction with its operands copied out of
+/// movable bytecode before publishing the continuation and entering the VM.
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+pub(super) unsafe extern "C" fn jit_effectful_bytecode(
+    vm: *mut VM,
+    offset: u32,
+    result: *mut JitHelperResult,
+    resume: super::jit::JitNamedStoreResume,
+) -> u32 {
+    use super::{
+        instruction::decode_width_and_opcode_at_index, jit::JitExitKind, width::WidthEnum,
     };
-    result.instruction_offset = Some(offset);
-    result.error = Some(error);
-    kind as u32
+    let vm_ref = unsafe { &mut *vm };
+    if vm_ref.jit_effectful_depth != 0 || vm_ref.nested_dispatch_depth + 1 >= MAX_DISPATCH_DEPTH {
+        return JitExitKind::PreflightMiss as u32;
+    }
+    let (decoded, operands, activation) = {
+        let function = vm_ref.stack_frame().closure().function_ptr();
+        let bytes = function.bytecode();
+        let decoded = decode_width_and_opcode_at_index(bytes, offset as usize);
+        let operands = unsafe { bytes.as_ptr().add(decoded.opcode_index + 1) };
+        (decoded, operands, JitEffectActivation::capture(vm_ref, bytes.as_ptr()))
+    };
+    vm_ref.jit_effectful_depth += 1;
+    let completion = unsafe {
+        match decoded.width {
+            WidthEnum::Narrow => jit_execute_effectful::<Narrow>(vm, decoded.opcode, operands),
+            WidthEnum::Wide => jit_execute_effectful::<Wide>(vm, decoded.opcode, operands),
+            WidthEnum::ExtraWide => {
+                jit_execute_effectful::<ExtraWide>(vm, decoded.opcode, operands)
+            }
+        }
+    };
+    let vm = unsafe { &mut *vm };
+    vm.jit_effectful_depth -= 1;
+    let result = unsafe { &mut *result };
+    let outcome = jit_finish_effect(
+        vm,
+        result,
+        offset,
+        JitEffectOrigin::Bytecode,
+        resume,
+        activation,
+        Some(completion),
+    );
+    vm.record_jit_effect_completion(decoded.opcode, outcome);
+    outcome.status()
+}
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+unsafe fn jit_execute_effectful<W: Width>(
+    vm: *mut VM,
+    opcode: OpCode,
+    operands: *const u8,
+) -> EvalResult<usize> {
+    macro_rules! execute {
+        ($instr:ident, $handler:ident) => {{
+            let instr = unsafe { operands.cast::<$instr<W>>().read_unaligned() };
+            let after_pc = unsafe { operands.add(std::mem::size_of::<$instr<W>>()) };
+            let vm = unsafe { &mut *vm };
+            vm.publish_pc(after_pc);
+            let after_pc = after_pc.addr();
+            vm.$handler(&instr).map(|()| after_pc)
+        }};
+        ($instr:ident, $fast:ident, $slow:ident) => {{
+            let instr = unsafe { operands.cast::<$instr<W>>().read_unaligned() };
+            let after_pc = unsafe { operands.add(std::mem::size_of::<$instr<W>>()) };
+            let vm = unsafe { &mut *vm };
+            vm.publish_pc(after_pc);
+            let after_pc = after_pc.addr();
+            if vm.$fast(&instr) {
+                Ok(after_pc)
+            } else {
+                vm.$slow(&instr).map(|()| after_pc)
+            }
+        }};
+    }
+    match opcode {
+        OpCode::ToString => execute!(ToStringInstruction, execute_to_string),
+        OpCode::ToPropertyKey => execute!(ToPropertyKeyInstruction, execute_to_property_key),
+        OpCode::ToObject => execute!(ToObjectInstruction, execute_to_object),
+        OpCode::NewObject => execute!(NewObjectInstruction, execute_new_object),
+        OpCode::NewArray => execute!(NewArrayInstruction, execute_new_array),
+        OpCode::NewRegExp => execute!(NewRegExpInstruction, execute_new_regexp),
+        OpCode::NewClosure => execute!(NewClosureInstruction, execute_new_closure),
+        OpCode::NewAsyncClosure => execute!(NewAsyncClosureInstruction, execute_new_async_closure),
+        OpCode::SetProperty => {
+            execute!(SetPropertyInstruction, execute_set_property_fast, execute_set_property_slow)
+        }
+        OpCode::DefineProperty => execute!(DefinePropertyInstruction, execute_define_property),
+        OpCode::DefineNamedProperty => execute!(
+            DefineNamedPropertyInstruction,
+            execute_define_named_property_fast,
+            execute_define_named_property_slow
+        ),
+        OpCode::SetArrayProperty => execute!(
+            SetArrayPropertyInstruction,
+            execute_set_array_property_fast,
+            execute_set_array_property_slow
+        ),
+        OpCode::DeleteProperty => execute!(DeletePropertyInstruction, execute_delete_property),
+        OpCode::CopyDataProperties => {
+            execute!(CopyDataPropertiesInstruction, execute_copy_data_properties)
+        }
+        OpCode::NewForInIterator => {
+            execute!(NewForInIteratorInstruction, execute_new_for_in_iterator)
+        }
+        OpCode::ForInNext => execute!(ForInNextInstruction, execute_for_in_next),
+        OpCode::GetIterator => execute!(GetIteratorInstruction, execute_get_iterator),
+        OpCode::IteratorNext => execute!(IteratorNextInstruction, execute_iterator_next),
+        OpCode::IteratorUnpackResult => {
+            execute!(IteratorUnpackResultInstruction, execute_iterator_unpack_result)
+        }
+        OpCode::IteratorClose => execute!(IteratorCloseInstruction, execute_iterator_close),
+        OpCode::StoreGlobal => {
+            execute!(StoreGlobalInstruction, execute_store_global_fast, execute_store_global_slow)
+        }
+        OpCode::LoadDynamic => execute!(LoadDynamicInstruction, execute_load_dynamic),
+        OpCode::LoadDynamicOrUnresolved => {
+            execute!(LoadDynamicOrUnresolvedInstruction, execute_load_dynamic_or_unresolved)
+        }
+        OpCode::StoreDynamic => execute!(StoreDynamicInstruction, execute_store_dynamic),
+        OpCode::DeleteBinding => execute!(DeleteBindingInstruction, execute_delete_binding),
+        OpCode::PushLexicalScope => {
+            execute!(PushLexicalScopeInstruction, execute_push_lexical_scope)
+        }
+        OpCode::PushFunctionScope => {
+            execute!(PushFunctionScopeInstruction, execute_push_function_scope)
+        }
+        OpCode::PushWithScope => execute!(PushWithScopeInstruction, execute_push_with_scope),
+        OpCode::DupScope => execute!(DupScopeInstruction, execute_dup_scope),
+        OpCode::In => execute!(InInstruction, execute_in),
+        OpCode::InstanceOf => execute!(InstanceOfInstruction, execute_instance_of),
+        OpCode::GetMethod => execute!(GetMethodInstruction, execute_get_method),
+        OpCode::SetPrototypeOf => execute!(SetPrototypeOfInstruction, execute_set_prototype_of),
+        OpCode::GetSuperProperty => {
+            execute!(GetSuperPropertyInstruction, execute_get_super_property)
+        }
+        OpCode::GetNamedSuperProperty => {
+            execute!(GetNamedSuperPropertyInstruction, execute_get_named_super_property)
+        }
+        OpCode::SetSuperProperty => {
+            execute!(SetSuperPropertyInstruction, execute_set_super_property)
+        }
+        OpCode::GetPrivateProperty => {
+            execute!(GetPrivatePropertyInstruction, execute_get_private_property)
+        }
+        OpCode::SetPrivateProperty => {
+            execute!(SetPrivatePropertyInstruction, execute_set_private_property)
+        }
+        OpCode::NewMappedArguments => {
+            execute!(NewMappedArgumentsInstruction, execute_new_mapped_arguments)
+        }
+        OpCode::NewUnmappedArguments => {
+            execute!(NewUnmappedArgumentsInstruction, execute_new_unmapped_arguments)
+        }
+        OpCode::RestParameter => execute!(RestParameterInstruction, execute_rest_parameter),
+        OpCode::NewClass => execute!(NewClassInstruction, execute_new_class),
+        OpCode::NewAccessor => execute!(NewAccessorInstruction, execute_new_accessor),
+        OpCode::NewPrivateSymbol => {
+            execute!(NewPrivateSymbolInstruction, execute_new_private_symbol)
+        }
+        OpCode::ImportMeta => execute!(ImportMetaInstruction, execute_import_meta),
+        OpCode::DynamicImport => execute!(DynamicImportInstruction, execute_dynamic_import),
+        OpCode::DefinePrivateProperty => {
+            execute!(DefinePrivatePropertyInstruction, execute_define_private_property)
+        }
+        OpCode::NewGenerator => execute!(NewGeneratorInstruction, execute_new_generator),
+        OpCode::NewAsyncGenerator => {
+            execute!(NewAsyncGeneratorInstruction, execute_new_async_generator)
+        }
+        OpCode::GetAsyncIterator => {
+            execute!(GetAsyncIteratorInstruction, execute_get_async_iterator)
+        }
+        OpCode::AsyncIteratorCloseStart => {
+            execute!(AsyncIteratorCloseStartInstruction, execute_async_iterator_close_start)
+        }
+        OpCode::AsyncIteratorCloseFinish => {
+            execute!(AsyncIteratorCloseFinishInstruction, execute_async_iterator_close_finish)
+        }
+        OpCode::NewPromise => execute!(NewPromiseInstruction, execute_new_promise),
+        OpCode::ResolvePromise => execute!(ResolvePromiseInstruction, execute_resolve_promise),
+        OpCode::RejectPromise => {
+            let instr = unsafe {
+                operands
+                    .cast::<RejectPromiseInstruction<W>>()
+                    .read_unaligned()
+            };
+            let after_pc =
+                unsafe { operands.add(std::mem::size_of::<RejectPromiseInstruction<W>>()) };
+            let vm = unsafe { &mut *vm };
+            vm.publish_pc(after_pc);
+            let after_pc = after_pc.addr();
+            vm.execute_reject_promise(&instr);
+            Ok(after_pc)
+        }
+        _ => unreachable!("unsupported effectful bytecode"),
+    }
+}
+
+/// Execute a call with copied operands. A pushed JS frame transfers control to
+/// the interpreter; same-frame completions may resume the native activation.
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+pub(super) unsafe extern "C" fn jit_call_bytecode(
+    vm: *mut VM,
+    offset: u32,
+    result: *mut JitHelperResult,
+    resume: super::jit::JitNamedStoreResume,
+) -> u32 {
+    use super::{
+        instruction::decode_width_and_opcode_at_index, jit::JitExitKind, width::WidthEnum,
+    };
+    let vm_ref = unsafe { &mut *vm };
+    if vm_ref.jit_effectful_depth != 0 || vm_ref.nested_dispatch_depth + 1 >= MAX_DISPATCH_DEPTH {
+        return JitExitKind::PreflightMiss as u32;
+    }
+    let function = vm_ref.stack_frame().closure().function_ptr();
+    let bytes = function.bytecode();
+    let decoded = decode_width_and_opcode_at_index(bytes, offset as usize);
+    let operands = unsafe { bytes.as_ptr().add(decoded.opcode_index + 1) };
+    let activation = JitEffectActivation::capture(vm_ref, bytes.as_ptr());
+    vm_ref.jit_effectful_depth += 1;
+    let completion = unsafe {
+        match decoded.width {
+            WidthEnum::Narrow => jit_execute_call_bytecode::<Narrow>(vm, decoded.opcode, operands),
+            WidthEnum::Wide => jit_execute_call_bytecode::<Wide>(vm, decoded.opcode, operands),
+            WidthEnum::ExtraWide => {
+                jit_execute_call_bytecode::<ExtraWide>(vm, decoded.opcode, operands)
+            }
+        }
+    };
+    let vm = unsafe { &mut *vm };
+    vm.jit_effectful_depth -= 1;
+    let result = unsafe { &mut *result };
+    if let Ok(after_pc) = completion {
+        if vm.fp().addr() != activation.fp || vm.sp().addr() != activation.sp {
+            vm.publish_pc(after_pc);
+            result.instruction_offset = Some(offset);
+            result.instruction_opcode = Some(decoded.opcode);
+            result.origin = JitEffectOrigin::Bytecode;
+            return JitExitKind::FrameHandoff as u32;
+        }
+    }
+    let outcome = jit_finish_effect(
+        vm,
+        result,
+        offset,
+        JitEffectOrigin::Bytecode,
+        resume,
+        activation,
+        Some(completion.map(|pc| pc.addr())),
+    );
+    vm.record_jit_effect_completion(decoded.opcode, outcome);
+    outcome.status()
+}
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+unsafe fn jit_execute_call_bytecode<W: Width>(
+    vm: *mut VM,
+    opcode: OpCode,
+    operands: *const u8,
+) -> EvalResult<*const u8> {
+    macro_rules! call {
+        ($instr:ident, $method:ident, pc) => {{
+            let instr = unsafe { operands.cast::<$instr<W>>().read_unaligned() };
+            let after = unsafe { operands.add(std::mem::size_of::<$instr<W>>()) };
+            let vm = unsafe { &mut *vm };
+            vm.publish_pc(after);
+            vm.$method(&instr)
+        }};
+        ($instr:ident, $method:ident, unit) => {{
+            let instr = unsafe { operands.cast::<$instr<W>>().read_unaligned() };
+            let after = unsafe { operands.add(std::mem::size_of::<$instr<W>>()) };
+            let vm = unsafe { &mut *vm };
+            vm.publish_pc(after);
+            vm.$method(&instr).map(|()| vm.published_pc())
+        }};
+    }
+    match opcode {
+        OpCode::Call => call!(CallInstruction, execute_generic_call, pc),
+        OpCode::CallWithReceiver => call!(CallWithReceiverInstruction, execute_generic_call, pc),
+        OpCode::CallVarargs => call!(CallVarargsInstruction, execute_generic_call, pc),
+        OpCode::CallMaybeEval => call!(CallMaybeEvalInstruction, execute_call_maybe_eval, unit),
+        OpCode::CallMaybeEvalVarargs => {
+            call!(CallMaybeEvalVarargsInstruction, execute_call_maybe_eval_varargs, unit)
+        }
+        OpCode::Construct => call!(ConstructInstruction, execute_generic_construct, unit),
+        OpCode::ConstructVarargs => {
+            call!(ConstructVarargsInstruction, execute_generic_construct, unit)
+        }
+        OpCode::DefaultSuperCall => {
+            call!(DefaultSuperCallInstruction, execute_default_super_call, unit)
+        }
+        _ => unreachable!("unsupported call bytecode"),
+    }
+}
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+fn jit_return_bytecode(vm: &mut VM, offset: u32) -> bool {
+    use super::{instruction::decode_width_and_opcode_at_index, width::WidthEnum};
+    let function = vm.stack_frame().closure().function_ptr();
+    let bytes = function.bytecode();
+    let decoded = decode_width_and_opcode_at_index(bytes, offset as usize);
+    assert_eq!(decoded.opcode, OpCode::Ret);
+    let operands = unsafe { bytes.as_ptr().add(decoded.opcode_index + 1) };
+    macro_rules! read_return {
+        ($width:ty) => {{
+            let instr = unsafe { operands.cast::<RetInstruction<$width>>().read_unaligned() };
+            vm.read_register(instr.return_value())
+        }};
+    }
+    let value = match decoded.width {
+        WidthEnum::Narrow => read_return!(Narrow),
+        WidthEnum::Wide => read_return!(Wide),
+        WidthEnum::ExtraWide => read_return!(ExtraWide),
+    };
+    let (pc, rust_caller) = vm.return_from_frame(value);
+    vm.publish_pc(pc);
+    rust_caller
 }
 
 /// Execute an ordinary zero-argument JS method exactly once. All values crossing
@@ -634,9 +1239,7 @@ unsafe extern "C" fn jit_call_with_receiver<const STATS: bool>(
     resume: super::jit::JitNamedStoreResume,
 ) -> u32 {
     use super::{
-        instruction::decode_width_and_opcode_at_index,
-        jit::{JIT_RESUME_NAMED_STORE, JitExitKind, JitNamedStoreResume},
-        width::WidthEnum,
+        instruction::decode_width_and_opcode_at_index, jit::JitExitKind, width::WidthEnum,
     };
     let vm_ref = unsafe { &mut *vm };
     if vm_ref.jit_method_call_depth != 0 || vm_ref.nested_dispatch_depth + 1 >= MAX_DISPATCH_DEPTH {
@@ -650,11 +1253,7 @@ unsafe extern "C" fn jit_call_with_receiver<const STATS: bool>(
         let bytes = function.bytecode();
         let decoded = decode_width_and_opcode_at_index(bytes, offset as usize);
         let operands = unsafe { bytes.as_ptr().add(decoded.opcode_index + 1) };
-        (
-            decoded,
-            operands,
-            (vm_ref.fp().addr(), vm_ref.sp().addr(), bytes.as_ptr().addr()),
-        )
+        (decoded, operands, JitEffectActivation::capture(vm_ref, bytes.as_ptr()))
     };
     #[cfg(all(test, feature = "alloc_error"))]
     alloc_failure_tests::observe_method_call(vm_ref, offset);
@@ -667,85 +1266,62 @@ unsafe extern "C" fn jit_call_with_receiver<const STATS: bool>(
     };
     let vm = unsafe { &mut *vm };
     let result = unsafe { &mut *result };
-    match completion {
-        None => {
-            if STATS {
-                vm.jit_backoff_stats.method_call_unexecuted += 1;
-            }
-            JitExitKind::PreflightMiss as u32
+    let outcome = jit_finish_effect(
+        vm,
+        result,
+        offset,
+        JitEffectOrigin::MethodCall,
+        resume,
+        activation,
+        completion,
+    );
+    if STATS {
+        match outcome {
+            JitEffectOutcome::Retry => vm.jit_backoff_stats.method_call_unexecuted += 1,
+            JitEffectOutcome::Throw => vm.jit_backoff_stats.method_call_throws += 1,
+            _ => {}
         }
-        Some(Ok(after_pc)) => {
-            if STATS {
-                vm.jit_backoff_stats.method_call_completions += 1;
-                if let Some(row) = vm
-                    .jit_method_call_profiles
-                    .iter_mut()
-                    .find(|row| row.code_id == result.code_id && row.instruction_pc == offset)
-                {
-                    row.completions += 1;
-                } else if vm.jit_method_call_profiles.len() < 1024 {
-                    vm.jit_method_call_profiles
-                        .push(super::jit::JitMethodCallProfile {
-                            code_id: result.code_id,
-                            instruction_pc: offset,
-                            completions: 1,
-                        });
-                } else {
-                    vm.jit_backoff_stats.method_call_profiles_dropped += 1;
-                }
+        if matches!(
+            outcome,
+            JitEffectOutcome::Resume
+                | JitEffectOutcome::Completed
+                | JitEffectOutcome::Invalidated
+                | JitEffectOutcome::BudgetExhausted
+        ) {
+            vm.jit_backoff_stats.method_call_completions += 1;
+            if let Some(row) = vm
+                .jit_method_call_profiles
+                .iter_mut()
+                .find(|row| row.code_id == result.code_id && row.instruction_pc == offset)
+            {
+                row.completions += 1;
+            } else if vm.jit_method_call_profiles.len() < 1024 {
+                vm.jit_method_call_profiles
+                    .push(super::jit::JitMethodCallProfile {
+                        code_id: result.code_id,
+                        instruction_pc: offset,
+                        completions: 1,
+                    });
+            } else {
+                vm.jit_backoff_stats.method_call_profiles_dropped += 1;
             }
-            if resume == JitNamedStoreResume::Eligible {
-                if vm.jit_code_epoch == result.code_epoch
-                    && vm.fp().addr() == activation.0
-                    && vm.sp().addr() == activation.1
-                    && vm.published_pc().addr() == after_pc
-                    && vm
-                        .stack_frame()
-                        .closure()
-                        .function_ptr()
-                        .bytecode()
-                        .as_ptr()
-                        .addr()
-                        == activation.2
-                {
-                    if STATS {
-                        vm.jit_backoff_stats.method_call_resumes += 1;
-                    }
-                    return JIT_RESUME_NAMED_STORE;
-                }
-                if STATS {
-                    vm.jit_backoff_stats.method_call_resume_invalidations += 1;
-                }
-            } else if resume == JitNamedStoreResume::BudgetExhausted {
-                if STATS {
-                    vm.jit_backoff_stats.method_call_resume_budget_exits += 1;
-                }
-            }
-            result.is_method_call = true;
-            result.instruction_offset = Some(offset);
-            JitExitKind::Completed as u32
         }
-        Some(Err(error)) => {
-            result.is_method_call = true;
-            result.instruction_offset = Some(offset);
-            let kind = match &error {
-                EvalError::Value(_) => {
-                    if STATS {
-                        vm.jit_backoff_stats.method_call_throws += 1;
-                    }
-                    JitExitKind::Throw
-                }
-                #[cfg(feature = "alloc_error")]
-                EvalError::Alloc(_) => {
-                    #[cfg(all(test, feature = "alloc_error"))]
-                    alloc_failure_tests::observe_method_alloc();
-                    JitExitKind::Alloc
-                }
-            };
-            result.error = Some(error);
-            kind as u32
+        match outcome {
+            JitEffectOutcome::Resume => vm.jit_backoff_stats.method_call_resumes += 1,
+            JitEffectOutcome::Invalidated => {
+                vm.jit_backoff_stats.method_call_resume_invalidations += 1
+            }
+            JitEffectOutcome::BudgetExhausted => {
+                vm.jit_backoff_stats.method_call_resume_budget_exits += 1
+            }
+            _ => {}
         }
     }
+    #[cfg(all(test, feature = "alloc_error"))]
+    if outcome == JitEffectOutcome::Alloc {
+        alloc_failure_tests::observe_method_alloc();
+    }
+    outcome.status()
 }
 
 /// Max number of nested dispatch loops to avoid overflowing the native stack. Rough limit set from
@@ -1050,6 +1626,22 @@ impl VM {
     pub fn jit_backoff_stats(&self) -> super::jit::JitBackoffStats {
         self.jit_backoff_stats
     }
+
+    pub fn jit_opcode_stats(
+        &self,
+    ) -> impl Iterator<Item = (OpCode, super::jit::JitOpcodeStats)> + '_ {
+        self.jit_opcode_stats
+            .iter()
+            .flat_map(|stats| OpCode::ALL.iter().copied().zip(stats.iter().copied()))
+            .filter(|(_, stats)| {
+                stats.guard_exits != 0
+                    || stats.unsupported_exits != 0
+                    || stats.rejected_compilations != 0
+                    || stats.effect_completions != 0
+                    || stats.effect_resumes != 0
+            })
+    }
+
     pub fn jit_exit_profiles(&self) -> &[super::jit::JitExitProfile] {
         &self.jit_exit_profiles
     }
@@ -1059,9 +1651,72 @@ impl VM {
     }
 
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-    fn try_jit(&mut self, pc: *const u8) -> Option<EvalResult<(*const u8, u32)>> {
+    fn record_jit_effect_completion(&mut self, opcode: OpCode, outcome: JitEffectOutcome) {
+        if let Some(stats) = &mut self.jit_opcode_stats {
+            let row = &mut stats[opcode as usize];
+            if matches!(
+                outcome,
+                JitEffectOutcome::Resume
+                    | JitEffectOutcome::Completed
+                    | JitEffectOutcome::Invalidated
+                    | JitEffectOutcome::BudgetExhausted
+            ) {
+                row.effect_completions += 1;
+                if outcome == JitEffectOutcome::Resume {
+                    row.effect_resumes += 1;
+                }
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    fn record_jit_exit_profile(
+        &mut self,
+        code_id: u64,
+        entry_pc: usize,
+        instruction_pc: usize,
+        exit_pc: usize,
+        reason: u32,
+        completed: u32,
+        helper: &JitHelperResult,
+        opcode: impl FnOnce() -> OpCode,
+    ) {
+        if !self.cx().options.jit_stats {
+            return;
+        }
+        if let Some(row) = self.jit_exit_profiles.iter_mut().find(|row| {
+            row.code_id == code_id
+                && row.instruction_pc == instruction_pc
+                && row.exit_pc == exit_pc
+                && row.reason == reason
+        }) {
+            row.native_backedges += helper.native_backedges;
+            row.native_backedges_to_entry += helper.native_backedges_to_entry;
+            row.exits += 1;
+            row.completed_bytecodes += u64::from(completed);
+        } else if self.jit_exit_profiles.len() < 256 {
+            self.jit_exit_profiles.push(super::jit::JitExitProfile {
+                code_id,
+                entry_pc,
+                instruction_pc,
+                exit_pc,
+                opcode: format!("{:?}", opcode()),
+                reason,
+                exits: 1,
+                native_backedges: helper.native_backedges,
+                native_backedges_to_entry: helper.native_backedges_to_entry,
+                completed_bytecodes: u64::from(completed),
+            });
+        } else {
+            self.jit_backoff_stats.profile_exits_dropped += 1;
+        }
+    }
+
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    fn try_jit(&mut self, pc: *const u8) -> Option<EvalResult<JitDispatchOutcome>> {
         use super::jit::{JitExitControl, JitExitKind};
 
+        let mut first_osr_start = None;
         let (code, retry, generation) = {
             let function = self.stack_frame().closure().function_ptr();
             let bytes = function.bytecode();
@@ -1090,6 +1745,8 @@ impl VM {
                     self.cx().options.jit_method_call_site,
                     self.cx().options.jit_stats,
                     match (self.cx().options.jit_stats, self.cx().options.jit_read_tier) {
+                        (true, None) => jit_get_named_property::<true, true, true>,
+                        (false, None) => jit_get_named_property::<false, true, true>,
                         (
                             true,
                             Some(
@@ -1136,6 +1793,8 @@ impl VM {
                         (false, _) => jit_get_named_property::<false, false, false>,
                     },
                     match (self.cx().options.jit_stats, self.cx().options.jit_read_tier) {
+                        (true, None) => jit_get_index_or_string::<true>,
+                        (false, None) => jit_get_index_or_string::<false>,
                         (
                             true,
                             Some(
@@ -1163,11 +1822,17 @@ impl VM {
                         (true, _) => jit_get_dense_index::<true>,
                         (false, _) => jit_get_dense_index::<false>,
                     },
+                    jit_load_scope,
+                    jit_store_scope,
+                    jit_numeric,
+                    jit_load_constant,
+                    jit_load_global,
                     if self.cx().options.jit_stats {
                         jit_null_compare::<true>
                     } else {
                         jit_null_compare::<false>
                     },
+                    jit_strict_compare,
                     self.cx().options.jit_direct_gc_stress,
                     self.cx().options.jit_set_named_property_resume,
                     self.cx().options.jit_set_named_property_combined,
@@ -1189,8 +1854,19 @@ impl VM {
                     // Rejections last until GC or the bounded hot table is cleared.
                     self.jit_hot.insert(key, u32::MAX);
                     self.jit_stats.rejected_compilations += 1;
+                    if let Some(stats) = &mut self.jit_opcode_stats {
+                        let opcode =
+                            super::instruction::decode_width_and_opcode_at_index(bytes, offset)
+                                .opcode;
+                        stats[opcode as usize].rejected_compilations += 1;
+                    }
                     return None;
                 };
+                if self.jit_stats.native_entries == 0
+                    && std::env::var_os("BRIMSTONE_JIT_TIMING").is_some()
+                {
+                    first_osr_start = Some(std::time::Instant::now());
+                }
                 if self.jit_code.len() >= 16 {
                     self.jit_code.clear();
                     self.jit_code_epoch = self.jit_code_epoch.wrapping_add(1);
@@ -1220,10 +1896,20 @@ impl VM {
             code_epoch: self.jit_code_epoch,
             code_id: code.id,
             instruction_offset: None,
-            is_method_call: false,
+            instruction_opcode: None,
+            origin: JitEffectOrigin::NamedStore,
             error: None,
         };
+        let first_osr_setup = first_osr_start.map(|start| start.elapsed());
+        let first_osr_run = first_osr_start.map(|_| std::time::Instant::now());
         let result = unsafe { code.run(fp, super::jit::BUDGET, vm, &raw mut helper_result) };
+        if let (Some(setup), Some(run)) = (first_osr_setup, first_osr_run) {
+            eprintln!(
+                "jit-first-osr post_publish_setup_ns={} first_slice_ns={}",
+                setup.as_nanos(),
+                run.elapsed().as_nanos()
+            );
+        }
         let decoded = super::jit::decode_jit_exit(result, super::jit::BUDGET);
         if self.cx().options.jit_stats {
             self.jit_backoff_stats.native_backedges += helper_result.native_backedges;
@@ -1233,7 +1919,7 @@ impl VM {
         if decoded.control == JitExitControl::AllocTerminal {
             #[cfg(feature = "alloc_error")]
             if let Some(error @ EvalError::Alloc(_)) = helper_result.error.take() {
-                if !helper_result.is_method_call {
+                if helper_result.origin == JitEffectOrigin::NamedStore {
                     self.jit_backoff_stats.set_named_property_alloc_exits += 1;
                 }
                 return Some(Err(error));
@@ -1241,46 +1927,174 @@ impl VM {
             unreachable!("JIT allocation exit without allocation error");
         }
 
-        if decoded.kind == JitExitKind::Throw && self.cx().options.jit_direct_gc_stress {
+        // Terminal instructions execute after native code has unwound. Decode
+        // their source once, and publish the after-PC before allocating.
+        let pending_raise = decoded.control == JitExitControl::Raise;
+        let pending_suspend = decoded.control == JitExitControl::Suspend;
+        let mut terminal_after = None;
+        let mut suspend_return = None;
+        if pending_raise || pending_suspend {
+            use super::{instruction::decode_width_and_opcode_at_index, width::WidthEnum};
+            let function = self.stack_frame().closure().function_ptr();
+            let bytes = function.bytecode();
+            let origin = decoded.offset as usize;
+            assert!(origin < bytes.len(), "JIT returned an invalid terminal origin");
+            let instruction = decode_width_and_opcode_at_index(bytes, origin);
+            let operands = unsafe { bytes.as_ptr().add(instruction.opcode_index + 1) };
+            helper_result.instruction_offset = Some(decoded.offset);
+            helper_result.instruction_opcode = Some(instruction.opcode);
+            helper_result.origin = JitEffectOrigin::Bytecode;
+            macro_rules! execute_terminal {
+                ($width:ty) => {
+                    if pending_raise {
+                        self.jit_execute_raise::<$width>(instruction.opcode, operands)
+                            .map(|()| None)
+                    } else {
+                        self.jit_execute_suspend::<$width>(instruction.opcode, operands)
+                    }
+                };
+            }
+            let result = unsafe {
+                match instruction.width {
+                    WidthEnum::Narrow => execute_terminal!(Narrow),
+                    WidthEnum::Wide => execute_terminal!(Wide),
+                    WidthEnum::ExtraWide => execute_terminal!(ExtraWide),
+                }
+            };
+            // Re-read the function after allocation because GC may have moved it.
+            let function = self.stack_frame().closure().function_ptr();
+            terminal_after =
+                Some((self.published_pc() as usize) - (function.bytecode().as_ptr() as usize));
+            match result {
+                Ok(Some(value)) => {
+                    let (pc, rust_caller) = self.return_from_frame(value);
+                    self.publish_pc(pc);
+                    suspend_return = Some(rust_caller);
+                }
+                Ok(None) if pending_raise => {
+                    unreachable!("terminal raise instruction returned normally")
+                }
+                Ok(None) => {}
+                Err(error @ EvalError::Value(_)) => helper_result.error = Some(error),
+                #[cfg(feature = "alloc_error")]
+                Err(error @ EvalError::Alloc(_)) => return Some(Err(error)),
+            }
+        }
+        let suspend_throw = pending_suspend && helper_result.error.is_some();
+
+        if (decoded.kind == JitExitKind::Throw || pending_raise || suspend_throw)
+            && self.cx().options.jit_direct_gc_stress
+        {
             // The generated frame and helper scope are gone. The throw value is
             // now rooted only through the enclosing scopes and normal JS roots.
             crate::runtime::gc::Heap::run_gc(self.cx(), crate::runtime::gc::GcType::Normal);
             self.jit_stats.gc_safepoints += 1;
-            if !helper_result.is_method_call {
+            if helper_result.origin == JitEffectOrigin::NamedStore {
                 self.jit_backoff_stats.set_named_property_post_throw_gc += 1;
             }
         }
-        let reason = decoded.kind as u32;
-        let next = decoded.offset as usize;
+        // A leaf Ret exit requests a return; perform it only after native code has
+        // unwound, while the originating frame and its bytecode are still current.
+        let pending_return = decoded.control == JitExitControl::Return;
+        let kind = if let Some(rust_caller) = suspend_return {
+            if rust_caller {
+                JitExitKind::DispatchReturn
+            } else {
+                JitExitKind::FrameHandoff
+            }
+        } else if suspend_throw {
+            JitExitKind::Throw
+        } else if pending_suspend {
+            JitExitKind::Completed
+        } else if pending_return {
+            if jit_return_bytecode(self, decoded.offset) {
+                JitExitKind::DispatchReturn
+            } else {
+                JitExitKind::FrameHandoff
+            }
+        } else if pending_raise {
+            JitExitKind::Throw
+        } else {
+            decoded.kind
+        };
+        let reason = kind as u32;
+        let next = if suspend_return.is_some() {
+            decoded.offset as usize
+        } else {
+            terminal_after.unwrap_or(decoded.offset as usize)
+        };
+        let completed = decoded
+            .completed
+            .expect("non-allocation JIT exits are accounted");
+        self.jit_stats.native_instructions += u64::from(completed);
+        if matches!(kind, JitExitKind::FrameHandoff | JitExitKind::DispatchReturn) {
+            let instruction_pc = if pending_return {
+                next
+            } else {
+                helper_result
+                    .instruction_offset
+                    .expect("handoff has an origin") as usize
+            };
+            code.record_exit(
+                instruction_pc,
+                reason,
+                completed,
+                self.cx().options.jit_adaptive_backoff,
+                retry,
+                generation,
+            );
+            self.record_jit_exit_profile(
+                code.id,
+                code.entry,
+                instruction_pc,
+                next,
+                reason,
+                completed,
+                &helper_result,
+                || {
+                    if pending_return {
+                        OpCode::Ret
+                    } else {
+                        helper_result
+                            .instruction_opcode
+                            .expect("handoff has an opcode")
+                    }
+                },
+            );
+            return Some(Ok(if kind == JitExitKind::DispatchReturn {
+                JitDispatchOutcome::Return
+            } else {
+                JitDispatchOutcome::Continue { pc: self.published_pc(), reason }
+            }));
+        }
         // Once native code has written slots we must never retry the original PC.
         // A direct helper may have moved the function. Never retain or reuse a
         // pre-call slice or HeapPtr across the generated call.
         let function = self.stack_frame().closure().function_ptr();
         let bytes = function.bytecode();
-        assert!(next < bytes.len(), "JIT returned an invalid continuation");
+        assert!(
+            next < bytes.len() || ((pending_raise || suspend_throw) && next == bytes.len()),
+            "JIT returned an invalid continuation"
+        );
         let next_pc = unsafe { bytes.as_ptr().add(next) };
-        if matches!(decoded.kind, JitExitKind::Completed | JitExitKind::Throw) {
+        if matches!(kind, JitExitKind::Completed | JitExitKind::Throw) {
             assert_eq!(
                 self.published_pc(),
                 next_pc,
                 "JIT helper returned a different continuation"
             );
         }
-        let completed = decoded
-            .completed
-            .expect("non-allocation JIT exits are accounted");
-        self.jit_stats.native_instructions += u64::from(completed);
         let instruction_pc = if let Some(offset) = helper_result.instruction_offset {
             let offset = offset as usize;
             // Backoff still uses the failed own-store guard and its pre-store progress.
             code.record_exit(
                 offset,
-                if helper_result.is_method_call {
+                if helper_result.origin != JitEffectOrigin::NamedStore {
                     reason
                 } else {
                     JitExitKind::PropertyCacheMiss as u32
                 },
-                if helper_result.is_method_call {
+                if helper_result.origin != JitEffectOrigin::NamedStore {
                     completed
                 } else {
                     completed - 1
@@ -1301,57 +2115,49 @@ impl VM {
             );
             next
         };
-        if self.cx().options.jit_stats {
-            if let Some(row) = self.jit_exit_profiles.iter_mut().find(|row| {
-                row.code_id == code.id
-                    && row.instruction_pc == instruction_pc
-                    && row.exit_pc == next
-                    && row.reason == reason
-            }) {
-                row.native_backedges += helper_result.native_backedges;
-                row.native_backedges_to_entry += helper_result.native_backedges_to_entry;
-                row.exits += 1;
-                row.completed_bytecodes += u64::from(completed);
-            } else if self.jit_exit_profiles.len() < 256 {
+        self.record_jit_exit_profile(
+            code.id,
+            code.entry,
+            instruction_pc,
+            next,
+            reason,
+            completed,
+            &helper_result,
+            || super::instruction::decode_width_and_opcode_at_index(bytes, instruction_pc).opcode,
+        );
+        if matches!(decoded.kind, JitExitKind::Guard | JitExitKind::Unsupported) {
+            let is_guard = decoded.kind == JitExitKind::Guard;
+            if is_guard {
+                self.jit_stats.guard_exits += 1;
+            } else {
+                self.jit_stats.unsupported_exits += 1;
+            }
+            if let Some(stats) = &mut self.jit_opcode_stats {
                 let opcode =
                     super::instruction::decode_width_and_opcode_at_index(bytes, instruction_pc)
                         .opcode;
-                self.jit_exit_profiles.push(super::jit::JitExitProfile {
-                    code_id: code.id,
-                    entry_pc: code.entry,
-                    instruction_pc,
-                    exit_pc: next,
-                    opcode: format!("{opcode:?}"),
-                    reason,
-                    exits: 1,
-                    native_backedges: helper_result.native_backedges,
-                    native_backedges_to_entry: helper_result.native_backedges_to_entry,
-                    completed_bytecodes: u64::from(completed),
-                });
-            } else {
-                self.jit_backoff_stats.profile_exits_dropped += 1;
+                let stats = &mut stats[opcode as usize];
+                if is_guard {
+                    stats.guard_exits += 1;
+                } else {
+                    stats.unsupported_exits += 1;
+                }
             }
-        }
-        if reason == 1 {
-            self.jit_stats.guard_exits += 1;
         }
         if reason == 2 {
             self.jit_stats.budget_exits += 1;
         }
-        if reason == 3 {
-            self.jit_stats.unsupported_exits += 1;
-        }
         if reason == 4 {
             self.jit_backoff_stats.property_cache_misses += 1;
         }
-        if decoded.control == JitExitControl::ThrowAtOffset {
+        if decoded.control == JitExitControl::ThrowAtOffset || pending_raise || suspend_throw {
             let Some(error @ EvalError::Value(_)) = helper_result.error.take() else {
                 unreachable!("JIT throw exit without a thrown value");
             };
             return Some(Err(error));
         }
         assert!(helper_result.error.is_none(), "unexpected JIT helper error");
-        Some(Ok((next_pc, reason)))
+        Some(Ok(JitDispatchOutcome::Continue { pc: next_pc, reason }))
     }
 
     #[inline]
@@ -1443,6 +2249,10 @@ impl VM {
             cx,
             jit_stats: super::jit::JitStats::default(),
             jit_backoff_stats: Default::default(),
+            jit_opcode_stats: cx
+                .options
+                .jit_stats
+                .then(|| Box::new([Default::default(); OpCode::ALL.len()])),
             jit_exit_profiles: Vec::new(),
             jit_method_call_profiles: Vec::new(),
             jit_next_code_id: 0,
@@ -1450,6 +2260,8 @@ impl VM {
             jit_named_store_helper_depth: 0,
             #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
             jit_method_call_depth: 0,
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            jit_effectful_depth: 0,
             #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
             jit_code_epoch: 0,
             #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
@@ -1849,15 +2661,7 @@ impl VM {
                 ($return_value:expr) => {{
                     let return_value = $return_value;
 
-                    // Store the return value at the return value address
-                    let return_value_address = self.get_return_value_address();
-                    unsafe { *return_value_address = return_value };
-
-                    // Next instruction to execute is the saved return address
-                    let is_rust_caller = self.stack_frame().is_rust_caller();
-
-                    // Destroy the stack frame
-                    let return_address = self.pop_stack_frame();
+                    let (return_address, is_rust_caller) = self.return_from_frame(return_value);
 
                     // If the caller was rust then return instead of executing next instruction.
                     // Publish the PC since we are crossing the runtime boundary.
@@ -1927,20 +2731,7 @@ impl VM {
                     // Publish the PC before potentially allocating and throwing
                     self.publish_pc_after(instr);
 
-                    let error_value = self.read_register(instr.error()).to_handle(self.cx());
-
-                    // Native errors will already contain a stack trace, but any other thrown values
-                    // should save the current stack trace info so a trace can be displayed later if
-                    // desired.
-                    if error_value.is::<ErrorObject>() {
-                        self.thrown_non_error_info = None;
-                    } else {
-                        self.thrown_non_error_info = Some(create_current_stack_frame_info(
-                            self.cx(),
-                            /* skip current frame */ false,
-                        )?);
-                    }
-
+                    let error_value = self.prepare_throw(instr)?;
                     throw!(error_value);
                 }};
             }
@@ -1971,7 +2762,10 @@ impl VM {
             #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
             if std::mem::take(&mut jit_candidate) && self.cx().options.jit {
                 if let Some(result) = self.try_jit(local_pc) {
-                    let (next_pc, reason) = maybe_throw!(result);
+                    let (next_pc, reason) = match maybe_throw!(result) {
+                        JitDispatchOutcome::Continue { pc, reason } => (pc, reason),
+                        JitDispatchOutcome::Return => return Ok(()),
+                    };
                     local_pc = next_pc;
                     if reason == super::jit::JitExitKind::Budget as u32 {
                         jit_candidate = true;
@@ -3151,6 +3945,81 @@ impl VM {
         }
     }
 
+    /// Prepare an explicit throw, preserving the trace for non-Error values.
+    fn prepare_throw<W: Width>(
+        &mut self,
+        instr: &ThrowInstruction<W>,
+    ) -> EvalResult<Handle<Value>> {
+        let error_value = self.read_register(instr.error()).to_handle(self.cx());
+        if error_value.is::<ErrorObject>() {
+            self.thrown_non_error_info = None;
+        } else {
+            self.thrown_non_error_info = Some(create_current_stack_frame_info(
+                self.cx(),
+                /* skip current frame */ false,
+            )?);
+        }
+        Ok(error_value)
+    }
+
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    unsafe fn jit_execute_suspend<W: Width>(
+        &mut self,
+        opcode: OpCode,
+        operands: *const u8,
+    ) -> EvalResult<Option<Value>> {
+        macro_rules! execute {
+            ($ty:ident, $method:ident, $map:expr) => {{
+                let instr = unsafe { operands.cast::<$ty<W>>().read_unaligned() };
+                let after = unsafe { operands.add(std::mem::size_of::<$ty<W>>()) };
+                self.publish_pc(after);
+                self.$method(&instr).map($map)
+            }};
+        }
+        match opcode {
+            OpCode::GeneratorStart => {
+                execute!(GeneratorStartInstruction, execute_generator_start, Some)
+            }
+            OpCode::Yield => execute!(YieldInstruction, execute_yield, |value| value),
+            OpCode::Await => execute!(AwaitInstruction, execute_await, Some),
+            _ => unreachable!("invalid JIT suspend opcode"),
+        }
+    }
+
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    unsafe fn jit_execute_raise<W: Width>(
+        &mut self,
+        opcode: OpCode,
+        operands: *const u8,
+    ) -> EvalResult<()> {
+        macro_rules! instruction {
+            ($ty:ident) => {{
+                let instr = unsafe { &*operands.cast::<$ty<W>>() };
+                self.publish_pc_after(instr);
+                instr
+            }};
+        }
+        match opcode {
+            OpCode::Throw => {
+                let instr = instruction!(ThrowInstruction);
+                Err(EvalError::Value(self.prepare_throw(instr)?))
+            }
+            OpCode::Rethrow => {
+                let instr = instruction!(RethrowInstruction);
+                Err(EvalError::Value(self.read_register(instr.error()).to_handle(self.cx())))
+            }
+            OpCode::ErrorConst => {
+                let instr = instruction!(ErrorConstInstruction);
+                self.execute_error_const(instr)
+            }
+            OpCode::ThrowNewError => {
+                let instr = instruction!(ThrowNewErrorInstruction);
+                self.execute_throw_new_error(instr)
+            }
+            _ => unreachable!("invalid JIT raise opcode"),
+        }
+    }
+
     /// Calculate the PC for the first byte after an instruction
     #[inline]
     fn get_pc_after<I: Instruction>(&self, instr: &I) -> *const u8 {
@@ -4113,6 +4982,14 @@ impl VM {
 
         // Start executing from the first instruction of the function
         Ok(bytecode_function.bytecode().as_ptr())
+    }
+
+    #[inline(always)]
+    fn return_from_frame(&mut self, value: Value) -> (*const u8, bool) {
+        let return_value_address = self.get_return_value_address();
+        unsafe { *return_value_address = value };
+        let is_rust_caller = self.stack_frame().is_rust_caller();
+        (self.pop_stack_frame(), is_rust_caller)
     }
 
     /// Pop the current stack frame, restoring the previous frame pointer and PC.
@@ -7814,59 +8691,60 @@ impl VM {
     /// function.
     #[inline(never)]
     fn execute_await<W: Width>(&mut self, instr: &AwaitInstruction<W>) -> EvalResult<Value> {
-        handle_scope_guard!(self.cx());
+        handle_scope!(self.cx(), {
+            let return_promise_or_generator =
+                self.read_register_to_handle(instr.return_promise_or_generator());
+            let argument_promise = self.read_register_to_handle(instr.argument_promise());
+            let completion_value_register = instr.completion_value_dest().to_extra_wide();
+            let completion_type_register = instr.completion_type_dest().to_extra_wide();
 
-        let return_promise_or_generator =
-            self.read_register_to_handle(instr.return_promise_or_generator());
-        let argument_promise = self.read_register_to_handle(instr.argument_promise());
-        let completion_value_register = instr.completion_value_dest().to_extra_wide();
-        let completion_type_register = instr.completion_type_dest().to_extra_wide();
+            // Set the PC to the next instruction to execute
+            let pc_to_resume_offset = self.get_pc_offset();
 
-        // Set the PC to the next instruction to execute
-        let pc_to_resume_offset = self.get_pc_offset();
+            // Find the index of the FP in the stack frame
+            let fp_index = unsafe { self.fp().offset_from_unsigned(self.sp()) };
 
-        // Find the index of the FP in the stack frame
-        let fp_index = unsafe { self.fp().offset_from_unsigned(self.sp()) };
+            // May allocate
+            let mut argument_promise = coerce_to_ordinary_promise(self.cx(), argument_promise)?;
 
-        // May allocate
-        let mut argument_promise = coerce_to_ordinary_promise(self.cx(), argument_promise)?;
+            if return_promise_or_generator
+                .as_object()
+                .is::<PromiseObject>()
+            {
+                // Create a new generator object that holds the stack frame's state
+                let generator = GeneratorObject::new_for_async_function(
+                    self.cx(),
+                    pc_to_resume_offset,
+                    fp_index,
+                    (completion_value_register, completion_type_register),
+                    self.stack_frame().as_slice(),
+                )?
+                .to_handle();
 
-        if return_promise_or_generator
-            .as_object()
-            .is::<PromiseObject>()
-        {
-            // Create a new generator object that holds the stack frame's state
-            let generator = GeneratorObject::new_for_async_function(
-                self.cx(),
-                pc_to_resume_offset,
-                fp_index,
-                (completion_value_register, completion_type_register),
-                self.stack_frame().as_slice(),
-            )?
-            .to_handle();
+                let any_generator = generator.cast::<AnyHeapItem>();
+                argument_promise.add_await_reaction(self.cx(), any_generator)?;
 
-            let any_generator = generator.cast::<AnyHeapItem>();
-            argument_promise.add_await_reaction(self.cx(), any_generator)?;
+                // Return the promise to the caller
+                Ok(*return_promise_or_generator)
+            } else {
+                // Reuse the existing async generator object
+                let mut async_generator =
+                    return_promise_or_generator.cast::<AsyncGeneratorObject>();
 
-            // Return the promise to the caller
-            Ok(*return_promise_or_generator)
-        } else {
-            // Reuse the existing async generator object
-            let mut async_generator = return_promise_or_generator.cast::<AsyncGeneratorObject>();
+                // Save the stack frame's state in the async generator object
+                async_generator.suspend_await(
+                    pc_to_resume_offset,
+                    (completion_value_register, completion_type_register),
+                    self.stack_frame().as_slice(),
+                );
 
-            // Save the stack frame's state in the async generator object
-            async_generator.suspend_await(
-                pc_to_resume_offset,
-                (completion_value_register, completion_type_register),
-                self.stack_frame().as_slice(),
-            );
+                let any_generator = async_generator.cast::<AnyHeapItem>();
+                argument_promise.add_await_reaction(self.cx(), any_generator)?;
 
-            let any_generator = async_generator.cast::<AnyHeapItem>();
-            argument_promise.add_await_reaction(self.cx(), any_generator)?;
-
-            // Return empty value to signal that the async generator has suspended
-            Ok(Value::empty())
-        }
+                // Return empty value to signal that the async generator has suspended
+                Ok(Value::empty())
+            }
+        })
     }
 
     /// Walk the stack, looking for an exception handler that covers the current address.

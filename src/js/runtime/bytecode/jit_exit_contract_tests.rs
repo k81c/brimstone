@@ -59,11 +59,28 @@ fn accounting_boundary_charges_exactly_one_attempted_instruction() {
 #[test]
 #[should_panic(expected = "invalid exit kind")]
 fn rejects_unknown_native_exit_status() {
-    let _ = decode_jit_exit((9u64 << 32) | 7, 100);
+    let _ = decode_jit_exit((14u64 << 32) | 7, 100);
 }
 
 #[test]
 #[should_panic(expected = "excess budget")]
 fn rejects_remaining_budget_larger_than_entry_budget() {
     let _ = decode_jit_exit(pack_result(0, JitExitKind::Budget, 101), 100);
+}
+
+#[test]
+fn frame_boundaries_count_the_instruction_and_keep_diagnostic_offset() {
+    for (kind, control) in [
+        (JitExitKind::FrameHandoff, JitExitControl::FrameHandoff),
+        (JitExitKind::DispatchReturn, JitExitControl::DispatchReturn),
+        (JitExitKind::Return, JitExitControl::Return),
+        (JitExitKind::Raise, JitExitControl::Raise),
+        (JitExitKind::Suspend, JitExitControl::Suspend),
+    ] {
+        let exit = decode(123, kind, 96, 100);
+        assert_eq!(exit.offset, 123);
+        assert_eq!(exit.completed, Some(4));
+        assert_eq!(exit.control, control);
+        assert_eq!(decode(123, kind, 0, 1).completed, Some(1));
+    }
 }
