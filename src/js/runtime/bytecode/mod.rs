@@ -1,4 +1,6 @@
 pub mod cache;
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+mod code_cache;
 pub mod constant_table;
 mod constant_table_builder;
 pub mod exception_handlers;

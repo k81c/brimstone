@@ -175,7 +175,7 @@ pub struct VM {
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     jit_code_epoch: u64,
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-    jit_code: std::collections::HashMap<(usize, usize), std::rc::Rc<super::jit::Code>>,
+    jit_code: super::code_cache::CodeCache,
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     jit_hot: std::collections::HashMap<(usize, usize), u32>,
 
@@ -1867,22 +1867,21 @@ impl VM {
                 {
                     first_osr_start = Some(std::time::Instant::now());
                 }
-                if self.jit_code.len() >= 16 {
-                    self.jit_code.clear();
+                if let Some(old) = self.jit_code.insert(key, code, &mut self.jit_stats) {
+                    // A discarded entry must warm up again. An active caller
+                    // retains its Rc and will check the epoch before resuming.
+                    self.jit_hot.remove(&old);
                     self.jit_code_epoch = self.jit_code_epoch.wrapping_add(1);
                 }
                 self.jit_next_code_id = self.jit_next_code_id.saturating_add(1);
-                self.jit_code.insert(key, std::rc::Rc::new(code));
                 self.jit_stats.compilations += 1;
             }
-            let code = self.jit_code.get(&key)?;
-            let (enter, retry, generation) = code.enter();
-            if !enter {
+            let Some(entry) = self.jit_code.enter(&key) else {
                 self.jit_backoff_stats.suppressed_entries += 1;
                 return None;
-            }
-            self.jit_backoff_stats.retries += u64::from(retry);
-            (code.clone(), retry, generation)
+            };
+            self.jit_backoff_stats.retries += u64::from(entry.1);
+            entry
         };
         let fp = self.fp() as *mut u8;
         // Bytecode is produced by the VM's trusted compiler, which guarantees
@@ -2265,7 +2264,7 @@ impl VM {
             #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
             jit_code_epoch: 0,
             #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-            jit_code: std::collections::HashMap::new(),
+            jit_code: super::code_cache::CodeCache::new(),
             #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
             jit_hot: std::collections::HashMap::new(),
             published_pc: std::ptr::null(),
@@ -8846,10 +8845,7 @@ impl VM {
     pub fn visit_roots(&mut self, visitor: &mut impl HeapVisitor) {
         #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
         {
-            if !self.jit_code.is_empty() {
-                self.jit_stats.cache_invalidations += 1;
-            }
-            self.jit_code.clear();
+            self.jit_code.clear(&mut self.jit_stats);
             self.jit_hot.clear();
             self.jit_code_epoch = self.jit_code_epoch.wrapping_add(1);
         }

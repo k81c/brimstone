@@ -1670,6 +1670,8 @@ fn named_store_resume_uses_after_pc_when_successful_setter_collects() {
 
 #[test]
 fn named_store_resume_is_invalidated_by_nested_jit_cache_eviction() {
+    // Exceed even the largest experimental cache capacity during one setter.
+    const WORKERS: u64 = 385;
     let mut script = String::from(
         r#"
         function write(receiver, n) {
@@ -1682,7 +1684,7 @@ fn named_store_resume_is_invalidated_by_nested_jit_cache_eviction() {
         }
     "#,
     );
-    for index in 0..17 {
+    for index in 0..WORKERS {
         script.push_str(&format!(
             "function worker{index}() {{ let sum = 0; for (let i = 0; i < 100; i++) sum += i; return sum; }}\n"
         ));
@@ -1695,7 +1697,7 @@ fn named_store_resume_is_invalidated_by_nested_jit_cache_eviction() {
             if (v === 40) {
     "#,
     );
-    for index in 0..17 {
+    for index in 0..WORKERS {
         script.push_str(&format!(
             "            if (worker{index}() !== 4950) throw Error('nested loop {index}');\n"
         ));
@@ -1723,15 +1725,17 @@ fn named_store_resume_is_invalidated_by_nested_jit_cache_eviction() {
                 assert_eq!(backoff.set_named_property_resume_invalidations, 1, "{backoff:?}");
                 assert!(backoff.set_named_property_resumes > 0, "{backoff:?}");
                 let jit = cx.vm().jit_stats();
-                assert!(jit.compilations >= 18, "{jit:?}");
+                assert!(jit.compilations > WORKERS, "{jit:?}");
+                assert!(jit.cache_evictions > 0, "{jit:?}");
+                assert_eq!(jit.compilations - jit.cache_evictions, jit.cache_peak_entries as u64);
                 assert_eq!(jit.cache_invalidations, 0, "{jit:?}");
-                let exits = cx.vm().jit_exit_profiles();
-                let completed = exits
-                    .iter()
-                    .filter(|row| row.reason == 6 && row.opcode == "SetNamedProperty")
-                    .map(|row| row.exits)
-                    .sum::<u64>();
-                assert_eq!(completed, 1, "{exits:?}");
+                // The nested returns fill the bounded exit profile before the
+                // setter exits. Account for every helper call with uncapped counters.
+                assert_eq!(
+                    backoff.set_named_property_generic_calls,
+                    backoff.set_named_property_resumes + 1,
+                    "{backoff:?}"
+                );
             },
         );
     }

@@ -15,6 +15,10 @@ pub struct JitStats {
     pub compilations: u64,
     pub cache_invalidations: u64,
     pub rejected_compilations: u64,
+    pub cache_evictions: u64,
+    pub cache_peak_entries: usize,
+    /// Bytes in resident executable buffers, excluding page rounding and retired active code.
+    pub cache_peak_code_bytes: usize,
 }
 
 /// Bounded, pointer-free diagnostic rows, retained across code-cache invalidation.
@@ -465,6 +469,10 @@ mod windows {
         }
     }
     impl Code {
+        pub fn size(&self) -> usize {
+            self.buffer.len()
+        }
+
         pub fn enter(&self) -> (bool, bool, u64) {
             let mut backoff = self.backoff.borrow_mut();
             let (enter, retry) = backoff.enter();
@@ -1819,6 +1827,39 @@ mod windows {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn cache_evicts_one_cold_entry_and_keeps_active_code_alive() {
+            use crate::runtime::bytecode::{code_cache::CodeCache, jit::JitStats};
+
+            let mut cache = CodeCache::with_limit(3);
+            let mut stats = JitStats::default();
+            let make = |id| publish(vec![0xc3], false, id, 0).unwrap();
+            let hot = (1, 0);
+            let oldest_cold = (1, 5);
+            let newest_cold = (2, 0);
+            assert_eq!(cache.insert(hot, make(1), &mut stats), None);
+            cache.enter(&hot).unwrap();
+            cache.enter(&hot).unwrap();
+            cache.insert(oldest_cold, make(2), &mut stats);
+            let (active, _, _) = cache.enter(&oldest_cold).unwrap();
+            cache.insert(newest_cold, make(3), &mut stats);
+            cache.enter(&newest_cold).unwrap();
+            assert_eq!(cache.insert((3, 0), make(4), &mut stats), Some(oldest_cold));
+            assert!(cache.contains_key(&hot));
+            assert!(cache.contains_key(&newest_cold));
+            assert!(!cache.contains_key(&oldest_cold));
+            assert_eq!(std::rc::Rc::strong_count(&active), 1);
+            assert_eq!(active.id, 2);
+            assert_eq!(stats.cache_peak_entries, 3);
+            assert_eq!(stats.cache_peak_code_bytes, 3);
+            assert_eq!(stats.cache_evictions, 1);
+            assert_eq!(stats.cache_invalidations, 0);
+            cache.clear(&mut stats);
+            cache.clear(&mut stats);
+            assert!(!cache.contains_key(&hot));
+            assert_eq!(stats.cache_invalidations, 1);
+        }
 
         #[test]
         fn backoff_only_retries_repeated_short_exits() {
