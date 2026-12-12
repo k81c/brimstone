@@ -124,6 +124,17 @@ impl HeapPtr<StringValue> {
         self.cast()
     }
 
+    /// Return an already flat string, including a flattened concat's forwarding target.
+    /// This never allocates or flattens an unprocessed concat.
+    #[inline]
+    pub fn as_flat_if_available(&self) -> Option<HeapPtr<FlatString>> {
+        match self.as_concat_opt() {
+            None => Some(self.as_flat()),
+            Some(concat) if concat.right.is_none() => Some(concat.left.as_flat()),
+            Some(_) => None,
+        }
+    }
+
     #[inline]
     pub fn as_concat_opt(&self) -> Option<HeapPtr<ConcatString>> {
         if self.kind == StringKind::Concat {

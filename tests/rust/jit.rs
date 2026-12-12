@@ -79,6 +79,96 @@ fn eval_checked(mut cx: Context, script: &str) {
 }
 
 #[test]
+fn string_index_and_length_keep_utf16_and_survive_collection() {
+    let setup = r#"
+        function countLines(s, n) {
+            let lines = 0;
+            for (let i = 0; i < n; i++) {
+                if (s[i & 3] === '\n') lines++;
+                if (s.length !== 4) throw Error('length');
+            }
+            return lines;
+        }
+        function read(s, key) {
+            let result;
+            for (let i = 0; i < 256; i++) result = s[key];
+            return result;
+        }
+        function checkStrings() {
+            if (countLines('a\né\x00', 8000) !== 2000) throw Error('line count');
+            if (read('a\né\x00', 2) !== 'é' || read('a\né\x00', 3) !== '\x00')
+                throw Error('Latin-1');
+            if (read('x\ud83d\ude00', 1) !== '\ud83d' || read('x\ud83d\ude00', 2) !== '\ude00')
+                throw Error('UTF-16');
+            if (read('a', 0) !== 'a' || read('', 0) !== undefined) throw Error('bounds');
+        }
+        checkStrings();
+    "#;
+    run(setup, false, false);
+    with_test_context(OptionsBuilder::new().jit(true).jit_stats(true), |mut cx| {
+        eval_checked(cx, setup);
+        let before = cx.vm().jit_backoff_stats();
+        assert!(before.native_string_index_hits > 1000, "{before:?}");
+        assert!(before.native_string_length_hits > 1000, "{before:?}");
+        assert!(before.native_backedges > 0, "{before:?}");
+        Heap::run_gc(cx, GcType::Normal);
+        eval_checked(cx, "checkStrings()");
+        let after = cx.vm().jit_backoff_stats();
+        assert!(after.native_string_index_hits > before.native_string_index_hits + 1000);
+        assert!(after.native_string_length_hits > before.native_string_length_hits + 1000);
+    });
+}
+
+#[test]
+fn flattened_concat_reuses_string_fast_paths() {
+    let script = r#"
+        function join(a, b) { return a + b; }
+        function scan(s) {
+            if (s.charCodeAt(0) !== 65) throw Error('flatten');
+            let sum = 0, count = 0;
+            for (let i = 0; i < 4000; i++) {
+                sum += s.charCodeAt(i & 3);
+                if (s[i & 3] === 'A') count++;
+            }
+            if (sum !== 266000 || count !== 1000) throw Error('concat scan');
+        }
+        scan(join('AB', 'CD'));
+    "#;
+    run(script, false, false);
+    with_test_context(OptionsBuilder::new().jit(true).jit_stats(true), |mut cx| {
+        eval_checked(cx, script);
+        let stats = cx.vm().jit_backoff_stats();
+        assert!(stats.native_char_code_at_hits > 3000, "{stats:?}");
+        assert!(stats.native_string_index_hits > 3000, "{stats:?}");
+    });
+}
+
+#[test]
+fn string_index_preserves_prototype_lookups_and_key_coercion() {
+    let script = r#"
+        let gets = 0, conversions = 0;
+        Object.defineProperty(String.prototype, '2', {
+            configurable: true, get() { gets++; return 'z'; }
+        });
+        Object.defineProperty(String.prototype, '-1', {
+            configurable: true, get() { gets++; return 'q'; }
+        });
+        const key = { toString() { conversions++; return '1'; } };
+        function verify(s, k, expected) {
+            for (let i = 0; i < 512; i++)
+                if (s[k] !== expected) throw Error('index ' + k);
+        }
+        verify('xy', 1, 'y');
+        verify('xy', 2, 'z');
+        verify('xy', -1, 'q');
+        verify('xy', key, 'y');
+        verify('abc', 2, 'c');
+        if (gets !== 1024 || conversions !== 512) throw Error('replayed side effects');
+    "#;
+    differential(script);
+}
+
+#[test]
 fn expanded_jit_load_compare_and_nullish_branch_opcodes_match_interpreter() {
     let script = r#"
         let captured = 13;
@@ -4234,4 +4324,100 @@ fn async_await_constructor_getter_throw_is_handed_off_once() {
             );
         });
     }
+}
+
+#[test]
+fn char_code_at_fast_path_and_fallbacks_match_interpreter() {
+    let script = r#"
+        const original = String.prototype.charCodeAt;
+        function sumCodes(s) {
+            let sum = 0;
+            for (let i = 0; i < 3000; i++) {
+                const index = i & 3;
+                sum += s.charCodeAt(index);
+            }
+            return sum;
+        }
+        const sum = sumCodes('A\u00e9\ud83d\ude00');
+        // A, e-acute, and the two UTF-16 surrogate code units.
+        if (sum !== 750 * (65 + 233 + 55357 + 56832))
+            throw Error('UTF-16 charCodeAt');
+
+        let replacements = 0;
+        for (let i = 0; i < 200; i++) {
+            if (i === 100) String.prototype.charCodeAt = function(index) {
+                replacements++;
+                return 700 + index;
+            };
+            const value = 'AB'.charCodeAt(i & 1);
+            if (value !== (i < 100 ? 65 + (i & 1) : 700 + (i & 1)))
+                throw Error('replaced charCodeAt');
+        }
+        if (replacements !== 100) throw Error('replacement count');
+        String.prototype.charCodeAt = original;
+
+        let conversions = 0;
+        const index = { valueOf() { conversions++; return 1; } };
+        for (let i = 0; i < 200; i++) {
+            if ('AB'.charCodeAt(index) !== 66 || !Number.isNaN('AB'.charCodeAt(4)))
+                throw Error('conversion or out-of-range');
+        }
+        if (conversions !== 200) throw Error('conversion count');
+
+        let gets = 0, calls = 0, caught = 0;
+        const marker = {};
+        Object.defineProperty(String.prototype, 'charCodeAt', {
+            configurable: true,
+            get() {
+                gets++;
+                if (gets === 150) throw marker;
+                return function(index) { calls++; return 900 + index; };
+            }
+        });
+        for (let i = 0; i < 200; i++) {
+            try {
+                if ('AB'.charCodeAt(1) !== 901) throw Error('getter result');
+            } catch (e) {
+                if (e !== marker) throw e;
+                caught++;
+            }
+        }
+        if (gets !== 200 || calls !== 199 || caught !== 1)
+            throw Error('getter replay or exception');
+        Object.defineProperty(String.prototype, 'charCodeAt', {
+            configurable: true, writable: true, value: original
+        });
+    "#;
+    for jit in [false, true] {
+        with_test_context(OptionsBuilder::new().jit(jit).jit_stats(jit), |mut cx| {
+            eval_checked(cx, script);
+            if jit {
+                let stats = cx.vm().jit_backoff_stats();
+                assert!(stats.native_char_code_at_hits > 2000, "{stats:?}");
+                assert!(stats.native_string_proto_hits > 2000, "{stats:?}");
+            }
+        });
+    }
+}
+
+#[test]
+fn char_code_at_fast_path_is_disabled_for_explicit_read_tier() {
+    with_test_context(
+        OptionsBuilder::new()
+            .jit(true)
+            .jit_stats(true)
+            .jit_read_tier(Some(JitReadTier::Own)),
+        |mut cx| {
+            eval_checked(
+                cx,
+                r#"
+                let total = 0;
+                for (let i = 0; i < 3000; i++) total += 'A'.charCodeAt(0);
+                if (total !== 195000) throw Error('charCodeAt');
+            "#,
+            );
+            assert!(cx.vm().jit_stats().native_entries > 0);
+            assert_eq!(cx.vm().jit_backoff_stats().native_char_code_at_hits, 0);
+        },
+    );
 }

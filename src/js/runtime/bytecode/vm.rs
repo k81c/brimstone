@@ -175,6 +175,8 @@ pub struct VM {
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     jit_code_epoch: u64,
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    jit_string_units: [Option<HeapPtr<crate::runtime::string_value::FlatString>>; 256],
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     jit_code: super::code_cache::CodeCache,
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     jit_hot: std::collections::HashMap<(usize, usize), u32>,
@@ -450,6 +452,7 @@ unsafe extern "C" fn jit_get_named_property<
     const STATS: bool,
     const ARRAY_LENGTH: bool,
     const PROTO: bool,
+    const STRING: bool,
 >(
     vm: *mut VM,
     dest: i32,
@@ -493,6 +496,29 @@ unsafe extern "C" fn jit_get_named_property<
             }
             _ => None,
         }
+    } else if STRING && receiver.is_string() {
+        let cache = vm.caches().get(cache as usize);
+        let (cache, length) = match cache {
+            Cache::GetNamedProperty(cache @ GetNamedPropertyCache::StringLength) => {
+                (Some(cache), true)
+            }
+            Cache::GetNamedProperty(
+                cache @ GetNamedPropertyCache::Proto { is_accessor: false, .. },
+            ) => (Some(cache), false),
+            _ => (None, false),
+        };
+        let result = cache.and_then(|cache| match cache.try_match(receiver) {
+            GetNamedPropertyCacheResult::Data(value) => Some(value),
+            _ => None,
+        });
+        if STATS && result.is_some() {
+            if length {
+                vm.jit_backoff_stats.native_string_length_hits += 1;
+            } else {
+                vm.jit_backoff_stats.native_string_proto_hits += 1;
+            }
+        }
+        result
     } else {
         None
     };
@@ -514,7 +540,7 @@ unsafe extern "C" fn jit_get_named_property<
 }
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-unsafe extern "C" fn jit_get_index_or_string<const STATS: bool>(
+unsafe extern "C" fn jit_get_index_or_string<const STATS: bool, const STRING_INDEX: bool>(
     vm: *mut VM,
     dest: i32,
     object: i32,
@@ -524,6 +550,40 @@ unsafe extern "C" fn jit_get_index_or_string<const STATS: bool>(
     let fp = state.fp() as *mut u8;
     let receiver = unsafe { *(fp.offset(object as isize) as *const Value) };
     let key_value = unsafe { *(fp.offset(key as isize) as *const Value) };
+    if STRING_INDEX && receiver.is_string() && key_value.is_smi() {
+        let string = receiver.as_string();
+        let index = key_value.as_smi();
+        if index >= 0 && (index as u32) < string.len() {
+            if let Some(flat) = string.as_flat_if_available() {
+                let value = if string.len() == 1 {
+                    Some(receiver)
+                } else {
+                    let unit = flat.code_unit_at(index as u32);
+                    state
+                        .jit_string_units
+                        .get(unit as usize)
+                        .and_then(|slot| *slot)
+                        .map(|cached| Value::from(cached.as_string()))
+                };
+                if let Some(value) = value {
+                    if STATS {
+                        state.jit_backoff_stats.native_string_index_hits += 1;
+                    }
+                    unsafe { *(fp.offset(dest as isize) as *mut Value) = value };
+                    return 1;
+                }
+                if STATS {
+                    state.jit_backoff_stats.native_string_index_uncached_misses += 1;
+                }
+            } else if STATS {
+                state.jit_backoff_stats.native_string_index_nonflat_misses += 1;
+            }
+        }
+        if STATS {
+            state.jit_backoff_stats.native_string_index_misses += 1;
+        }
+        return 0;
+    }
     if !key_value.is_string() {
         return unsafe { jit_get_dense_index::<STATS>(vm, dest, object, key) };
     }
@@ -1188,7 +1248,22 @@ unsafe fn jit_execute_call_bytecode<W: Width>(
     }
     match opcode {
         OpCode::Call => call!(CallInstruction, execute_generic_call, pc),
-        OpCode::CallWithReceiver => call!(CallWithReceiverInstruction, execute_generic_call, pc),
+        OpCode::CallWithReceiver => {
+            let instr = unsafe {
+                operands
+                    .cast::<CallWithReceiverInstruction<W>>()
+                    .read_unaligned()
+            };
+            let after =
+                unsafe { operands.add(std::mem::size_of::<CallWithReceiverInstruction<W>>()) };
+            let vm = unsafe { &mut *vm };
+            vm.publish_pc(after);
+            if jit_try_char_code_at(vm, &instr) {
+                Ok(after)
+            } else {
+                vm.execute_generic_call(&instr)
+            }
+        }
         OpCode::CallVarargs => call!(CallVarargsInstruction, execute_generic_call, pc),
         OpCode::CallMaybeEval => call!(CallMaybeEvalInstruction, execute_call_maybe_eval, unit),
         OpCode::CallMaybeEvalVarargs => {
@@ -1203,6 +1278,45 @@ unsafe fn jit_execute_call_bytecode<W: Width>(
         }
         _ => unreachable!("unsupported call bytecode"),
     }
+}
+
+/// Execute only the allocation-free, coercion-free subset of the builtin call.
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+fn jit_try_char_code_at<W: Width>(vm: &mut VM, instr: &CallWithReceiverInstruction<W>) -> bool {
+    use crate::runtime::intrinsics::rust_runtime::{RuntimeFunction, is_builtin_function};
+
+    if vm.cx().options.jit_read_tier.is_some() {
+        return false;
+    }
+    if instr.argc().value().to_usize() != 1 {
+        return false;
+    }
+    let receiver = vm.read_register(instr.receiver());
+    let index = vm.read_register(instr.argv());
+    if !receiver.is_string() || !index.is_smi() || index.as_smi() < 0 {
+        return false;
+    }
+    let string = receiver.as_string();
+    let index = index.as_smi() as u32;
+    if index >= string.len() {
+        return false;
+    }
+    let Some(flat) = string.as_flat_if_available() else {
+        return false;
+    };
+    if !is_builtin_function(
+        vm.read_register(instr.function()),
+        RuntimeFunction::StringPrototype_char_code_at,
+        Some(vm.closure().realm_ptr()),
+    ) {
+        return false;
+    }
+    let code_unit = flat.code_unit_at(index);
+    vm.write_register(instr.dest(), Value::smi(i32::from(code_unit)));
+    if vm.cx().options.jit_stats {
+        vm.jit_backoff_stats.native_char_code_at_hits += 1;
+    }
+    true
 }
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
@@ -1745,8 +1859,8 @@ impl VM {
                     self.cx().options.jit_method_call_site,
                     self.cx().options.jit_stats,
                     match (self.cx().options.jit_stats, self.cx().options.jit_read_tier) {
-                        (true, None) => jit_get_named_property::<true, true, true>,
-                        (false, None) => jit_get_named_property::<false, true, true>,
+                        (true, None) => jit_get_named_property::<true, true, true, true>,
+                        (false, None) => jit_get_named_property::<false, true, true, true>,
                         (
                             true,
                             Some(
@@ -1755,7 +1869,7 @@ impl VM {
                                 | crate::common::options::JitReadTier::MethodBitAnd
                                 | crate::common::options::JitReadTier::MethodSmiCompare,
                             ),
-                        ) => jit_get_named_property::<true, true, true>,
+                        ) => jit_get_named_property::<true, true, true, false>,
                         (
                             false,
                             Some(
@@ -1764,7 +1878,7 @@ impl VM {
                                 | crate::common::options::JitReadTier::MethodBitAnd
                                 | crate::common::options::JitReadTier::MethodSmiCompare,
                             ),
-                        ) => jit_get_named_property::<false, true, true>,
+                        ) => jit_get_named_property::<false, true, true, false>,
                         (
                             true,
                             Some(
@@ -1776,7 +1890,7 @@ impl VM {
                                 | crate::common::options::JitReadTier::StringOwnMulImm
                                 | crate::common::options::JitReadTier::MethodNull,
                             ),
-                        ) => jit_get_named_property::<true, true, false>,
+                        ) => jit_get_named_property::<true, true, false, false>,
                         (
                             false,
                             Some(
@@ -1788,13 +1902,13 @@ impl VM {
                                 | crate::common::options::JitReadTier::StringOwnMulImm
                                 | crate::common::options::JitReadTier::MethodNull,
                             ),
-                        ) => jit_get_named_property::<false, true, false>,
-                        (true, _) => jit_get_named_property::<true, false, false>,
-                        (false, _) => jit_get_named_property::<false, false, false>,
+                        ) => jit_get_named_property::<false, true, false, false>,
+                        (true, _) => jit_get_named_property::<true, false, false, false>,
+                        (false, _) => jit_get_named_property::<false, false, false, false>,
                     },
                     match (self.cx().options.jit_stats, self.cx().options.jit_read_tier) {
-                        (true, None) => jit_get_index_or_string::<true>,
-                        (false, None) => jit_get_index_or_string::<false>,
+                        (true, None) => jit_get_index_or_string::<true, true>,
+                        (false, None) => jit_get_index_or_string::<false, true>,
                         (
                             true,
                             Some(
@@ -1806,7 +1920,7 @@ impl VM {
                                 | crate::common::options::JitReadTier::MethodBitAnd
                                 | crate::common::options::JitReadTier::MethodSmiCompare,
                             ),
-                        ) => jit_get_index_or_string::<true>,
+                        ) => jit_get_index_or_string::<true, false>,
                         (
                             false,
                             Some(
@@ -1818,7 +1932,7 @@ impl VM {
                                 | crate::common::options::JitReadTier::MethodBitAnd
                                 | crate::common::options::JitReadTier::MethodSmiCompare,
                             ),
-                        ) => jit_get_index_or_string::<false>,
+                        ) => jit_get_index_or_string::<false, false>,
                         (true, _) => jit_get_dense_index::<true>,
                         (false, _) => jit_get_dense_index::<false>,
                     },
@@ -2263,6 +2377,8 @@ impl VM {
             jit_effectful_depth: 0,
             #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
             jit_code_epoch: 0,
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            jit_string_units: [None; 256],
             #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
             jit_code: super::code_cache::CodeCache::new(),
             #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
@@ -6792,6 +6908,26 @@ impl VM {
 
             let result = coerced_receiver.get(self.cx(), property_key, receiver)?;
 
+            // These pointers are weak: root visitation clears the table before moving GC.
+            // Re-read handles after the potentially allocating property access.
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            if self.cx().options.jit
+                && self.cx().options.jit_read_tier.is_none()
+                && receiver.is_string()
+                && key.is_smi()
+                && key.as_smi() >= 0
+                && (key.as_smi() as u32) < receiver.as_string().len()
+                && result.is_string()
+            {
+                let string = (*result).as_string();
+                if string.is_flat() && string.len() == 1 {
+                    let flat = string.as_flat();
+                    let unit = flat.code_unit_at(0) as usize;
+                    if unit < self.jit_string_units.len() {
+                        self.jit_string_units[unit] = Some(flat);
+                    }
+                }
+            }
             self.write_register(dest, *result);
 
             Ok(())
@@ -8847,6 +8983,7 @@ impl VM {
         {
             self.jit_code.clear(&mut self.jit_stats);
             self.jit_hot.clear();
+            self.jit_string_units.fill(None);
             self.jit_code_epoch = self.jit_code_epoch.wrapping_add(1);
         }
         visitor.visit_pointer_opt(&mut self.thrown_non_error_info);
