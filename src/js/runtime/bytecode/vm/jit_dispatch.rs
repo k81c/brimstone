@@ -1,0 +1,89 @@
+//! Baseline entry policy for one invocation of the interpreter dispatch loop.
+
+use super::{
+    VM,
+    jit_bridge::{JitDispatchOutcome, JitEntryOrigin},
+};
+use crate::runtime::{
+    EvalResult,
+    bytecode::jit::JitExitKind,
+    gc::{GcType, Heap},
+};
+
+pub(super) enum Next {
+    Continue(*const u8),
+    Return,
+}
+
+/// Keep the candidate off the VM so reentrant dispatch cannot consume it.
+pub(super) struct Dispatch {
+    candidate: Option<JitEntryOrigin>,
+    allow_return: bool,
+}
+
+impl Dispatch {
+    pub(super) fn new(vm: &VM) -> Self {
+        let allow_return = vm.cx().options.jit
+            && vm.cx().options.jit_read_tier.is_none()
+            && vm.jit.effectful_depth == 0
+            && vm.jit.named_store_helper_depth == 0
+            && vm.jit.method_call_depth == 0;
+        Self { candidate: None, allow_return }
+    }
+
+    #[inline(always)]
+    pub(super) fn on_branch(&mut self, from: *const u8, to: *const u8) {
+        self.candidate = (to.addr() < from.addr()).then_some(JitEntryOrigin::Osr);
+    }
+
+    #[inline(always)]
+    pub(super) fn on_return(&mut self, vm: &VM, pc: *const u8) {
+        if self.allow_return && vm.jit.code.may_resume_at(pc.addr()) {
+            self.candidate = Some(JitEntryOrigin::VmReturn);
+        }
+    }
+
+    /// None leaves the next instruction to the interpreter. Consume the candidate
+    /// before executing any code that might throw or reenter the VM.
+    #[inline(always)]
+    pub(super) fn try_enter(&mut self, vm: &mut VM, pc: *const u8) -> Option<EvalResult<Next>> {
+        let origin = self.candidate.take()?;
+        if !vm.cx().options.jit {
+            return None;
+        }
+        let result = vm.try_jit(pc, origin)?;
+        Some(result.map(|outcome| self.after_exit(vm, outcome)))
+    }
+
+    fn after_exit(&mut self, vm: &mut VM, outcome: JitDispatchOutcome) -> Next {
+        let JitDispatchOutcome::Continue { mut pc, reason, normal_return } = outcome else {
+            return Next::Return;
+        };
+
+        // Only normal JS returns can borrow a live continuation. No warmup here.
+        if normal_return && self.allow_return {
+            if vm.cx().options.jit_stats {
+                let caller = vm.stack_frame().closure().function_ptr();
+                let base = caller.bytecode().as_ptr() as usize;
+                if !vm.jit.code.has_function(base) {
+                    vm.jit.backoff_stats.return_jit_uncached_callers += 1;
+                } else if !vm.jit.code.has_return(base, pc.addr()) {
+                    vm.jit.backoff_stats.return_jit_ineligible_pcs += 1;
+                }
+            }
+            if vm.jit.code.may_resume_at(pc.addr()) {
+                self.candidate = Some(JitEntryOrigin::JitReturn);
+            }
+        }
+        if reason == JitExitKind::Budget as u32 {
+            self.candidate = Some(JitEntryOrigin::Osr);
+            if vm.cx().options.jit_gc_stress {
+                vm.publish_pc(pc);
+                Heap::run_gc(vm.cx(), GcType::Normal);
+                vm.jit.stats.gc_safepoints += 1;
+                pc = vm.published_pc();
+            }
+        }
+        Next::Continue(pc)
+    }
+}

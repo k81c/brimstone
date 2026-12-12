@@ -25,6 +25,7 @@ pub struct JitStats {
 #[derive(Clone, Debug)]
 pub struct JitExitProfile {
     pub code_id: u64,
+    /// Actual activation PC. A return continuation can start after the OSR header.
     pub entry_pc: usize,
     /// Start of the instruction responsible for the exit, including its width prefix.
     pub instruction_pc: usize,
@@ -34,6 +35,7 @@ pub struct JitExitProfile {
     pub exits: u64,
     pub completed_bytecodes: u64,
     pub native_backedges: u64,
+    /// Branches to the compiled code's original OSR header, even on return entry.
     pub native_backedges_to_entry: u64,
 }
 
@@ -97,6 +99,14 @@ pub struct JitBackoffStats {
     pub set_named_property_resumes: u64,
     pub set_named_property_resume_invalidations: u64,
     pub set_named_property_resume_budget_exits: u64,
+    pub return_vm_entries: u64,
+    pub return_jit_entries: u64,
+    /// Normal native Ret to JS, classified before per-site cooldown.
+    pub return_jit_uncached_callers: u64,
+    pub return_jit_ineligible_pcs: u64,
+    pub return_native_instructions: u64,
+    pub return_short_exits: u64,
+    pub return_suppressed: u64,
     pub method_call_completions: u64,
     pub method_call_resumes: u64,
     pub method_call_resume_invalidations: u64,
@@ -370,7 +380,10 @@ mod windows {
     use super::super::{
         function::BytecodeFunction,
         instruction::{Instruction, InstructionIterator, OpCode, get_jump_offset},
-        vm::{JitHelperResult, VM},
+        vm::{
+            VM,
+            jit_bridge::{self, JitHelperResult},
+        },
     };
     use super::{
         JitExitKind, JitNamedStoreResume, JitNumericOp, NAMED_STORE_PC_BITS, NAMED_STORE_PC_SHIFT,
@@ -463,6 +476,7 @@ mod windows {
 
     pub struct Code {
         buffer: ExecutableBuffer,
+        continuations: Vec<(usize, usize)>,
         table: Option<Box<RuntimeFunction>>,
         backoff: std::cell::RefCell<super::Backoff>,
         pub id: u64,
@@ -482,6 +496,19 @@ mod windows {
     impl Code {
         pub fn size(&self) -> usize {
             self.buffer.len()
+        }
+
+        pub fn continuations(&self) -> &[(usize, usize)] {
+            &self.continuations
+        }
+
+        pub fn continuation_target(&self, pc: usize) -> Option<*const u8> {
+            let index = self
+                .continuations
+                .binary_search_by_key(&pc, |&(pc, _)| pc)
+                .ok()?;
+            let offset = self.continuations[index].1;
+            (offset < self.buffer.len()).then(|| self.buffer.ptr(dynasmrt::AssemblyOffset(offset)))
         }
 
         pub fn enter(&self) -> (bool, bool, u64) {
@@ -958,10 +985,27 @@ mod windows {
                         .and_then(|delta| pc.checked_add_signed(delta))
                         .is_some_and(|target| labels.contains_key(&target)))
         };
+        // Linear admission is intentionally conservative: branches may exit early or
+        // skip work, but requiring eight potentially useful operations avoids many
+        // immediate exits without attempting control-flow profitability analysis.
+        let mut continuations = Vec::new();
         if nonleaf {
             // Win64: shadow space + local slots, with 16-byte alignment at call.
             // The four-byte stack adjustment is the sole unwind operation.
-            dynasm!(ops ; .arch x64 ; sub rsp, BYTE 72 ; mov QWORD [rsp+32], r8 ; mov QWORD [rsp+56], r9 ; jmp =>entry_label);
+            dynasm!(ops ; .arch x64 ; sub rsp, BYTE 72 ; mov QWORD [rsp+32], r8 ; mov QWORD [rsp+56], r9);
+            if tier.is_none()
+                && instructions
+                    .iter()
+                    .any(|(_, _, r)| *r == Route::GeneralCall)
+            {
+                // Only Rust can supply this pointer. It belongs to the same live
+                // Code, and its destination starts with the usual budget check.
+                let target =
+                    i32::try_from(std::mem::offset_of!(JitHelperResult, resume_target)).ok()?;
+                dynasm!(ops ; mov rax, QWORD [r9+target] ; test rax, rax ; jz =>entry_label ; jmp rax);
+            } else {
+                dynasm!(ops ; jmp =>entry_label);
+            }
         } else {
             dynasm!(ops ; .arch x64 ; jmp =>entry_label);
         }
@@ -970,6 +1014,33 @@ mod windows {
             let budget = ops.new_dynamic_label();
             let fallback = ops.new_dynamic_label();
             let unsupported = ops.new_dynamic_label();
+            if tier.is_none()
+                && index > 0
+                && instructions[index - 1].2 == Route::GeneralCall
+                && matches!(
+                    instructions[index - 1].0.opcode(),
+                    OpCode::Call | OpCode::CallWithReceiver | OpCode::CallVarargs
+                )
+                && instructions[index..]
+                    .iter()
+                    .take_while(|(_, _, route)| {
+                        !matches!(
+                            route,
+                            Route::Vm
+                                | Route::Return
+                                | Route::Raise
+                                | Route::Suspend
+                                | Route::Jump
+                                | Route::Call
+                                | Route::GeneralCall
+                        )
+                    })
+                    .take(8)
+                    .count()
+                    == 8
+            {
+                continuations.push((pc, ops.offset().0));
+            }
             dynasm!(ops ; =>label ; test edx, edx ; jz =>budget ; dec edx);
             let reg = |n: usize| -> Option<i32> {
                 i32::try_from(instr.get_raw_operand_signed(n).checked_mul(8)?).ok()
@@ -1004,25 +1075,25 @@ mod windows {
                             u32::try_from(instr.get_raw_operand_unsigned(1)).ok()? as i32,
                             u32::try_from(instr.get_raw_operand_unsigned(2)).ok()? as i32,
                             if instr.opcode() == OpCode::LoadFromModule {
-                                super::super::vm::jit_load_module as *const () as i64
+                                jit_bridge::jit_load_module as *const () as i64
                             } else {
-                                super::super::vm::jit_store_module as *const () as i64
+                                jit_bridge::jit_store_module as *const () as i64
                             },
                         ),
                         OpCode::PopScope => {
-                            (0, 0, 0, super::super::vm::jit_pop_scope as *const () as i64)
+                            (0, 0, 0, jit_bridge::jit_pop_scope as *const () as i64)
                         }
                         OpCode::TypeOf | OpCode::GetSuperConstructor => (
                             reg(0)?,
                             reg(1)?,
                             i32::from(instr.opcode() == OpCode::GetSuperConstructor),
-                            super::super::vm::jit_type_or_super as *const () as i64,
+                            jit_bridge::jit_type_or_super as *const () as i64,
                         ),
                         OpCode::CheckIteratorResultObject => (
                             reg(0)?,
                             0,
                             0,
-                            super::super::vm::jit_check_iterator_object as *const () as i64,
+                            jit_bridge::jit_check_iterator_object as *const () as i64,
                         ),
                         _ => unreachable!(),
                     };
@@ -1164,10 +1235,8 @@ mod windows {
                     let after_pc = i32::try_from(successor_pc).ok()?;
                     let call = match route {
                         Route::Call => call_helper as *const () as i64,
-                        Route::GeneralCall => {
-                            super::super::vm::jit_call_bytecode as *const () as i64
-                        }
-                        _ => super::super::vm::jit_effectful_bytecode as *const () as i64,
+                        Route::GeneralCall => jit_bridge::jit_call_bytecode as *const () as i64,
+                        _ => jit_bridge::jit_effectful_bytecode as *const () as i64,
                     };
                     dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx);
                     if can_resume {
@@ -1768,7 +1837,11 @@ mod windows {
         }
         let generated = timing.map(|start| start.elapsed());
         let published = timing.map(|_| std::time::Instant::now());
-        let result = publish_with_frame(code, if nonleaf { Some(72) } else { None }, id, entry);
+        let result = publish_with_frame(code, if nonleaf { Some(72) } else { None }, id, entry)
+            .map(|mut code| {
+                code.continuations = continuations;
+                code
+            });
         if let (Some(generated), Some(published)) = (generated, published) {
             eprintln!(
                 "jit-timing id={id} generation_ns={} publication_ns={} stencils={stencil_count}",
@@ -1832,7 +1905,14 @@ mod windows {
                 return None;
             }
         }
-        Some(Code { buffer, table, backoff: Default::default(), id, entry })
+        Some(Code {
+            buffer,
+            continuations: Vec::new(),
+            table,
+            backoff: Default::default(),
+            id,
+            entry,
+        })
     }
 
     #[cfg(test)]
@@ -1870,6 +1950,61 @@ mod windows {
             cache.clear(&mut stats);
             assert!(!cache.contains_key(&hot));
             assert_eq!(stats.cache_invalidations, 1);
+        }
+
+        fn return_code(id: u64, pc: usize) -> Code {
+            let mut code = publish(vec![0xc3, 0xc3], false, id, 0).unwrap();
+            code.continuations = vec![(pc, 1)];
+            code
+        }
+
+        #[test]
+        fn return_cache_requires_exact_owner_and_survives_only_while_cached() {
+            use crate::runtime::bytecode::{code_cache::CodeCache, jit::JitStats};
+
+            let mut cache = CodeCache::with_limit(1);
+            let mut stats = JitStats::default();
+            let (base, pc) = (0x1000, 7);
+            cache.insert((base, 0), return_code(1, pc), &mut stats);
+            assert!(cache.may_resume_at(base + pc));
+            let code = cache.enter_return(base, pc).unwrap();
+            assert_eq!(
+                code.continuation_target(pc),
+                Some(code.buffer.ptr(dynasmrt::AssemblyOffset(1)))
+            );
+            assert!(code.continuation_target(pc + 1).is_none());
+            assert!(cache.enter_return(base + 1, pc - 1).is_none());
+            // The filter repeats every 8192 addresses; a collision is only a hint.
+            assert!(cache.may_resume_at(base + pc + 8192));
+            assert!(cache.enter_return(base + 8192, pc).is_none());
+            for _ in 0..8 {
+                cache.record_return(base, pc, 999, 0);
+            }
+            assert!(cache.enter_return(base, pc).is_some());
+            assert_eq!(cache.insert((0x4000, 0), return_code(2, pc), &mut stats), Some((base, 0)));
+            assert!(cache.enter_return(base, pc).is_none());
+            assert_eq!(std::rc::Rc::strong_count(&code), 1);
+            assert_eq!(code.id, 1);
+            cache.clear(&mut stats);
+            assert!(!cache.may_resume_at(0x4000 + pc));
+            assert!(cache.enter_return(0x4000, pc).is_none());
+        }
+
+        #[test]
+        fn return_cache_restores_cached_sibling_after_latest_owner_eviction() {
+            use crate::runtime::bytecode::{code_cache::CodeCache, jit::JitStats};
+
+            let mut cache = CodeCache::with_limit(3);
+            let mut stats = JitStats::default();
+            let base = 0x1000;
+            cache.insert((base, 0), return_code(1, 7), &mut stats);
+            cache.enter(&(base, 0)).unwrap();
+            cache.insert((base, 2), return_code(4, 9), &mut stats);
+            cache.enter(&(base, 2)).unwrap();
+            cache.insert((base, 1), return_code(2, 7), &mut stats);
+            assert_eq!(cache.insert((0x4000, 0), return_code(3, 7), &mut stats), Some((base, 1)));
+            assert_eq!(cache.enter_return(base, 7).unwrap().id, 1);
+            assert_eq!(cache.enter_return(base, 9).unwrap().id, 4);
         }
 
         #[test]

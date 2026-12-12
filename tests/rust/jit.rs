@@ -3474,6 +3474,171 @@ fn jit_call_family_hands_frames_to_vm_without_replaying_effects() {
 }
 
 #[test]
+fn default_jit_reenters_osr_caller_after_interpreter_return() {
+    let script = r#"
+        let effects = 0, catches = 0;
+        const marker = {};
+        function small(value) {
+            effects++;
+            if (value === 84) throw marker;
+            return value + 1;
+        }
+        function caller(n) {
+            let sum = 0;
+            for (let i = 0; i < n; i++) {
+                try {
+                    sum += small(i);
+                    sum += 1; sum += 2; sum += 3; sum += 4;
+                    sum += 5; sum += 6; sum += 7; sum += 8;
+                } catch (error) {
+                    if (error !== marker) throw error;
+                    catches++;
+                    sum += 85;
+                    sum += 1; sum += 2; sum += 3; sum += 4;
+                    sum += 5; sum += 6; sum += 7; sum += 8;
+                }
+            }
+            return sum;
+        }
+        if (caller(1200) !== 763800 || effects !== 1200 || catches !== 1)
+            throw Error('interpreter return reentry result/effects');
+    "#;
+    run(script, false, false);
+    with_test_context(OptionsBuilder::new().jit(true).jit_stats(true), |mut cx| {
+        eval_checked(cx, script);
+        let backoff = cx.vm().jit_backoff_stats();
+        assert!(backoff.return_vm_entries > 0, "{backoff:?}");
+        assert_eq!(backoff.return_jit_entries, 0, "{backoff:?}");
+        assert!(backoff.return_native_instructions > 0, "{backoff:?}");
+        assert_eq!(backoff.return_short_exits, 0, "{backoff:?}");
+        eval_checked(cx, "if (effects !== 1200 || catches !== 1) throw Error('effects replayed');");
+        Heap::run_gc(cx, GcType::Normal);
+        eval_checked(cx, "if (caller(1200) !== 763800) throw Error('post-GC return');");
+        let after_gc = cx.vm().jit_backoff_stats();
+        assert!(after_gc.return_vm_entries > backoff.return_vm_entries, "{after_gc:?}");
+        eval_checked(cx, "if (effects !== 2400 || catches !== 2) throw Error('post-GC effects');");
+    });
+}
+
+#[test]
+fn return_after_callee_gc_must_rewarm_the_caller() {
+    let script = r#"
+        let calls = 0;
+        function step(i) {
+            calls++;
+            if (i === 100) gc.run();
+            return i;
+        }
+        function loop(n) {
+            let sum = 0;
+            for (let i = 0; i < n; i++) {
+                sum += step(i);
+                sum += 1; sum += 2; sum += 3; sum += 4;
+                sum += 5; sum += 6; sum += 7; sum += 8;
+            }
+            return sum;
+        }
+        if (loop(240) !== 37320 || calls !== 240) throw Error('return after GC');
+    "#;
+    with_test_context(
+        OptionsBuilder::new()
+            .jit(true)
+            .jit_stats(true)
+            .serialized_heap(None)
+            .expose_gc(true),
+        |mut cx| {
+            eval_checked(cx, script);
+            let stats = cx.vm().jit_stats();
+            assert!(stats.cache_invalidations > 0 && stats.compilations >= 2, "{stats:?}");
+            // At least one activation on each side of collection. Neither
+            // stretch alone has enough calls to reach this threshold.
+            let hits = cx.vm().jit_backoff_stats().return_vm_entries;
+            assert!(hits > 140 && hits < 200, "{hits} return entries");
+        },
+    );
+}
+
+#[test]
+fn default_jit_reenters_osr_caller_after_native_return() {
+    let script = r#"
+        let effects = 0;
+        function nativeCallee(value) {
+            let sum = 0;
+            for (let i = 0; i < 80; i++) sum += (i & 1) + value;
+            effects++;
+            return sum;
+        }
+        function caller(n) {
+            let sum = 0;
+            for (let i = 0; i < n; i++) {
+                sum += nativeCallee(i);
+                sum += 1; sum += 2; sum += 3; sum += 4;
+                sum += 5; sum += 6; sum += 7; sum += 8;
+            }
+            return sum;
+        }
+        if (caller(120) !== 580320 || effects !== 120)
+            throw Error('native return reentry result/effects');
+    "#;
+    run(script, false, false);
+    with_test_context(OptionsBuilder::new().jit(true).jit_stats(true), |mut cx| {
+        eval_checked(cx, script);
+        let backoff = cx.vm().jit_backoff_stats();
+        assert!(backoff.return_jit_entries > 0, "{backoff:?}");
+        assert!(backoff.return_native_instructions > 0, "{backoff:?}");
+        assert_eq!(backoff.return_short_exits, 0, "{backoff:?}");
+        eval_checked(cx, "if (effects !== 120) throw Error('effects replayed');");
+    });
+}
+
+#[test]
+fn return_reentry_requires_default_tier_and_long_suffix() {
+    let long_suffix = r#"
+        function small(value) { return value + 1; }
+        function caller(n) {
+            let sum = 0;
+            for (let i = 0; i < n; i++) {
+                sum += small(i);
+                sum += 1; sum += 2; sum += 3; sum += 4;
+                sum += 5; sum += 6; sum += 7; sum += 8;
+            }
+            return sum;
+        }
+        if (caller(1200) !== 763800) throw Error('explicit tier result');
+    "#;
+    with_test_context(
+        OptionsBuilder::new()
+            .jit(true)
+            .jit_stats(true)
+            .jit_read_tier(Some(JitReadTier::Own)),
+        |mut cx| {
+            eval_checked(cx, long_suffix);
+            let backoff = cx.vm().jit_backoff_stats();
+            assert_eq!(backoff.return_vm_entries, 0, "{backoff:?}");
+            assert_eq!(backoff.return_jit_entries, 0, "{backoff:?}");
+        },
+    );
+
+    let short_suffix = r#"
+        function small(value) { return value + 1; }
+        function caller(n) {
+            let sum = 0;
+            for (let i = 0; i < n; i++) sum += small(i);
+            return sum;
+        }
+        if (caller(1200) !== 720600) throw Error('short suffix result');
+    "#;
+    with_test_context(OptionsBuilder::new().jit(true).jit_stats(true), |mut cx| {
+        eval_checked(cx, short_suffix);
+        let backoff = cx.vm().jit_backoff_stats();
+        assert!(cx.vm().jit_stats().native_entries > 0, "{:?}", cx.vm().jit_stats());
+        assert_eq!(backoff.return_vm_entries, 0, "{backoff:?}");
+        assert_eq!(backoff.return_jit_entries, 0, "{backoff:?}");
+        assert_eq!(backoff.return_short_exits, 0, "{backoff:?}");
+    });
+}
+
+#[test]
 fn jit_exception_instructions_transfer_to_vm_once() {
     let script = r#"
         let cleanups = 0;
