@@ -1869,7 +1869,7 @@ mod windows {
             if !(8..=128).contains(&frame_size) || frame_size % 8 != 0 {
                 return None;
             }
-            while code.len() % 4 != 0 {
+            while !code.len().is_multiple_of(4) {
                 code.push(0);
             }
             let offset = u32::try_from(code.len()).ok()?;

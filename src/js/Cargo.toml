@@ -46,7 +46,7 @@ zerotrie.workspace = true
 zerovec.workspace = true
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
-tikv-jemallocator = "0.6"
+tikv-jemallocator.workspace = true
 
 [target.'cfg(all(target_os = "windows", target_arch = "x86_64"))'.dependencies]
 dynasmrt = "5.1"
@@ -65,8 +65,6 @@ jemalloc = []
 no_jemalloc = []
 # Return allocation errors instead of panicking
 alloc_error = []
-# Enable features only available on nightly (e.g. never_type)
-nightly = []
 
 [lints]
 workspace = true
