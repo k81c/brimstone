@@ -452,7 +452,7 @@ unsafe extern "C" fn jit_get_named_property<
     const STATS: bool,
     const ARRAY_LENGTH: bool,
     const PROTO: bool,
-    const STRING: bool,
+    const DEFAULT_READ: bool,
 >(
     vm: *mut VM,
     dest: i32,
@@ -462,7 +462,35 @@ unsafe extern "C" fn jit_get_named_property<
     let vm = unsafe { &mut *vm };
     let fp = vm.fp() as *mut u8;
     let receiver = unsafe { *(fp.offset(object as isize) as *const Value) };
-    let value = if receiver.is_object() {
+    let value = if DEFAULT_READ && receiver.is_pointer() {
+        let cache = vm.caches().get(cache as usize);
+        let result = VM::try_match_get_named_property_with_entry(cache, receiver);
+        if let Some((GetNamedPropertyCacheResult::Data(value), entry)) = result {
+            if STATS {
+                if matches!(cache, Cache::Polymorphic(_)) {
+                    vm.jit_backoff_stats.native_polymorphic_read_hits += 1;
+                }
+                match entry {
+                    Some(GetNamedPropertyCache::Proto { .. }) => {
+                        vm.jit_backoff_stats.native_proto_read_hits += 1;
+                        if receiver.is_string() {
+                            vm.jit_backoff_stats.native_string_proto_hits += 1;
+                        }
+                    }
+                    Some(GetNamedPropertyCache::StringLength) => {
+                        vm.jit_backoff_stats.native_string_length_hits += 1;
+                    }
+                    Some(GetNamedPropertyCache::ArrayLength) => {
+                        vm.jit_backoff_stats.native_array_length_hits += 1;
+                    }
+                    _ => {}
+                }
+            }
+            Some(value)
+        } else {
+            None
+        }
+    } else if receiver.is_object() {
         let object = receiver.as_object();
         let shape = object.shape_ptr();
         match vm.caches().get(cache as usize) {
@@ -496,29 +524,6 @@ unsafe extern "C" fn jit_get_named_property<
             }
             _ => None,
         }
-    } else if STRING && receiver.is_string() {
-        let cache = vm.caches().get(cache as usize);
-        let (cache, length) = match cache {
-            Cache::GetNamedProperty(cache @ GetNamedPropertyCache::StringLength) => {
-                (Some(cache), true)
-            }
-            Cache::GetNamedProperty(
-                cache @ GetNamedPropertyCache::Proto { is_accessor: false, .. },
-            ) => (Some(cache), false),
-            _ => (None, false),
-        };
-        let result = cache.and_then(|cache| match cache.try_match(receiver) {
-            GetNamedPropertyCacheResult::Data(value) => Some(value),
-            _ => None,
-        });
-        if STATS && result.is_some() {
-            if length {
-                vm.jit_backoff_stats.native_string_length_hits += 1;
-            } else {
-                vm.jit_backoff_stats.native_string_proto_hits += 1;
-            }
-        }
-        result
     } else {
         None
     };
@@ -7121,8 +7126,18 @@ impl VM {
         cache: Cache,
         receiver: Value,
     ) -> Option<GetNamedPropertyCacheResult> {
+        Self::try_match_get_named_property_with_entry(cache, receiver).map(|(result, _)| result)
+    }
+
+    // Return the entry that produced the result so JIT diagnostics can classify hits
+    // without repeating the polymorphic cache scan.
+    #[inline(always)]
+    fn try_match_get_named_property_with_entry(
+        cache: Cache,
+        receiver: Value,
+    ) -> Option<(GetNamedPropertyCacheResult, Option<GetNamedPropertyCache>)> {
         match cache {
-            Cache::GetNamedProperty(cache) => Some(cache.try_match(receiver)),
+            Cache::GetNamedProperty(cache) => Some((cache.try_match(receiver), Some(cache))),
             Cache::Polymorphic(entries) => {
                 for entry in entries.as_slice() {
                     // First uninitialized slot signals there are no more entries to check
@@ -7132,11 +7147,11 @@ impl VM {
 
                     match cache.try_match(receiver) {
                         GetNamedPropertyCacheResult::DifferentShape => {}
-                        result => return Some(result),
+                        result => return Some((result, Some(*cache))),
                     }
                 }
 
-                Some(GetNamedPropertyCacheResult::DifferentShape)
+                Some((GetNamedPropertyCacheResult::DifferentShape, None))
             }
             _ => None,
         }

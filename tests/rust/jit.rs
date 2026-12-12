@@ -111,11 +111,18 @@ fn string_index_and_length_keep_utf16_and_survive_collection() {
         assert!(before.native_string_index_hits > 1000, "{before:?}");
         assert!(before.native_string_length_hits > 1000, "{before:?}");
         assert!(before.native_backedges > 0, "{before:?}");
+        eval_checked(cx, r#"if (countLines("aaaZ", 8000) !== 0) throw Error("seed");"#);
         Heap::run_gc(cx, GcType::Normal);
+        // Recompile with other units so the interpreter cannot refill Z before the probe.
         eval_checked(cx, "checkStrings()");
         let after = cx.vm().jit_backoff_stats();
         assert!(after.native_string_index_hits > before.native_string_index_hits + 1000);
         assert!(after.native_string_length_hits > before.native_string_length_hits + 1000);
+        eval_checked(cx, r#"if (countLines("aaaZ", 8000) !== 0) throw Error("probe");"#);
+        let probed = cx.vm().jit_backoff_stats();
+        assert!(
+            probed.native_string_index_uncached_misses > after.native_string_index_uncached_misses
+        );
     });
 }
 
@@ -4420,4 +4427,90 @@ fn char_code_at_fast_path_is_disabled_for_explicit_read_tier() {
             assert_eq!(cx.vm().jit_backoff_stats().native_char_code_at_hits, 0);
         },
     );
+}
+
+#[test]
+fn polymorphic_and_prototype_reads_preserve_cache_guards() {
+    let setup = r#"
+        const parent = {value: 3};
+        const objects = [{value: 1}, {a: 0, value: 2}, Object.create(parent)];
+        const array = [];
+        Array.prototype.jitProbe = 7;
+        function poly(n) {
+            let sum = 0;
+            for (let i = 0; i < n; i++) sum += objects[i % 3].value;
+            return sum;
+        }
+        function proto(n) {
+            let sum = 0;
+            for (let i = 0; i < n; i++) sum += array.jitProbe;
+            return sum;
+        }
+        function missing(n) {
+            let count = 0;
+            for (let i = 0; i < n; i++) if (array.jitAbsent === undefined) count++;
+            return count;
+        }
+        if (poly(3000) !== 6000 || proto(3000) !== 21000 || missing(3000) !== 3000)
+            throw Error('initial cached values');
+    "#;
+    let invalidate = r#"
+        let reads = 0;
+        Object.defineProperty(parent, 'value', {
+            configurable: true, get() { reads++; return 4; }
+        });
+        if (poly(3000) !== 7000 || reads !== 1000) throw Error('stale PIC');
+        Object.defineProperty(parent, 'value', {value: 3});
+        if (poly(3000) !== 6000 || reads !== 1000) throw Error('restored PIC');
+    "#;
+    let changes = r#"
+        objects[1].value = 20;
+        Array.prototype.jitProbe = 11;
+        Array.prototype.jitAbsent = 42;
+        if (poly(3000) !== 24000 || proto(3000) !== 33000 || missing(3000) !== 0)
+            throw Error('changed cached values');
+        delete Array.prototype.jitAbsent;
+        if (missing(3000) !== 3000) throw Error('deleted prototype value');
+
+        let gets = 0, caught = 0;
+        const marker = {};
+        Object.defineProperty(Array.prototype, 'jitProbe', {
+            configurable: true,
+            get() { if (++gets === 150) throw marker; return 13; }
+        });
+        for (let i = 0; i < 200; i++) {
+            try {
+                if (proto(1) !== 13) throw Error('getter result');
+            } catch (e) {
+                if (e !== marker) throw e;
+                caught++;
+            }
+        }
+        if (gets !== 200 || caught !== 1) throw Error('getter replay or exception');
+        delete Array.prototype.jitProbe;
+    "#;
+    for (jit, tier) in [(false, None), (true, None), (true, Some(JitReadTier::Own))] {
+        with_test_context(
+            OptionsBuilder::new()
+                .jit(jit)
+                .jit_stats(jit)
+                .jit_read_tier(tier),
+            |mut cx| {
+                eval_checked(cx, setup);
+                if jit && tier.is_none() {
+                    let stats = cx.vm().jit_backoff_stats();
+                    assert!(stats.native_polymorphic_read_hits > 0, "{stats:?}");
+                    assert!(stats.native_proto_read_hits > 0, "{stats:?}");
+                }
+                eval_checked(cx, invalidate);
+                Heap::run_gc(cx, GcType::Normal);
+                eval_checked(cx, changes);
+                if tier.is_some() {
+                    let stats = cx.vm().jit_backoff_stats();
+                    assert_eq!(stats.native_polymorphic_read_hits, 0);
+                    assert_eq!(stats.native_proto_read_hits, 0);
+                }
+            },
+        );
+    }
 }

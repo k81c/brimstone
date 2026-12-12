@@ -60,6 +60,10 @@ pub struct JitMethodCallProfile {
 pub struct JitBackoffStats {
     pub native_get_named_property_hits: u64,
     pub native_get_named_property_misses: u64,
+    /// Successful reads from polymorphic caches, including prototype entries.
+    pub native_polymorphic_read_hits: u64,
+    /// Successful reads from Proto entries, including polymorphic caches.
+    pub native_proto_read_hits: u64,
     pub native_array_length_hits: u64,
     pub native_string_length_hits: u64,
     pub native_string_proto_hits: u64,
