@@ -1,5 +1,8 @@
 use std::{rc::Rc, sync::Mutex};
 
+#[path = "jit/string_keys.rs"]
+mod string_keys;
+
 use brimstone_core::{
     common::{
         error::FormatOptions,
@@ -1252,12 +1255,21 @@ fn overflow_and_type_guards_preserve_operands_and_effects() {
 
 #[test]
 fn hot_loop_type_guards_execute_coercion_once() {
-    for case in [
-        "let calls = 0; const x = { get valueOf() { calls++; return function() { calls++; return 2; }; } }; if (add(x) !== 32 || calls !== 2) throw Error('object');",
-        "let r = add('x'); if (r.length !== 31 || r[0] !== 'x') throw Error('string');",
-        "let caught = false; try { add(Symbol()); } catch (e) { caught = e instanceof TypeError; } if (!caught) throw Error('symbol');",
-        "if (add(-0) !== 30) throw Error('negative zero');",
-        "if (!Number.isNaN(add(NaN))) throw Error('NaN');",
+    for (case, expected_guard) in [
+        (
+            "let calls = 0; const x = { get valueOf() { calls++; return function() { calls++; return 2; }; } }; if (add(x) !== 32 || calls !== 2) throw Error('object');",
+            true,
+        ),
+        (
+            "let r = add('x'); if (r.length !== 31 || r[0] !== 'x') throw Error('string');",
+            true,
+        ),
+        (
+            "let caught = false; try { add(Symbol()); } catch (e) { caught = e instanceof TypeError; } if (!caught) throw Error('symbol');",
+            true,
+        ),
+        ("if (add(-0) !== 30) throw Error('negative zero');", false),
+        ("if (!Number.isNaN(add(NaN))) throw Error('NaN');", false),
     ] {
         let script = format!(
             r#"
@@ -1274,7 +1286,11 @@ fn hot_loop_type_guards_execute_coercion_once() {
         "#
         );
         let stats = differential(&script);
-        assert!(stats.guard_exits > 0, "no type guard for {case}: {stats:?}");
+        assert_eq!(
+            stats.guard_exits > 0,
+            expected_guard,
+            "unexpected type guard for {case}: {stats:?}"
+        );
     }
 }
 
@@ -3971,6 +3987,119 @@ fn jit_exception_instructions_transfer_to_vm_once() {
         }
         assert!(cx.vm().jit_stats().gc_safepoints >= 4);
     });
+}
+
+#[test]
+fn number_add_sub_mul_continue_in_native_code() {
+    for (opcode, body, a, b, expected) in [
+        ("Add", "x = a + b", "1.5", "2", "3.5"),
+        ("Sub", "x = a - b", "Infinity", "1", "Infinity"),
+        ("Mul", "x = a * b", "1.5", "2", "3"),
+        ("AddImm", "x = a + 1", "2147483647", "0", "2147483648"),
+        ("SubImm", "x = a - 1", "Infinity", "0", "Infinity"),
+        ("MulImm", "x = a * -2", "0", "0", "-0"),
+    ] {
+        let script = format!(
+            r#"
+            function f(a,b) {{ let x; for (let i=0;i<1400;i++) {{ {body}; }} return x; }}
+            if (!Object.is(f({a},{b}), {expected})) throw Error('{opcode}');
+        "#
+        );
+        run(&script, false, false);
+        with_test_context(OptionsBuilder::new().jit(true), |cx| eval_checked(cx, &script));
+        with_test_context(OptionsBuilder::new().jit(true).jit_stats(true), |mut cx| {
+            eval_checked(cx, &script);
+            assert!(
+                cx.vm().jit_backoff_stats().native_backedges > 100,
+                "{opcode}: no native loop progress"
+            );
+            assert!(
+                !cx.vm()
+                    .jit_exit_profiles()
+                    .iter()
+                    .any(|row| row.opcode == opcode
+                        && row.reason == 1
+                        && row.instruction_pc == row.exit_pc),
+                "{opcode} exited for Number operands: {:?}",
+                cx.vm().jit_exit_profiles()
+            );
+        });
+    }
+    differential(
+        r#"
+        function loop(a,b,mode) {
+            let x=a;
+            for (let i=0;i<1400;i++) {
+                if (mode === 0) x = x - b;
+                else if (mode === 1) x = b - x;
+                else x = x * b;
+            }
+            return x;
+        }
+        if (loop(Infinity,1,0) !== Infinity || loop(Infinity,1,1) !== Infinity ||
+            !Number.isNaN(loop(NaN,2,2)) || !Object.is(loop(-0,1,2),-0))
+            throw Error('aliased arithmetic');
+        function values(a,b) {
+            let x, y, z;
+            for (let i=0;i<1400;i++) { x=a+b; y=a-b; z=a*b; }
+            return [x,y,z];
+        }
+        let v=values(Infinity,Infinity);
+        if (v[0] !== Infinity || !Number.isNaN(v[1]) || v[2] !== Infinity) throw Error('infinity');
+        v=values(-0,-0);
+        if (!Object.is(v[0],-0) || !Object.is(v[1],0) || !Object.is(v[2],0)) throw Error('zero');
+    "#,
+    );
+}
+
+#[test]
+fn number_subtract_and_relational_comparisons_stay_native() {
+    let script = r#"
+        function f(units, other) {
+            let lt, le, gt, ge;
+            for (let i=0; i<1400; i++) {
+                units -= 1;
+                lt = units < other; le = units <= other;
+                gt = units > other; ge = units >= other;
+            }
+            return [units, lt, le, gt, ge];
+        }
+        let v = f(Infinity, 0);
+        if (v[0] !== Infinity || v[1] || v[2] || !v[3] || !v[4]) throw Error('infinity');
+        v = f(NaN, 0);
+        if (!Number.isNaN(v[0]) || v[1] || v[2] || v[3] || v[4]) throw Error('NaN');
+        v = f(-Infinity, -Infinity);
+        if (v[1] || !v[2] || v[3] || !v[4]) throw Error('negative infinity');
+    "#;
+    run(script, false, false);
+    with_test_context(OptionsBuilder::new().jit(true), |cx| eval_checked(cx, script));
+    with_test_context(OptionsBuilder::new().jit(true).jit_stats(true), |mut cx| {
+        eval_checked(cx, script);
+        assert!(cx.vm().jit_backoff_stats().native_backedges > 100);
+        let exits = cx.vm().jit_exit_profiles();
+        for opcode in [
+            "SubImm",
+            "LessThan",
+            "LessThanOrEqual",
+            "GreaterThan",
+            "GreaterThanOrEqual",
+        ] {
+            assert!(
+                !exits.iter().any(|row| row.opcode == opcode
+                    && row.reason == 1
+                    && row.instruction_pc == row.exit_pc),
+                "{opcode} guard exit: {exits:?}"
+            );
+        }
+    });
+    differential(
+        r#"
+        let calls = 0;
+        const value = { valueOf() { calls++; return 1; } };
+        function f(a) { let x; for (let i=0;i<100;i++) x = a < 2; return x; }
+        if (!f(value) || calls !== 100) throw Error('comparison coercion');
+    "#,
+    );
 }
 
 #[test]

@@ -393,46 +393,127 @@ unsafe extern "C" fn jit_get_index_or_string<const STATS: bool, const STRING_IND
     if !key_value.is_string() {
         return unsafe { jit_get_dense_index::<STATS>(vm, dest, object, key) };
     }
-    let string = key_value.as_string();
-    let value = if string.is_flat()
-        && receiver.is_object()
-        && receiver.as_object().shape_ptr().kind() == HeapItemKind::OrdinaryObject
-        && !receiver.as_object().shape_ptr().is_map_mode()
-    {
-        let flat = string.as_flat();
-        // Property keys are interned. Probe the weak intern table without inserting,
-        // allocating or retaining a pointer across this helper call.
-        let interned = if flat.is_interned() {
-            Some(flat)
-        } else {
-            crate::runtime::interned_strings::InternedStrings::strings(state.cx())
-                .get(&flat)
-                .copied()
-        };
-        interned.and_then(|name| {
-            let key = PropertyKey::from_raw_value(name.as_string().into());
-            let object = receiver.as_object();
-            let shape = object.shape_ptr();
-            let def = shape.lookup_own_property(key)?;
-            (!def.attributes.is_accessor()).then(|| object.lookup_location_unchecked(def.location))
-        })
-    } else {
-        None
-    };
-    if STATS {
-        if value.is_some() {
-            state.jit.backoff_stats.native_string_own_hits += 1;
-        } else {
-            state.jit.backoff_stats.native_string_own_misses += 1;
-        }
-    }
+    let value = try_get_string_property_chain::<STATS>(state, receiver, key_value.as_string());
     if let Some(value) = value {
-        unsafe {
-            *(fp.offset(dest as isize) as *mut Value) = value;
-        }
+        unsafe { *(fp.offset(dest as isize) as *mut Value) = value };
         1
     } else {
+        if STATS {
+            state.jit.backoff_stats.native_string_own_misses += 1;
+        }
         0
+    }
+}
+
+// Walk only ordinary objects, without allocating or calling JS. Digit-leading
+// strings fall back because canonical array indices use separate storage.
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+fn try_get_string_property_chain<const STATS: bool>(
+    state: &mut VM,
+    receiver: Value,
+    string: HeapPtr<crate::runtime::string_value::StringValue>,
+) -> Option<Value> {
+    if !string.is_flat() {
+        if STATS {
+            state.jit.backoff_stats.native_string_key_nonflat_misses += 1;
+        }
+        return None;
+    }
+    if !receiver.is_object() {
+        if STATS {
+            state.jit.backoff_stats.native_string_key_nonobject_misses += 1;
+        }
+        return None;
+    }
+    let first_shape = receiver.as_object().shape_ptr();
+    if first_shape.kind() != HeapItemKind::OrdinaryObject {
+        if STATS {
+            state.jit.backoff_stats.native_string_key_nonordinary_misses += 1;
+        }
+        return None;
+    }
+    if STATS && first_shape.is_map_mode() {
+        state.jit.backoff_stats.native_string_key_map_misses += 1;
+    }
+    let flat = string.as_flat();
+    if flat.len() != 0 && (b'0' as u16..=b'9' as u16).contains(&flat.code_unit_at(0)) {
+        return None;
+    }
+    let name = if flat.is_interned() {
+        Some(flat)
+    } else {
+        crate::runtime::interned_strings::InternedStrings::strings(state.cx())
+            .get(&flat)
+            .copied()
+    };
+    if STATS && name.is_none() {
+        state
+            .jit
+            .backoff_stats
+            .native_string_key_not_interned_misses += 1;
+    }
+    let key = PropertyKey::from_raw_value(name?.as_string().into());
+    let mut next = Some(receiver.as_object());
+    for depth in 0..8 {
+        let Some(object) = next else {
+            if STATS {
+                state.jit.backoff_stats.native_string_lookup_absent_hits += 1;
+            }
+            return Some(Value::undefined());
+        };
+        let shape = object.shape_ptr();
+        // Object.prototype has an immutable prototype, but ordinary named
+        // reads. Its properties can change, so inspect its live slots too.
+        if !matches!(
+            shape.kind(),
+            HeapItemKind::OrdinaryObject | HeapItemKind::ObjectPrototypeObject
+        ) {
+            return None;
+        }
+        let value = if shape.is_map_mode() {
+            match object.map_mode_cached_location(key) {
+                MapModeCachedLocation::Found(location, flags) if !flags.is_accessor() => {
+                    Some(object.lookup_cached_location_unchecked(location))
+                }
+                MapModeCachedLocation::NotFound => None,
+                _ => return None,
+            }
+        } else if let Some(def) = shape.lookup_own_property(key) {
+            if def.attributes.is_accessor() {
+                if STATS && depth == 0 {
+                    state.jit.backoff_stats.native_string_key_accessor_misses += 1;
+                }
+                return None;
+            }
+            Some(object.lookup_location_unchecked(def.location))
+        } else {
+            if STATS && depth == 0 {
+                state.jit.backoff_stats.native_string_key_absent_own_misses += 1;
+            }
+            None
+        };
+        if let Some(value) = value {
+            if STATS {
+                if depth == 0 {
+                    state.jit.backoff_stats.native_string_own_hits += 1;
+                    if shape.is_map_mode() {
+                        state.jit.backoff_stats.native_string_lookup_map_own_hits += 1;
+                    }
+                } else {
+                    state.jit.backoff_stats.native_string_lookup_proto_hits += 1;
+                }
+            }
+            return Some(value);
+        }
+        next = shape.prototype_ptr();
+    }
+    if next.is_none() {
+        if STATS {
+            state.jit.backoff_stats.native_string_lookup_absent_hits += 1;
+        }
+        Some(Value::undefined())
+    } else {
+        None
     }
 }
 

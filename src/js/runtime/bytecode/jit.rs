@@ -1,5 +1,5 @@
-//! Experimental JIT. All values remain in the interpreter's frame. Arithmetic-only
-//! code is leaf-only; code calling helpers has registered x64 unwind data.
+//! Experimental JIT. All values remain in the interpreter's frame. Bodies with
+//! any helper call, including numeric slow paths, have registered x64 unwind data.
 //! Generated code contains no movable GC pointers.
 
 #[derive(Default, Clone, Copy, Debug)]
@@ -168,7 +168,21 @@ pub struct JitBackoffStats {
     pub native_dense_index_hits: u64,
     pub native_dense_index_misses: u64,
     pub native_string_own_hits: u64,
+    /// Final string-key lookup fallbacks, after the prototype walk.
     pub native_string_own_misses: u64,
+    /// Original own-only probe classifications, recorded where reached. These
+    /// can include cases subsequently resolved by the prototype walk and do not
+    /// partition final misses (digit-leading keys fall back before lookup).
+    pub native_string_key_nonflat_misses: u64,
+    pub native_string_key_nonobject_misses: u64,
+    pub native_string_key_nonordinary_misses: u64,
+    pub native_string_key_map_misses: u64,
+    pub native_string_key_not_interned_misses: u64,
+    pub native_string_key_absent_own_misses: u64,
+    pub native_string_key_accessor_misses: u64,
+    pub native_string_lookup_absent_hits: u64,
+    pub native_string_lookup_proto_hits: u64,
+    pub native_string_lookup_map_own_hits: u64,
     pub native_null_compare_hits: u64,
     pub native_null_compare_misses: u64,
     pub native_backedges: u64,
@@ -498,10 +512,23 @@ mod windows {
             return Value::empty().as_raw_bits();
         }
         let (left, right) = (left.as_number(), right.as_number());
+        if op >= 6 {
+            let result = match op {
+                6 => left < right,
+                7 => left <= right,
+                8 => left > right,
+                9 => left >= right,
+                _ => unreachable!(),
+            };
+            return Value::bool(result).as_raw_bits();
+        }
         let result = match op {
             0 => left / right,
             1 => left % right,
             2 => crate::runtime::numeric_operations::number_exponentiate(left, right),
+            3 => left + right,
+            4 => left - right,
+            5 => left * right,
             _ => unreachable!(),
         };
         Value::number(result).as_raw_bits()
@@ -738,7 +765,10 @@ mod windows {
                 | Self::Numeric
                 | Self::NumberBinary
                 | Self::TruthinessBranch
-                | Self::LogNot => true,
+                | Self::LogNot
+                | Self::AddSub
+                | Self::Mul
+                | Self::Relational => true,
                 Self::Mov
                 | Self::Immediate
                 | Self::Literal
@@ -746,9 +776,6 @@ mod windows {
                 | Self::BitNot
                 | Self::Bitwise
                 | Self::IncDec
-                | Self::AddSub
-                | Self::Mul
-                | Self::Relational
                 | Self::Jump
                 | Self::Return
                 | Self::Raise
@@ -1219,6 +1246,49 @@ mod windows {
                 ; jne =>$miss
                 ; mov $reg, eax
             ); }; }
+            let numeric_slow = if matches!(route, Route::AddSub | Route::Mul | Route::Relational) {
+                ops.new_dynamic_label()
+            } else {
+                fallback
+            };
+            // The helper only handles Numbers and never allocates or coerces. Both
+            // operands are read before storing, including when registers alias.
+            macro_rules! emit_number_binary {
+                () => {{
+                    let d = reg(0)?;
+                    let l = reg(1)?;
+                    let immediate = matches!(instr.opcode(), OpCode::DivImm | OpCode::RemImm
+                        | OpCode::AddImm | OpCode::SubImm | OpCode::MulImm);
+                    let op = match instr.opcode() {
+                        OpCode::Div | OpCode::DivImm => 0,
+                        OpCode::Rem | OpCode::RemImm => 1,
+                        OpCode::Exp => 2,
+                        OpCode::Add | OpCode::AddImm => 3,
+                        OpCode::Sub | OpCode::SubImm => 4,
+                        OpCode::Mul | OpCode::MulImm => 5,
+                        OpCode::LessThan => 6,
+                        OpCode::LessThanOrEqual => 7,
+                        OpCode::GreaterThan => 8,
+                        OpCode::GreaterThanOrEqual => 9,
+                        _ => unreachable!(),
+                    };
+                    let helper = jit_number_binary as *const () as i64;
+                    dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
+                        ; mov rax, QWORD [rcx+l]);
+                    if immediate {
+                        let bits = Value::number(instr.get_raw_operand_signed(2) as i32).as_raw_bits() as i64;
+                        dynasm!(ops ; mov rdx, QWORD bits);
+                    } else {
+                        let r = reg(2)?;
+                        dynasm!(ops ; mov rdx, QWORD [rcx+r]);
+                    }
+                    let empty = Value::empty().as_raw_bits() as i64;
+                    dynasm!(ops ; mov rcx, rax ; mov r8d, op ; mov rax, QWORD helper ; call rax
+                        ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
+                        ; mov r8, QWORD empty ; cmp rax, r8 ; je =>fallback
+                        ; mov QWORD [rcx+d], rax);
+                }};
+            }
             match route {
                 Route::CheckEmpty => {
                     let slot = reg(0)?;
@@ -1543,30 +1613,7 @@ mod windows {
                     dynasm!(ops ; =>done);
                 }
                 Route::NumberBinary => {
-                    let d = reg(0)?;
-                    let l = reg(1)?;
-                    let immediate = matches!(instr.opcode(), OpCode::DivImm | OpCode::RemImm);
-                    let op = match instr.opcode() {
-                        OpCode::Div | OpCode::DivImm => 0,
-                        OpCode::Rem | OpCode::RemImm => 1,
-                        _ => 2,
-                    };
-                    let helper = jit_number_binary as *const () as i64;
-                    dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
-                        ; mov rax, QWORD [rcx+l]);
-                    if immediate {
-                        let bits = Value::number(instr.get_raw_operand_signed(2) as i32)
-                            .as_raw_bits() as i64;
-                        dynasm!(ops ; mov rdx, QWORD bits);
-                    } else {
-                        let r = reg(2)?;
-                        dynasm!(ops ; mov rdx, QWORD [rcx+r]);
-                    }
-                    let empty = Value::empty().as_raw_bits() as i64;
-                    dynasm!(ops ; mov rcx, rax ; mov r8d, op ; mov rax, QWORD helper ; call rax
-                        ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
-                        ; mov r8, QWORD empty ; cmp rax, r8 ; je =>fallback
-                        ; mov QWORD [rcx+d], rax);
+                    emit_number_binary!();
                 }
                 Route::BitNot => {
                     let d = reg(0)?;
@@ -1673,10 +1720,12 @@ mod windows {
                             reg(2)?
                         };
                         match instr.opcode() {
-                            OpCode::Add => c_add_reg(&mut ops, d, l, r, smi_tag, tag, fallback),
-                            OpCode::Sub => c_sub_reg(&mut ops, d, l, r, smi_tag, tag, fallback),
-                            OpCode::AddImm => c_add_imm(&mut ops, d, l, r, smi_tag, tag, fallback),
-                            _ => c_sub_imm(&mut ops, d, l, r, smi_tag, tag, fallback),
+                            OpCode::Add => c_add_reg(&mut ops, d, l, r, smi_tag, tag, numeric_slow),
+                            OpCode::Sub => c_sub_reg(&mut ops, d, l, r, smi_tag, tag, numeric_slow),
+                            OpCode::AddImm => {
+                                c_add_imm(&mut ops, d, l, r, smi_tag, tag, numeric_slow)
+                            }
+                            _ => c_sub_imm(&mut ops, d, l, r, smi_tag, tag, numeric_slow),
                         }
                     } else if codegen == Codegen::B {
                         stencil_count += 1;
@@ -1706,21 +1755,21 @@ mod windows {
                         patch(store + 2, &tag.to_le_bytes());
                         patch(store + 16, &d.to_le_bytes());
                         ops.extend(bytes[..21].iter().copied());
-                        dynasm!(ops ; jne =>fallback);
+                        dynasm!(ops ; jne =>numeric_slow);
                         if immediate {
                             ops.extend(bytes[27..overflow].iter().copied());
                         } else {
                             ops.extend(bytes[27..51].iter().copied());
-                            dynasm!(ops ; jne =>fallback);
+                            dynasm!(ops ; jne =>numeric_slow);
                             ops.extend(bytes[57..overflow].iter().copied());
                         }
-                        dynasm!(ops ; jo =>fallback);
+                        dynasm!(ops ; jo =>numeric_slow);
                         ops.extend(bytes[store..].iter().copied());
                     } else {
-                        load_smi!(l, r9d);
+                        load_smi!(l, r9d, numeric_slow);
                         if matches!(instr.opcode(), OpCode::Add | OpCode::Sub) {
                             let r = reg(2)?;
-                            load_smi!(r, r10d);
+                            load_smi!(r, r10d, numeric_slow);
                         } else {
                             let v = instr.get_raw_operand_signed(2) as i32;
                             dynasm!(ops ; mov r10d, v);
@@ -1730,7 +1779,7 @@ mod windows {
                         } else {
                             dynasm!(ops ; sub r9d, r10d);
                         }
-                        dynasm!(ops ; jo =>fallback ; mov rax, QWORD tag ; or rax, r9 ; mov QWORD [rcx+d], rax);
+                        dynasm!(ops ; jo =>numeric_slow ; mov rax, QWORD tag ; or rax, r9 ; mov QWORD [rcx+d], rax);
                     }
                 }
                 Route::Mul => {
@@ -1739,7 +1788,7 @@ mod windows {
                     if codegen == Codegen::C {
                         stencil_count += 1;
                         if instr.opcode() == OpCode::Mul {
-                            c_mul_reg(&mut ops, d, l, reg(2)?, smi_tag, tag, fallback);
+                            c_mul_reg(&mut ops, d, l, reg(2)?, smi_tag, tag, numeric_slow);
                         } else {
                             c_mul_imm(
                                 &mut ops,
@@ -1748,14 +1797,14 @@ mod windows {
                                 instr.get_raw_operand_signed(2) as i32,
                                 smi_tag,
                                 tag,
-                                fallback,
+                                numeric_slow,
                             );
                         }
                     } else {
-                        load_smi!(l, r9d);
+                        load_smi!(l, r9d, numeric_slow);
                         if instr.opcode() == OpCode::Mul {
                             let r = reg(2)?;
-                            load_smi!(r, r10d);
+                            load_smi!(r, r10d, numeric_slow);
                         } else {
                             let v = instr.get_raw_operand_signed(2) as i32;
                             dynasm!(ops ; mov r10d, v);
@@ -1763,9 +1812,9 @@ mod windows {
                         // A zero product with opposite signs is negative zero in JS.
                         let nonzero = ops.new_dynamic_label();
                         dynasm!(ops ; mov r11d, r9d ; xor r11d, r10d
-                        ; imul r9d, r10d ; jo =>fallback
+                        ; imul r9d, r10d ; jo =>numeric_slow
                         ; test r9d, r9d ; jnz =>nonzero
-                        ; test r11d, r11d ; js =>fallback
+                        ; test r11d, r11d ; js =>numeric_slow
                         ; =>nonzero ; mov rax, QWORD tag ; or rax, r9
                         ; mov QWORD [rcx+d], rax);
                     }
@@ -1784,11 +1833,11 @@ mod windows {
                     let l = reg(1)?;
                     let r = reg(2)?;
                     if codegen == Codegen::A {
-                        load_smi!(l, r9d);
-                        load_smi!(r, r10d);
+                        load_smi!(l, r9d, numeric_slow);
+                        load_smi!(r, r10d, numeric_slow);
                     } else if codegen == Codegen::C {
                         stencil_count += 1;
-                        c_compare_load(&mut ops, l, r, smi_tag, fallback);
+                        c_compare_load(&mut ops, l, r, smi_tag, numeric_slow);
                     } else {
                         stencil_count += 1;
                         let (load, left, right) = (B_LOAD, B_LEFT, B_RIGHT);
@@ -1797,14 +1846,14 @@ mod windows {
                             load,
                             &[(3, &l.to_le_bytes()), (17, &smi_tag.to_le_bytes())],
                         );
-                        dynasm!(ops ; jne =>fallback);
+                        dynasm!(ops ; jne =>numeric_slow);
                         stencil(&mut ops, left, &[]);
                         stencil(
                             &mut ops,
                             load,
                             &[(3, &r.to_le_bytes()), (17, &smi_tag.to_le_bytes())],
                         );
-                        dynasm!(ops ; jne =>fallback);
+                        dynasm!(ops ; jne =>numeric_slow);
                         stencil(&mut ops, right, &[]);
                     }
                     dynasm!(ops ; cmp r9d, r10d);
@@ -1961,8 +2010,13 @@ mod windows {
             // Every basic block falls through to the next generated instruction.
             // Put cold exits out of the fallthrough path.
             let after = ops.new_dynamic_label();
-            dynasm!(ops ; jmp =>after
-                ; =>fallback ; mov rax, QWORD ((1u64 << 32) | pc as u64) as i64 ; jmp >exit
+            dynasm!(ops ; jmp =>after);
+            if matches!(route, Route::AddSub | Route::Mul | Route::Relational) {
+                dynasm!(ops ; =>numeric_slow);
+                emit_number_binary!();
+                dynasm!(ops ; jmp =>after);
+            }
+            dynasm!(ops ; =>fallback ; mov rax, QWORD ((1u64 << 32) | pc as u64) as i64 ; jmp >exit
                 ; =>unsupported ; mov rax, QWORD ((3u64 << 32) | pc as u64) as i64 ; jmp >exit
                 ; =>budget);
             if direct_gc {
