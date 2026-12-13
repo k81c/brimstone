@@ -1,10 +1,11 @@
-//! Bounded OSR code cache. Addresses in the keys are valid only until the next moving GC.
+//! Bounded cache of function bodies shared by function, loop and return entries. Addresses in the keys are valid only until the next moving GC.
 
 use std::{collections::HashMap, rc::Rc};
 
 use super::jit::{Code, JitStats};
 
-type Key = (usize, usize);
+type Key = usize;
+type Activation = (Rc<Code>, bool, u64, *const u8);
 
 const DEFAULT_LIMIT: usize = 256;
 const MAX_LIMIT: usize = 384;
@@ -70,6 +71,8 @@ pub(super) struct CodeCache {
     // Negative filter for the interpreter's very common return path. Collisions
     // and stale bits after eviction can only cause an extra exact lookup.
     filter: [u64; FILTER_WORDS],
+    // Negative hint for function entry. Stale bits after eviction are harmless.
+    function_filter: [u64; FILTER_WORDS],
     clock: u64,
     bytes: usize,
     limit: usize,
@@ -92,6 +95,7 @@ impl CodeCache {
             entries: HashMap::new(),
             returns: HashMap::new(),
             filter: [0; FILTER_WORDS],
+            function_filter: [0; FILTER_WORDS],
             clock: 0,
             bytes: 0,
             limit,
@@ -100,6 +104,12 @@ impl CodeCache {
 
     pub fn contains_key(&self, key: &Key) -> bool {
         self.entries.contains_key(key)
+    }
+
+    pub fn supports_entry(&self, base: usize, pc: usize, is_function: bool) -> bool {
+        self.entries
+            .get(&base)
+            .is_some_and(|(code, _)| code.entry_target(pc, is_function).is_some())
     }
 
     pub fn insert(&mut self, key: Key, code: Code, stats: &mut JitStats) -> Option<Key> {
@@ -111,25 +121,14 @@ impl CodeCache {
                 .min_by_key(|(_, (_, usage))| usage.priority(self.clock))
                 .unwrap();
             let (removed, _) = self.entries.remove(&old).unwrap();
-            if !removed.continuations().is_empty() {
-                // Two OSR headers of one function can own the same return sites.
-                // Keep using an already cached sibling if the latest owner goes.
-                for &(pc, _) in removed.continuations() {
-                    let addr = old.0 + pc;
-                    if let Some(site) = self.returns.get_mut(&addr)
-                        && site.owner == old
-                    {
-                        if let Some((&key, (code, _))) =
-                            self.entries.iter().find(|(key, (code, _))| {
-                                key.0 == old.0 && code.continuation_target(pc).is_some()
-                            })
-                        {
-                            site.owner = key;
-                            site.id = code.id;
-                        } else {
-                            self.returns.remove(&addr);
-                        }
-                    }
+            for &(pc, _) in removed.continuations() {
+                let addr = old + pc;
+                if self
+                    .returns
+                    .get(&addr)
+                    .is_some_and(|site| site.owner == old)
+                {
+                    self.returns.remove(&addr);
                 }
             }
             self.bytes -= removed.size();
@@ -140,11 +139,15 @@ impl CodeCache {
         };
         self.bytes += code.size();
         for &(pc, _) in code.continuations() {
-            let addr = key.0 + pc;
+            let addr = key + pc;
             self.filter[(addr >> 6) % FILTER_WORDS] |= 1 << (addr & 63);
             let site = self.returns.entry(addr).or_default();
             site.owner = key;
             site.id = code.id;
+        }
+        if code.entry_target(0, true).is_some() {
+            let hash = key >> 3;
+            self.function_filter[(hash >> 6) % FILTER_WORDS] |= 1 << (hash & 63);
         }
         self.entries.insert(key, (Rc::new(code), Usage::default()));
         stats.cache_peak_entries = stats.cache_peak_entries.max(self.entries.len());
@@ -152,18 +155,42 @@ impl CodeCache {
         victim
     }
 
-    pub fn enter(&mut self, key: &Key) -> Option<(Rc<Code>, bool, u64)> {
-        let (code, usage) = self
-            .entries
-            .get_mut(key)
-            .expect("missing compiled OSR entry");
-        let (enter, retry, generation) = code.enter();
-        if !enter {
+    // Outer None means cold or unavailable; inner None is a site in cooldown.
+    // Find the site and its target together, keeping the executable alive in the result.
+    pub fn enter_site(
+        &mut self,
+        base: usize,
+        pc: usize,
+        is_function: bool,
+        require_active: bool,
+    ) -> Option<Option<Activation>> {
+        let (code, usage) = self.entries.get_mut(&base)?;
+        let (site, target) = code.entry_target(pc, is_function)?;
+        if require_active && !site.active() {
             return None;
         }
-        self.clock = self.clock.saturating_add(1);
-        usage.touch(self.clock);
-        Some((code.clone(), retry, generation))
+        Some(site.enter().map(|(retry, generation)| {
+            self.clock = self.clock.saturating_add(1);
+            usage.touch(self.clock);
+            (code.clone(), retry, generation, target)
+        }))
+    }
+
+    #[cfg(test)]
+    pub fn enter(
+        &mut self,
+        base: usize,
+        pc: usize,
+        is_function: bool,
+    ) -> Option<(Rc<Code>, bool, u64)> {
+        self.enter_site(base, pc, is_function, false)?
+            .map(|(code, retry, generation, _)| (code, retry, generation))
+    }
+
+    #[inline(always)]
+    pub fn may_enter_function(&self, base: usize) -> bool {
+        let hash = base >> 3;
+        self.function_filter[(hash >> 6) % FILTER_WORDS] & (1 << (hash & 63)) != 0
     }
 
     #[inline(always)]
@@ -174,17 +201,17 @@ impl CodeCache {
     pub fn has_return(&self, base: usize, addr: usize) -> bool {
         self.returns
             .get(&addr)
-            .is_some_and(|site| site.owner.0 == base)
+            .is_some_and(|site| site.owner == base)
     }
 
-    // For --jit-stats only. Keep the normal return path independent of cache size.
+    // Used only to classify return misses under --jit-stats.
     pub fn has_function(&self, base: usize) -> bool {
-        self.entries.keys().any(|key| key.0 == base)
+        self.entries.contains_key(&base)
     }
 
     pub fn enter_return(&mut self, base: usize, pc: usize) -> Option<Rc<Code>> {
         let site = self.returns.get_mut(&base.checked_add(pc)?)?;
-        if site.owner.0 != base || !site.admit() {
+        if site.owner != base || !site.admit() {
             return None;
         }
         let (code, usage) = self.entries.get_mut(&site.owner)?;
@@ -199,7 +226,7 @@ impl CodeCache {
     pub fn record_return(&mut self, base: usize, pc: usize, code_id: u64, completed: u32) {
         // Reentrant code or GC may already have replaced this site.
         if let Some(site) = self.returns.get_mut(&(base + pc))
-            && site.owner.0 == base
+            && site.owner == base
             && site.id == code_id
         {
             site.observe(completed);
@@ -213,6 +240,7 @@ impl CodeCache {
         self.entries.clear();
         self.returns.clear();
         self.filter.fill(0);
+        self.function_filter.fill(0);
         self.bytes = 0;
         self.clock = 0;
     }

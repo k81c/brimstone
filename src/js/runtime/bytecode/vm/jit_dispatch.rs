@@ -18,17 +18,17 @@ pub(super) enum Next {
 /// Keep the candidate off the VM so reentrant dispatch cannot consume it.
 pub(super) struct Dispatch {
     candidate: Option<JitEntryOrigin>,
-    allow_return: bool,
+    allow_calls: bool,
 }
 
 impl Dispatch {
     pub(super) fn new(vm: &VM) -> Self {
-        let allow_return = vm.cx().options.jit
+        let allow_calls = vm.cx().options.jit
             && vm.cx().options.jit_read_tier.is_none()
             && vm.jit.effectful_depth == 0
             && vm.jit.named_store_helper_depth == 0
             && vm.jit.method_call_depth == 0;
-        Self { candidate: None, allow_return }
+        Self { candidate: None, allow_calls }
     }
 
     #[inline(always)]
@@ -36,9 +36,29 @@ impl Dispatch {
         self.candidate = (to.addr() < from.addr()).then_some(JitEntryOrigin::Osr);
     }
 
+    /// Both ordinary Call paths reach here only after the VM has pushed a JS
+    /// frame and initialized the receiver, arguments and local registers.
+    #[inline(always)]
+    pub(super) fn on_call(&mut self, vm: &VM) {
+        if !self.allow_calls || vm.jit.function_threshold == 0 {
+            return;
+        }
+        let function = vm.stack_frame().closure().function_ptr();
+        if !function.is_generator()
+            && !function.is_async()
+            && (!vm.jit.function_cached_only
+                || vm
+                    .jit
+                    .code
+                    .may_enter_function(function.bytecode().as_ptr() as usize))
+        {
+            self.candidate = Some(JitEntryOrigin::Function);
+        }
+    }
+
     #[inline(always)]
     pub(super) fn on_return(&mut self, vm: &VM, pc: *const u8) {
-        if self.allow_return && vm.jit.code.may_resume_at(pc.addr()) {
+        if self.allow_calls && vm.jit.code.may_resume_at(pc.addr()) {
             self.candidate = Some(JitEntryOrigin::VmReturn);
         }
     }
@@ -56,12 +76,16 @@ impl Dispatch {
     }
 
     fn after_exit(&mut self, vm: &mut VM, outcome: JitDispatchOutcome) -> Next {
-        let JitDispatchOutcome::Continue { mut pc, reason, normal_return } = outcome else {
+        let JitDispatchOutcome::Continue { mut pc, reason, normal_call, normal_return } = outcome
+        else {
             return Next::Return;
         };
 
+        if normal_call {
+            self.on_call(vm);
+        }
         // Only normal JS returns can borrow a live continuation. No warmup here.
-        if normal_return && self.allow_return {
+        if normal_return && self.allow_calls {
             if vm.cx().options.jit_stats {
                 let caller = vm.stack_frame().closure().function_ptr();
                 let base = caller.bytecode().as_ptr() as usize;

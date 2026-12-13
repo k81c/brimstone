@@ -811,6 +811,278 @@ fn unsupported_loop_entry_is_rejected_without_disabling_other_entries_in_functio
 }
 
 #[test]
+fn two_hot_loop_headers_share_one_body_and_keep_distinct_entry_pcs() {
+    let script = r#"
+        function choose(first) {
+            let i = 0, value = 0;
+            if (first) {
+                while (i < 320) { value += i; i++; }
+            } else {
+                while (i < 320) { value += 3; i++; }
+            }
+            return value;
+        }
+        if (choose(true) !== 51040 || choose(false) !== 960) throw Error('loop result');
+    "#;
+    run(script, false, false);
+    with_test_context(OptionsBuilder::new().jit(true).jit_stats(true), |mut cx| {
+        eval_checked(cx, script);
+        let stats = cx.vm().jit_stats();
+        assert_eq!(stats.compilations, 1, "{stats:?}");
+        assert_eq!(stats.cache_peak_entries, 1);
+        assert!(stats.shared_osr_entries > 0, "{stats:?}");
+        let exits = cx.vm().jit_exit_profiles();
+        assert!(
+            exits.iter().any(|a| exits.iter().any(|b| {
+                a.code_id == b.code_id
+                    && a.entry_pc != b.entry_pc
+                    && a.native_backedges_to_entry > 0
+                    && b.native_backedges_to_entry > 0
+            })),
+            "{exits:?}"
+        );
+    });
+}
+
+#[test]
+fn function_entry_reuses_an_osr_compilation() {
+    let definition = r#"
+        function warmed(x) {
+            x += 1; x += 2; x += 3; x += 4;
+            x += 5; x += 6; x += 7; x += 8;
+            if (x > 36) {
+                for (let i = 0; i < 320; i++) x += 3;
+            }
+            return x;
+        }
+        if (warmed(1) !== 997) throw Error('loop result');
+    "#;
+    let calls = "if (warmed(0) !== 36) throw Error('wrong entry label');".repeat(128);
+    run(&format!("{definition}{calls}"), false, false);
+    with_test_context(OptionsBuilder::new().jit(true).jit_stats(true), |mut cx| {
+        eval_checked(cx, definition);
+        let first = cx.vm().jit_stats();
+        assert!(first.osr_entries > 0 && first.function_entries == 0, "{first:?}");
+        eval_checked(cx, &calls);
+        let shared = cx.vm().jit_stats();
+        assert!(shared.function_entries > 0, "{shared:?}");
+        assert_eq!(shared.function_compilations, 0);
+        assert_eq!(shared.compilations, 1);
+        assert_eq!(shared.cache_peak_code_bytes, first.cache_peak_code_bytes);
+    });
+}
+
+#[test]
+fn cached_only_function_warmup_requires_an_osr_body() {
+    const CHILD: &str = "BRIMSTONE_TEST_CACHED_ONLY_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "rust::jit::cached_only_function_warmup_requires_an_osr_body",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("BRIMSTONE_JIT_FUNCTION_CACHED_ONLY", "1")
+            .env("BRIMSTONE_JIT_FUNCTION_THRESHOLD", "3")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "cached-only subprocess failed: {stdout}\n{stderr}");
+        assert!(stdout.contains("1 passed"), "child test did not run: {stdout}\n{stderr}");
+        return;
+    }
+
+    with_test_context(OptionsBuilder::new().jit(true).jit_stats(true), |mut cx| {
+        eval_checked(
+            cx,
+            r#"
+            function cachedOnly(x) {
+                x += 1; x += 2; x += 3; x += 4;
+                x += 5; x += 6; x += 7; x += 8;
+                if (x > 36) { for (let i = 0; i < 320; i++) x += 3; }
+                return x;
+            }
+        "#,
+        );
+        let call = "if (cachedOnly(0) !== 36) throw Error('wrong result');";
+        eval_checked(cx, &call.repeat(12));
+        let cold = cx.vm().jit_stats();
+        assert_eq!(cold.compilations, 0, "{cold:?}");
+        assert_eq!(cold.function_entries, 0, "{cold:?}");
+        assert_eq!(cold.rejected_functions, 0, "{cold:?}");
+
+        eval_checked(cx, "if (cachedOnly(1) !== 997) throw Error('OSR');");
+        let osr = cx.vm().jit_stats();
+        assert!(osr.osr_entries > 0, "{osr:?}");
+        assert_eq!(osr.function_compilations, 0, "{osr:?}");
+        eval_checked(cx, &call.repeat(2));
+        assert_eq!(cx.vm().jit_stats().function_entries, 0);
+        eval_checked(cx, call);
+        let shared = cx.vm().jit_stats();
+        assert!(shared.function_entries > 0, "{shared:?}");
+        assert_eq!(shared.function_compilations, 0, "{shared:?}");
+        assert_eq!(shared.compilations, osr.compilations, "{shared:?}");
+        Heap::run_gc(cx, GcType::Normal);
+        eval_checked(cx, &call.repeat(4));
+        let after_gc = cx.vm().jit_stats();
+        assert_eq!(after_gc.function_entries, shared.function_entries, "{after_gc:?}");
+        assert_eq!(after_gc.function_compilations, 0, "{after_gc:?}");
+        eval_checked(cx, "if (cachedOnly(1) !== 997) throw Error('OSR after GC');");
+        let recompiled = cx.vm().jit_stats();
+        assert!(recompiled.osr_entries > after_gc.osr_entries, "{recompiled:?}");
+        eval_checked(cx, &call.repeat(2));
+        assert_eq!(cx.vm().jit_stats().function_entries, shared.function_entries);
+        eval_checked(cx, call);
+        let rewarmed = cx.vm().jit_stats();
+        assert!(rewarmed.function_entries > shared.function_entries, "{rewarmed:?}");
+        assert_eq!(rewarmed.function_compilations, 0, "{rewarmed:?}");
+    });
+}
+
+#[test]
+fn osr_reuses_function_body_after_a_guard_exit_without_profiling() {
+    // A non-Smi input forces the first add back into the VM. The later loop
+    // must warm its own OSR site in the already compiled function.
+    let definition = r#"
+        function first(x) {
+            x += 1; x += 2; x += 3; x += 4;
+            x += 5; x += 6; x += 7; x += 8;
+            if (x > 36) {
+                for (let i = 0; i < 320; i++) x += 3;
+            }
+            return x;
+        }
+    "#;
+    let warm = "if (first(0) !== 36) throw Error('wrong prefix');".repeat(128);
+    let loop_call = r#"
+        let hits = 0;
+        if (first({valueOf() { hits++; return 1; }}) !== 997 || hits !== 1)
+            throw Error('wrong fallback or OSR');
+    "#;
+    run(&format!("{definition}{warm}{loop_call}"), false, false);
+    with_test_context(OptionsBuilder::new().jit(true).jit_stats(false), |mut cx| {
+        eval_checked(cx, definition);
+        eval_checked(cx, &warm);
+        let first = cx.vm().jit_stats();
+        assert_eq!(first.function_compilations, 1, "{first:?}");
+        assert_eq!(first.osr_entries, 0, "{first:?}");
+        eval_checked(cx, loop_call);
+        let shared = cx.vm().jit_stats();
+        assert!(
+            shared.guard_exits > first.guard_exits && shared.shared_osr_entries > 0,
+            "{shared:?}"
+        );
+        assert_eq!(shared.compilations, 1);
+    });
+}
+
+#[test]
+fn loopless_function_enters_from_vm_calls_and_rewarms_after_gc() {
+    // Unroll the caller to exclude all OSR and native-to-JS handoffs.
+    let definition = r#"
+        function adjust(a, b) {
+            let x = a + b;
+            x += 1; x += 2; x += 3; x += 4;
+            x += 5; x += 6; x += 7; x += 8;
+            return x;
+        }
+    "#;
+    let calls = "if (adjust(8, 9, 10) !== 53) throw Error('bad result');".repeat(128);
+    run(&format!("{definition}{calls}"), false, false);
+    with_test_context(OptionsBuilder::new().jit(true).jit_stats(true), |mut cx| {
+        eval_checked(cx, definition);
+        eval_checked(cx, &calls);
+        let warm = cx.vm().jit_stats();
+        assert_eq!(warm.function_compilations, 1, "{warm:?}");
+        assert_eq!(warm.osr_entries, 0, "{warm:?}");
+        assert!(warm.function_entries > 0 && warm.native_entries == warm.function_entries);
+        Heap::run_gc(cx, GcType::Normal);
+        eval_checked(cx, "if (adjust(1, 2) !== 39) throw Error('after GC');");
+        let cold = cx.vm().jit_stats();
+        assert!(cold.cache_invalidations > warm.cache_invalidations);
+        assert_eq!(cold.function_entries, warm.function_entries);
+        eval_checked(cx, &calls);
+        let again = cx.vm().jit_stats();
+        assert!(again.function_entries > cold.function_entries);
+        assert_eq!(again.function_compilations, 2, "{again:?}");
+    });
+    with_test_context(
+        OptionsBuilder::new()
+            .jit(true)
+            .jit_stats(true)
+            .jit_read_tier(Some(JitReadTier::Own)),
+        |mut cx| {
+            eval_checked(cx, definition);
+            eval_checked(cx, &calls);
+            assert_eq!(cx.vm().jit_stats().native_entries, 0);
+        },
+    );
+}
+
+#[test]
+fn native_call_enters_loopless_callee_and_returns_or_throws_once() {
+    let script = r#"
+        let effects = 0, caught = 0;
+        const marker = {};
+        const obj = {
+            bias: 1,
+            add(n) {
+                let x = n + this.bias;
+                x += 1; x += 2; x += 3; x += 4;
+                x += 5; x += 6; x += 7; x += 8;
+                effects++;
+                if (n === 301) throw marker;
+                return x;
+            }
+        };
+        function caller(count) {
+            let sum = 0;
+            for (let i = 0; i < count; i++) {
+                try {
+                    sum += obj.add(i);
+                    sum += 1; sum += 2; sum += 3; sum += 4;
+                    sum += 5; sum += 6; sum += 7; sum += 8;
+                } catch (e) {
+                    if (e !== marker) throw e;
+                    caught++;
+                }
+            }
+            return sum;
+        }
+        if (caller(64) !== 6688 || effects !== 64 || caught !== 0) throw Error('warmup');
+    "#;
+    let throwing =
+        "if (caller(400) !== 108626 || effects !== 464 || caught !== 1) throw Error('call/throw');";
+    run(&format!("{script}{throwing}"), false, false);
+    with_test_context(OptionsBuilder::new().jit(true).jit_stats(true), |mut cx| {
+        eval_checked(cx, script);
+        // Exactly the default warmup count. Omitting even one native Call
+        // handoff would leave the loopless method below the entry threshold.
+        assert!(
+            cx.vm()
+                .jit_exit_profiles()
+                .iter()
+                .any(|row| row.opcode == "CallWithReceiver" && row.reason == 9)
+        );
+        assert_eq!(cx.vm().jit_stats().function_entries, 1);
+        eval_checked(cx, throwing);
+        let stats = cx.vm().jit_stats();
+        assert!(stats.osr_entries > 0 && stats.function_entries > 0, "{stats:?}");
+        let returns = cx.vm().jit_backoff_stats();
+        assert!(returns.return_jit_entries > 0, "{returns:?}");
+        assert_eq!(
+            stats.native_entries,
+            stats.osr_entries
+                + stats.function_entries
+                + returns.return_vm_entries
+                + returns.return_jit_entries
+        );
+    });
+}
+
+#[test]
 fn backedge_entry_handles_fused_loops_and_call_returns() {
     with_test_context(OptionsBuilder::new().jit(true).jit_stats(true), |mut cx| {
         eval_checked(
@@ -3478,7 +3750,9 @@ fn default_jit_reenters_osr_caller_after_interpreter_return() {
     let script = r#"
         let effects = 0, catches = 0;
         const marker = {};
-        function small(value) {
+        // Keep the return into caller in the VM even once check() gets hot.
+        function small(value) { return check(value); }
+        function check(value) {
             effects++;
             if (value === 84) throw marker;
             return value + 1;

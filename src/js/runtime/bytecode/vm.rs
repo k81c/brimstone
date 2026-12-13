@@ -900,7 +900,13 @@ impl VM {
 
                     // Publish and reload PC around the potentially allocating call
                     self.publish_pc_after(instr);
+                    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+                    let caller_fp = self.fp().addr();
                     let new_pc = maybe_throw!(self.$func::<$width>(instr));
+                    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+                    if self.fp().addr() != caller_fp {
+                        jit.on_call(self);
+                    }
                     set_local_pc!(new_pc)
                 }};
             }

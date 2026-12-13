@@ -8,6 +8,7 @@ pub(super) struct JitState {
     pub(super) backoff_stats: super::super::jit::JitBackoffStats,
     pub(super) opcode_stats: Option<Box<[super::super::jit::JitOpcodeStats; OpCode::ALL.len()]>>,
     pub(super) exit_profiles: Vec<super::super::jit::JitExitProfile>,
+    pub(super) activation_exit_profiles: Vec<super::super::jit::JitActivationExitProfile>,
     pub(super) method_call_profiles: Vec<super::super::jit::JitMethodCallProfile>,
     pub(super) next_code_id: u64,
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
@@ -24,6 +25,12 @@ pub(super) struct JitState {
     pub(super) code: super::super::code_cache::CodeCache,
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     pub(super) hot: std::collections::HashMap<(usize, usize), u32>,
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    pub(super) function_hot: std::collections::HashMap<usize, u32>,
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    pub(super) function_threshold: u32,
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    pub(super) function_cached_only: bool,
 }
 
 impl JitState {
@@ -33,6 +40,7 @@ impl JitState {
             backoff_stats: Default::default(),
             opcode_stats: stats_enabled.then(|| Box::new([Default::default(); OpCode::ALL.len()])),
             exit_profiles: Vec::new(),
+            activation_exit_profiles: Vec::new(),
             method_call_profiles: Vec::new(),
             next_code_id: 0,
             #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
@@ -49,6 +57,37 @@ impl JitState {
             code: super::super::code_cache::CodeCache::new(),
             #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
             hot: std::collections::HashMap::new(),
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            function_hot: std::collections::HashMap::new(),
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            function_threshold: std::env::var("BRIMSTONE_JIT_FUNCTION_THRESHOLD")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(64)
+                .min(u32::MAX - 1),
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            function_cached_only: std::env::var("BRIMSTONE_JIT_FUNCTION_CACHED_ONLY")
+                .is_ok_and(|value| value == "1"),
+        }
+    }
+
+    // Remember rejections until GC or the bounded warmup table is cleared.
+    // Rejecting one PC must not block a different entry into the same body.
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    pub(super) fn reject_entry(&mut self, bytes: &[u8], offset: usize, is_function: bool) {
+        let base = bytes.as_ptr().addr();
+        if is_function {
+            self.function_hot.insert(base, u32::MAX);
+            self.stats.rejected_functions += 1;
+        } else {
+            self.hot.insert((base, offset), u32::MAX);
+            self.stats.rejected_compilations += 1;
+            if let Some(stats) = &mut self.opcode_stats {
+                let opcode =
+                    super::super::instruction::decode_width_and_opcode_at_index(bytes, offset)
+                        .opcode;
+                stats[opcode as usize].rejected_compilations += 1;
+            }
         }
     }
 
@@ -57,6 +96,7 @@ impl JitState {
     pub(super) fn invalidate_for_gc(&mut self) {
         self.code.clear(&mut self.stats);
         self.hot.clear();
+        self.function_hot.clear();
         self.string_units.fill(None);
         self.code_epoch = self.code_epoch.wrapping_add(1);
     }

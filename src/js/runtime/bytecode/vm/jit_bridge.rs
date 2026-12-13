@@ -583,13 +583,19 @@ unsafe extern "C" fn jit_set_named_property_combined(
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum JitEntryOrigin {
     Osr,
+    Function,
     VmReturn,
     JitReturn,
 }
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 pub(super) enum JitDispatchOutcome {
-    Continue { pc: *const u8, reason: u32, normal_return: bool },
+    Continue {
+        pc: *const u8,
+        reason: u32,
+        normal_return: bool,
+        normal_call: bool,
+    },
     Return,
 }
 
@@ -598,6 +604,7 @@ pub(super) enum JitDispatchOutcome {
 #[repr(C)]
 pub(in crate::runtime::bytecode) struct JitHelperResult {
     pub(in crate::runtime::bytecode) resume_target: *const u8,
+    pub(in crate::runtime::bytecode) entry_pc: usize,
     pub(in crate::runtime::bytecode) native_backedges: u64,
     pub(in crate::runtime::bytecode) native_backedges_to_entry: u64,
     code_epoch: u64,
@@ -1281,6 +1288,10 @@ impl VM {
             })
     }
 
+    pub fn jit_activation_exit_profiles(&self) -> &[super::super::jit::JitActivationExitProfile] {
+        &self.jit.activation_exit_profiles
+    }
+
     pub fn jit_exit_profiles(&self) -> &[super::super::jit::JitExitProfile] {
         &self.jit.exit_profiles
     }
@@ -1362,7 +1373,7 @@ impl VM {
     ) -> Option<EvalResult<JitDispatchOutcome>> {
         use super::super::jit::{JitExitControl, JitExitKind};
 
-        let mut first_osr_start = None;
+        let mut first_entry_start = None;
         let function = self.stack_frame().closure().function_ptr();
         let bytes = function.bytecode();
         let base = bytes.as_ptr() as usize;
@@ -1370,179 +1381,214 @@ impl VM {
         if offset >= bytes.len() {
             return None;
         }
-        let (code, retry, generation) = if origin != JitEntryOrigin::Osr {
+        let is_function = origin == JitEntryOrigin::Function;
+        let is_entry = matches!(origin, JitEntryOrigin::Osr | JitEntryOrigin::Function);
+        let (code, retry, generation, resume_target) = if !is_entry {
             let Some(code) = self.jit.code.enter_return(base, offset) else {
                 if self.cx().options.jit_stats && self.jit.code.has_return(base, pc as usize) {
                     self.jit.backoff_stats.return_suppressed += 1;
                 }
                 return None;
             };
-            (code, false, 0)
+            let target = code.continuation_target(offset)?;
+            (code, false, 0, target)
         } else {
-            let key = (base, offset);
-            if !self.jit.code.contains_key(&key) {
-                if self.jit.hot.len() >= 256 && !self.jit.hot.contains_key(&key) {
-                    self.jit.hot.clear();
+            if is_function
+                && (self.cx().options.jit_read_tier.is_some() || self.jit.function_threshold == 0)
+            {
+                return None;
+            }
+            if let Some(entry) = self.jit.code.enter_site(base, offset, is_function, true) {
+                let Some(entry) = entry else {
+                    self.jit.backoff_stats.suppressed_entries += 1;
+                    return None;
+                };
+                self.jit.backoff_stats.retries += u64::from(entry.1);
+                entry
+            } else {
+                // A miss is not a rejection: a later OSR compilation can make
+                // this entry eligible. Count only calls to an eligible body.
+                if is_function
+                    && self.jit.function_cached_only
+                    && !self.jit.code.supports_entry(base, offset, true)
+                {
+                    return None;
                 }
-                let count = self.jit.hot.entry(key).or_default();
+                let key = (base, offset);
+                let threshold = if is_function {
+                    self.jit.function_threshold
+                } else {
+                    32
+                };
+                let count = if is_function {
+                    if self.jit.function_hot.len() >= 256
+                        && !self.jit.function_hot.contains_key(&base)
+                    {
+                        self.jit.function_hot.clear();
+                    }
+                    self.jit.function_hot.entry(base).or_default()
+                } else {
+                    if self.jit.hot.len() >= 256 && !self.jit.hot.contains_key(&key) {
+                        self.jit.hot.clear();
+                    }
+                    self.jit.hot.entry(key).or_default()
+                };
                 if *count == u32::MAX {
                     return None;
                 }
-                *count = count.saturating_add(1);
-                if *count < 32 {
+                *count = count.saturating_add(1).min(threshold);
+                if *count < threshold {
                     return None;
                 }
-                let Some(code) = super::super::jit::compile(
-                    function,
-                    offset,
-                    self.cx().options.jit_read_tier,
-                    self.cx().options.jit_method_call_site,
-                    self.cx().options.jit_stats,
-                    match (self.cx().options.jit_stats, self.cx().options.jit_read_tier) {
-                        (true, None) => jit_get_named_property::<true, true, true, true>,
-                        (false, None) => jit_get_named_property::<false, true, true, true>,
-                        (
-                            true,
-                            Some(
-                                crate::common::options::JitReadTier::MethodProto
-                                | crate::common::options::JitReadTier::MethodCall
-                                | crate::common::options::JitReadTier::MethodBitAnd
-                                | crate::common::options::JitReadTier::MethodSmiCompare,
-                            ),
-                        ) => jit_get_named_property::<true, true, true, false>,
-                        (
-                            false,
-                            Some(
-                                crate::common::options::JitReadTier::MethodProto
-                                | crate::common::options::JitReadTier::MethodCall
-                                | crate::common::options::JitReadTier::MethodBitAnd
-                                | crate::common::options::JitReadTier::MethodSmiCompare,
-                            ),
-                        ) => jit_get_named_property::<false, true, true, false>,
-                        (
-                            true,
-                            Some(
-                                crate::common::options::JitReadTier::ArrayLength
-                                | crate::common::options::JitReadTier::DenseIndex
-                                | crate::common::options::JitReadTier::DenseMul
-                                | crate::common::options::JitReadTier::DenseMulNot
-                                | crate::common::options::JitReadTier::StringOwn
-                                | crate::common::options::JitReadTier::StringOwnMulImm
-                                | crate::common::options::JitReadTier::MethodNull,
-                            ),
-                        ) => jit_get_named_property::<true, true, false, false>,
-                        (
-                            false,
-                            Some(
-                                crate::common::options::JitReadTier::ArrayLength
-                                | crate::common::options::JitReadTier::DenseIndex
-                                | crate::common::options::JitReadTier::DenseMul
-                                | crate::common::options::JitReadTier::DenseMulNot
-                                | crate::common::options::JitReadTier::StringOwn
-                                | crate::common::options::JitReadTier::StringOwnMulImm
-                                | crate::common::options::JitReadTier::MethodNull,
-                            ),
-                        ) => jit_get_named_property::<false, true, false, false>,
-                        (true, _) => jit_get_named_property::<true, false, false, false>,
-                        (false, _) => jit_get_named_property::<false, false, false, false>,
-                    },
-                    match (self.cx().options.jit_stats, self.cx().options.jit_read_tier) {
-                        (true, None) => jit_get_index_or_string::<true, true>,
-                        (false, None) => jit_get_index_or_string::<false, true>,
-                        (
-                            true,
-                            Some(
-                                crate::common::options::JitReadTier::StringOwn
-                                | crate::common::options::JitReadTier::StringOwnMulImm
-                                | crate::common::options::JitReadTier::MethodNull
-                                | crate::common::options::JitReadTier::MethodProto
-                                | crate::common::options::JitReadTier::MethodCall
-                                | crate::common::options::JitReadTier::MethodBitAnd
-                                | crate::common::options::JitReadTier::MethodSmiCompare,
-                            ),
-                        ) => jit_get_index_or_string::<true, false>,
-                        (
-                            false,
-                            Some(
-                                crate::common::options::JitReadTier::StringOwn
-                                | crate::common::options::JitReadTier::StringOwnMulImm
-                                | crate::common::options::JitReadTier::MethodNull
-                                | crate::common::options::JitReadTier::MethodProto
-                                | crate::common::options::JitReadTier::MethodCall
-                                | crate::common::options::JitReadTier::MethodBitAnd
-                                | crate::common::options::JitReadTier::MethodSmiCompare,
-                            ),
-                        ) => jit_get_index_or_string::<false, false>,
-                        (true, _) => jit_get_dense_index::<true>,
-                        (false, _) => jit_get_dense_index::<false>,
-                    },
-                    jit_load_scope,
-                    jit_store_scope,
-                    jit_numeric,
-                    jit_load_constant,
-                    jit_load_global,
-                    if self.cx().options.jit_stats {
-                        jit_null_compare::<true>
-                    } else {
-                        jit_null_compare::<false>
-                    },
-                    jit_strict_compare,
-                    self.cx().options.jit_direct_gc_stress,
-                    self.cx().options.jit_set_named_property_resume,
-                    self.cx().options.jit_set_named_property_combined,
-                    jit_direct_gc,
-                    if self.cx().options.jit_polymorphic_own_store {
-                        jit_set_named_property::<true>
-                    } else {
-                        jit_set_named_property::<false>
-                    },
-                    jit_set_named_property_miss,
-                    jit_set_named_property_combined,
-                    if self.cx().options.jit_stats {
-                        jit_call_with_receiver::<true>
-                    } else {
-                        jit_call_with_receiver::<false>
-                    },
-                    self.jit.next_code_id,
-                ) else {
-                    // Rejections last until GC or the bounded hot table is cleared.
-                    self.jit.hot.insert(key, u32::MAX);
-                    self.jit.stats.rejected_compilations += 1;
-                    if let Some(stats) = &mut self.jit.opcode_stats {
-                        let opcode = super::super::instruction::decode_width_and_opcode_at_index(
-                            bytes, offset,
-                        )
-                        .opcode;
-                        stats[opcode as usize].rejected_compilations += 1;
+                if self.jit.code.contains_key(&base) {
+                    if !self.jit.code.supports_entry(base, offset, is_function) {
+                        self.jit.reject_entry(bytes, offset, is_function);
+                        return None;
                     }
+                } else {
+                    let Some(code) = super::super::jit::compile(
+                        function,
+                        offset,
+                        is_function,
+                        self.cx().options.jit_read_tier,
+                        self.cx().options.jit_method_call_site,
+                        self.cx().options.jit_stats,
+                        match (self.cx().options.jit_stats, self.cx().options.jit_read_tier) {
+                            (true, None) => jit_get_named_property::<true, true, true, true>,
+                            (false, None) => jit_get_named_property::<false, true, true, true>,
+                            (
+                                true,
+                                Some(
+                                    crate::common::options::JitReadTier::MethodProto
+                                    | crate::common::options::JitReadTier::MethodCall
+                                    | crate::common::options::JitReadTier::MethodBitAnd
+                                    | crate::common::options::JitReadTier::MethodSmiCompare,
+                                ),
+                            ) => jit_get_named_property::<true, true, true, false>,
+                            (
+                                false,
+                                Some(
+                                    crate::common::options::JitReadTier::MethodProto
+                                    | crate::common::options::JitReadTier::MethodCall
+                                    | crate::common::options::JitReadTier::MethodBitAnd
+                                    | crate::common::options::JitReadTier::MethodSmiCompare,
+                                ),
+                            ) => jit_get_named_property::<false, true, true, false>,
+                            (
+                                true,
+                                Some(
+                                    crate::common::options::JitReadTier::ArrayLength
+                                    | crate::common::options::JitReadTier::DenseIndex
+                                    | crate::common::options::JitReadTier::DenseMul
+                                    | crate::common::options::JitReadTier::DenseMulNot
+                                    | crate::common::options::JitReadTier::StringOwn
+                                    | crate::common::options::JitReadTier::StringOwnMulImm
+                                    | crate::common::options::JitReadTier::MethodNull,
+                                ),
+                            ) => jit_get_named_property::<true, true, false, false>,
+                            (
+                                false,
+                                Some(
+                                    crate::common::options::JitReadTier::ArrayLength
+                                    | crate::common::options::JitReadTier::DenseIndex
+                                    | crate::common::options::JitReadTier::DenseMul
+                                    | crate::common::options::JitReadTier::DenseMulNot
+                                    | crate::common::options::JitReadTier::StringOwn
+                                    | crate::common::options::JitReadTier::StringOwnMulImm
+                                    | crate::common::options::JitReadTier::MethodNull,
+                                ),
+                            ) => jit_get_named_property::<false, true, false, false>,
+                            (true, _) => jit_get_named_property::<true, false, false, false>,
+                            (false, _) => jit_get_named_property::<false, false, false, false>,
+                        },
+                        match (self.cx().options.jit_stats, self.cx().options.jit_read_tier) {
+                            (true, None) => jit_get_index_or_string::<true, true>,
+                            (false, None) => jit_get_index_or_string::<false, true>,
+                            (
+                                true,
+                                Some(
+                                    crate::common::options::JitReadTier::StringOwn
+                                    | crate::common::options::JitReadTier::StringOwnMulImm
+                                    | crate::common::options::JitReadTier::MethodNull
+                                    | crate::common::options::JitReadTier::MethodProto
+                                    | crate::common::options::JitReadTier::MethodCall
+                                    | crate::common::options::JitReadTier::MethodBitAnd
+                                    | crate::common::options::JitReadTier::MethodSmiCompare,
+                                ),
+                            ) => jit_get_index_or_string::<true, false>,
+                            (
+                                false,
+                                Some(
+                                    crate::common::options::JitReadTier::StringOwn
+                                    | crate::common::options::JitReadTier::StringOwnMulImm
+                                    | crate::common::options::JitReadTier::MethodNull
+                                    | crate::common::options::JitReadTier::MethodProto
+                                    | crate::common::options::JitReadTier::MethodCall
+                                    | crate::common::options::JitReadTier::MethodBitAnd
+                                    | crate::common::options::JitReadTier::MethodSmiCompare,
+                                ),
+                            ) => jit_get_index_or_string::<false, false>,
+                            (true, _) => jit_get_dense_index::<true>,
+                            (false, _) => jit_get_dense_index::<false>,
+                        },
+                        jit_load_scope,
+                        jit_store_scope,
+                        jit_numeric,
+                        jit_load_constant,
+                        jit_load_global,
+                        if self.cx().options.jit_stats {
+                            jit_null_compare::<true>
+                        } else {
+                            jit_null_compare::<false>
+                        },
+                        jit_strict_compare,
+                        self.cx().options.jit_direct_gc_stress,
+                        self.cx().options.jit_set_named_property_resume,
+                        self.cx().options.jit_set_named_property_combined,
+                        jit_direct_gc,
+                        if self.cx().options.jit_polymorphic_own_store {
+                            jit_set_named_property::<true>
+                        } else {
+                            jit_set_named_property::<false>
+                        },
+                        jit_set_named_property_miss,
+                        jit_set_named_property_combined,
+                        if self.cx().options.jit_stats {
+                            jit_call_with_receiver::<true>
+                        } else {
+                            jit_call_with_receiver::<false>
+                        },
+                        self.jit.next_code_id,
+                    ) else {
+                        self.jit.reject_entry(bytes, offset, is_function);
+                        return None;
+                    };
+                    if self.jit.stats.native_entries == 0
+                        && std::env::var_os("BRIMSTONE_JIT_TIMING").is_some()
+                    {
+                        first_entry_start = Some(std::time::Instant::now());
+                    }
+                    if let Some(old) = self.jit.code.insert(base, code, &mut self.jit.stats) {
+                        // A discarded entry must warm up again. An active caller
+                        // retains its Rc and will check the epoch before resuming.
+                        self.jit.hot.retain(|(base, _), _| *base != old);
+                        self.jit.function_hot.remove(&old);
+                        self.jit.code_epoch = self.jit.code_epoch.wrapping_add(1);
+                    }
+                    self.jit.next_code_id = self.jit.next_code_id.saturating_add(1);
+                    self.jit.stats.compilations += 1;
+                    self.jit.stats.function_compilations += u64::from(is_function);
+                }
+                let Some(entry) = self.jit.code.enter_site(base, offset, is_function, false)?
+                else {
+                    self.jit.backoff_stats.suppressed_entries += 1;
                     return None;
                 };
-                if self.jit.stats.native_entries == 0
-                    && std::env::var_os("BRIMSTONE_JIT_TIMING").is_some()
-                {
-                    first_osr_start = Some(std::time::Instant::now());
-                }
-                if let Some(old) = self.jit.code.insert(key, code, &mut self.jit.stats) {
-                    // A discarded entry must warm up again. An active caller
-                    // retains its Rc and will check the epoch before resuming.
-                    self.jit.hot.remove(&old);
-                    self.jit.code_epoch = self.jit.code_epoch.wrapping_add(1);
-                }
-                self.jit.next_code_id = self.jit.next_code_id.saturating_add(1);
-                self.jit.stats.compilations += 1;
+                self.jit.backoff_stats.retries += u64::from(entry.1);
+                entry
             }
-            let Some(entry) = self.jit.code.enter(&key) else {
-                self.jit.backoff_stats.suppressed_entries += 1;
-                return None;
-            };
-            self.jit.backoff_stats.retries += u64::from(entry.1);
-            entry
         };
-        let (entry_pc, resume_target) = if origin == JitEntryOrigin::Osr {
-            (code.entry, std::ptr::null())
-        } else {
-            (offset, code.continuation_target(offset)?)
-        };
+        let entry_pc = offset;
         let fp = self.fp() as *mut u8;
         // Bytecode is produced by the VM's trusted compiler, which guarantees
         // that register operands address slots in this frame. Native code
@@ -1551,6 +1597,7 @@ impl VM {
         let vm = self as *mut VM;
         let mut helper_result = JitHelperResult {
             resume_target,
+            entry_pc,
             native_backedges: 0,
             native_backedges_to_entry: 0,
             code_epoch: self.jit.code_epoch,
@@ -1560,35 +1607,66 @@ impl VM {
             origin: JitEffectOrigin::NamedStore,
             error: None,
         };
-        let first_osr_setup = first_osr_start.map(|start| start.elapsed());
-        let first_osr_run = first_osr_start.map(|_| std::time::Instant::now());
+        let first_entry_setup = first_entry_start.map(|start| start.elapsed());
+        let first_entry_run = first_entry_start.map(|_| std::time::Instant::now());
         let result = unsafe { code.run(fp, super::super::jit::BUDGET, vm, &raw mut helper_result) };
-        if let (Some(setup), Some(run)) = (first_osr_setup, first_osr_run) {
+        if let (Some(setup), Some(run)) = (first_entry_setup, first_entry_run) {
             eprintln!(
-                "jit-first-osr post_publish_setup_ns={} first_slice_ns={}",
+                "jit-first-{} post_publish_setup_ns={} first_slice_ns={}",
+                if is_function { "function" } else { "osr" },
                 setup.as_nanos(),
                 run.elapsed().as_nanos()
             );
         }
         let decoded = super::super::jit::decode_jit_exit(result, super::super::jit::BUDGET);
-        if self.cx().options.jit_stats {
+        // Capture the raw opcode before terminal execution can move or pop the frame.
+        let profile_opcode = if self.cx().options.jit_stats {
             self.jit.backoff_stats.native_backedges += helper_result.native_backedges;
-        }
+            Some(helper_result.instruction_opcode.unwrap_or_else(|| {
+                let function = self.stack_frame().closure().function_ptr();
+                let instruction_pc = helper_result.instruction_offset.unwrap_or(decoded.offset);
+                super::super::instruction::decode_width_and_opcode_at_index(
+                    function.bytecode(),
+                    instruction_pc as usize,
+                )
+                .opcode
+            }))
+        } else {
+            None
+        };
+        // A pending Raise/Suspend may still fail allocation in the VM. Charge
+        // it only when completion is known, just like native_instructions.
+        let record_activation = |vm: &mut Self, completed| {
+            if let Some(opcode) = profile_opcode {
+                let name = match origin {
+                    JitEntryOrigin::Function => "function",
+                    JitEntryOrigin::Osr => "osr",
+                    JitEntryOrigin::VmReturn => "vm_return",
+                    JitEntryOrigin::JitReturn => "jit_return",
+                };
+                super::super::jit::JitActivationExitProfile::record(
+                    &mut vm.jit.activation_exit_profiles,
+                    name,
+                    origin as u8,
+                    decoded.kind as u8,
+                    opcode as usize,
+                    completed,
+                    || (format!("{:?}", decoded.kind), format!("{:?}", opcode)),
+                );
+            }
+        };
         self.jit.stats.native_entries += 1;
         if origin == JitEntryOrigin::Osr {
             self.jit.stats.osr_entries += 1;
+            self.jit.stats.shared_osr_entries +=
+                u64::from(offset != code.entry || code.entry_is_function);
+        } else if is_function {
+            self.jit.stats.function_entries += 1;
         } else {
             match origin {
                 JitEntryOrigin::VmReturn => self.jit.backoff_stats.return_vm_entries += 1,
                 JitEntryOrigin::JitReturn => self.jit.backoff_stats.return_jit_entries += 1,
-                JitEntryOrigin::Osr => unreachable!(),
-            }
-            if let Some(completed) = decoded.completed {
-                self.jit.backoff_stats.return_native_instructions += u64::from(completed);
-                self.jit.backoff_stats.return_short_exits += u64::from(completed <= 8);
-                self.jit
-                    .code
-                    .record_return(base, entry_pc, code.id, completed);
+                JitEntryOrigin::Osr | JitEntryOrigin::Function => unreachable!(),
             }
         }
         if decoded.control == JitExitControl::AllocTerminal {
@@ -1597,6 +1675,7 @@ impl VM {
                 if helper_result.origin == JitEffectOrigin::NamedStore {
                     self.jit.backoff_stats.set_named_property_alloc_exits += 1;
                 }
+                record_activation(self, None);
                 return Some(Err(error));
             }
             unreachable!("JIT allocation exit without allocation error");
@@ -1652,8 +1731,19 @@ impl VM {
                 Ok(None) => {}
                 Err(error @ EvalError::Value(_)) => helper_result.error = Some(error),
                 #[cfg(feature = "alloc_error")]
-                Err(error @ EvalError::Alloc(_)) => return Some(Err(error)),
+                Err(error @ EvalError::Alloc(_)) => {
+                    record_activation(self, None);
+                    return Some(Err(error));
+                }
             }
+        }
+        record_activation(self, decoded.completed);
+        if !is_entry && let Some(completed) = decoded.completed {
+            self.jit.backoff_stats.return_native_instructions += u64::from(completed);
+            self.jit.backoff_stats.return_short_exits += u64::from(completed <= 8);
+            self.jit
+                .code
+                .record_return(base, entry_pc, code.id, completed);
         }
         let suspend_throw = pending_suspend && helper_result.error.is_some();
 
@@ -1710,8 +1800,10 @@ impl VM {
                     .instruction_offset
                     .expect("handoff has an origin") as usize
             };
-            if origin == JitEntryOrigin::Osr {
+            if is_entry {
                 code.record_exit(
+                    entry_pc,
+                    is_function,
                     instruction_pc,
                     reason,
                     completed,
@@ -1745,6 +1837,12 @@ impl VM {
                     pc: self.published_pc(),
                     reason,
                     normal_return: pending_return,
+                    normal_call: !pending_return
+                        && !pending_suspend
+                        && matches!(
+                            helper_result.instruction_opcode,
+                            Some(OpCode::Call | OpCode::CallWithReceiver | OpCode::CallVarargs)
+                        ),
                 }
             }));
         }
@@ -1768,8 +1866,10 @@ impl VM {
         let instruction_pc = if let Some(offset) = helper_result.instruction_offset {
             let offset = offset as usize;
             // Backoff still uses the failed own-store guard and its pre-store progress.
-            if origin == JitEntryOrigin::Osr {
+            if is_entry {
                 code.record_exit(
+                    entry_pc,
+                    is_function,
                     offset,
                     if helper_result.origin != JitEffectOrigin::NamedStore {
                         reason
@@ -1788,8 +1888,10 @@ impl VM {
             }
             offset
         } else {
-            if origin == JitEntryOrigin::Osr {
+            if is_entry {
                 code.record_exit(
+                    entry_pc,
+                    is_function,
                     next,
                     reason,
                     completed,
@@ -1847,7 +1949,12 @@ impl VM {
             return Some(Err(error));
         }
         assert!(helper_result.error.is_none(), "unexpected JIT helper error");
-        Some(Ok(JitDispatchOutcome::Continue { pc: next_pc, reason, normal_return: false }))
+        Some(Ok(JitDispatchOutcome::Continue {
+            pc: next_pc,
+            reason,
+            normal_return: false,
+            normal_call: false,
+        }))
     }
 
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
@@ -1890,6 +1997,8 @@ impl VM {
         match opcode {
             OpCode::Throw => {
                 let instr = instruction!(ThrowInstruction);
+                #[cfg(all(test, feature = "alloc_error"))]
+                super::alloc_failure_tests::inject_terminal_raise()?;
                 Err(EvalError::Value(self.prepare_throw(instr)?))
             }
             OpCode::Rethrow => {

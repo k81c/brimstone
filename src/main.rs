@@ -77,6 +77,13 @@ fn main() {
             for (opcode, stats) in cx.vm().jit_opcode_stats() {
                 eprintln!("{opcode:?}: {stats:?}");
             }
+            for row in cx.vm().jit_activation_exit_profiles() {
+                eprintln!(
+                    "jit-exit origin={} reason={} opcode={} exits={} completed={} short={} unknown_completed={}",
+                    row.origin, row.reason, row.opcode, row.exits, row.completed, row.short,
+                    row.unknown_completed
+                );
+            }
             for row in cx.vm().jit_method_call_profiles() {
                 eprintln!("{:?}", row);
             }

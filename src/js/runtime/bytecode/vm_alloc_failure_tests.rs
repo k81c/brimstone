@@ -21,6 +21,8 @@ enum Site {
     Nested,
     Promotion,
     Continuation,
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    TerminalRaise,
 }
 
 impl Site {
@@ -60,6 +62,9 @@ struct Observer {
     method_alloc_exits: usize,
     method_alloc_attempt: Option<(usize, u32)>,
     method_opcode_valid: bool,
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    activation_stats:
+        Option<(super::super::jit::JitStats, Vec<super::super::jit::JitActivationExitProfile>)>,
 }
 
 thread_local! {
@@ -130,6 +135,26 @@ fn take_failure(vm: &VM, site: Site) -> bool {
         observer.armed = None;
         true
     })
+}
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+pub(super) fn inject_terminal_raise() -> EvalResult<()> {
+    let fail = OBSERVER.with_borrow_mut(|observer| {
+        let Some(observer) = observer else {
+            return false;
+        };
+        if observer.armed == Some(Site::TerminalRaise) {
+            observer.armed = None;
+            true
+        } else {
+            false
+        }
+    });
+    if fail {
+        Err(AllocError::oom().into())
+    } else {
+        Ok(())
+    }
 }
 
 pub(super) fn inject_nested<W: Width>(
@@ -215,11 +240,18 @@ fn evaluate_with_failure(
             method_alloc_exits: 0,
             method_alloc_attempt: None,
             method_opcode_valid: true,
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            activation_stats: None,
         });
     });
     let (alloc, restored, native_alloc_exits) = cx.execute_then_drop(|mut cx| {
         let result = cx.evaluate_script(source);
         let vm = cx.vm();
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        OBSERVER.with_borrow_mut(|observer| {
+            observer.as_mut().unwrap().activation_stats =
+                Some((vm.jit_stats(), vm.jit_activation_exit_profiles().to_vec()));
+        });
         let restored = vm.fp().is_null()
             && vm.sp() as usize == vm.stack_ptr_end() as usize
             && vm.published_pc().is_null()
@@ -405,4 +437,33 @@ fn jit_method_call_nested_alloc_is_terminal_and_does_not_replay() {
     );
     assert!(alloc, "public evaluator did not propagate Alloc");
     assert!(restored, "Alloc escaped with a live frame or stale PC/SP");
+}
+
+#[test]
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+fn jit_terminal_raise_alloc_records_unknown_progress() {
+    let script = r#"
+        function fail() {
+            for (let i = 0; i < 100; i++) {
+                if (i === 40) throw 1;
+            }
+        }
+        fail();
+    "#;
+    let (observer, alloc, restored, _) = evaluate_with_failure(
+        script,
+        Site::TerminalRaise,
+        OptionsBuilder::new().jit(true).jit_stats(true),
+    );
+    assert!(alloc && restored, "allocation failure was not propagated cleanly");
+    assert_eq!(observer.armed, None, "native throw did not reach fault hook");
+    let (stats, rows) = observer.activation_stats.unwrap();
+    assert!(stats.native_entries > 0, "{stats:?}");
+    assert_eq!(rows.iter().map(|row| row.exits).sum::<u64>(), stats.native_entries);
+    assert_eq!(rows.iter().map(|row| row.completed).sum::<u64>(), stats.native_instructions);
+    let row = rows
+        .iter()
+        .find(|row| row.reason == "Raise" && row.opcode == "Throw")
+        .expect("missing raw Raise/Throw exit");
+    assert_eq!((row.exits, row.completed, row.short, row.unknown_completed), (1, 0, 0, 1));
 }

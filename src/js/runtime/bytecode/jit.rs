@@ -7,6 +7,11 @@ pub struct JitStats {
     pub native_entries: u64,
     pub native_instructions: u64,
     pub osr_entries: u64,
+    pub function_entries: u64,
+    pub function_compilations: u64,
+    pub rejected_functions: u64,
+    /// OSR activations using a body first compiled for a different entry.
+    pub shared_osr_entries: u64,
     pub guard_exits: u64,
     pub unsupported_exits: u64,
     pub budget_exits: u64,
@@ -19,6 +24,92 @@ pub struct JitStats {
     pub cache_peak_entries: usize,
     /// Bytes in resident executable buffers, excluding page rounding and retired active code.
     pub cache_peak_code_bytes: usize,
+}
+
+/// Aggregate native activation exits. Rows contain no GC-managed pointers.
+#[derive(Clone, Debug)]
+pub struct JitActivationExitProfile {
+    pub origin: &'static str,
+    origin_key: u8,
+    reason_key: u8,
+    opcode_key: usize,
+    pub reason: String,
+    pub opcode: String,
+    pub exits: u64,
+    pub completed: u64,
+    pub short: u64,
+    pub unknown_completed: u64,
+}
+
+impl JitActivationExitProfile {
+    pub(super) fn record(
+        rows: &mut Vec<Self>,
+        origin: &'static str,
+        origin_key: u8,
+        reason_key: u8,
+        opcode_key: usize,
+        completed: Option<u32>,
+        labels: impl FnOnce() -> (String, String),
+    ) {
+        let index = rows
+            .iter()
+            .position(|row| {
+                row.origin_key == origin_key
+                    && row.reason_key == reason_key
+                    && row.opcode_key == opcode_key
+            })
+            .unwrap_or_else(|| {
+                let (reason, opcode) = labels();
+                rows.push(Self {
+                    origin,
+                    origin_key,
+                    reason_key,
+                    opcode_key,
+                    reason,
+                    opcode,
+                    exits: 0,
+                    completed: 0,
+                    short: 0,
+                    unknown_completed: 0,
+                });
+                rows.len() - 1
+            });
+        let row = &mut rows[index];
+        row.exits += 1;
+        if let Some(completed) = completed {
+            row.completed += u64::from(completed);
+            row.short += u64::from(completed <= 8);
+        } else {
+            row.unknown_completed += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod activation_exit_profile_tests {
+    use super::JitActivationExitProfile;
+
+    #[test]
+    fn aggregates_all_rows_and_unknown_progress() {
+        let mut rows = Vec::new();
+        for i in 0..300 {
+            JitActivationExitProfile::record(&mut rows, "function", 0, 1, i, Some(8), || {
+                ("Guard".into(), format!("op{i}"))
+            });
+        }
+        JitActivationExitProfile::record(&mut rows, "function", 0, 1, 0, Some(9), || {
+            panic!("labels must not be allocated for existing rows")
+        });
+        JitActivationExitProfile::record(&mut rows, "function", 0, 1, 0, None, || {
+            panic!("labels must not be allocated for existing rows")
+        });
+        assert_eq!(rows.len(), 300);
+        assert_eq!(
+            (rows[0].exits, rows[0].completed, rows[0].short, rows[0].unknown_completed),
+            (3, 17, 1, 1)
+        );
+        assert_eq!(rows.iter().map(|row| row.exits).sum::<u64>(), 302);
+    }
 }
 
 /// Bounded, pointer-free diagnostic rows, retained across code-cache invalidation.
@@ -35,7 +126,7 @@ pub struct JitExitProfile {
     pub exits: u64,
     pub completed_bytecodes: u64,
     pub native_backedges: u64,
-    /// Branches to the compiled code's original OSR header, even on return entry.
+    /// Branches to the actual activation PC, including on return entry.
     pub native_backedges_to_entry: u64,
 }
 
@@ -474,13 +565,48 @@ mod windows {
         unwind_data: u32,
     }
 
+    pub(in crate::runtime::bytecode) struct EntrySite {
+        pc: usize,
+        is_function: bool,
+        offset: usize,
+        backoff: std::cell::RefCell<super::Backoff>,
+        active: std::cell::Cell<bool>,
+    }
+
+    impl EntrySite {
+        pub fn active(&self) -> bool {
+            self.active.get()
+        }
+
+        pub fn enter(&self) -> Option<(bool, u64)> {
+            let mut backoff = self.backoff.borrow_mut();
+            let (enter, retry) = backoff.enter();
+            if !enter {
+                return None;
+            }
+            self.active.set(true);
+            Some((retry, backoff.generation))
+        }
+
+        fn new(pc: usize, is_function: bool, offset: usize) -> Self {
+            Self {
+                pc,
+                is_function,
+                offset,
+                backoff: Default::default(),
+                active: Default::default(),
+            }
+        }
+    }
+
     pub struct Code {
         buffer: ExecutableBuffer,
         continuations: Vec<(usize, usize)>,
+        entries: Vec<EntrySite>,
         table: Option<Box<RuntimeFunction>>,
-        backoff: std::cell::RefCell<super::Backoff>,
         pub id: u64,
         pub entry: usize,
+        pub entry_is_function: bool,
     }
     impl Drop for Code {
         fn drop(&mut self) {
@@ -511,13 +637,27 @@ mod windows {
             (offset < self.buffer.len()).then(|| self.buffer.ptr(dynasmrt::AssemblyOffset(offset)))
         }
 
-        pub fn enter(&self) -> (bool, bool, u64) {
-            let mut backoff = self.backoff.borrow_mut();
-            let (enter, retry) = backoff.enter();
-            (enter, retry, backoff.generation)
+        fn entry_site(&self, pc: usize, is_function: bool) -> Option<&EntrySite> {
+            let index = self
+                .entries
+                .binary_search_by_key(&(pc, is_function), |site| (site.pc, site.is_function))
+                .ok()?;
+            Some(&self.entries[index])
+        }
+
+        pub fn entry_target(
+            &self,
+            pc: usize,
+            is_function: bool,
+        ) -> Option<(&EntrySite, *const u8)> {
+            let site = self.entry_site(pc, is_function)?;
+            (site.offset < self.buffer.len())
+                .then(|| (site, self.buffer.ptr(dynasmrt::AssemblyOffset(site.offset))))
         }
         pub fn record_exit(
             &self,
+            entry_pc: usize,
+            is_function: bool,
             pc: usize,
             reason: u32,
             completed: u32,
@@ -525,13 +665,16 @@ mod windows {
             retry: bool,
             generation: u64,
         ) {
-            self.backoff
+            self.entry_site(entry_pc, is_function)
+                .expect("invalid JIT entry site")
+                .backoff
                 .borrow_mut()
                 .exit(pc, reason, completed, adaptive, retry, generation);
         }
         /// Caller owns the code across the call and makes all roots visible.
         /// An effectful property helper can collect and reenter the VM; result
-        /// belongs exclusively to this native activation.
+        /// belongs exclusively to this native activation. Its resume_target must
+        /// be a validated entry or continuation from this exact Code.
         pub unsafe fn run(
             &self,
             fp: *mut u8,
@@ -876,6 +1019,7 @@ mod windows {
     pub fn compile(
         function: HeapPtr<BytecodeFunction>,
         entry: usize,
+        is_function: bool,
         tier: Option<crate::common::options::JitReadTier>,
         call_site: Option<(usize, usize)>,
         collect_stats: bool,
@@ -919,6 +1063,8 @@ mod windows {
         // The generated increments address the per-activation diagnostic field.
         let backedges_offset =
             i32::try_from(std::mem::offset_of!(JitHelperResult, native_backedges)).ok()?;
+        let activation_pc_offset =
+            i32::try_from(std::mem::offset_of!(JitHelperResult, entry_pc)).ok()?;
         let entry_backedges_offset =
             i32::try_from(std::mem::offset_of!(JitHelperResult, native_backedges_to_entry)).ok()?;
         // A selector applies only to the named source offset; all other functions
@@ -959,11 +1105,51 @@ mod windows {
         {
             return None;
         }
-        // Limit tier-up to loop headers targeted by a backwards bytecode jump.
-        if !instructions.iter().any(|(instr, pc, _)| {
-            get_jump_offset(function, *instr)
-                .is_some_and(|delta| delta < 0 && pc.checked_add_signed(delta) == Some(entry))
-        }) {
+        // Only backward jump targets with supported first instructions are OSR entries.
+        let mut osr_entries: Vec<usize> = instructions
+            .iter()
+            .filter_map(|(instr, pc, _)| {
+                let delta = get_jump_offset(function, *instr)?;
+                let target = pc.checked_add_signed(delta)?;
+                (delta < 0
+                    && instructions
+                        .binary_search_by_key(&target, |(_, p, _)| *p)
+                        .ok()
+                        .is_some_and(|i| instructions[i].2 != Route::Vm))
+                .then_some(target)
+            })
+            .collect();
+        osr_entries.sort_unstable();
+        osr_entries.dedup();
+        // Function entry and post-call continuations share this filter. OSR does not.
+        let useful_prefix = |index: usize| {
+            instructions[index..]
+                .iter()
+                .take_while(|(_, _, route)| {
+                    !matches!(
+                        route,
+                        Route::Vm
+                            | Route::Return
+                            | Route::Raise
+                            | Route::Suspend
+                            | Route::Jump
+                            | Route::Call
+                            | Route::GeneralCall
+                    )
+                })
+                .take(8)
+                .count()
+                == 8
+        };
+        let function_entry = tier.is_none()
+            && instructions.first().is_some_and(|(_, pc, _)| *pc == 0)
+            && useful_prefix(0);
+        let eligible = if is_function {
+            entry == 0 && function_entry
+        } else {
+            osr_entries.binary_search(&entry).is_ok()
+        };
+        if !eligible {
             return None;
         }
         // All label relocations below are PC-relative jumps within this buffer;
@@ -976,7 +1162,6 @@ mod windows {
             .iter()
             .map(|(_, p, _)| (*p, ops.new_dynamic_label()))
             .collect();
-        let entry_label = *labels.get(&entry)?;
         let can_resume_at = |instr: &dyn Instruction, pc: usize, route: Route| {
             route.falls_through()
                 || route == Route::Suspend
@@ -989,28 +1174,21 @@ mod windows {
         // skip work, but requiring eight potentially useful operations avoids many
         // immediate exits without attempting control-flow profitability analysis.
         let mut continuations = Vec::new();
+        let mut entries = Vec::new();
         if nonleaf {
-            // Win64: shadow space + local slots, with 16-byte alignment at call.
-            // The four-byte stack adjustment is the sole unwind operation.
+            // Every activation shares this prologue, including return continuations.
             dynasm!(ops ; .arch x64 ; sub rsp, BYTE 72 ; mov QWORD [rsp+32], r8 ; mov QWORD [rsp+56], r9);
-            if tier.is_none()
-                && instructions
-                    .iter()
-                    .any(|(_, _, r)| *r == Route::GeneralCall)
-            {
-                // Only Rust can supply this pointer. It belongs to the same live
-                // Code, and its destination starts with the usual budget check.
-                let target =
-                    i32::try_from(std::mem::offset_of!(JitHelperResult, resume_target)).ok()?;
-                dynasm!(ops ; mov rax, QWORD [r9+target] ; test rax, rax ; jz =>entry_label ; jmp rax);
-            } else {
-                dynasm!(ops ; jmp =>entry_label);
-            }
-        } else {
-            dynasm!(ops ; .arch x64 ; jmp =>entry_label);
         }
+        let target = i32::try_from(std::mem::offset_of!(JitHelperResult, resume_target)).ok()?;
+        dynasm!(ops ; .arch x64 ; mov rax, QWORD [r9+target] ; jmp rax);
         for (index, &(instr, pc, route)) in instructions.iter().enumerate() {
             let label = labels[&pc];
+            if osr_entries.binary_search(&pc).is_ok() {
+                entries.push(EntrySite::new(pc, false, ops.offset().0));
+            }
+            if pc == 0 && function_entry {
+                entries.push(EntrySite::new(pc, true, ops.offset().0));
+            }
             let budget = ops.new_dynamic_label();
             let fallback = ops.new_dynamic_label();
             let unsupported = ops.new_dynamic_label();
@@ -1021,23 +1199,7 @@ mod windows {
                     instructions[index - 1].0.opcode(),
                     OpCode::Call | OpCode::CallWithReceiver | OpCode::CallVarargs
                 )
-                && instructions[index..]
-                    .iter()
-                    .take_while(|(_, _, route)| {
-                        !matches!(
-                            route,
-                            Route::Vm
-                                | Route::Return
-                                | Route::Raise
-                                | Route::Suspend
-                                | Route::Jump
-                                | Route::Call
-                                | Route::GeneralCall
-                        )
-                    })
-                    .take(8)
-                    .count()
-                    == 8
+                && useful_prefix(index)
             {
                 continuations.push((pc, ops.offset().0));
             }
@@ -1661,9 +1823,10 @@ mod windows {
                     if let Some(target_label) = labels.get(&target) {
                         if collect_stats && target < pc {
                             dynasm!(ops ; mov r8, QWORD [rsp+56] ; inc QWORD [r8 + backedges_offset]);
-                            if target == entry {
-                                dynasm!(ops ; inc QWORD [r8 + entry_backedges_offset]);
-                            }
+                            let skip = ops.new_dynamic_label();
+                            let target_pc = target as i32;
+                            dynasm!(ops ; cmp QWORD [r8 + activation_pc_offset], target_pc ; jne =>skip
+                                ; inc QWORD [r8 + entry_backedges_offset] ; =>skip);
                         }
                         dynasm!(ops ; jmp =>*target_label);
                     } else {
@@ -1674,7 +1837,7 @@ mod windows {
                     let c = reg(0)?;
                     let target = pc.checked_add_signed(get_jump_offset(function, instr)?)?;
                     let backwards = target < pc;
-                    let to_entry = target == entry;
+                    let target_pc = target as i32;
                     let target = *labels.get(&target)?;
                     let fallthrough = ops.new_dynamic_label();
                     let false_value = ops.new_dynamic_label();
@@ -1771,9 +1934,9 @@ mod windows {
                     if jump_on_true {
                         if collect_stats && backwards {
                             dynasm!(ops ; mov r8, QWORD [rsp+56] ; inc QWORD [r8 + backedges_offset]);
-                            if to_entry {
-                                dynasm!(ops ; inc QWORD [r8 + entry_backedges_offset]);
-                            }
+                            let skip = ops.new_dynamic_label();
+                            dynasm!(ops ; cmp QWORD [r8 + activation_pc_offset], target_pc ; jne =>skip
+                                ; inc QWORD [r8 + entry_backedges_offset] ; =>skip);
                         }
                         dynasm!(ops ; jmp =>target);
                     } else {
@@ -1783,9 +1946,9 @@ mod windows {
                     if !jump_on_true {
                         if collect_stats && backwards {
                             dynasm!(ops ; mov r8, QWORD [rsp+56] ; inc QWORD [r8 + backedges_offset]);
-                            if to_entry {
-                                dynasm!(ops ; inc QWORD [r8 + entry_backedges_offset]);
-                            }
+                            let skip = ops.new_dynamic_label();
+                            dynasm!(ops ; cmp QWORD [r8 + activation_pc_offset], target_pc ; jne =>skip
+                                ; inc QWORD [r8 + entry_backedges_offset] ; =>skip);
                         }
                         dynasm!(ops ; jmp =>target);
                     }
@@ -1840,6 +2003,8 @@ mod windows {
         let result = publish_with_frame(code, if nonleaf { Some(72) } else { None }, id, entry)
             .map(|mut code| {
                 code.continuations = continuations;
+                code.entries = entries;
+                code.entry_is_function = is_function;
                 code
             });
         if let (Some(generated), Some(published)) = (generated, published) {
@@ -1908,10 +2073,11 @@ mod windows {
         Some(Code {
             buffer,
             continuations: Vec::new(),
+            entries: Vec::new(),
             table,
-            backoff: Default::default(),
             id,
             entry,
+            entry_is_function: false,
         })
     }
 
@@ -1925,18 +2091,22 @@ mod windows {
 
             let mut cache = CodeCache::with_limit(3);
             let mut stats = JitStats::default();
-            let make = |id| publish(vec![0xc3], false, id, 0).unwrap();
-            let hot = (1, 0);
-            let oldest_cold = (1, 5);
-            let newest_cold = (2, 0);
+            let make = |id| {
+                let mut code = publish(vec![0xc3], false, id, 0).unwrap();
+                code.entries.push(EntrySite::new(0, false, 0));
+                code
+            };
+            let hot = 1;
+            let oldest_cold = 2;
+            let newest_cold = 3;
             assert_eq!(cache.insert(hot, make(1), &mut stats), None);
-            cache.enter(&hot).unwrap();
-            cache.enter(&hot).unwrap();
+            cache.enter(hot, 0, false).unwrap();
+            cache.enter(hot, 0, false).unwrap();
             cache.insert(oldest_cold, make(2), &mut stats);
-            let (active, _, _) = cache.enter(&oldest_cold).unwrap();
+            let (active, _, _) = cache.enter(oldest_cold, 0, false).unwrap();
             cache.insert(newest_cold, make(3), &mut stats);
-            cache.enter(&newest_cold).unwrap();
-            assert_eq!(cache.insert((3, 0), make(4), &mut stats), Some(oldest_cold));
+            cache.enter(newest_cold, 0, false).unwrap();
+            assert_eq!(cache.insert(4, make(4), &mut stats), Some(oldest_cold));
             assert!(cache.contains_key(&hot));
             assert!(cache.contains_key(&newest_cold));
             assert!(!cache.contains_key(&oldest_cold));
@@ -1965,7 +2135,7 @@ mod windows {
             let mut cache = CodeCache::with_limit(1);
             let mut stats = JitStats::default();
             let (base, pc) = (0x1000, 7);
-            cache.insert((base, 0), return_code(1, pc), &mut stats);
+            cache.insert(base, return_code(1, pc), &mut stats);
             assert!(cache.may_resume_at(base + pc));
             let code = cache.enter_return(base, pc).unwrap();
             assert_eq!(
@@ -1981,7 +2151,7 @@ mod windows {
                 cache.record_return(base, pc, 999, 0);
             }
             assert!(cache.enter_return(base, pc).is_some());
-            assert_eq!(cache.insert((0x4000, 0), return_code(2, pc), &mut stats), Some((base, 0)));
+            assert_eq!(cache.insert(0x4000, return_code(2, pc), &mut stats), Some(base));
             assert!(cache.enter_return(base, pc).is_none());
             assert_eq!(std::rc::Rc::strong_count(&code), 1);
             assert_eq!(code.id, 1);
@@ -1991,20 +2161,29 @@ mod windows {
         }
 
         #[test]
-        fn return_cache_restores_cached_sibling_after_latest_owner_eviction() {
-            use crate::runtime::bytecode::{code_cache::CodeCache, jit::JitStats};
-
-            let mut cache = CodeCache::with_limit(3);
-            let mut stats = JitStats::default();
-            let base = 0x1000;
-            cache.insert((base, 0), return_code(1, 7), &mut stats);
-            cache.enter(&(base, 0)).unwrap();
-            cache.insert((base, 2), return_code(4, 9), &mut stats);
-            cache.enter(&(base, 2)).unwrap();
-            cache.insert((base, 1), return_code(2, 7), &mut stats);
-            assert_eq!(cache.insert((0x4000, 0), return_code(3, 7), &mut stats), Some((base, 1)));
-            assert_eq!(cache.enter_return(base, 7).unwrap().id, 1);
-            assert_eq!(cache.enter_return(base, 9).unwrap().id, 4);
+        fn entry_selection_and_backoff_are_independent() {
+            let mut code = publish(vec![0xc3, 0xc3, 0xc3], false, 1, 3).unwrap();
+            code.entries = vec![
+                EntrySite::new(0, true, 0),
+                EntrySite::new(3, false, 1),
+                EntrySite::new(7, false, 2),
+            ];
+            assert_eq!(code.entry_target(0, true).unwrap().1, code.buffer.as_ptr());
+            let first = code.entry_target(3, false).unwrap().0;
+            assert!(!first.active());
+            assert!(code.entry_target(0, false).is_none());
+            assert!(code.entry_target(3, true).is_none());
+            assert!(code.entry_target(4, false).is_none());
+            for _ in 0..8 {
+                let (retry, generation) = first.enter().unwrap();
+                code.record_exit(3, false, 9, 3, 0, true, retry, generation);
+            }
+            assert!(first.enter().is_none());
+            assert!(first.active());
+            let other = code.entry_target(7, false).unwrap().0;
+            assert!(!other.active());
+            assert!(other.enter().is_some());
+            assert!(code.entry_target(0, true).unwrap().0.enter().is_some());
         }
 
         #[test]
