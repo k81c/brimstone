@@ -151,6 +151,9 @@ pub struct JitMethodCallProfile {
 
 #[derive(Default, Clone, Copy, Debug)]
 pub struct JitBackoffStats {
+    pub physical_entries: u64,
+    pub linked_calls: u64,
+    pub linked_returns: u64,
     pub native_get_named_property_hits: u64,
     pub native_get_named_property_misses: u64,
     /// Successful reads from polymorphic caches, including prototype entries.
@@ -212,7 +215,28 @@ pub struct JitBackoffStats {
     pub return_native_instructions: u64,
     pub return_short_exits: u64,
     pub return_suppressed: u64,
+    pub return_vm_call_suppressed: u64,
+    /// VM-return ordinary call handoffs, stratified by completed bytecodes.
+    pub return_vm_call_completed_le_8: u64,
+    pub return_vm_call_completed_9_16: u64,
+    pub return_vm_call_completed_17_24: u64,
+    pub return_vm_call_completed_25_32: u64,
+    pub return_vm_call_completed_gt_32: u64,
     pub method_call_completions: u64,
+    /// Successful ordinary calls that pushed a new JS frame.
+    pub call_frames: u64,
+    pub call_callee_resident_entry: u64,
+    pub call_callee_active: u64,
+    pub call_active_with_successor: u64,
+    pub call_callee_resident_ineligible: u64,
+    pub call_callee_absent: u64,
+    pub call_caller_successor_eligible: u64,
+    pub call_code_epoch_unchanged: u64,
+    pub call_callee_ret: u64,
+    pub call_callee_load_ret: u64,
+    pub call_callee_get_named_ret: u64,
+    pub call_callee_other_short_leaf: u64,
+    pub call_callee_other: u64,
     pub method_call_resumes: u64,
     pub method_call_resume_invalidations: u64,
     pub method_call_resume_budget_exits: u64,
@@ -605,6 +629,10 @@ mod windows {
             self.active.get()
         }
 
+        pub fn can_link(&self) -> bool {
+            self.active() && self.backoff.borrow().cooldown == 0
+        }
+
         pub fn enter(&self) -> Option<(bool, u64)> {
             let mut backoff = self.backoff.borrow_mut();
             let (enter, retry) = backoff.enter();
@@ -634,6 +662,9 @@ mod windows {
         pub id: u64,
         pub entry: usize,
         pub entry_is_function: bool,
+        // Options can change while a VM still owns earlier compilations.
+        // Only bodies emitted for the common 72-byte ABI accept a tail jump.
+        pub accepts_links: bool,
     }
     impl Drop for Code {
         fn drop(&mut self) {
@@ -698,20 +729,13 @@ mod windows {
                 .borrow_mut()
                 .exit(pc, reason, completed, adaptive, retry, generation);
         }
-        /// Caller owns the code across the call and makes all roots visible.
-        /// An effectful property helper can collect and reenter the VM; result
-        /// belongs exclusively to this native activation. Its resume_target must
-        /// be a validated entry or continuation from this exact Code.
-        pub unsafe fn run(
+        /// The active segment must own this code before invocation and until
+        /// exit or tail transfer. The result's resume_target is an internal
+        /// entry or continuation from this exact Code.
+        pub fn entrypoint(
             &self,
-            fp: *mut u8,
-            budget: u32,
-            vm: *mut VM,
-            result: *mut JitHelperResult,
-        ) -> u64 {
-            let f: unsafe extern "C" fn(*mut u8, u32, *mut VM, *mut JitHelperResult) -> u64 =
-                unsafe { std::mem::transmute(self.buffer.ptr(dynasmrt::AssemblyOffset(0))) };
-            unsafe { f(fp, budget, vm, result) }
+        ) -> unsafe extern "C" fn(*mut u8, u32, *mut VM, *mut JitHelperResult) -> u64 {
+            unsafe { std::mem::transmute(self.buffer.ptr(dynasmrt::AssemblyOffset(0))) }
         }
     }
 
@@ -1012,6 +1036,7 @@ mod windows {
         retry_pc: Option<u32>,
         after_pc: i32,
         handoff_pc: Option<i32>,
+        direct_link_stub: Option<dynasmrt::DynamicLabel>,
     ) {
         if let Some(successor) = successor {
             dynasm!(ops ; cmp eax, super::JIT_RESUME_NATIVE as i32
@@ -1025,8 +1050,13 @@ mod windows {
         }
         if let Some(pc) = handoff_pc {
             dynasm!(ops ; cmp eax, JitExitKind::FrameHandoff as i32 ; jne >ordinary_exit
-                ; shl rax, BYTE 32 ; or rax, pc ; jmp >exit
-                ; ordinary_exit:);
+                ; shl rax, BYTE 32 ; or rax, pc);
+            if let Some(stub) = direct_link_stub {
+                dynasm!(ops ; jmp =>stub);
+            } else {
+                dynasm!(ops ; jmp >exit);
+            }
+            dynasm!(ops ; ordinary_exit:);
         }
         dynasm!(ops ; shl rax, BYTE 32 ; or rax, after_pc ; jmp >exit);
     }
@@ -1078,6 +1108,7 @@ mod windows {
             JitNamedStoreResume,
         ) -> u32,
         id: u64,
+        direct_link: bool,
     ) -> Option<Code> {
         let timing = std::env::var_os("BRIMSTONE_JIT_TIMING").map(|_| std::time::Instant::now());
         let codegen = match std::env::var("BRIMSTONE_JIT_CODEGEN").as_deref() {
@@ -1168,6 +1199,16 @@ mod windows {
                 .count()
                 == 8
         };
+        let has_call_continuation = |call_index: usize| {
+            tier.is_none()
+                && call_index + 1 < instructions.len()
+                && instructions[call_index].2 == Route::GeneralCall
+                && matches!(
+                    instructions[call_index].0.opcode(),
+                    OpCode::Call | OpCode::CallWithReceiver | OpCode::CallVarargs
+                )
+                && useful_prefix(call_index + 1)
+        };
         let function_entry = tier.is_none()
             && instructions.first().is_some_and(|(_, pc, _)| *pc == 0)
             && useful_prefix(0);
@@ -1183,8 +1224,9 @@ mod windows {
         // no relocation depends on the eventual mapped address. This permits
         // resolving into a Vec at base zero before allocating executable memory.
         let has_helper = instructions.iter().any(|(_, _, route)| route.uses_helper());
-        let nonleaf = direct_gc || has_helper || collect_stats;
+        let nonleaf = direct_gc || has_helper || collect_stats || direct_link;
         let mut ops = VecAssembler::<dynasmrt::x64::X64Relocation>::new(0);
+        let direct_link_stub = ops.new_dynamic_label();
         let labels: HashMap<usize, _> = instructions
             .iter()
             .map(|(_, p, _)| (*p, ops.new_dynamic_label()))
@@ -1219,15 +1261,7 @@ mod windows {
             let budget = ops.new_dynamic_label();
             let fallback = ops.new_dynamic_label();
             let unsupported = ops.new_dynamic_label();
-            if tier.is_none()
-                && index > 0
-                && instructions[index - 1].2 == Route::GeneralCall
-                && matches!(
-                    instructions[index - 1].0.opcode(),
-                    OpCode::Call | OpCode::CallWithReceiver | OpCode::CallVarargs
-                )
-                && useful_prefix(index)
-            {
+            if index > 0 && has_call_continuation(index - 1) {
                 continuations.push((pc, ops.offset().0));
             }
             dynasm!(ops ; =>label ; test edx, edx ; jz =>budget ; dec edx);
@@ -1457,7 +1491,14 @@ mod windows {
                         _ => unreachable!(),
                     };
                     let result = ((kind as u64) << 32 | pc as u64) as i64;
-                    dynasm!(ops ; mov rax, QWORD result ; jmp >exit);
+                    dynasm!(ops ; mov rax, QWORD result);
+                    if direct_link && route == Route::Return {
+                        let depth = i32::try_from(JitHelperResult::LINK_DEPTH_OFFSET).ok()?;
+                        dynasm!(ops ; mov r9, QWORD [rsp+56] ; cmp DWORD [r9+depth], BYTE 0
+                            ; je >exit ; jmp =>direct_link_stub);
+                    } else {
+                        dynasm!(ops ; jmp >exit);
+                    }
                 }
                 Route::Call | Route::GeneralCall | Route::Effectful => {
                     let successor = instructions.get(index + 1).copied();
@@ -1487,6 +1528,7 @@ mod windows {
                         Some(pc as u32),
                         after_pc,
                         (route == Route::GeneralCall).then_some(pc as i32),
+                        (direct_link && has_call_continuation(index)).then_some(direct_link_stub),
                     );
                 }
                 Route::Store => {
@@ -1550,6 +1592,7 @@ mod windows {
                         can_resume.then(|| labels[&successor_pc]),
                         None,
                         after_pc,
+                        None,
                         None,
                     );
                     dynasm!(ops ; =>done);
@@ -2037,6 +2080,21 @@ mod windows {
         // The final instruction cannot fall through, as checked above. Trap if
         // this invariant is ever broken instead of retrying a completed opcode.
         dynasm!(ops ; ud2);
+        if direct_link {
+            let helper = jit_bridge::jit_direct_link as *const () as i64;
+            // Preserve the packed exit across the helper; on success the helper
+            // publishes a validated body address in this activation's result.
+            dynasm!(ops ; =>direct_link_stub
+                ; shl rdx, BYTE 40 ; or rax, rdx
+                ; mov QWORD [rsp+64], rax
+                ; test rdx, rdx ; jz >direct_link_exit
+                ; mov r8, rax ; mov rcx, QWORD [rsp+32] ; mov rdx, QWORD [rsp+56]
+                ; mov rax, QWORD helper ; call rax
+                ; test rax, rax ; jz >direct_link_exit
+                ; mov rcx, rax ; mov rdx, QWORD [rsp+64] ; shr rdx, BYTE 40
+                ; mov r9, QWORD [rsp+56] ; jmp QWORD [r9+target]
+                ; direct_link_exit: ; mov rax, QWORD [rsp+64] ; add rsp, BYTE 72 ; ret);
+        }
         let code = ops.finalize().ok()?;
         static DUMPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         if std::env::var_os("BRIMSTONE_JIT_DUMP").is_some()
@@ -2059,6 +2117,7 @@ mod windows {
                 code.continuations = continuations;
                 code.entries = entries;
                 code.entry_is_function = is_function;
+                code.accepts_links = direct_link;
                 code
             });
         if let (Some(generated), Some(published)) = (generated, published) {
@@ -2132,6 +2191,7 @@ mod windows {
             id,
             entry,
             entry_is_function: false,
+            accepts_links: false,
         })
     }
 
@@ -2177,9 +2237,33 @@ mod windows {
         }
 
         fn return_code(id: u64, pc: usize) -> Code {
-            let mut code = publish(vec![0xc3, 0xc3], false, id, 0).unwrap();
-            code.continuations = vec![(pc, 1)];
+            let mut code = publish_with_frame(
+                vec![0x48, 0x83, 0xec, 72, 0x48, 0x83, 0xc4, 72, 0xc3],
+                Some(72),
+                id,
+                0,
+            )
+            .unwrap();
+            code.continuations = vec![(pc, 4)];
+            code.accepts_links = true;
             code
+        }
+
+        #[test]
+        fn direct_links_reject_an_active_incompatible_cached_body() {
+            use crate::runtime::bytecode::{code_cache::CodeCache, jit::JitStats};
+
+            let mut cache = CodeCache::with_limit(1);
+            let mut stats = JitStats::default();
+            let mut leaf = publish(vec![0xc3, 0xc3], false, 1, 0).unwrap();
+            leaf.entries.push(EntrySite::new(0, true, 0));
+            leaf.continuations.push((7, 1));
+            cache.insert(0x1000, leaf, &mut stats);
+            assert!(cache.enter(0x1000, 0, true).is_some());
+            assert!(cache.active_function_entry(0x1000));
+            assert!(cache.enter_return(0x1000, 7).is_some());
+            assert!(cache.link_function(0x1000).is_none());
+            assert!(cache.link_return(0x1000, 7).is_none());
         }
 
         #[test]
@@ -2194,22 +2278,40 @@ mod windows {
             let code = cache.enter_return(base, pc).unwrap();
             assert_eq!(
                 code.continuation_target(pc),
-                Some(code.buffer.ptr(dynasmrt::AssemblyOffset(1)))
+                Some(code.buffer.ptr(dynasmrt::AssemblyOffset(4)))
             );
             assert!(code.continuation_target(pc + 1).is_none());
+            let (linked, target) = cache.link_return(base, pc).unwrap();
+            assert_eq!(target, code.continuation_target(pc).unwrap());
+            assert_eq!(linked.id, code.id);
+            drop(linked);
+            assert!(cache.link_return(base + 1, pc - 1).is_none());
+            assert!(cache.link_return(base, pc + 1).is_none());
             assert!(cache.enter_return(base + 1, pc - 1).is_none());
             // The filter repeats every 8192 addresses; a collision is only a hint.
             assert!(cache.may_resume_at(base + pc + 8192));
             assert!(cache.enter_return(base + 8192, pc).is_none());
+            assert!(cache.link_return(base + 8192, pc).is_none());
             for _ in 0..8 {
-                cache.record_return(base, pc, 999, 0);
+                cache.record_return(base, pc, 999, Some(0), false, false);
             }
             assert!(cache.enter_return(base, pc).is_some());
+            for _ in 0..8 {
+                cache.record_return(base, pc, 1, Some(0), false, false);
+            }
+            for _ in 0..64 {
+                assert!(cache.link_return(base, pc).is_none());
+                assert!(cache.enter_return(base, pc).is_none());
+            }
+            assert!(cache.link_return(base, pc).is_some());
             assert_eq!(cache.insert(0x4000, return_code(2, pc), &mut stats), Some(base));
             assert!(cache.enter_return(base, pc).is_none());
+            assert!(cache.link_return(base, pc).is_none());
             assert_eq!(std::rc::Rc::strong_count(&code), 1);
             assert_eq!(code.id, 1);
+            assert!(cache.link_return(0x4000, pc).is_some());
             cache.clear(&mut stats);
+            assert!(cache.link_return(0x4000, pc).is_none());
             assert!(!cache.may_resume_at(0x4000 + pc));
             assert!(cache.enter_return(0x4000, pc).is_none());
         }
@@ -2488,6 +2590,10 @@ mod windows {
                 ; mov QWORD [r9+16], r8
                 ; add rsp, BYTE 72
                 ; ret);
+            let transfer_offset = ops.offset().0;
+            let target =
+                i32::try_from(std::mem::offset_of!(JitHelperResult, resume_target)).unwrap();
+            dynasm!(ops ; jmp QWORD [r9+target]);
             let code =
                 publish_with_frame(ops.finalize().unwrap().to_vec(), Some(72), 0, 0).unwrap();
             let f: extern "C" fn(u64, u32, u64, *mut Record) -> u32 =
@@ -2507,32 +2613,34 @@ mod windows {
             assert_eq!(base, pc);
             #[repr(align(16))]
             struct Context([u8; 1232]);
-            let mut context = Context([0; 1232]);
-            let mut stack = [0u64; 16];
-            stack[9] = 0x1234_5678;
-            let rsp = stack.as_mut_ptr() as u64;
-            unsafe {
-                let info = std::slice::from_raw_parts(
-                    (base as *const u8).add((*entry).unwind_data as usize),
-                    8,
-                );
-                assert_eq!(info, &[1, 4, 1, 0, 4, 0x82, 0, 0]);
-                *(context.0.as_mut_ptr().add(152) as *mut u64) = rsp;
-                *(context.0.as_mut_ptr().add(248) as *mut u64) = pc + 4;
-                let mut data = std::ptr::null_mut();
-                let mut establisher = 0;
-                RtlVirtualUnwind(
-                    0,
-                    base,
-                    pc + 4,
-                    entry,
-                    context.0.as_mut_ptr(),
-                    &mut data,
-                    &mut establisher,
-                    std::ptr::null_mut(),
-                );
-                assert_eq!(*(context.0.as_ptr().add(152) as *const u64), rsp + 80);
-                assert_eq!(*(context.0.as_ptr().add(248) as *const u64), 0x1234_5678);
+            for control_pc in [pc + 4, pc + transfer_offset as u64] {
+                let mut context = Context([0; 1232]);
+                let mut stack = [0u64; 16];
+                stack[9] = 0x1234_5678;
+                let rsp = stack.as_mut_ptr() as u64;
+                unsafe {
+                    let info = std::slice::from_raw_parts(
+                        (base as *const u8).add((*entry).unwind_data as usize),
+                        8,
+                    );
+                    assert_eq!(info, &[1, 4, 1, 0, 4, 0x82, 0, 0]);
+                    *(context.0.as_mut_ptr().add(152) as *mut u64) = rsp;
+                    *(context.0.as_mut_ptr().add(248) as *mut u64) = control_pc;
+                    let mut data = std::ptr::null_mut();
+                    let mut establisher = 0;
+                    RtlVirtualUnwind(
+                        0,
+                        base,
+                        control_pc,
+                        entry,
+                        context.0.as_mut_ptr(),
+                        &mut data,
+                        &mut establisher,
+                        std::ptr::null_mut(),
+                    );
+                    assert_eq!(*(context.0.as_ptr().add(152) as *const u64), rsp + 80);
+                    assert_eq!(*(context.0.as_ptr().add(248) as *const u64), 0x1234_5678);
+                }
             }
         }
 

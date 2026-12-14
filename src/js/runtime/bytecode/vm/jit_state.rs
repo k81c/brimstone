@@ -31,6 +31,8 @@ pub(super) struct JitState {
     pub(super) function_threshold: u32,
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     pub(super) function_cached_only: bool,
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    pub(super) direct_link: bool,
 }
 
 impl JitState {
@@ -68,6 +70,8 @@ impl JitState {
             #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
             function_cached_only: std::env::var("BRIMSTONE_JIT_FUNCTION_CACHED_ONLY")
                 .is_ok_and(|value| value == "1"),
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            direct_link: std::env::var("BRIMSTONE_JIT_DIRECT_LINK").is_ok_and(|value| value == "1"),
         }
     }
 

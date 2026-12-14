@@ -1,5 +1,7 @@
 use std::{rc::Rc, sync::Mutex};
 
+#[path = "jit/direct_link.rs"]
+mod direct_link;
 #[path = "jit/string_keys.rs"]
 mod string_keys;
 
@@ -3808,6 +3810,118 @@ fn default_jit_reenters_osr_caller_after_interpreter_return() {
         assert!(after_gc.return_vm_entries > backoff.return_vm_entries, "{after_gc:?}");
         eval_checked(cx, "if (effects !== 2400 || catches !== 2) throw Error('post-GC effects');");
     });
+}
+
+#[test]
+fn vm_return_call_admission_is_scoped_and_recovers() {
+    const CHILD: &str = "BRIMSTONE_TEST_RETURN_CALL_CHILD";
+    if let Ok(mode) = std::env::var(CHILD) {
+        let enabled = mode == "on";
+        with_test_context(OptionsBuilder::new().jit(true).jit_stats(true), |mut cx| {
+            eval_checked(
+                cx,
+                r#"
+                let effects = 0, catches = 0;
+                const marker = {};
+                function small(i) {
+                    effects++;
+                    if (i === 84) throw marker;
+                    return i;
+                }
+                function next(i) { effects++; return i; }
+                function caller(n) {
+                    let sum = 0;
+                    for (let i = 0; i < n; i++) {
+                        try {
+                            sum += small(i);
+                            sum += 1; sum += 2; sum += 3; sum += 4;
+                            sum += next(i);
+                        } catch (e) {
+                            if (e !== marker) throw e;
+                            catches++;
+                        }
+                    }
+                    return sum;
+                }
+                if (caller(1200) !== 1450622 || effects !== 2399 || catches !== 1)
+                    throw Error('return call side effects');
+            "#,
+            );
+            let before = cx.vm().jit_backoff_stats();
+            assert!(before.return_vm_entries > 0, "{before:?}");
+            assert!(before.call_frames > 0, "{before:?}");
+            assert_eq!(
+                before.call_frames,
+                before.call_callee_absent
+                    + before.call_callee_resident_entry
+                    + before.call_callee_resident_ineligible
+            );
+            assert_eq!(
+                before.call_frames,
+                before.call_callee_ret
+                    + before.call_callee_load_ret
+                    + before.call_callee_get_named_ret
+                    + before.call_callee_other_short_leaf
+                    + before.call_callee_other
+            );
+            assert!(before.call_active_with_successor <= before.call_callee_active);
+            assert!(before.call_callee_active <= before.call_callee_resident_entry);
+            // Add, four LoadImmediate/Add pairs, LoadGlobal, Mov and Call.
+            // This site's 12 bytecodes do not qualify for the shared <=8 rule.
+            assert!(before.return_vm_call_completed_9_16 > 0, "{before:?}");
+            assert_eq!(before.return_vm_call_completed_le_8, 0);
+            println!("vm_return_entries={}", before.return_vm_entries);
+            if enabled {
+                assert!(before.return_vm_call_suppressed > 0, "{before:?}");
+            } else {
+                assert_eq!(before.return_vm_call_suppressed, 0, "{before:?}");
+            }
+            Heap::run_gc(cx, GcType::Normal);
+            eval_checked(
+                cx,
+                r#"
+                if (caller(1200) !== 1450622 || effects !== 4798 || catches !== 2)
+                    throw Error('post-GC return call side effects');
+            "#,
+            );
+            let after = cx.vm().jit_backoff_stats();
+            assert!(after.return_vm_entries > before.return_vm_entries, "{after:?}");
+            if enabled {
+                assert!(after.return_vm_call_suppressed > before.return_vm_call_suppressed);
+            }
+        });
+        return;
+    }
+    let run = |mode: &str, limit: &str| {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "rust::jit::vm_return_call_admission_is_scoped_and_recovers",
+                "--nocapture",
+            ])
+            .env(CHILD, mode)
+            .env("BRIMSTONE_JIT_RETURN_CALL_LIMIT", limit)
+            .env("BRIMSTONE_JIT_FUNCTION_CACHED_ONLY", "1")
+            .env("BRIMSTONE_JIT_FUNCTION_THRESHOLD", "64")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{mode} subprocess failed: {stdout}\n{stderr}");
+        assert!(stdout.contains("1 passed"), "child test did not run: {stdout}\n{stderr}");
+        stdout
+            .split_once("vm_return_entries=")
+            .unwrap()
+            .1
+            .lines()
+            .next()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+    };
+    let baseline = run("off", "0");
+    let limited = run("on", "16");
+    assert!(limited < baseline, "{limited} >= {baseline}");
 }
 
 #[test]

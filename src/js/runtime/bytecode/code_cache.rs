@@ -10,34 +10,66 @@ type Activation = (Rc<Code>, bool, u64, *const u8);
 const DEFAULT_LIMIT: usize = 256;
 const MAX_LIMIT: usize = 384;
 
+#[derive(Default)]
+struct ShortCooldown {
+    short: u8,
+    remaining: u8,
+}
+
+impl ShortCooldown {
+    fn admit(&mut self) -> bool {
+        if self.remaining == 0 {
+            return true;
+        }
+        self.remaining -= 1;
+        false
+    }
+
+    fn observe(&mut self, short: bool) {
+        if !short {
+            self.short = 0;
+        } else {
+            self.short += 1;
+            if self.short == 8 {
+                self.short = 0;
+                self.remaining = 64;
+            }
+        }
+    }
+}
+
 // A hit is only a hint. Check the live function and its exact bytecode PC before
 // using an entry. No executable address or Rc survives here across a JS call.
 #[derive(Default)]
 struct ReturnSite {
     owner: Key,
     id: u64,
-    short: u8,
-    cooldown: u8,
+    shared: ShortCooldown,
+    vm_call: ShortCooldown,
 }
 
 impl ReturnSite {
-    fn admit(&mut self) -> bool {
-        if self.cooldown == 0 {
-            return true;
-        }
-        self.cooldown -= 1;
-        false
+    fn admit(&mut self, vm_return: bool, call_enabled: bool) -> (bool, bool) {
+        // Concurrent cooldowns consume the same VM-return opportunity.
+        let admitted = self.shared.admit();
+        let call_admitted = !vm_return || !call_enabled || self.vm_call.admit();
+        // Count VM-call suppression even when the shared cooldown also blocks it.
+        (admitted && call_admitted, !call_admitted)
     }
 
-    fn observe(&mut self, completed: u32) {
-        if completed > 8 {
-            self.short = 0;
-        } else {
-            self.short += 1;
-            if self.short == 8 {
-                self.short = 0;
-                self.cooldown = 64;
-            }
+    fn observe(
+        &mut self,
+        completed: Option<u32>,
+        vm_return: bool,
+        call_handoff: bool,
+        call_limit: u32,
+    ) {
+        if let Some(completed) = completed {
+            self.shared.observe(completed <= 8);
+        }
+        if vm_return && call_limit != 0 {
+            self.vm_call
+                .observe(call_handoff && completed.is_some_and(|n| n <= call_limit));
         }
     }
 }
@@ -76,6 +108,7 @@ pub(super) struct CodeCache {
     clock: u64,
     bytes: usize,
     limit: usize,
+    return_call_limit: u32,
 }
 
 impl CodeCache {
@@ -86,7 +119,12 @@ impl CodeCache {
             .and_then(|value| value.parse().ok())
             .filter(|n| (1..=MAX_LIMIT).contains(n))
             .unwrap_or(DEFAULT_LIMIT);
-        Self::with_limit(limit)
+        let mut cache = Self::with_limit(limit);
+        cache.return_call_limit = std::env::var("BRIMSTONE_JIT_RETURN_CALL_LIMIT")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
+        cache
     }
 
     pub fn with_limit(limit: usize) -> Self {
@@ -99,6 +137,7 @@ impl CodeCache {
             clock: 0,
             bytes: 0,
             limit,
+            return_call_limit: 0,
         }
     }
 
@@ -209,27 +248,93 @@ impl CodeCache {
         self.entries.contains_key(&base)
     }
 
-    pub fn enter_return(&mut self, base: usize, pc: usize) -> Option<Rc<Code>> {
-        let site = self.returns.get_mut(&base.checked_add(pc)?)?;
-        if site.owner != base || !site.admit() {
+    // Sampling must not advance warmup, cooldown, or cache replacement state.
+    pub fn active_function_entry(&self, base: usize) -> bool {
+        self.entries
+            .get(&base)
+            .and_then(|(code, _)| code.entry_target(0, true))
+            .is_some_and(|(site, _)| site.active())
+    }
+
+    // Failed links fall back to ordinary dispatch. Leave any cooldown for
+    // that path to consume exactly once, and never heat a cold target here.
+    pub fn link_function(&mut self, base: usize) -> Option<Activation> {
+        let (code, _) = self.entries.get(&base)?;
+        if !code.accepts_links {
             return None;
         }
-        let (code, usage) = self.entries.get_mut(&site.owner)?;
-        if code.id != site.id {
+        let (site, _) = code.entry_target(0, true)?;
+        if !site.can_link() {
             return None;
+        }
+        self.enter_site(base, 0, true, true)?
+    }
+
+    pub fn link_return(&mut self, base: usize, pc: usize) -> Option<(Rc<Code>, *const u8)> {
+        let site = self.returns.get(&base.checked_add(pc)?)?;
+        if site.owner != base
+            || site.shared.remaining != 0
+            || !self.entries.get(&base)?.0.accepts_links
+        {
+            return None;
+        }
+        // enter_return_with_origin also checks the live code ID against the site.
+        let code = self.enter_return_with_origin(base, pc, false).0?;
+        let target = code.continuation_target(pc)?;
+        Some((code, target))
+    }
+
+    // The second result identifies suppression by the VM-only call policy.
+    pub fn enter_return_with_origin(
+        &mut self,
+        base: usize,
+        pc: usize,
+        vm_return: bool,
+    ) -> (Option<Rc<Code>>, bool) {
+        let Some(addr) = base.checked_add(pc) else {
+            return (None, false);
+        };
+        let Some(site) = self.returns.get_mut(&addr) else {
+            return (None, false);
+        };
+        if site.owner != base {
+            return (None, false);
+        }
+        let (admitted, call_suppressed) = site.admit(vm_return, self.return_call_limit != 0);
+        if !admitted {
+            return (None, call_suppressed);
+        }
+        let Some((code, usage)) = self.entries.get_mut(&site.owner) else {
+            return (None, false);
+        };
+        if code.id != site.id {
+            return (None, false);
         }
         self.clock = self.clock.saturating_add(1);
         usage.touch(self.clock);
-        Some(code.clone())
+        (Some(code.clone()), false)
     }
 
-    pub fn record_return(&mut self, base: usize, pc: usize, code_id: u64, completed: u32) {
+    #[cfg(test)]
+    pub fn enter_return(&mut self, base: usize, pc: usize) -> Option<Rc<Code>> {
+        self.enter_return_with_origin(base, pc, false).0
+    }
+
+    pub fn record_return(
+        &mut self,
+        base: usize,
+        pc: usize,
+        code_id: u64,
+        completed: Option<u32>,
+        vm_return: bool,
+        call_handoff: bool,
+    ) {
         // Reentrant code or GC may already have replaced this site.
         if let Some(site) = self.returns.get_mut(&(base + pc))
             && site.owner == base
             && site.id == code_id
         {
-            site.observe(completed);
+            site.observe(completed, vm_return, call_handoff, self.return_call_limit);
         }
     }
 
@@ -254,17 +359,69 @@ mod tests {
     fn short_return_cooldown_is_local_and_recovers() {
         let mut site = ReturnSite::default();
         for _ in 0..7 {
-            site.observe(1);
+            site.observe(Some(1), false, false, 24);
         }
-        site.observe(9);
+        site.observe(Some(9), false, false, 24);
         for _ in 0..8 {
-            assert!(site.admit());
-            site.observe(8);
+            assert_eq!(site.admit(false, true), (true, false));
+            site.observe(Some(8), false, false, 24);
         }
         for _ in 0..64 {
-            assert!(!site.admit());
+            assert_eq!(site.admit(false, true), (false, false));
         }
-        assert!(site.admit());
+        assert_eq!(site.admit(false, true), (true, false));
+    }
+
+    #[test]
+    fn vm_call_streak_resets_and_cooldown_recovers() {
+        let mut site = ReturnSite::default();
+        for _ in 0..7 {
+            site.observe(Some(16), true, true, 24);
+        }
+        site.observe(Some(25), true, true, 24);
+        for _ in 0..7 {
+            site.observe(Some(16), true, true, 24);
+        }
+        site.observe(None, true, false, 24);
+        for _ in 0..8 {
+            site.observe(Some(16), true, true, 24);
+        }
+        for _ in 0..64 {
+            assert_eq!(site.admit(true, true), (false, true));
+        }
+        assert_eq!(site.admit(true, true), (true, false));
+    }
+
+    #[test]
+    fn shared_and_vm_cooldowns_run_concurrently() {
+        let mut site = ReturnSite::default();
+        for _ in 0..8 {
+            site.observe(Some(8), true, true, 24);
+        }
+        for _ in 0..64 {
+            assert_eq!(site.admit(true, true), (false, true));
+        }
+        assert_eq!(site.admit(true, true), (true, false));
+    }
+
+    #[test]
+    fn jit_return_neither_charges_nor_consumes_vm_call_cooldown() {
+        let mut site = ReturnSite::default();
+        for _ in 0..7 {
+            site.observe(Some(16), true, true, 24);
+        }
+        for _ in 0..16 {
+            assert_eq!(site.admit(false, true), (true, false));
+            site.observe(Some(16), false, false, 24);
+        }
+        site.observe(Some(16), true, true, 24);
+        for _ in 0..64 {
+            assert_eq!(site.admit(false, true), (true, false));
+        }
+        for _ in 0..64 {
+            assert_eq!(site.admit(true, true), (false, true));
+        }
+        assert_eq!(site.admit(true, true), (true, false));
     }
 
     #[test]

@@ -3,6 +3,11 @@
 
 use super::*;
 
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+mod direct_link;
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) use direct_link::jit_direct_link;
+
 /// Direct JIT safepoint: generated code has already spilled all live values to
 /// the VM frame. This is GC-only and must never call JS or reenter the VM.
 /// The C ABI does not permit Rust unwinding across the generated frame; a panic
@@ -694,6 +699,46 @@ pub(in crate::runtime::bytecode) struct JitHelperResult {
     instruction_opcode: Option<OpCode>,
     origin: JitEffectOrigin,
     error: Option<EvalError>,
+    segment: NativeSegment,
+}
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+impl JitHelperResult {
+    // A Ret without an outstanding linked Call always takes the ordinary exit.
+    pub(in crate::runtime::bytecode) const LINK_DEPTH_OFFSET: usize =
+        std::mem::offset_of!(Self, segment.depth);
+}
+
+/// One logical entry. Its owner pins both code and unwind metadata even when
+/// reentrant VM execution empties the cache. No managed pointers are stored.
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+struct NativeSegment {
+    code: std::rc::Rc<super::super::jit::Code>,
+    base: usize,
+    origin: JitEntryOrigin,
+    retry: bool,
+    generation: u64,
+    budget: u32,
+    depth: u32,
+}
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+impl NativeSegment {
+    fn start(self, entry_pc: usize, resume_target: *const u8, code_epoch: u64) -> JitHelperResult {
+        JitHelperResult {
+            resume_target,
+            entry_pc,
+            native_backedges: 0,
+            native_backedges_to_entry: 0,
+            code_epoch,
+            code_id: self.code.id,
+            instruction_offset: None,
+            instruction_opcode: None,
+            origin: JitEffectOrigin::NamedStore,
+            error: None,
+            segment: self,
+        }
+    }
 }
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
@@ -1107,6 +1152,15 @@ pub(in crate::runtime::bytecode) unsafe extern "C" fn jit_call_bytecode(
     let result = unsafe { &mut *result };
     if let Ok(after_pc) = completion {
         if vm.fp().addr() != activation.fp || vm.sp().addr() != activation.sp {
+            if vm.cx().options.jit_stats
+                && vm.fp().addr() != activation.fp
+                && matches!(
+                    decoded.opcode,
+                    OpCode::Call | OpCode::CallWithReceiver | OpCode::CallVarargs
+                )
+            {
+                jit_profile_call_frame(vm, resume, result.code_epoch);
+            }
             vm.publish_pc(after_pc);
             result.instruction_offset = Some(offset);
             result.instruction_opcode = Some(decoded.opcode);
@@ -1125,6 +1179,76 @@ pub(in crate::runtime::bytecode) unsafe extern "C" fn jit_call_bytecode(
     );
     vm.record_jit_effect_completion(decoded.opcode, outcome);
     outcome.status()
+}
+
+/// Classify the freshly installed callee without retaining managed pointers.
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+fn jit_profile_call_frame(
+    vm: &mut VM,
+    resume: super::super::jit::JitNamedStoreResume,
+    code_epoch: u64,
+) {
+    use super::super::{instruction::InstructionIterator, jit::JitNamedStoreResume};
+
+    let function = vm.stack_frame().closure().function_ptr();
+    let bytes = function.bytecode();
+    let base = bytes.as_ptr().addr();
+    let resident = vm.jit.code.has_function(base);
+    let eligible = !function.is_generator()
+        && !function.is_async()
+        && vm.jit.code.supports_entry(base, 0, true);
+    let active = eligible && vm.jit.code.active_function_entry(base);
+    let mut ops = [OpCode::Ret; 9];
+    let mut count = 0;
+    for (instr, _) in InstructionIterator::new(bytes).take(9) {
+        ops[count] = instr.opcode();
+        count += 1;
+    }
+    let stats = &mut vm.jit.backoff_stats;
+    stats.call_frames += 1;
+    stats.call_callee_active += u64::from(active);
+    stats.call_active_with_successor += u64::from(
+        active && resume == JitNamedStoreResume::Eligible && vm.jit.code_epoch == code_epoch,
+    );
+    if !resident {
+        stats.call_callee_absent += 1;
+    } else if eligible {
+        stats.call_callee_resident_entry += 1;
+    } else {
+        stats.call_callee_resident_ineligible += 1;
+    }
+    stats.call_caller_successor_eligible += u64::from(resume == JitNamedStoreResume::Eligible);
+    stats.call_code_epoch_unchanged += u64::from(vm.jit.code_epoch == code_epoch);
+    if count == 1 && ops[0] == OpCode::Ret {
+        stats.call_callee_ret += 1;
+    } else if count == 2
+        && ops[1] == OpCode::Ret
+        && matches!(ops[0], OpCode::LoadUndefined | OpCode::Mov | OpCode::LoadImmediate)
+    {
+        stats.call_callee_load_ret += 1;
+    } else if count == 2 && ops[0] == OpCode::GetNamedProperty && ops[1] == OpCode::Ret {
+        stats.call_callee_get_named_ret += 1;
+    } else if count <= 8
+        && count > 0
+        && ops[count - 1] == OpCode::Ret
+        && !ops[..count].iter().any(|op| {
+            matches!(
+                op,
+                OpCode::Call
+                    | OpCode::CallWithReceiver
+                    | OpCode::CallVarargs
+                    | OpCode::CallMaybeEval
+                    | OpCode::CallMaybeEvalVarargs
+                    | OpCode::Construct
+                    | OpCode::ConstructVarargs
+                    | OpCode::DefaultSuperCall
+            )
+        })
+    {
+        stats.call_callee_other_short_leaf += 1;
+    } else {
+        stats.call_callee_other += 1;
+    }
 }
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
@@ -1452,8 +1576,6 @@ impl VM {
         pc: *const u8,
         origin: JitEntryOrigin,
     ) -> Option<EvalResult<JitDispatchOutcome>> {
-        use super::super::jit::{JitExitControl, JitExitKind};
-
         let mut first_entry_start = None;
         let function = self.stack_frame().closure().function_ptr();
         let bytes = function.bytecode();
@@ -1465,9 +1587,15 @@ impl VM {
         let is_function = origin == JitEntryOrigin::Function;
         let is_entry = matches!(origin, JitEntryOrigin::Osr | JitEntryOrigin::Function);
         let (code, retry, generation, resume_target) = if !is_entry {
-            let Some(code) = self.jit.code.enter_return(base, offset) else {
+            let (code, call_suppressed) = self.jit.code.enter_return_with_origin(
+                base,
+                offset,
+                origin == JitEntryOrigin::VmReturn,
+            );
+            let Some(code) = code else {
                 if self.cx().options.jit_stats && self.jit.code.has_return(base, pc as usize) {
                     self.jit.backoff_stats.return_suppressed += 1;
+                    self.jit.backoff_stats.return_vm_call_suppressed += u64::from(call_suppressed);
                 }
                 return None;
             };
@@ -1640,6 +1768,10 @@ impl VM {
                             jit_call_with_receiver::<false>
                         },
                         self.jit.next_code_id,
+                        self.jit.direct_link
+                            && self.cx().options.jit_read_tier.is_none()
+                            && !self.cx().options.jit_gc_stress
+                            && !self.cx().options.jit_direct_gc_stress,
                     ) else {
                         self.jit.reject_entry(bytes, offset, is_function);
                         return None;
@@ -1669,28 +1801,27 @@ impl VM {
                 entry
             }
         };
-        let entry_pc = offset;
         let fp = self.fp() as *mut u8;
         // Bytecode is produced by the VM's trusted compiler, which guarantees
         // that register operands address slots in this frame. Native code
         // contains no heap references. A local owner keeps code and its unwind
         // table alive if a helper collects or reenters and invalidates the cache.
-        let vm = self as *mut VM;
-        let mut helper_result = JitHelperResult {
-            resume_target,
-            entry_pc,
-            native_backedges: 0,
-            native_backedges_to_entry: 0,
-            code_epoch: self.jit.code_epoch,
-            code_id: code.id,
-            instruction_offset: None,
-            instruction_opcode: None,
-            origin: JitEffectOrigin::NamedStore,
-            error: None,
-        };
+        let run = code.entrypoint();
+        let mut helper_result = NativeSegment {
+            code,
+            base,
+            origin,
+            retry,
+            generation,
+            budget: super::super::jit::BUDGET,
+            depth: 0,
+        }
+        .start(offset, resume_target, self.jit.code_epoch);
+        self.jit.backoff_stats.physical_entries += 1;
         let first_entry_setup = first_entry_start.map(|start| start.elapsed());
         let first_entry_run = first_entry_start.map(|_| std::time::Instant::now());
-        let result = unsafe { code.run(fp, super::super::jit::BUDGET, vm, &raw mut helper_result) };
+        let vm = self as *mut VM;
+        let result = unsafe { run(fp, super::super::jit::BUDGET, vm, &raw mut helper_result) };
         if let (Some(setup), Some(run)) = (first_entry_setup, first_entry_run) {
             eprintln!(
                 "jit-first-{} post_publish_setup_ns={} first_slice_ns={}",
@@ -1699,7 +1830,46 @@ impl VM {
                 run.elapsed().as_nanos()
             );
         }
-        let decoded = super::super::jit::decode_jit_exit(result, super::super::jit::BUDGET);
+        self.finish_segment(&mut helper_result, result)
+    }
+
+    // Linked boundaries and the final physical exit use identical accounting.
+    // Only committed ordinary calls and prevalidated Ret reach this while the
+    // native frame is still live. Neither case can execute JS or collect.
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    fn finish_segment(
+        &mut self,
+        helper_result: &mut JitHelperResult,
+        result: u64,
+    ) -> Option<EvalResult<JitDispatchOutcome>> {
+        use super::super::jit::{JitExitControl, JitExitKind};
+        let NativeSegment { ref code, base, origin, retry, generation, budget, .. } =
+            helper_result.segment;
+        let entry_pc = helper_result.entry_pc;
+        let is_function = origin == JitEntryOrigin::Function;
+        let is_entry = matches!(origin, JitEntryOrigin::Osr | JitEntryOrigin::Function);
+        let decoded = super::super::jit::decode_jit_exit(result, budget);
+        let vm_return = origin == JitEntryOrigin::VmReturn;
+        let call_handoff = vm_return
+            && decoded.kind == JitExitKind::FrameHandoff
+            && helper_result.error.is_none()
+            && matches!(
+                helper_result.instruction_opcode,
+                Some(OpCode::Call | OpCode::CallWithReceiver | OpCode::CallVarargs)
+            );
+        if call_handoff
+            && self.cx().options.jit_stats
+            && let Some(completed) = decoded.completed
+        {
+            let stats = &mut self.jit.backoff_stats;
+            match completed {
+                0..=8 => stats.return_vm_call_completed_le_8 += 1,
+                9..=16 => stats.return_vm_call_completed_9_16 += 1,
+                17..=24 => stats.return_vm_call_completed_17_24 += 1,
+                25..=32 => stats.return_vm_call_completed_25_32 += 1,
+                _ => stats.return_vm_call_completed_gt_32 += 1,
+            }
+        }
         // Capture the raw opcode before terminal execution can move or pop the frame.
         let profile_opcode = if self.cx().options.jit_stats {
             self.jit.backoff_stats.native_backedges += helper_result.native_backedges;
@@ -1718,6 +1888,18 @@ impl VM {
         // A pending Raise/Suspend may still fail allocation in the VM. Charge
         // it only when completion is known, just like native_instructions.
         let record_activation = |vm: &mut Self, completed| {
+            // Unknown progress interrupts the VM-call streak but never charges
+            // the shared short-return policy. The code may have moved or gone.
+            if !is_entry {
+                vm.jit.code.record_return(
+                    base,
+                    entry_pc,
+                    code.id,
+                    completed,
+                    vm_return,
+                    call_handoff,
+                );
+            }
             if let Some(opcode) = profile_opcode {
                 let name = match origin {
                     JitEntryOrigin::Function => "function",
@@ -1740,7 +1922,7 @@ impl VM {
         if origin == JitEntryOrigin::Osr {
             self.jit.stats.osr_entries += 1;
             self.jit.stats.shared_osr_entries +=
-                u64::from(offset != code.entry || code.entry_is_function);
+                u64::from(entry_pc != code.entry || code.entry_is_function);
         } else if is_function {
             self.jit.stats.function_entries += 1;
         } else {
@@ -1822,9 +2004,6 @@ impl VM {
         if !is_entry && let Some(completed) = decoded.completed {
             self.jit.backoff_stats.return_native_instructions += u64::from(completed);
             self.jit.backoff_stats.return_short_exits += u64::from(completed <= 8);
-            self.jit
-                .code
-                .record_return(base, entry_pc, code.id, completed);
         }
         let suspend_throw = pending_suspend && helper_result.error.is_some();
 
@@ -1839,8 +2018,7 @@ impl VM {
                 self.jit.backoff_stats.set_named_property_post_throw_gc += 1;
             }
         }
-        // A leaf Ret exit requests a return; perform it only after native code has
-        // unwound, while the originating frame and its bytecode are still current.
+        // Ret is executed once with the originating VM frame still current.
         let pending_return = decoded.control == JitExitControl::Return;
         let kind = if let Some(rust_caller) = suspend_return {
             if rust_caller {
@@ -1900,7 +2078,7 @@ impl VM {
                 next,
                 reason,
                 completed,
-                &helper_result,
+                helper_result,
                 || {
                     if pending_return {
                         OpCode::Ret
@@ -1990,7 +2168,7 @@ impl VM {
             next,
             reason,
             completed,
-            &helper_result,
+            helper_result,
             || {
                 super::super::instruction::decode_width_and_opcode_at_index(bytes, instruction_pc)
                     .opcode
