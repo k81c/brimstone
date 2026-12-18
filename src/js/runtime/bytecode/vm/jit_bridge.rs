@@ -744,11 +744,12 @@ impl NativeSegment {
 impl JitHelperResult {
     fn account(&mut self, vm: &mut VM, completed: u32) {
         vm.instructions_since_safepoint += u64::from(completed - self.accounted);
-        // Only an unarmed, unshared control permits crossing the interval.
-        // Keep the same phase for a control installed by a subsequent helper.
+        // Only an unarmed, unshared control permits crossing the interval,
+        // possibly several times within one large budget slice. Keep the
+        // same phase for a control installed by a subsequent helper.
         if vm.instructions_since_safepoint >= DEFAULT_SAFEPOINT_INTERVAL {
             debug_assert!(!vm.control.requires_poll());
-            vm.instructions_since_safepoint -= DEFAULT_SAFEPOINT_INTERVAL;
+            vm.instructions_since_safepoint %= DEFAULT_SAFEPOINT_INTERVAL;
         }
         self.accounted = completed;
     }
@@ -1610,17 +1611,23 @@ impl VM {
         pc: *const u8,
         origin: JitEntryOrigin,
         hot_link: bool,
+        prechecked_admission: Option<(bool, bool)>,
     ) -> Option<EvalResult<JitDispatchOutcome>> {
-        use super::jit_state::FunctionWarmup;
+        use super::jit_state::{
+            ADMISSION_AWAITING_LINK, ADMISSION_COOLDOWN, ADMISSION_COUNTING, ADMISSION_READY,
+            ADMISSION_REJECTED, Admission, FunctionWarmup,
+        };
         let mut budget = super::super::jit::BUDGET;
-        let available = DEFAULT_SAFEPOINT_INTERVAL - 1 - self.instructions_since_safepoint;
-        if available < u64::from(budget) && self.control.requires_poll() {
-            budget = available as u32;
-        }
-        if budget == 0 {
-            // Dispatch the boundary instruction in the interpreter, which checks
-            // the safepoint before attempting that instruction.
-            return None;
+        if self.control.requires_poll() {
+            let available = DEFAULT_SAFEPOINT_INTERVAL
+                .saturating_sub(1 + self.instructions_since_safepoint);
+            budget = budget.min(available as u32);
+            if budget < 64 {
+                // A segment this short cannot pay for its entry. Dispatch in
+                // the interpreter, which reaches the safepoint and restores
+                // a full budget instead of ping-ponging on tiny slices.
+                return None;
+            }
         }
         let mut first_entry_start = None;
         let function = self.stack_frame().closure().function_ptr();
@@ -1633,15 +1640,39 @@ impl VM {
         let is_function = origin == JitEntryOrigin::Function;
         let is_entry = matches!(origin, JitEntryOrigin::Osr | JitEntryOrigin::Function);
         let (code, retry, generation, resume_target) = if !is_entry {
-            let (code, call_suppressed) = self.jit.code.enter_return_with_origin(
+            // Return continuations mirror their cooldown in the admission
+            // table under a tagged offset, like entry sites.
+            let admission_offset = (offset as u32) | (1 << 31);
+            let after_cooldown = match self.jit.admission_check(base, admission_offset, 0, false)
+            {
+                Admission::SuppressCooldown => {
+                    if self.cx().options.jit_stats {
+                        self.jit.backoff_stats.return_suppressed += 1;
+                    }
+                    return None;
+                }
+                Admission::ProceedAfterCooldown => true,
+                _ => false,
+            };
+            let (code, call_suppressed, remaining) = self.jit.code.enter_return_with_origin(
                 base,
                 offset,
                 origin == JitEntryOrigin::VmReturn,
+                after_cooldown,
             );
             let Some(code) = code else {
-                if self.cx().options.jit_stats && self.jit.code.has_return(base, pc as usize) {
-                    self.jit.backoff_stats.return_suppressed += 1;
-                    self.jit.backoff_stats.return_vm_call_suppressed += u64::from(call_suppressed);
+                if remaining > 0 || self.jit.code.has_return(base, pc as usize) {
+                    self.jit.admission_record(
+                        base,
+                        admission_offset,
+                        ADMISSION_COOLDOWN,
+                        u32::from(remaining),
+                    );
+                    if self.cx().options.jit_stats {
+                        self.jit.backoff_stats.return_suppressed += 1;
+                        self.jit.backoff_stats.return_vm_call_suppressed +=
+                            u64::from(call_suppressed);
+                    }
                 }
                 return None;
             };
@@ -1653,10 +1684,52 @@ impl VM {
             {
                 return None;
             }
-            if let Some(entry) = self.jit.code.enter_site(base, offset, is_function, true) {
-                let Some(entry) = entry else {
-                    self.jit.backoff_stats.suppressed_entries += 1;
+            // Fast admission: counting and rejected entries are suppressed
+            // here without touching the warmup or code-cache hash maps.
+            let admission_offset = if is_function { u32::MAX } else { offset as u32 };
+            let threshold = if is_function { self.jit.function_threshold } else { 32 };
+            let auto_short = self.jit.auto_link && hot_link;
+            let (admission_ready, after_cooldown) = match prechecked_admission {
+                // on_call already decided admission for this function entry;
+                // checking again would double-count warmup and cooldown.
+                Some(verdict) => verdict,
+                None => match self.jit.admission_check(
+                    base,
+                    admission_offset,
+                    threshold,
+                    auto_short,
+                ) {
+                    Admission::Proceed(ready) => (ready, false),
+                    Admission::ProceedAfterCooldown => (true, true),
+                    Admission::Suppress => return None,
+                    Admission::SuppressCooldown => {
+                        self.jit.backoff_stats.suppressed_entries += 1;
+                        return None;
+                    }
+                },
+            };
+            if after_cooldown {
+                if let Some(entry) =
+                    self.jit.code.enter_site_after_cooldown(base, offset, is_function)
+                {
+                    self.jit.backoff_stats.retries += u64::from(entry.1);
+                    entry
+                } else {
                     return None;
+                }
+            } else if let Some(entry) = self.jit.code.enter_site(base, offset, is_function, true) {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(remaining) => {
+                        self.jit.admission_record(
+                            base,
+                            admission_offset,
+                            ADMISSION_COOLDOWN,
+                            u32::from(remaining),
+                        );
+                        self.jit.backoff_stats.suppressed_entries += 1;
+                        return None;
+                    }
                 };
                 self.jit.backoff_stats.retries += u64::from(entry.1);
                 entry
@@ -1670,13 +1743,9 @@ impl VM {
                     return None;
                 }
                 let key = (base, offset);
-                let threshold = if is_function {
-                    self.jit.function_threshold
-                } else {
-                    32
-                };
-                let auto_short = self.jit.auto_link && hot_link;
-                if is_function {
+                if admission_ready {
+                    // Threshold already met in the admission table.
+                } else if is_function {
                     if self.jit.function_hot.len() >= 256
                         && !self.jit.function_hot.contains_key(&base)
                     {
@@ -1687,15 +1756,22 @@ impl VM {
                         .function_hot
                         .entry(base)
                         .or_insert(FunctionWarmup::Counting(0));
-                    match warmup {
+                    // Copy the state out so the admission table can be synced
+                    // without holding the hash-map borrow.
+                    let synced = match warmup {
                         FunctionWarmup::Counting(count) => {
                             *count = count.saturating_add(1).min(threshold);
-                            if *count < threshold {
-                                return None;
-                            }
+                            (ADMISSION_COUNTING, *count)
                         }
-                        FunctionWarmup::AwaitingLink if auto_short => {}
-                        FunctionWarmup::AwaitingLink | FunctionWarmup::Rejected => return None,
+                        FunctionWarmup::AwaitingLink => (ADMISSION_AWAITING_LINK, 0),
+                        FunctionWarmup::Rejected => (ADMISSION_REJECTED, 0),
+                    };
+                    self.jit.admission_record(base, admission_offset, synced.0, synced.1);
+                    match synced {
+                        (ADMISSION_COUNTING, count) if count < threshold => return None,
+                        (ADMISSION_AWAITING_LINK, _) if auto_short => {}
+                        (ADMISSION_AWAITING_LINK | ADMISSION_REJECTED, _) => return None,
+                        _ => {}
                     }
                 } else {
                     if self.jit.hot.len() >= 256 && !self.jit.hot.contains_key(&key) {
@@ -1703,10 +1779,18 @@ impl VM {
                     }
                     let count = self.jit.hot.entry(key).or_default();
                     if *count == u32::MAX {
+                        self.jit.admission_record(
+                            base,
+                            admission_offset,
+                            ADMISSION_REJECTED,
+                            0,
+                        );
                         return None;
                     }
                     *count = count.saturating_add(1).min(threshold);
-                    if *count < threshold {
+                    let count = *count;
+                    self.jit.admission_record(base, admission_offset, ADMISSION_COUNTING, count);
+                    if count < threshold {
                         return None;
                     }
                 }
@@ -1841,6 +1925,12 @@ impl VM {
                             self.jit
                                 .function_hot
                                 .insert(base, FunctionWarmup::AwaitingLink);
+                            self.jit.admission_record(
+                                base,
+                                admission_offset,
+                                ADMISSION_AWAITING_LINK,
+                                0,
+                            );
                         } else {
                             self.jit.reject_entry(bytes, offset, is_function);
                         }
@@ -1856,16 +1946,26 @@ impl VM {
                         // retains its Rc and will check the epoch before resuming.
                         self.jit.hot.retain(|(base, _), _| *base != old);
                         self.jit.function_hot.remove(&old);
+                        self.jit.admission_clear_base(old);
                         self.jit.code_epoch = self.jit.code_epoch.wrapping_add(1);
                     }
+                    self.jit.admission_record(base, admission_offset, ADMISSION_READY, 0);
                     self.jit.next_code_id = self.jit.next_code_id.saturating_add(1);
                     self.jit.stats.compilations += 1;
                     self.jit.stats.function_compilations += u64::from(is_function);
                 }
-                let Some(entry) = self.jit.code.enter_site(base, offset, is_function, false)?
-                else {
-                    self.jit.backoff_stats.suppressed_entries += 1;
-                    return None;
+                let entry = match self.jit.code.enter_site(base, offset, is_function, false)? {
+                    Ok(entry) => entry,
+                    Err(remaining) => {
+                        self.jit.admission_record(
+                            base,
+                            admission_offset,
+                            ADMISSION_COOLDOWN,
+                            u32::from(remaining),
+                        );
+                        self.jit.backoff_stats.suppressed_entries += 1;
+                        return None;
+                    }
                 };
                 self.jit.backoff_stats.retries += u64::from(entry.1);
                 entry

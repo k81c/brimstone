@@ -446,7 +446,11 @@ impl Backoff {
 }
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-pub(super) const BUDGET: u32 = 1024;
+/// Bytecodes per native slice. Entry/exit through the bridge costs far
+/// more than a bytecode, so slices are large; a host execution control
+/// that requires polling caps the slice at the safepoint interval instead
+/// (see try_jit), preserving termination responsiveness.
+pub(super) const BUDGET: u32 = 8192;
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 #[derive(Clone, Copy)]
@@ -636,29 +640,43 @@ mod x64 {
             self.active.get()
         }
 
-        pub fn enter(&self) -> Option<(bool, u64)> {
+        /// Err carries the cooldown attempts remaining after this one, so
+        /// dispatch can mirror the countdown and skip this lookup entirely
+        /// until it expires.
+        pub fn enter(&self) -> Result<(bool, u64), u16> {
             self.enter_impl(false)
+        }
+
+        /// Enter after a mirrored cooldown expired in dispatch; the mirror
+        /// counted the suppressed attempts, so clear the site countdown.
+        pub fn enter_after_cooldown(&self) -> (bool, u64) {
+            let mut backoff = self.backoff.borrow_mut();
+            backoff.cooldown = 0;
+            let (enter, retry) = backoff.enter();
+            debug_assert!(enter);
+            self.active.set(true);
+            (retry, backoff.generation)
         }
 
         // A failed direct link must leave cooldown for ordinary dispatch.
         pub fn enter_link(&self) -> Option<(bool, u64)> {
-            self.enter_impl(true)
+            self.enter_impl(true).ok()
         }
 
-        fn enter_impl(&self, link: bool) -> Option<(bool, u64)> {
+        fn enter_impl(&self, link: bool) -> Result<(bool, u64), u16> {
             if link && !self.active() {
-                return None;
+                return Err(0);
             }
             let mut backoff = self.backoff.borrow_mut();
             if link && backoff.cooldown != 0 {
-                return None;
+                return Err(backoff.cooldown);
             }
             let (enter, retry) = backoff.enter();
             if !enter {
-                return None;
+                return Err(backoff.cooldown);
             }
             self.active.set(true);
-            Some((retry, backoff.generation))
+            Ok((retry, backoff.generation))
         }
 
         fn new(pc: usize, is_function: bool, offset: usize) -> Self {
@@ -2488,12 +2506,12 @@ mod x64 {
                 let (retry, generation) = first.enter().unwrap();
                 code.record_exit(3, false, 9, 3, 0, true, retry, generation);
             }
-            assert!(first.enter().is_none());
+            assert!(first.enter().is_err());
             assert!(first.active());
             let other = code.entry_target(7, false).unwrap().0;
             assert!(!other.active());
-            assert!(other.enter().is_some());
-            assert!(code.entry_target(0, true).unwrap().0.enter().is_some());
+            assert!(other.enter().is_ok());
+            assert!(code.entry_target(0, true).unwrap().0.enter().is_ok());
             code.entries.insert(0, EntrySite::new(0, false, 1));
             assert!(code.entry_target(0, true).unwrap().0.active());
             assert!(!code.entry_target(0, false).unwrap().0.active());

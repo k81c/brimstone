@@ -15,10 +15,20 @@ pub(super) enum Next {
     Return,
 }
 
+enum Candidate {
+    /// Origin, hot-link flag, and the admission verdict when on_call
+    /// already checked it (function entries only): ready, after-cooldown.
+    Enter(JitEntryOrigin, bool, Option<(bool, bool)>),
+    /// A function entry suppressed by its cooldown mirror; try_enter only
+    /// accounts the statistic, without entering try_jit at all.
+    SuppressedCooldown,
+}
+
 /// Keep the candidate off the VM so reentrant dispatch cannot consume it.
 pub(super) struct Dispatch {
-    candidate: Option<(JitEntryOrigin, bool)>,
+    candidate: Option<Candidate>,
     allow_calls: bool,
+    enabled: bool,
 }
 
 impl Dispatch {
@@ -28,12 +38,15 @@ impl Dispatch {
             && vm.jit.effectful_depth == 0
             && vm.jit.named_store_helper_depth == 0
             && vm.jit.method_call_depth == 0;
-        Self { candidate: None, allow_calls }
+        Self { candidate: None, allow_calls, enabled: vm.cx().options.jit }
     }
 
     #[inline(always)]
     pub(super) fn on_branch(&mut self, from: *const u8, to: *const u8) {
-        self.candidate = (to.addr() < from.addr()).then_some((JitEntryOrigin::Osr, false));
+        if self.enabled {
+            self.candidate = (to.addr() < from.addr())
+                .then_some(Candidate::Enter(JitEntryOrigin::Osr, false, None));
+        }
     }
 
     /// Both ordinary Call paths reach here only after the VM has pushed a JS
@@ -49,22 +62,43 @@ impl Dispatch {
             return;
         }
         let function = vm.stack_frame().closure().function_ptr();
-        if !function.is_generator()
-            && !function.is_async()
-            && (!vm.jit.function_cached_only
-                || vm
-                    .jit
-                    .code
-                    .may_enter_function(function.bytecode().as_ptr() as usize))
-        {
-            self.candidate = Some((JitEntryOrigin::Function, hot_link));
+        if function.is_generator() || function.is_async() {
+            return;
         }
+        let base = function.bytecode().as_ptr() as usize;
+        if vm.jit.function_cached_only && !vm.jit.code.may_enter_function(base) {
+            return;
+        }
+        // Decide admission here, where the callee is already in hand:
+        // counting and rejected callees never reach try_jit, so a hot
+        // interpreted call costs one direct-mapped slot check.
+        use super::jit_state::Admission;
+        let auto_short = vm.jit.auto_link && hot_link;
+        self.candidate = match vm.jit.admission_check(
+            base,
+            u32::MAX,
+            vm.jit.function_threshold,
+            auto_short,
+        ) {
+            Admission::Proceed(ready) => Some(Candidate::Enter(
+                JitEntryOrigin::Function,
+                hot_link,
+                Some((ready, false)),
+            )),
+            Admission::ProceedAfterCooldown => Some(Candidate::Enter(
+                JitEntryOrigin::Function,
+                hot_link,
+                Some((true, true)),
+            )),
+            Admission::Suppress => None,
+            Admission::SuppressCooldown => Some(Candidate::SuppressedCooldown),
+        };
     }
 
     #[inline(always)]
     pub(super) fn on_return(&mut self, vm: &VM, pc: *const u8) {
         if self.allow_calls && vm.jit.code.may_resume_at(pc.addr()) {
-            self.candidate = Some((JitEntryOrigin::VmReturn, false));
+            self.candidate = Some(Candidate::Enter(JitEntryOrigin::VmReturn, false, None));
         }
     }
 
@@ -72,11 +106,17 @@ impl Dispatch {
     /// before executing any code that might throw or reenter the VM.
     #[inline(always)]
     pub(super) fn try_enter(&mut self, vm: &mut VM, pc: *const u8) -> Option<EvalResult<Next>> {
-        let (origin, hot_link) = self.candidate.take()?;
+        let (origin, hot_link, admission_ready) = match self.candidate.take()? {
+            Candidate::Enter(origin, hot_link, ready) => (origin, hot_link, ready),
+            Candidate::SuppressedCooldown => {
+                vm.jit.backoff_stats.suppressed_entries += 1;
+                return None;
+            }
+        };
         if !vm.cx().options.jit {
             return None;
         }
-        let result = vm.try_jit(pc, origin, hot_link)?;
+        let result = vm.try_jit(pc, origin, hot_link, admission_ready)?;
         Some(result.map(|outcome| self.after_exit(vm, outcome)))
     }
 
@@ -102,11 +142,11 @@ impl Dispatch {
                 }
             }
             if vm.jit.code.may_resume_at(pc.addr()) {
-                self.candidate = Some((JitEntryOrigin::JitReturn, false));
+                self.candidate = Some(Candidate::Enter(JitEntryOrigin::JitReturn, false, None));
             }
         }
         if reason == JitExitKind::Budget as u32 {
-            self.candidate = Some((JitEntryOrigin::Osr, false));
+            self.candidate = Some(Candidate::Enter(JitEntryOrigin::Osr, false, None));
             if vm.cx().options.jit_gc_stress {
                 vm.publish_pc(pc);
                 Heap::run_gc(vm.cx(), GcType::Normal);

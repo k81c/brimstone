@@ -3,6 +3,54 @@ use super::OpCode;
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 use super::{Handle, HeapPtr, VM, Value};
 
+/// Direct-mapped fast path in front of the warmup/rejection hash maps.
+///
+/// Every call and backedge nominates a JIT entry, so the common cases --
+/// still counting toward the threshold, or permanently rejected -- must not
+/// pay two hash-map lookups per event. A slot is only a cache of the hash
+/// maps' state: on collision the caller falls through to the maps and
+/// re-syncs the slot, so eviction can only cause recounting, never a wrong
+/// admission. Keys are bytecode addresses, valid until the next moving GC,
+/// which clears the table along with the maps.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+#[derive(Clone, Copy, Default)]
+struct AdmissionSlot {
+    base: usize,
+    /// Bytecode offset for OSR entries; u32::MAX for function entries;
+    /// offset | 1<<31 for return continuations.
+    offset: u32,
+    state: u8,
+    count: u32,
+}
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(super) const ADMISSION_COUNTING: u8 = 1;
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(super) const ADMISSION_REJECTED: u8 = 2;
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(super) const ADMISSION_READY: u8 = 3;
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(super) const ADMISSION_AWAITING_LINK: u8 = 4;
+/// Mirror of an entry/return site cooldown: `count` suppressed attempts
+/// remain. The site itself is only consulted again once this reaches zero,
+/// so a cooling-down loop does not pay a hash-map lookup per backedge.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(super) const ADMISSION_COOLDOWN: u8 = 5;
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+const ADMISSION_SLOTS: usize = 1024;
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(super) enum Admission {
+    Suppress,
+    SuppressCooldown,
+    Proceed(bool),
+    /// The mirrored cooldown just expired. The site's own countdown was
+    /// not decremented while the mirror ran, so entry must trust the
+    /// mirror and clear the site instead of asking it again.
+    ProceedAfterCooldown,
+}
+
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) enum FunctionWarmup {
     Counting(u32),
@@ -31,9 +79,9 @@ pub(super) struct JitState {
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) code: super::super::code_cache::CodeCache,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-    pub(super) hot: std::collections::HashMap<(usize, usize), u32>,
+    pub(super) hot: rustc_hash::FxHashMap<(usize, usize), u32>,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-    pub(super) function_hot: std::collections::HashMap<usize, FunctionWarmup>,
+    pub(super) function_hot: rustc_hash::FxHashMap<usize, FunctionWarmup>,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) function_threshold: u32,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -44,6 +92,8 @@ pub(super) struct JitState {
     pub(super) link_short_functions: bool,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) auto_link: bool,
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    admission: Box<[std::cell::Cell<AdmissionSlot>; ADMISSION_SLOTS]>,
 }
 
 impl JitState {
@@ -73,9 +123,9 @@ impl JitState {
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             code: super::super::code_cache::CodeCache::new(direct_link, link == "auto"),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-            hot: std::collections::HashMap::new(),
+            hot: rustc_hash::FxHashMap::default(),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-            function_hot: std::collections::HashMap::new(),
+            function_hot: rustc_hash::FxHashMap::default(),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             function_threshold: std::env::var("BRIMSTONE_JIT_FUNCTION_THRESHOLD")
                 .ok()
@@ -91,6 +141,8 @@ impl JitState {
             link_short_functions: link == "wide",
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             auto_link: link == "auto",
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+            admission: Box::new(std::array::from_fn(|_| std::cell::Cell::default())),
         }
     }
 
@@ -99,6 +151,12 @@ impl JitState {
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) fn reject_entry(&mut self, bytes: &[u8], offset: usize, is_function: bool) {
         let base = bytes.as_ptr().addr();
+        self.admission_record(
+            base,
+            if is_function { u32::MAX } else { offset as u32 },
+            ADMISSION_REJECTED,
+            0,
+        );
         if is_function {
             self.function_hot.insert(base, FunctionWarmup::Rejected);
             self.stats.rejected_functions += 1;
@@ -115,11 +173,89 @@ impl JitState {
     }
 
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    fn admission_slot(base: usize, offset: u32) -> usize {
+        let mixed = (base >> 3) ^ (offset as usize).wrapping_mul(0x9e37_79b9);
+        (mixed ^ (mixed >> 13)) & (ADMISSION_SLOTS - 1)
+    }
+
+    /// Fast admission check: suppress this entry without touching the hash
+    /// maps, or proceed; `ready` means the threshold is already met and
+    /// warmup counting can be skipped. Cooldown suppression is reported
+    /// separately because backoff statistics count those attempts.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    #[inline]
+    pub(super) fn admission_check(
+        &self,
+        base: usize,
+        offset: u32,
+        threshold: u32,
+        auto_short: bool,
+    ) -> Admission {
+        let cell = &self.admission[Self::admission_slot(base, offset)];
+        let mut slot = cell.get();
+        if slot.base != base || slot.offset != offset {
+            return Admission::Proceed(false);
+        }
+        let verdict = match slot.state {
+            ADMISSION_REJECTED => Admission::Suppress,
+            ADMISSION_AWAITING_LINK => {
+                if auto_short {
+                    slot.state = ADMISSION_READY;
+                    Admission::Proceed(true)
+                } else {
+                    Admission::Suppress
+                }
+            }
+            ADMISSION_READY => Admission::Proceed(true),
+            ADMISSION_COOLDOWN => {
+                if slot.count == 0 {
+                    slot.state = ADMISSION_READY;
+                    Admission::ProceedAfterCooldown
+                } else {
+                    slot.count -= 1;
+                    Admission::SuppressCooldown
+                }
+            }
+            ADMISSION_COUNTING => {
+                slot.count = slot.count.saturating_add(1);
+                if slot.count < threshold {
+                    Admission::Suppress
+                } else {
+                    slot.state = ADMISSION_READY;
+                    Admission::Proceed(true)
+                }
+            }
+            _ => Admission::Proceed(false),
+        };
+        cell.set(slot);
+        verdict
+    }
+
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    #[inline]
+    pub(super) fn admission_record(&self, base: usize, offset: u32, state: u8, count: u32) {
+        self.admission[Self::admission_slot(base, offset)]
+            .set(AdmissionSlot { base, offset, state, count });
+    }
+
+    /// A cached body was evicted; its entries must warm up again. Rare, so
+    /// scan the whole table instead of tracking every offset for the base.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) fn admission_clear_base(&mut self, base: usize) {
+        for slot in self.admission.iter() {
+            if slot.get().base == base {
+                slot.set(AdmissionSlot::default());
+            }
+        }
+    }
+
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     #[inline(always)]
     pub(super) fn invalidate_for_gc(&mut self) {
         self.code.clear(&mut self.stats);
         self.hot.clear();
         self.function_hot.clear();
+        for slot in self.admission.iter() { slot.set(AdmissionSlot::default()); }
         self.string_units.fill(None);
         self.code_epoch = self.code_epoch.wrapping_add(1);
     }

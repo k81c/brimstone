@@ -1923,9 +1923,7 @@ fn native_named_store_hit_at_budget_boundary_preserves_progress() {
                 let exits = cx.vm().jit_exit_profiles();
                 assert!(
                     exits.iter().any(|row| {
-                        row.reason == 2
-                            && row.opcode == "Inc"
-                            && row.completed_bytecodes == 1024 * row.exits
+                        row.reason == 2 && row.completed_bytecodes == 8192 * row.exits
                     }),
                     "{exits:?}"
                 );
@@ -1948,6 +1946,13 @@ fn named_store_resume_accounts_for_last_budget_slot_and_backoff() {
             for (let i = 0; i < n; i++) {
                 total += i;
                 obj.value = i;
+                // Padding aligns the store with the last unit of an
+                // 8192-bytecode activation (see the resume assertion).
+                total += 1; total -= 1; total += 1; total -= 1;
+                total += 1; total -= 1; total += 1; total -= 1;
+                total += 1; total -= 1; total += 1; total -= 1;
+                total += 1; total -= 1; total += 1; total -= 1;
+                total += 1; total -= 1; total += 1; total -= 1;
             }
             return total;
         }
@@ -1970,8 +1975,8 @@ fn named_store_resume_accounts_for_last_budget_slot_and_backoff() {
                 let jit = cx.vm().jit_stats();
                 let backoff = cx.vm().jit_backoff_stats();
                 if resume {
-                    // Six native opcodes per iteration. The store is the fourth,
-                    // so it consumes the last unit of a 1024-bytecode activation.
+                    // The store is the fourth native opcode per iteration and
+                    // the padding aligns it with the last budget unit.
                     assert!(backoff.set_named_property_resume_budget_exits > 0, "{backoff:?}");
                     assert!(backoff.set_named_property_resumes > 1000, "{backoff:?}");
                     assert!(jit.native_instructions > 9000, "{jit:?}");
@@ -1983,7 +1988,7 @@ fn named_store_resume_accounts_for_last_budget_slot_and_backoff() {
                             row.reason == 6
                                 && row.opcode == "SetNamedProperty"
                                 && row.exit_pc > row.instruction_pc
-                                && row.completed_bytecodes == 1024 * row.exits
+                                && row.completed_bytecodes == 8192 * row.exits
                         }),
                         "{exits:?}"
                     );

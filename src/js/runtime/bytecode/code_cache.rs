@@ -2,9 +2,10 @@
 
 use std::{
     cell::Cell,
-    collections::HashMap,
     rc::{Rc, Weak},
 };
+
+use rustc_hash::FxHashMap;
 
 use super::jit::{Code, JitStats};
 
@@ -171,11 +172,11 @@ impl LinkOpportunity {
 }
 
 pub(super) struct CodeCache {
-    entries: HashMap<Key, Rc<CachedBody>>,
+    entries: FxHashMap<Key, Rc<CachedBody>>,
     link_hints: Option<Box<[Option<LinkHint>; LINK_SLOTS]>>,
     link_opportunities: Option<Box<[LinkOpportunity; LINK_SLOTS]>>,
     usage_shift: u32,
-    returns: HashMap<usize, ReturnSite>,
+    returns: FxHashMap<usize, ReturnSite>,
     // Negative filter for the interpreter's very common return path. Collisions
     // and stale bits after eviction can only cause an extra exact lookup.
     filter: [u64; FILTER_WORDS],
@@ -216,11 +217,11 @@ impl CodeCache {
     pub fn with_limit(limit: usize) -> Self {
         assert!((1..=AUTO_LIMIT).contains(&limit));
         Self {
-            entries: HashMap::new(),
+            entries: FxHashMap::default(),
             link_hints: None,
             link_opportunities: None,
             usage_shift: 8,
-            returns: HashMap::new(),
+            returns: FxHashMap::default(),
             filter: [0; FILTER_WORDS],
             function_filter: [0; FILTER_WORDS],
             clock: 0,
@@ -285,7 +286,8 @@ impl CodeCache {
         victim
     }
 
-    // Outer None means cold or unavailable; inner None is a site in cooldown.
+    // Outer None means cold or unavailable; inner Err is a site in cooldown,
+    // carrying the suppressed attempts remaining after this one.
     // Find the site and its target together, keeping the executable alive in the result.
     pub fn enter_site(
         &mut self,
@@ -293,7 +295,7 @@ impl CodeCache {
         pc: usize,
         is_function: bool,
         require_active: bool,
-    ) -> Option<Option<Activation>> {
+    ) -> Option<Result<Activation, u16>> {
         let body = self.entries.get(&base)?;
         let code = &body.code;
         let (site, target) = code.entry_target(pc, is_function)?;
@@ -306,6 +308,22 @@ impl CodeCache {
         }))
     }
 
+    /// Like enter_site, but the dispatch cooldown mirror already counted
+    /// the suppressed attempts for this site.
+    pub fn enter_site_after_cooldown(
+        &mut self,
+        base: usize,
+        pc: usize,
+        is_function: bool,
+    ) -> Option<Activation> {
+        let body = self.entries.get(&base)?;
+        let code = &body.code;
+        let (site, target) = code.entry_target(pc, is_function)?;
+        let (retry, generation) = site.enter_after_cooldown();
+        body.admit(&mut self.clock, self.usage_shift);
+        Some((code.clone(), retry, generation, target))
+    }
+
     #[cfg(test)]
     pub fn enter(
         &mut self,
@@ -314,6 +332,7 @@ impl CodeCache {
         is_function: bool,
     ) -> Option<(Rc<Code>, bool, u64)> {
         self.enter_site(base, pc, is_function, false)?
+            .ok()
             .map(|(code, retry, generation, _)| (code, retry, generation))
     }
 
@@ -433,39 +452,53 @@ impl CodeCache {
     }
 
     // The second result identifies suppression by the VM-only call policy.
+    // The third is the suppressed attempts remaining after this one, so
+    // dispatch can mirror the countdown instead of looking the site up.
     pub fn enter_return_with_origin(
         &mut self,
         base: usize,
         pc: usize,
         vm_return: bool,
-    ) -> (Option<Rc<Code>>, bool) {
+        after_cooldown: bool,
+    ) -> (Option<Rc<Code>>, bool, u16) {
         let Some(addr) = base.checked_add(pc) else {
-            return (None, false);
+            return (None, false, 0);
         };
         let Some(site) = self.returns.get_mut(&addr) else {
-            return (None, false);
+            return (None, false, 0);
         };
         if site.owner != base {
-            return (None, false);
+            return (None, false, 0);
         }
-        let (admitted, call_suppressed) = site.admit(vm_return, self.return_call_limit != 0);
+        let call_enabled = self.return_call_limit != 0;
+        if after_cooldown {
+            // The dispatch mirror counted the suppressed attempts.
+            site.shared.remaining = 0;
+            site.vm_call.remaining = 0;
+        }
+        let (admitted, call_suppressed) = site.admit(vm_return, call_enabled);
         if !admitted {
-            return (None, call_suppressed);
+            let remaining = site.shared.remaining.max(if vm_return && call_enabled {
+                site.vm_call.remaining
+            } else {
+                0
+            });
+            return (None, call_suppressed, u16::from(remaining));
         }
         let Some(body) = self.entries.get(&site.owner) else {
-            return (None, false);
+            return (None, false, 0);
         };
         let code = &body.code;
         if code.id != site.id {
-            return (None, false);
+            return (None, false, 0);
         }
         body.admit(&mut self.clock, self.usage_shift);
-        (Some(code.clone()), false)
+        (Some(code.clone()), false, 0)
     }
 
     #[cfg(test)]
     pub fn enter_return(&mut self, base: usize, pc: usize) -> Option<Rc<Code>> {
-        self.enter_return_with_origin(base, pc, false).0
+        self.enter_return_with_origin(base, pc, false, false).0
     }
 
     pub fn record_return(
