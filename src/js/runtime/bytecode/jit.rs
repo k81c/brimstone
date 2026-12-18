@@ -2116,15 +2116,26 @@ mod x64 {
                             let own = ops.new_dynamic_label();
                             let check = ops.new_dynamic_label();
                             let second = ops.new_dynamic_label();
-                            // Four-way cache: aligned slot group,
+                            // Eight-way cache: aligned slot group,
                             // r11d counts the ways tried.
-                            let slot = (jit_bridge::ic_slot(id, pc) & !3) as i32;
+                            let slot = (jit_bridge::ic_slot(id, pc) & !7) as i32;
                             let entry_off = slot * 40;
                             let table_off = jit_bridge::ic_table_offset();
                             let key = ((id << 32) | pc as u64) as i64;
                             let true_bits = Value::bool(true).as_raw_bits() as i64;
                             let dense_kind =
                                 crate::runtime::HeapItemKind::DenseArrayProperties as i8;
+                            let done_restore = ops.new_dynamic_label();
+                            let read_miss_restore = ops.new_dynamic_label();
+                            let name_index = instr.get_raw_operand_unsigned(2) as i32;
+                            let data_off =
+                                crate::runtime::bytecode::constant_table::CONSTANT_TABLE_DATA_OFFSET
+                                    as i32;
+                            let mega_helper =
+                                jit_bridge::jit_get_named_property_mega as *const () as i64;
+                            let site = ((pc as u64) | (id << 20)) as i64;
+                            let slots =
+                                ((dest as u32 as u64) | ((object as u32 as u64) << 32)) as i64;
                             dynasm!(ops
                                 ; mov rax, QWORD [rcx+object]
                                 ; mov r8, rax ; shr r8, BYTE 48
@@ -2165,15 +2176,27 @@ mod x64 {
                                 ; mov r10d, eax ; mov rax, QWORD tag ; or rax, r10
                                 ; mov QWORD [rcx+dest], rax ; jmp =>done
                                 ; =>second
-                                ; inc r11d ; cmp r11d, BYTE 4 ; jae =>slow
+                                ; inc r11d ; cmp r11d, BYTE 8 ; jae =>slow
                                 ; add r9, BYTE 40 ; jmp =>check
                                 ; =>slow);
                             dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
                                 ; mov rcx, QWORD [rsp+32] ; mov edx, dest ; mov r8d, object
                                 ; mov r9, QWORD packed
                                 ; mov rax, QWORD helper ; call rax
+                                ; test eax, eax ; jnz =>done_restore
+                                ; mov rcx, QWORD [rsp+40]
+                                ; mov rax, QWORD [rcx+32]
+                                ; mov r8, QWORD [rax+name_index*8+data_off]
+                                ; mov rcx, QWORD [rsp+32] ; mov rdx, QWORD site
+                                ; mov r9, QWORD slots
+                                ; mov rax, QWORD mega_helper ; call rax
+                                ; test eax, eax ; jz =>read_miss_restore
+                                ; =>done_restore
                                 ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
-                                ; test eax, eax ; jz =>read_miss
+                                ; jmp =>done
+                                ; =>read_miss_restore
+                                ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
+                                ; jmp =>read_miss
                                 ; =>done);
                         } else {
                             dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
