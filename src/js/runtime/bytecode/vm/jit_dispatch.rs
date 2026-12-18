@@ -19,9 +19,6 @@ enum Candidate {
     /// Origin, hot-link flag, and the admission verdict when on_call
     /// already checked it (function entries only): ready, after-cooldown.
     Enter(JitEntryOrigin, bool, Option<(bool, bool)>),
-    /// A function entry suppressed by its cooldown mirror; try_enter only
-    /// accounts the statistic, without entering try_jit at all.
-    SuppressedCooldown,
     SuppressedReturnCooldown,
 }
 
@@ -75,7 +72,12 @@ impl Dispatch {
                 Some(Candidate::Enter(JitEntryOrigin::Osr, false, Some((true, true))))
             }
             Admission::Suppress | Admission::SuppressCounting => None,
-            Admission::SuppressCooldown(_) => Some(Candidate::SuppressedCooldown),
+            Admission::SuppressCooldown(_) => {
+                vm.jit
+                    .suppressed_pending
+                    .set(vm.jit.suppressed_pending.get() + 1);
+                None
+            }
         };
     }
 
@@ -101,7 +103,9 @@ impl Dispatch {
                 -2 => {
                     if self.last_callee.3 > 0 {
                         self.last_callee.3 -= 1;
-                        self.candidate = Some(Candidate::SuppressedCooldown);
+                        vm.jit
+                            .suppressed_pending
+                            .set(vm.jit.suppressed_pending.get() + 1);
                         return;
                     }
                     // Local countdown expired; sync the mirror and retry.
@@ -174,7 +178,10 @@ impl Dispatch {
             }
             Admission::SuppressCooldown(remaining) => {
                 self.last_callee = (closure.as_ptr().addr(), -2, vm.jit.admission_epoch, remaining);
-                Some(Candidate::SuppressedCooldown)
+                vm.jit
+                    .suppressed_pending
+                    .set(vm.jit.suppressed_pending.get() + 1);
+                None
             }
         };
     }
@@ -218,10 +225,6 @@ impl Dispatch {
     pub(super) fn try_enter(&mut self, vm: &mut VM, pc: *const u8) -> Option<EvalResult<Next>> {
         let (origin, hot_link, admission_ready) = match self.candidate.take()? {
             Candidate::Enter(origin, hot_link, ready) => (origin, hot_link, ready),
-            Candidate::SuppressedCooldown => {
-                vm.jit.backoff_stats.suppressed_entries += 1;
-                return None;
-            }
             Candidate::SuppressedReturnCooldown => {
                 if vm.jit.stats_enabled {
                     vm.jit.backoff_stats.return_suppressed += 1;

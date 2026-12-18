@@ -104,6 +104,12 @@ pub(super) struct JitState {
     pub(super) direct_gc_stress: bool,
     pub(super) stats: super::super::jit::JitStats,
     pub(super) backoff_stats: super::super::jit::JitBackoffStats,
+    /// Suppressed-entry count accumulated through shared references in
+    /// dispatch hooks; folded into backoff_stats by the accessor so a
+    /// cooling-down loop need not round-trip a candidate to try_enter
+    /// just to account the statistic.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) suppressed_pending: std::cell::Cell<u64>,
     pub(super) opcode_stats: Option<Box<[super::super::jit::JitOpcodeStats; OpCode::ALL.len()]>>,
     pub(super) exit_profiles: Vec<super::super::jit::JitExitProfile>,
     pub(super) activation_exit_profiles: Vec<super::super::jit::JitActivationExitProfile>,
@@ -163,6 +169,8 @@ impl JitState {
             direct_gc_stress: options.jit_direct_gc_stress,
             stats: super::super::jit::JitStats::default(),
             backoff_stats: Default::default(),
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+            suppressed_pending: std::cell::Cell::new(0),
             opcode_stats: stats_enabled.then(|| Box::new([Default::default(); OpCode::ALL.len()])),
             exit_profiles: Vec::new(),
             activation_exit_profiles: Vec::new(),

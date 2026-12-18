@@ -1711,7 +1711,12 @@ impl VM {
     }
 
     pub fn jit_backoff_stats(&self) -> super::super::jit::JitBackoffStats {
-        self.jit.backoff_stats
+        let mut stats = self.jit.backoff_stats;
+        #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+        {
+            stats.suppressed_entries += self.jit.suppressed_pending.get();
+        }
+        stats
     }
 
     pub fn jit_opcode_stats(
