@@ -1134,6 +1134,130 @@ mod x64 {
         }
     }
 
+    /// Inline double arithmetic for the numeric slow path and Div.
+    ///
+    /// Value encoding: SMI tag 0x8001, canonical NaN tag 0x8007, other
+    /// non-number tags are 0 (pointer) and 0x8002..=0x8006 (bool/null/
+    /// empty/undefined and unused NaN variants, which stored values never
+    /// carry because Value::number canonicalizes NaN). Everything else is
+    /// a double stored bitwise-negated, on either side of 0x8001 (the
+    /// sign bit flips with the negation). Non-numbers branch to `fallback`
+    /// (the guard exit), exactly where the helper's empty result went.
+    /// Results are re-canonicalized like Value::number: integral results
+    /// in i32 range store as SMI (except -0), NaN stores canonical.
+    /// RCX (frame) and EDX (budget) are preserved; no allocation occurs.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_numeric_inline(
+        ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>,
+        dest: i32,
+        lhs: i32,
+        rhs: Result<i64, i32>,
+        op: i32,
+        fallback: dynasmrt::DynamicLabel,
+        after: Option<dynasmrt::DynamicLabel>,
+        trap: dynasmrt::DynamicLabel,
+    ) {
+        let fallthrough = after.is_none();
+        let after = after.unwrap_or_else(|| ops.new_dynamic_label());
+        let _ = trap;
+        let lhs_smi = ops.new_dynamic_label();
+        let lhs_nan = ops.new_dynamic_label();
+        let lhs_double = ops.new_dynamic_label();
+        let lhs_done = ops.new_dynamic_label();
+        dynasm!(ops
+            ; mov rax, QWORD [rcx+lhs]
+            ; mov r8, rax ; shr r8, BYTE 48
+            ; cmp r8d, 0x8001 ; je =>lhs_smi
+            ; cmp r8d, 0x8007 ; je =>lhs_nan
+            ; test r8d, r8d ; jz =>fallback
+            ; cmp r8d, 0x8002 ; jb =>lhs_double
+            ; cmp r8d, 0x8006 ; jbe =>fallback
+            ; =>lhs_double ; movq xmm0, rax ; pcmpeqd xmm1, xmm1 ; xorpd xmm0, xmm1
+            ; jmp =>lhs_done
+            ; =>lhs_nan ; mov rax, QWORD f64::NAN.to_bits() as i64 ; movq xmm0, rax
+            ; jmp =>lhs_done
+            ; =>lhs_smi ; movsxd rax, eax ; cvtsi2sd xmm0, rax
+            ; =>lhs_done);
+        match rhs {
+            Ok(bits) if (bits as u64) >> 48 == 0x8001 => {
+                let payload = bits as i32;
+                dynasm!(ops ; mov r10d, payload ; movsxd r10, r10d ; cvtsi2sd xmm1, r10);
+            }
+            Ok(bits) => {
+                dynasm!(ops ; mov r10, QWORD bits ; movq xmm1, r10
+                    ; pcmpeqd xmm2, xmm2 ; xorpd xmm1, xmm2);
+            }
+            Err(r) => {
+                let rhs_smi = ops.new_dynamic_label();
+                let rhs_nan = ops.new_dynamic_label();
+                let rhs_double = ops.new_dynamic_label();
+                let rhs_done = ops.new_dynamic_label();
+                dynasm!(ops
+                    ; mov r10, QWORD [rcx+r]
+                    ; mov r8, r10 ; shr r8, BYTE 48
+                    ; cmp r8d, 0x8001 ; je =>rhs_smi
+                    ; cmp r8d, 0x8007 ; je =>rhs_nan
+                    ; test r8d, r8d ; jz =>fallback
+                    ; cmp r8d, 0x8002 ; jb =>rhs_double
+                    ; cmp r8d, 0x8006 ; jbe =>fallback
+                    ; =>rhs_double ; movq xmm1, r10 ; pcmpeqd xmm2, xmm2 ; xorpd xmm1, xmm2
+                    ; jmp =>rhs_done
+                    ; =>rhs_nan ; mov r10, QWORD f64::NAN.to_bits() as i64 ; movq xmm1, r10
+                    ; jmp =>rhs_done
+                    ; =>rhs_smi ; movsxd r10, r10d ; cvtsi2sd xmm1, r10
+                    ; =>rhs_done);
+            }
+        }
+        if op >= 6 {
+            let store_false = ops.new_dynamic_label();
+            dynasm!(ops ; ucomisd xmm0, xmm1 ; jp =>store_false);
+            match op {
+                6 => dynasm!(ops ; setb r9b),
+                7 => dynasm!(ops ; setbe r9b),
+                8 => dynasm!(ops ; seta r9b),
+                _ => dynasm!(ops ; setae r9b),
+            }
+            let false_bits = Value::bool(false).as_raw_bits() as i64;
+            dynasm!(ops ; movzx r9d, r9b ; mov rax, QWORD false_bits
+                ; or rax, r9 ; mov QWORD [rcx+dest], rax ; jmp =>after
+                ; =>store_false ; mov rax, QWORD false_bits
+                ; mov QWORD [rcx+dest], rax ; jmp =>after);
+            if fallthrough {
+                dynasm!(ops ; =>after);
+            }
+            return;
+        }
+        match op {
+            0 => dynasm!(ops ; divsd xmm0, xmm1),
+            3 => dynasm!(ops ; addsd xmm0, xmm1),
+            4 => dynasm!(ops ; subsd xmm0, xmm1),
+            5 => dynasm!(ops ; mulsd xmm0, xmm1),
+            _ => unreachable!("rem/exp stay on the helper"),
+        }
+        let canonical_nan = ops.new_dynamic_label();
+        let double_store = ops.new_dynamic_label();
+        let smi_store = ops.new_dynamic_label();
+        let tag = Value::raw_smi(0).as_raw_bits() as i64;
+        let nan_bits = Value::number(f64::NAN).as_raw_bits() as i64;
+        dynasm!(ops
+            ; ucomisd xmm0, xmm0 ; jp =>canonical_nan
+            ; cvttsd2si r9, xmm0
+            ; cmp r9, 2147483647 ; jg =>double_store
+            ; cmp r9, -2147483648 ; jl =>double_store
+            ; cvtsi2sd xmm1, r9 ; ucomisd xmm0, xmm1 ; jne =>double_store
+            ; test r9, r9 ; jnz =>smi_store
+            ; movq rax, xmm0 ; test rax, rax ; js =>double_store
+            ; =>smi_store ; mov rax, QWORD tag ; or rax, r9
+            ; mov QWORD [rcx+dest], rax ; jmp =>after
+            ; =>canonical_nan ; mov rax, QWORD nan_bits
+            ; mov QWORD [rcx+dest], rax ; jmp =>after
+            ; =>double_store ; movq rax, xmm0 ; not rax
+            ; mov QWORD [rcx+dest], rax ; jmp =>after);
+        if fallthrough {
+            dynasm!(ops ; =>after);
+        }
+    }
+
     // The helper returns its status in EAX. Its caller has restored EDX from
     // the saved budget. Only a preflight miss can replay the bytecode.
     fn emit_effect_exit(
@@ -1381,6 +1505,8 @@ mod x64 {
                 label: dynasmrt::DynamicLabel,
                 fallback: dynasmrt::DynamicLabel,
                 dest: i32,
+                lhs: i32,
+                rhs: i32,
                 operands: i64,
                 negate: i32,
                 helper: i64,
@@ -1393,6 +1519,18 @@ mod x64 {
                 arg1: i32,
                 arg2: i32,
                 helper: i64,
+                after: Option<dynasmrt::DynamicLabel>,
+            },
+            LogNot {
+                label: dynasmrt::DynamicLabel,
+                dest: i32,
+                source: i32,
+                helper: i64,
+                after: Option<dynasmrt::DynamicLabel>,
+            },
+            ShrDouble {
+                label: dynasmrt::DynamicLabel,
+                dest: i32,
                 after: Option<dynasmrt::DynamicLabel>,
             },
             Truthiness {
@@ -1466,8 +1604,8 @@ mod x64 {
             match route {
                 Route::CheckEmpty => {
                     let slot = reg(0)?;
-                    let empty = Value::empty().as_raw_bits() as i64;
-                    dynasm!(ops ; mov rax, QWORD empty ; cmp QWORD [rcx+slot], rax);
+                    dynasm!(ops ; mov rax, QWORD [rcx+slot] ; shr rax, BYTE 48
+                        ; cmp eax, 0x8005);
                     if instr.opcode() == OpCode::CheckSuperAlreadyCalled {
                         dynasm!(ops ; jne =>fallback);
                     } else {
@@ -1616,6 +1754,8 @@ mod x64 {
                             label: slow,
                             fallback,
                             dest,
+                            lhs: reg(1)?,
+                            rhs: reg(2)?,
                             operands,
                             negate,
                             helper,
@@ -1768,17 +1908,24 @@ mod x64 {
                     let operation = operation as i32;
                     let helper = numeric_helper as *const () as i64;
                     if operation == JitNumericOp::Negate as i32 {
-                        // No fast path yet; the helper is the hot path.
-                        if codegen == Codegen::C {
-                            stencil_count += 1;
-                            c_read(&mut ops, d, s, operation, helper, fallback);
-                        } else {
-                            dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
-                                ; mov rcx, QWORD [rsp+32] ; mov edx, d ; mov r8d, s ; mov r9d, operation
-                                ; mov rax, QWORD helper ; call rax
-                                ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
-                                ; test eax, eax ; jz =>fallback);
-                        }
+                        // SMI fast path; INT_MIN and 0 (which negates to
+                        // -0.0) and non-SMI take the helper in the cold
+                        // section.
+                        let slow = ops.new_dynamic_label();
+                        load_smi!(s, r9, slow);
+                        dynasm!(ops ; neg r9d ; jo =>slow ; test r9d, r9d ; jz =>slow
+                            ; mov rax, QWORD tag ; or rax, r9 ; mov QWORD [rcx+d], rax);
+                        cold.push(ColdBlock::HelperRead {
+                            label: slow,
+                            fallback,
+                            dest: d,
+                            arg1: s,
+                            arg2: operation,
+                            helper,
+                            after: instructions
+                                .get(index + 1)
+                                .map(|(_, next_pc, _)| labels[next_pc]),
+                        });
                     } else {
                         let slow = ops.new_dynamic_label();
                         load_smi!(s, r9, slow);
@@ -1799,41 +1946,44 @@ mod x64 {
                     }
                 }
                 Route::NumberBinary => {
-                    // Always a helper call; emit inline (the AddSub/Mul/
-                    // Relational slow path shares this sequence from the
-                    // cold section instead).
                     let d = reg(0)?;
                     let l = reg(1)?;
-                    let immediate = matches!(
-                        instr.opcode(),
-                        OpCode::DivImm | OpCode::RemImm | OpCode::AddImm | OpCode::SubImm
-                            | OpCode::MulImm
-                    );
+                    let immediate = matches!(instr.opcode(), OpCode::DivImm | OpCode::RemImm);
                     let op = match instr.opcode() {
                         OpCode::Div | OpCode::DivImm => 0,
                         OpCode::Rem | OpCode::RemImm => 1,
                         OpCode::Exp => 2,
-                        OpCode::Add | OpCode::AddImm => 3,
-                        OpCode::Sub | OpCode::SubImm => 4,
-                        OpCode::Mul | OpCode::MulImm => 5,
                         _ => unreachable!(),
                     };
-                    let helper = jit_number_binary as *const () as i64;
-                    dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
-                        ; mov rax, QWORD [rcx+l]);
-                    if immediate {
-                        let bits = Value::number(instr.get_raw_operand_signed(2) as i32)
-                            .as_raw_bits() as i64;
-                        dynasm!(ops ; mov rdx, QWORD bits);
+                    if op == 0 {
+                        // Division inlines like the numeric slow path;
+                        // non-numbers take the guard exit.
+                        let rhs = if immediate {
+                            Ok(Value::number(instr.get_raw_operand_signed(2) as i32)
+                                .as_raw_bits() as i64)
+                        } else {
+                            Err(reg(2)?)
+                        };
+                        emit_numeric_inline(&mut ops, d, l, rhs, op, fallback, None, trap);
                     } else {
-                        let r = reg(2)?;
-                        dynasm!(ops ; mov rdx, QWORD [rcx+r]);
+                        // Rem/Exp stay on the helper.
+                        let helper = jit_number_binary as *const () as i64;
+                        dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
+                            ; mov rax, QWORD [rcx+l]);
+                        if immediate {
+                            let bits = Value::number(instr.get_raw_operand_signed(2) as i32)
+                                .as_raw_bits() as i64;
+                            dynasm!(ops ; mov rdx, QWORD bits);
+                        } else {
+                            let r = reg(2)?;
+                            dynasm!(ops ; mov rdx, QWORD [rcx+r]);
+                        }
+                        let empty = Value::empty().as_raw_bits() as i64;
+                        dynasm!(ops ; mov rcx, rax ; mov r8d, op ; mov rax, QWORD helper ; call rax
+                            ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
+                            ; mov r8, QWORD empty ; cmp rax, r8 ; je =>fallback
+                            ; mov QWORD [rcx+d], rax);
                     }
-                    let empty = Value::empty().as_raw_bits() as i64;
-                    dynasm!(ops ; mov rcx, rax ; mov r8d, op ; mov rax, QWORD helper ; call rax
-                        ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
-                        ; mov r8, QWORD empty ; cmp rax, r8 ; je =>fallback
-                        ; mov QWORD [rcx+d], rax);
                 }
                 Route::BitNot => {
                     let d = reg(0)?;
@@ -1858,6 +2008,11 @@ mod x64 {
                     } else {
                         reg(2)?
                     };
+                    let shr_slow = ops.new_dynamic_label();
+                    let is_shr = matches!(
+                        instr.opcode(),
+                        OpCode::ShiftRightLogical | OpCode::ShiftRightLogicalImm
+                    );
                     if codegen == Codegen::C {
                         stencil_count += 1;
                         let emit = match instr.opcode() {
@@ -1875,7 +2030,7 @@ mod x64 {
                             OpCode::ShiftRightLogicalImm => c_shr_imm,
                             _ => unreachable!(),
                         };
-                        emit(&mut ops, d, l, r, smi_tag, tag, fallback);
+                        emit(&mut ops, d, l, r, smi_tag, tag, fallback, shr_slow);
                     } else {
                         load_smi!(l, r9);
                         if immediate {
@@ -1902,11 +2057,20 @@ mod x64 {
                                     opcode,
                                     OpCode::ShiftRightLogical | OpCode::ShiftRightLogicalImm
                                 ) {
-                                    dynasm!(ops ; test r9d, r9d ; js =>fallback);
+                                    dynasm!(ops ; test r9d, r9d ; js =>shr_slow);
                                 }
                             }
                         }
                         dynasm!(ops ; mov rax, QWORD tag ; or rax, r9 ; mov QWORD [rcx+d], rax);
+                    }
+                    if is_shr {
+                        cold.push(ColdBlock::ShrDouble {
+                            label: shr_slow,
+                            dest: d,
+                            after: instructions
+                                .get(index + 1)
+                                .map(|(_, next_pc, _)| labels[next_pc]),
+                        });
                     }
                 }
                 Route::IncDec => {
@@ -1914,9 +2078,9 @@ mod x64 {
                     if codegen == Codegen::C {
                         stencil_count += 1;
                         if instr.opcode() == OpCode::Inc {
-                            c_add_imm(&mut ops, d, d, 1, smi_tag, tag, fallback);
+                            c_add_imm(&mut ops, d, d, 1, smi_tag, tag, fallback, fallback);
                         } else {
-                            c_sub_imm(&mut ops, d, d, 1, smi_tag, tag, fallback);
+                            c_sub_imm(&mut ops, d, d, 1, smi_tag, tag, fallback, fallback);
                         }
                     } else {
                         load_smi!(d, r9);
@@ -1940,12 +2104,12 @@ mod x64 {
                             reg(2)?
                         };
                         match instr.opcode() {
-                            OpCode::Add => c_add_reg(&mut ops, d, l, r, smi_tag, tag, numeric_slow),
-                            OpCode::Sub => c_sub_reg(&mut ops, d, l, r, smi_tag, tag, numeric_slow),
+                            OpCode::Add => c_add_reg(&mut ops, d, l, r, smi_tag, tag, numeric_slow, numeric_slow),
+                            OpCode::Sub => c_sub_reg(&mut ops, d, l, r, smi_tag, tag, numeric_slow, numeric_slow),
                             OpCode::AddImm => {
-                                c_add_imm(&mut ops, d, l, r, smi_tag, tag, numeric_slow)
+                                c_add_imm(&mut ops, d, l, r, smi_tag, tag, numeric_slow, numeric_slow)
                             }
-                            _ => c_sub_imm(&mut ops, d, l, r, smi_tag, tag, numeric_slow),
+                            _ => c_sub_imm(&mut ops, d, l, r, smi_tag, tag, numeric_slow, numeric_slow),
                         }
                     } else if codegen == Codegen::B {
                         stencil_count += 1;
@@ -2043,10 +2207,36 @@ mod x64 {
                     let d = reg(0)?;
                     let source = reg(1)?;
                     let helper = jit_log_not as *const () as i64;
-                    dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
-                        ; mov rcx, QWORD [rcx+source] ; mov rax, QWORD helper ; call rax
-                        ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
-                        ; mov QWORD [rcx+d], rax);
+                    let slow = ops.new_dynamic_label();
+                    let bool_path = ops.new_dynamic_label();
+                    let smi_path = ops.new_dynamic_label();
+                    let nullish_path = ops.new_dynamic_label();
+                    let done = ops.new_dynamic_label();
+                    let true_bits = Value::bool(true).as_raw_bits() as i64;
+                    let false_bits = Value::bool(false).as_raw_bits() as i64;
+                    dynasm!(ops ; mov rax, QWORD [rcx+source] ; mov r8, rax
+                        ; shr r8, BYTE 48
+                        ; cmp r8d, 0x8003 ; je =>bool_path
+                        ; cmp r8d, 0x8001 ; je =>smi_path
+                        ; and r8d, 0xfffd ; cmp r8d, 0x8004 ; je =>nullish_path
+                        ; jmp =>slow
+                        ; =>bool_path ; cmp eax, BYTE 1 ; ja =>slow
+                        ; xor rax, BYTE 1 ; mov QWORD [rcx+d], rax ; jmp =>done
+                        ; =>smi_path ; test eax, eax ; sete r9b ; movzx r9d, r9b
+                        ; mov rax, QWORD false_bits ; or rax, r9
+                        ; mov QWORD [rcx+d], rax ; jmp =>done
+                        ; =>nullish_path ; mov rax, QWORD true_bits
+                        ; mov QWORD [rcx+d], rax
+                        ; =>done);
+                    cold.push(ColdBlock::LogNot {
+                        label: slow,
+                        dest: d,
+                        source,
+                        helper,
+                        after: instructions
+                            .get(index + 1)
+                            .map(|(_, next_pc, _)| labels[next_pc]),
+                    });
                 }
                 Route::Relational => {
                     let d = reg(0)?;
@@ -2135,39 +2325,33 @@ mod x64 {
                             | OpCode::JumpNotNullishConstant
                     );
                     if nullish_branch {
-                        let undefined_bits = Value::undefined().as_raw_bits() as i64;
-                        let null_bits = Value::null().as_raw_bits() as i64;
+                        // Tag checks: undefined 0x8006; nullish tags mask
+                        // (0xfffd) to null's 0x8004. See Value encoding.
                         if codegen == Codegen::C {
                             stencil_count += 1;
                             match instr.opcode() {
                                 OpCode::JumpNotUndefined | OpCode::JumpNotUndefinedConstant => {
-                                    c_not_undefined(&mut ops, c, undefined_bits, false_value)
+                                    c_not_undefined(&mut ops, c, 0x8006, false_value)
                                 }
                                 OpCode::JumpNullish | OpCode::JumpNullishConstant => {
-                                    c_nullish(&mut ops, c, undefined_bits, null_bits, false_value)
+                                    c_nullish(&mut ops, c, 0x8004, false_value)
                                 }
-                                _ => c_not_nullish(
-                                    &mut ops,
-                                    c,
-                                    undefined_bits,
-                                    null_bits,
-                                    false_value,
-                                ),
+                                _ => c_not_nullish(&mut ops, c, 0x8004, false_value),
                             }
                         } else {
-                            dynasm!(ops ; mov rax, QWORD [rcx+c] ; mov r8, QWORD undefined_bits ; cmp rax, r8);
+                            dynasm!(ops ; mov rax, QWORD [rcx+c] ; mov r8, rax
+                                ; shr r8, BYTE 48);
                             match instr.opcode() {
                                 OpCode::JumpNotUndefined | OpCode::JumpNotUndefinedConstant => {
-                                    dynasm!(ops ; je =>false_value);
+                                    dynasm!(ops ; cmp r8d, 0x8006 ; je =>false_value);
                                 }
                                 OpCode::JumpNullish | OpCode::JumpNullishConstant => {
-                                    let is_nullish = ops.new_dynamic_label();
-                                    dynasm!(ops ; je =>is_nullish ; mov r8, QWORD null_bits
-                                    ; cmp rax, r8 ; jne =>false_value ; =>is_nullish);
+                                    dynasm!(ops ; and r8d, 0xfffd ; cmp r8d, 0x8004
+                                        ; jne =>false_value);
                                 }
                                 _ => {
-                                    dynasm!(ops ; je =>false_value ; mov r8, QWORD null_bits
-                                    ; cmp rax, r8 ; je =>false_value);
+                                    dynasm!(ops ; and r8d, 0xfffd ; cmp r8d, 0x8004
+                                        ; je =>false_value);
                                 }
                             }
                         }
@@ -2186,10 +2370,13 @@ mod x64 {
                             truthy,
                         });
                     } else if codegen == Codegen::A {
-                        dynasm!(ops ; mov rax, QWORD [rcx+c] ; mov r8, QWORD false_bits ; cmp rax, r8 ; je =>false_value ; mov r8, QWORD true_bits ; cmp rax, r8 ; jne =>fallback);
+                        dynasm!(ops ; mov rax, QWORD [rcx+c] ; mov r8, rax ; shr r8, BYTE 48
+                            ; cmp r8d, 0x8003 ; jne =>fallback
+                            ; test eax, eax ; je =>false_value
+                            ; cmp eax, BYTE 1 ; jne =>fallback);
                     } else if codegen == Codegen::C {
                         stencil_count += 1;
-                        c_branch(&mut ops, c, false_bits, true_bits, false_value, fallback);
+                        c_branch(&mut ops, c, 0x8003, false_value, fallback);
                     } else {
                         stencil_count += 1;
                         let template = B_BRANCH;
@@ -2299,28 +2486,35 @@ mod x64 {
                     }
                 }
                 ColdBlock::Numeric { label, fallback, dest, lhs, rhs, op, after } => {
-                    // The helper only handles Numbers and never allocates or
-                    // coerces. Both operands are read before storing,
-                    // including when registers alias.
-                    let helper = jit_number_binary as *const () as i64;
-                    let empty = Value::empty().as_raw_bits() as i64;
-                    dynasm!(ops ; =>label ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
-                        ; mov rax, QWORD [rcx+lhs]);
-                    match rhs {
-                        Ok(bits) => dynasm!(ops ; mov rdx, QWORD bits),
-                        Err(r) => dynasm!(ops ; mov rdx, QWORD [rcx+r]),
-                    }
-                    dynasm!(ops ; mov rcx, rax ; mov r8d, op ; mov rax, QWORD helper ; call rax
-                        ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
-                        ; mov r8, QWORD empty ; cmp rax, r8 ; je =>fallback
-                        ; mov QWORD [rcx+dest], rax);
+                    dynasm!(ops ; =>label);
+                    emit_numeric_inline(&mut ops, dest, lhs, rhs, op, fallback, after, trap);
+                }
+                ColdBlock::CompareSlow {
+                    label,
+                    fallback,
+                    dest,
+                    lhs,
+                    rhs,
+                    operands,
+                    negate,
+                    helper,
+                    after,
+                } => {
+                    // Identical bits are equal for both loose and strict
+                    // comparison, except canonical NaN. This catches
+                    // pointer/bool/null identity without the helper.
+                    let helper_path = ops.new_dynamic_label();
+                    let nan_bits = Value::number(f64::NAN).as_raw_bits() as i64;
+                    let result_bits = Value::bool(negate == 0).as_raw_bits() as i64;
+                    dynasm!(ops ; =>label ; mov rax, QWORD [rcx+lhs]
+                        ; cmp rax, QWORD [rcx+rhs] ; jne =>helper_path
+                        ; mov r8, QWORD nan_bits ; cmp rax, r8 ; je =>helper_path
+                        ; mov rax, QWORD result_bits ; mov QWORD [rcx+dest], rax);
                     match after {
                         Some(after) => dynasm!(ops ; jmp =>after),
                         None => dynasm!(ops ; jmp =>trap),
                     }
-                }
-                ColdBlock::CompareSlow { label, fallback, dest, operands, negate, helper, after } => {
-                    dynasm!(ops ; =>label ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
+                    dynasm!(ops ; =>helper_path ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
                         ; mov rcx, QWORD [rsp+32] ; mov edx, dest ; mov r8, QWORD operands ; mov r9d, negate
                         ; mov rax, QWORD helper ; call rax
                         ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
@@ -2341,12 +2535,37 @@ mod x64 {
                         None => dynasm!(ops ; jmp =>trap),
                     }
                 }
+                ColdBlock::LogNot { label, dest, source, helper, after } => {
+                    dynasm!(ops ; =>label ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
+                        ; mov rcx, QWORD [rcx+source] ; mov rax, QWORD helper ; call rax
+                        ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
+                        ; mov QWORD [rcx+dest], rax);
+                    match after {
+                        Some(after) => dynasm!(ops ; jmp =>after),
+                        None => dynasm!(ops ; jmp =>trap),
+                    }
+                }
+                ColdBlock::ShrDouble { label, dest, after } => {
+                    // >>> result with the sign bit set: the u32 value in
+                    // R9D is exact as a double; store it negated-bits.
+                    dynasm!(ops ; =>label ; mov eax, r9d ; cvtsi2sd xmm0, rax
+                        ; movq rax, xmm0 ; not rax ; mov QWORD [rcx+dest], rax);
+                    match after {
+                        Some(after) => dynasm!(ops ; jmp =>after),
+                        None => dynasm!(ops ; jmp =>trap),
+                    }
+                }
                 ColdBlock::Truthiness { label, slot, helper, false_value, truthy } => {
-                    dynasm!(ops ; =>label ; mov rax, QWORD [rcx+slot]
+                    let smi_path = ops.new_dynamic_label();
+                    dynasm!(ops ; =>label ; mov rax, QWORD [rcx+slot] ; mov r8, rax
+                        ; shr r8, BYTE 48
+                        ; cmp r8d, 0x8001 ; je =>smi_path
+                        ; and r8d, 0xfffd ; cmp r8d, 0x8004 ; je =>false_value
                         ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
                         ; mov rcx, rax ; mov rax, QWORD helper ; call rax
                         ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
-                        ; test eax, eax ; jz =>false_value ; jmp =>truthy);
+                        ; test eax, eax ; jz =>false_value ; jmp =>truthy
+                        ; =>smi_path ; test eax, eax ; jz =>false_value ; jmp =>truthy);
                 }
                 ColdBlock::StoreMiss {
                     label,

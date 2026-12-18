@@ -118,7 +118,7 @@ fn typed_emitters() -> String {
             e.branch("jo", "fallback");
         }
         e.store();
-        out.push_str(&format!("fn c_{name}({args}, dest: i32, left: i32, right: i32, smi_tag: i32, tag: i64, fallback: {label}) {{ {} }}\n", e.finish()));
+        out.push_str(&format!("fn c_{name}({args}, dest: i32, left: i32, right: i32, smi_tag: i32, tag: i64, fallback: {label}, _shr_slow: {label}) {{ {} }}\n", e.finish()));
     }
     for (name, operation, immediate, logical) in [
         ("shl_reg", 0xe1, false, false),
@@ -144,10 +144,10 @@ fn typed_emitters() -> String {
         }
         if logical {
             e.bytes(&[0x45, 0x85, 0xc9]);
-            e.branch("js", "fallback");
+            e.branch("js", "shr_slow");
         }
         e.store();
-        out.push_str(&format!("fn c_{name}({args}, dest: i32, left: i32, right: i32, smi_tag: i32, tag: i64, fallback: {label}) {{ {} }}\n", e.finish()));
+        out.push_str(&format!("fn c_{name}({args}, dest: i32, left: i32, right: i32, smi_tag: i32, tag: i64, fallback: {label}, shr_slow: {label}) {{ {} }}\n", e.finish()));
     }
     for (name, immediate) in [("mul_reg", false), ("mul_imm", true)] {
         let mut e = Emitter::default();
@@ -188,47 +188,38 @@ fn typed_emitters() -> String {
     ]);
     e.branch("jz", "read_miss");
     out.push_str(&format!("fn c_read({args}, dest: i32, object: i32, key: i32, helper: i64, read_miss: {label}) {{ {} }}\n", e.finish()));
+    // Branch condition checks by tag: bool tag is 0x8003, undefined
+    // 0x8006, and nullish tags mask to 0x8004 (see Value encoding).
+    // Payload is validated for bool so non-canonical payloads still
+    // take the fallback, matching the old exact-bits compares.
     let mut e = Emitter::default();
     e.bytes(&[0x48, 0x8b, 0x81]);
     e.i32("condition");
-    e.bytes(&[0x49, 0xb8]);
-    e.i64("false_bits");
-    e.bytes(&[0x4c, 0x39, 0xc0]);
-    e.branch("je", "false_value");
-    e.bytes(&[0x49, 0xb8]);
-    e.i64("true_bits");
-    e.bytes(&[0x4c, 0x39, 0xc0]);
+    e.bytes(&[0x49, 0x89, 0xc0, 0x49, 0xc1, 0xe8, 48, 0x41, 0x81, 0xf8]);
+    e.i32("bool_tag");
     e.branch("jne", "fallback");
-    out.push_str(&format!("fn c_branch({args}, condition: i32, false_bits: i64, true_bits: i64, false_value: {label}, fallback: {label}) {{ {} }}\n", e.finish()));
+    e.bytes(&[0x85, 0xc0]);
+    e.branch("je", "false_value");
+    e.bytes(&[0x83, 0xf8, 0x01]);
+    e.branch("jne", "fallback");
+    out.push_str(&format!("fn c_branch({args}, condition: i32, bool_tag: i32, false_value: {label}, fallback: {label}) {{ {} }}\n", e.finish()));
     for name in ["not_undefined", "nullish", "not_nullish"] {
         let mut e = Emitter::default();
         e.bytes(&[0x48, 0x8b, 0x81]);
         e.i32("condition");
-        e.bytes(&[0x49, 0xb8]);
-        e.i64("undefined_bits");
-        e.bytes(&[0x4c, 0x39, 0xc0]);
-        if name == "nullish" {
-            let is_nullish = e.local_branch("je");
-            e.bytes(&[0x49, 0xb8]);
-            e.i64("null_bits");
-            e.bytes(&[0x4c, 0x39, 0xc0]);
-            e.branch("jne", "false_value");
-            e.bind_here(is_nullish);
-        } else {
+        e.bytes(&[0x49, 0x89, 0xc0, 0x49, 0xc1, 0xe8, 48]);
+        if name == "not_undefined" {
+            e.bytes(&[0x41, 0x81, 0xf8]);
+            e.i32("undefined_tag");
             e.branch("je", "false_value");
-            if name == "not_nullish" {
-                e.bytes(&[0x49, 0xb8]);
-                e.i64("null_bits");
-                e.bytes(&[0x4c, 0x39, 0xc0]);
-                e.branch("je", "false_value");
-            }
-        }
-        let null_arg = if name == "not_undefined" {
-            ""
+            out.push_str(&format!("fn c_not_undefined({args}, condition: i32, undefined_tag: i32, false_value: {label}) {{ {} }}\n", e.finish()));
         } else {
-            ", null_bits: i64"
-        };
-        out.push_str(&format!("fn c_{name}({args}, condition: i32, undefined_bits: i64{null_arg}, false_value: {label}) {{ {} }}\n", e.finish()));
+            // and r8d, 0xfffd ; cmp r8d, null_tag
+            e.bytes(&[0x41, 0x81, 0xe0, 0xfd, 0xff, 0x00, 0x00, 0x41, 0x81, 0xf8]);
+            e.i32("null_tag");
+            e.branch(if name == "nullish" { "jne" } else { "je" }, "false_value");
+            out.push_str(&format!("fn c_{name}({args}, condition: i32, null_tag: i32, false_value: {label}) {{ {} }}\n", e.finish()));
+        }
     }
     out
 }

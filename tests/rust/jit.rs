@@ -3380,14 +3380,20 @@ fn numeric_expansion_opcodes_match_interpreter_and_jit() {
                 "#,
             );
             let exits = cx.vm().jit_exit_profiles();
-            for opcode in ["ShiftRightLogical", "ShiftRightLogicalImm", "ToNumber"] {
+            // >>> stores the u32 result as a double inline now; only
+            // ToNumber still guards (for the BigInt operand).
+            for opcode in ["ShiftRightLogical", "ShiftRightLogicalImm"] {
                 assert!(
-                    exits.iter().any(|row| row.opcode == opcode
-                        && row.reason == 1
-                        && row.instruction_pc == row.exit_pc),
-                    "{opcode} did not guard before writing its destination"
+                    !exits.iter().any(|row| row.opcode == opcode && row.reason == 1),
+                    "{opcode} guarded instead of storing its double result"
                 );
             }
+            assert!(
+                exits.iter().any(|row| row.opcode == "ToNumber"
+                    && row.reason == 1
+                    && row.instruction_pc == row.exit_pc),
+                "ToNumber did not guard before writing its destination"
+            );
         },
     );
 }
