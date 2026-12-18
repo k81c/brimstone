@@ -150,6 +150,67 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_get_named_property
 }
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+
+/// Megamorphic own-property store, mirroring the read helper: derive
+/// the own writable data-property location from the receiver shape,
+/// fill the eight-way store inline cache, and perform the store.
+/// site = pc | code_id << 20; slots = object | value << 32 (i32s).
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_set_named_property_mega(
+    vm: *mut VM,
+    site: u64,
+    name_bits: u64,
+    slots: u64,
+) -> u32 {
+    let vm = unsafe { &mut *vm };
+    let fp = vm.fp() as *mut u8;
+    let object = slots as u32 as i32;
+    let value_slot = (slots >> 32) as u32 as i32;
+    let receiver = unsafe { *(fp.offset(object as isize) as *const Value) };
+    if !receiver.is_object() {
+        return 0;
+    }
+    let mut receiver = receiver.as_object();
+    let shape = receiver.shape_ptr();
+    if shape.is_map_mode() || shape.is_prototype_object() {
+        return 0;
+    }
+    let key = PropertyKey::from_raw_value(Value::from_raw_bits(name_bits));
+    let Some(def) = shape.lookup_own_property(key) else {
+        return 0;
+    };
+    if def.attributes.is_accessor() || !def.attributes.is_writable() {
+        return 0;
+    }
+    let location = ObjectValue::cached_location(def.location);
+    let value = unsafe { *(fp.offset(value_slot as isize) as *const Value) };
+    receiver.set_cached_location_unchecked(location, value);
+    let code_id = site >> 20;
+    let pc = (site & 0xf_ffff) as usize;
+    let location = match location {
+        CachedPropertyLocation::Inline { byte_offset } => u32::from(byte_offset),
+        CachedPropertyLocation::External { byte_offset } => {
+            u32::from(byte_offset) | (1 << 16)
+        }
+    };
+    fill_ic(
+        vm,
+        code_id,
+        pc,
+        8,
+        super::jit_state::IcEntry {
+            key: (code_id << 32) | pc as u64,
+            shape: shape.as_ptr().addr(),
+            proto: 0,
+            guard: 0,
+            location,
+            _pad: 0,
+        },
+    );
+    1
+}
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 unsafe extern "win64" fn jit_set_named_property<const POLYMORPHIC: bool>(
     vm: *mut VM,
     object: i32,
@@ -290,7 +351,7 @@ unsafe extern "win64" fn jit_set_named_property<const POLYMORPHIC: bool>(
             vm,
             code_id,
             pc,
-            4,
+            8,
             super::jit_state::IcEntry {
                 key: (code_id << 32) | pc as u64,
                 shape: shape.as_ptr().addr(),
