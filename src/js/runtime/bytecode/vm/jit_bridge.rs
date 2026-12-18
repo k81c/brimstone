@@ -224,7 +224,7 @@ unsafe extern "win64" fn jit_set_named_property<const POLYMORPHIC: bool>(
             vm,
             code_id,
             pc,
-            2,
+            4,
             super::jit_state::IcEntry {
                 key: (code_id << 32) | pc as u64,
                 shape: shape.as_ptr().addr(),

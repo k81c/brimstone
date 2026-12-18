@@ -2506,9 +2506,9 @@ mod x64 {
                         && !collect_stats
                         && ic_id != 0xff_ffff
                     {
-                        // Two-way inline-cache store check, mirroring
-                        // the read IC: r9 walks the entry pair, r11d is
-                        // the second-way flag until the value load.
+                        // Four-way inline-cache store check, mirroring
+                        // the read IC: r9 walks the slot group, r11d
+                        // counts ways until the value load.
                         let slow = ops.new_dynamic_label();
                         let after_helper = ops.new_dynamic_label();
                         let external = ops.new_dynamic_label();
@@ -2516,7 +2516,7 @@ mod x64 {
                         let transition_external = ops.new_dynamic_label();
                         let check_way = ops.new_dynamic_label();
                         let miss_way = ops.new_dynamic_label();
-                        let slot = (jit_bridge::ic_slot(id, pc) & !1) as i32;
+                        let slot = (jit_bridge::ic_slot(id, pc) & !3) as i32;
                         let entry_off = slot * 40;
                         let table_off = jit_bridge::ic_table_offset();
                         let key = ((id << 32) | pc as u64) as i64;
@@ -2544,8 +2544,8 @@ mod x64 {
                             ; movzx r10d, r10w
                             ; mov QWORD [rax+r10], r11 ; jmp =>after_helper
                             ; =>miss_way
-                            ; test r11d, r11d ; jnz =>slow
-                            ; mov r11d, BYTE 1 ; add r9, BYTE 40 ; jmp =>check_way
+                            ; inc r11d ; cmp r11d, BYTE 4 ; jae =>slow
+                            ; add r9, BYTE 40 ; jmp =>check_way
                             // Shape transition: validate the guard, then
                             // store and install the new shape (proto field).
                             // External locations hold an index; the named
