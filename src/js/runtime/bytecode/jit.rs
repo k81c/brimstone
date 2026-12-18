@@ -1263,7 +1263,7 @@ mod x64 {
             ; cvtsi2sd xmm1, r9 ; ucomisd xmm0, xmm1 ; jne =>double_store
             ; test r9, r9 ; jnz =>smi_store
             ; movq rax, xmm0 ; test rax, rax ; js =>double_store
-            ; =>smi_store ; mov rax, QWORD tag ; or rax, r9
+            ; =>smi_store ; mov r9d, r9d ; mov rax, QWORD tag ; or rax, r9
             ; mov QWORD [rcx+dest], rax ; jmp =>after
             ; =>canonical_nan ; mov rax, QWORD nan_bits
             ; mov QWORD [rcx+dest], rax ; jmp =>after
@@ -2324,6 +2324,7 @@ mod x64 {
                         let slow = ops.new_dynamic_label();
                         let two_byte = ops.new_dynamic_label();
                         let char_path = ops.new_dynamic_label();
+                        let math_path = ops.new_dynamic_label();
                         let slot = jit_bridge::ic_slot(id, pc) as i32;
                         let entry_off = slot * 40;
                         let table_off = jit_bridge::ic_table_offset();
@@ -2340,6 +2341,7 @@ mod x64 {
                             crate::runtime::HeapItemKind::ArrayObject as i8;
                         let dense_kind =
                             crate::runtime::HeapItemKind::DenseArrayProperties as i8;
+                        let nan_bits = Value::number(f64::NAN).as_raw_bits() as i64;
                         let writable_off =
                             crate::runtime::array_object::ARRAY_LENGTH_WRITABLE_OFFSET as i32;
                         dynasm!(ops
@@ -2347,6 +2349,7 @@ mod x64 {
                             ; lea r9, [r9+entry_off]
                             ; mov r10, QWORD key
                             ; cmp QWORD [r9], r10 ; jne =>slow
+                            ; test DWORD [r9+32], 0x2000000 ; jnz =>math_path
                             ; test DWORD [r9+32], 0x100000 ; jnz =>char_path
                             ; test DWORD [r9+32], 0x1000000 ; jz =>slow
                             ; mov rax, QWORD [rcx+function]
@@ -2370,6 +2373,53 @@ mod x64 {
                             ; mov rax, QWORD tag ; or rax, r11
                             ; mov QWORD [rcx+dest], rax
                             ; jmp =>labels[&successor_pc]
+                            ; =>math_path
+                            ; mov rax, QWORD [rcx+function]
+                            ; cmp QWORD [r9+16], rax ; jne =>slow
+                            ; mov rax, QWORD [rcx+argv]
+                            ; mov r8, rax ; shr r8, BYTE 48
+                            ; cmp r8d, 0x8001 ; je >math_smi
+                            ; cmp r8d, 0x8007 ; je >math_identity
+                            ; test r8d, r8d ; jz =>slow
+                            ; cmp r8d, 0x8002 ; jb >math_double
+                            ; cmp r8d, 0x8006 ; jbe =>slow
+                            ; math_double:
+                            ; movq xmm0, rax ; pcmpeqd xmm1, xmm1 ; xorpd xmm0, xmm1
+                            ; cmp QWORD [r9+24], BYTE 0 ; je >math_floor
+                            ; cmp QWORD [r9+24], BYTE 1 ; je >math_ceil
+                            ; cmp QWORD [r9+24], BYTE 2 ; je >math_trunc
+                            ; cmp QWORD [r9+24], BYTE 3 ; jne =>slow
+                            ; mov rax, QWORD 0x7fffffffffffffff as i64 ; movq xmm1, rax
+                            ; andpd xmm0, xmm1 ; jmp >math_store
+                            ; math_floor: ; roundsd xmm0, xmm0, BYTE 1 ; jmp >math_store
+                            ; math_ceil: ; roundsd xmm0, xmm0, BYTE 2 ; jmp >math_store
+                            ; math_trunc: ; roundsd xmm0, xmm0, BYTE 3
+                            ; math_store:
+                            ; ucomisd xmm0, xmm0 ; jp >math_nan
+                            ; cvttsd2si r11, xmm0
+                            ; cmp r11, 2147483647 ; jg >math_double_store
+                            ; cmp r11, -2147483648 ; jl >math_double_store
+                            ; cvtsi2sd xmm1, r11 ; ucomisd xmm0, xmm1 ; jne >math_double_store
+                            ; test r11, r11 ; jnz >math_smi_store
+                            ; movq rax, xmm0 ; test rax, rax ; js >math_double_store
+                            ; math_smi_store:
+                            ; mov r11d, r11d ; mov rax, QWORD tag ; or rax, r11
+                            ; mov QWORD [rcx+dest], rax ; jmp =>labels[&successor_pc]
+                            ; math_nan:
+                            ; mov rax, QWORD nan_bits
+                            ; mov QWORD [rcx+dest], rax ; jmp =>labels[&successor_pc]
+                            ; math_double_store:
+                            ; movq rax, xmm0 ; not rax
+                            ; mov QWORD [rcx+dest], rax ; jmp =>labels[&successor_pc]
+                            ; math_smi:
+                            ; cmp QWORD [r9+24], BYTE 3 ; jne >math_identity
+                            ; test eax, eax ; jns >math_identity
+                            ; cmp eax, -2147483648 ; je =>slow
+                            ; neg eax
+                            ; mov r11d, eax ; mov rax, QWORD tag ; or rax, r11
+                            ; mov QWORD [rcx+dest], rax ; jmp =>labels[&successor_pc]
+                            ; math_identity:
+                            ; mov QWORD [rcx+dest], rax ; jmp =>labels[&successor_pc]
                             ; =>char_path
                             ; mov rax, QWORD [rcx+function]
                             ; cmp QWORD [r9+16], rax ; jne =>slow

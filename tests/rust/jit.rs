@@ -4127,6 +4127,7 @@ fn number_add_sub_mul_continue_in_native_code() {
         ("Add", "x = a + b", "1.5", "2", "3.5"),
         ("Sub", "x = a - b", "Infinity", "1", "Infinity"),
         ("Mul", "x = a * b", "1.5", "2", "3"),
+        ("Add", "x = a + b", "-1.5", "0.5", "-1"),
         ("AddImm", "x = a + 1", "2147483647", "0", "2147483648"),
         ("SubImm", "x = a - 1", "Infinity", "0", "Infinity"),
         ("MulImm", "x = a * -2", "0", "0", "-0"),

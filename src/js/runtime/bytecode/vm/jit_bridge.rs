@@ -1587,6 +1587,7 @@ unsafe fn jit_execute_call_bytecode<W: Width>(
             vm.publish_pc(after);
             if jit_try_char_code_at(vm, &instr, code_id, pc)
                 || jit_try_array_push(vm, &instr, code_id, pc)
+                || jit_try_math(vm, &instr, code_id, pc)
             {
                 Ok(after)
             } else {
@@ -1767,6 +1768,53 @@ fn jit_try_array_push<W: Width>(
         };
     }
     vm.write_register(instr.dest(), Value::smi(len as i32 + 1));
+    true
+}
+
+
+/// Fast path for Math.floor/ceil/trunc/abs with a numeric argument.
+/// Fills the inline cache (bit 25, op in the guard field) for
+/// generated code; anything else returns false.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn jit_try_math<W: Width>(
+    vm: &mut VM,
+    instr: &CallWithReceiverInstruction<W>,
+    code_id: u64,
+    pc: u32,
+) -> bool {
+    use crate::runtime::intrinsics::rust_runtime::{RuntimeFunction, is_builtin_function};
+    if vm.cx().options.jit_read_tier.is_some() || instr.argc().value().to_usize() != 1 {
+        return false;
+    }
+    let arg = vm.read_register(instr.argv());
+    if !arg.is_number() {
+        return false;
+    }
+    let function = vm.read_register(instr.function());
+    let realm = Some(vm.closure().realm_ptr());
+    let (op, result) = if is_builtin_function(function, RuntimeFunction::MathObject_floor, realm) {
+        (0, arg.as_number().floor())
+    } else if is_builtin_function(function, RuntimeFunction::MathObject_ceil, realm) {
+        (1, arg.as_number().ceil())
+    } else if is_builtin_function(function, RuntimeFunction::MathObject_trunc, realm) {
+        (2, arg.as_number().trunc())
+    } else if is_builtin_function(function, RuntimeFunction::MathObject_abs, realm) {
+        (3, arg.as_number().abs())
+    } else {
+        return false;
+    };
+    if code_id < 0xff_ffff {
+        let slot = super::jit_state::ic_slot(code_id, pc as usize);
+        vm.jit.ic_table[slot] = super::jit_state::IcEntry {
+            key: (code_id << 32) | u64::from(pc),
+            shape: 0,
+            proto: function.as_raw_bits() as usize,
+            guard: op,
+            location: 1 << 25,
+            _pad: 0,
+        };
+    }
+    vm.write_register(instr.dest(), Value::number(result));
     true
 }
 
