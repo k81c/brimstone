@@ -1753,8 +1753,8 @@ mod x64 {
         // is entered with RCX/EDX in contract state, exactly as the inline
         // stubs were, and exits through the one shared exit sequence.
         enum ColdBlock {
-            Packed { label: dynasmrt::DynamicLabel, kind: u64, pc: usize },
-            Budget { label: dynasmrt::DynamicLabel, pc: usize },
+            Packed { label: dynasmrt::DynamicLabel, kind: u64, pc: usize, refund: i32 },
+            Budget { label: dynasmrt::DynamicLabel, pc: usize, refund: i32 },
             Numeric {
                 label: dynasmrt::DynamicLabel,
                 fallback: dynasmrt::DynamicLabel,
@@ -1840,6 +1840,65 @@ mod x64 {
                 (delta < 0).then(|| pc.checked_add_signed(delta)).flatten()
             })
             .collect();
+        // Budget strip-mining: a straight-line run of pure inline
+        // instructions (no helper call, branch, or entry into the
+        // middle) charges its whole length once at the head instead
+        // of dec/js per instruction. Guard exits refund the unexecuted
+        // tail so completed accounting stays exact; a budget exit at
+        // the head refunds the whole run. Run length is capped well
+        // below the minimum entry budget (64), so re-entry progresses.
+        let jump_targets: std::collections::HashSet<usize> = instructions
+            .iter()
+            .filter_map(|(instr, pc, _)| {
+                let delta = get_jump_offset(function, *instr)?;
+                pc.checked_add_signed(delta)
+            })
+            .collect();
+        let pure = |route: Route| {
+            matches!(
+                route,
+                Route::Mov
+                    | Route::Immediate
+                    | Route::Literal
+                    | Route::Bitwise
+                    | Route::IncDec
+                    | Route::AddSub
+                    | Route::Mul
+                    | Route::LogNot
+                    | Route::Relational
+                    | Route::CheckEmpty
+            )
+        };
+        // Per instruction: (charge at head, refund on guard exit).
+        let mut budget_plan: Vec<(i32, i32)> = vec![(1, 0); instructions.len()];
+        {
+            let mut index = 0;
+            while index < instructions.len() {
+                if !pure(instructions[index].2) {
+                    index += 1;
+                    continue;
+                }
+                let mut end = index + 1;
+                while end < instructions.len()
+                    && end - index < 32
+                    && pure(instructions[end].2)
+                    && !jump_targets.contains(&instructions[end].1)
+                    && osr_entries.binary_search(&instructions[end].1).is_err()
+                {
+                    end += 1;
+                }
+                let run_len = (end - index) as i32;
+                if run_len > 1 {
+                    for (pos, slot) in budget_plan[index..end].iter_mut().enumerate() {
+                        *slot = (
+                            if pos == 0 { run_len } else { 0 },
+                            run_len - 1 - pos as i32,
+                        );
+                    }
+                }
+                index = end;
+            }
+        }
         for (index, &(instr, pc, route)) in instructions.iter().enumerate() {
             let label = labels[&pc];
             if osr_entries.binary_search(&pc).is_ok() {
@@ -1866,7 +1925,12 @@ mod x64 {
                     ops.extend(std::iter::repeat_n(0x90, pad));
                 }
             }
-            dynasm!(ops ; =>label ; dec edx ; js =>budget);
+            let (charge, refund) = budget_plan[index];
+            match charge {
+                0 => dynasm!(ops ; =>label),
+                1 => dynasm!(ops ; =>label ; dec edx ; js =>budget),
+                n => dynasm!(ops ; =>label ; sub edx, n ; js =>budget),
+            }
             let reg = |n: usize| -> Option<i32> {
                 i32::try_from(instr.get_raw_operand_signed(n).checked_mul(8)?).ok()
             };
@@ -2119,7 +2183,7 @@ mod x64 {
                                 ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
                                 ; test eax, eax ; jz =>read_miss);
                         }
-                        cold.push(ColdBlock::Packed { label: read_miss, kind: 4, pc });
+                        cold.push(ColdBlock::Packed { label: read_miss, kind: 4, pc, refund: 0 });
                     } else if matches!(
                         instr.opcode(),
                         OpCode::LoadGlobal | OpCode::LoadGlobalOrUnresolved
@@ -2178,7 +2242,7 @@ mod x64 {
                                 ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
                                 ; test eax, eax ; jz =>read_miss);
                         }
-                        cold.push(ColdBlock::Packed { label: read_miss, kind: 4, pc });
+                        cold.push(ColdBlock::Packed { label: read_miss, kind: 4, pc, refund: 0 });
                     } else if matches!(
                         instr.opcode(),
                         OpCode::LoadFromScope | OpCode::StoreToScope | OpCode::LoadConstant
@@ -2308,7 +2372,7 @@ mod x64 {
                             ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
                             ; test eax, eax ; jz =>read_miss
                             ; =>done);
-                        cold.push(ColdBlock::Packed { label: read_miss, kind: 4, pc });
+                        cold.push(ColdBlock::Packed { label: read_miss, kind: 4, pc, refund: 0 });
                     } else {
                         let (object, key, helper) = match instr.opcode() {
                             OpCode::GetProperty => {
@@ -2365,7 +2429,7 @@ mod x64 {
                         if codegen != Codegen::C {
                             dynasm!(ops ; jz =>read_miss);
                         }
-                        cold.push(ColdBlock::Packed { label: read_miss, kind: 4, pc });
+                        cold.push(ColdBlock::Packed { label: read_miss, kind: 4, pc, refund: 0 });
                     }
                 }
                 Route::Compare | Route::StrictCompare => {
@@ -3473,22 +3537,30 @@ mod x64 {
                         .map(|(_, next_pc, _)| labels[next_pc]),
                 });
             }
-            cold.push(ColdBlock::Packed { label: fallback, kind: 1, pc });
+            cold.push(ColdBlock::Packed { label: fallback, kind: 1, pc, refund });
             if route == Route::Vm {
-                cold.push(ColdBlock::Packed { label: unsupported, kind: 3, pc });
+                cold.push(ColdBlock::Packed { label: unsupported, kind: 3, pc, refund });
             }
-            cold.push(ColdBlock::Budget { label: budget, pc });
+            cold.push(ColdBlock::Budget {
+                label: budget,
+                pc,
+                refund: if charge > 1 { charge } else { 0 },
+            });
         }
         // The final instruction cannot fall through, as checked above. Trap if
         // this invariant is ever broken instead of retrying a completed opcode.
         dynasm!(ops ; =>trap ; ud2);
         for block in cold {
             match block {
-                ColdBlock::Packed { label, kind, pc } => {
+                ColdBlock::Packed { label, kind, pc, refund } => {
                     let packed = ((kind << 32) | pc as u64) as i64;
-                    dynasm!(ops ; =>label ; mov rax, QWORD packed ; jmp >exit);
+                    dynasm!(ops ; =>label);
+                    if refund > 0 {
+                        dynasm!(ops ; add edx, refund);
+                    }
+                    dynasm!(ops ; mov rax, QWORD packed ; jmp >exit);
                 }
-                ColdBlock::Budget { label, pc } => {
+                ColdBlock::Budget { label, pc, refund } => {
                     if direct_gc {
                         let helper = gc_helper as *const () as i64;
                         dynasm!(ops ; =>label ; mov rcx, QWORD [rsp+32] ; mov edx, pc as i32
@@ -3496,9 +3568,17 @@ mod x64 {
                             ; mov rax, QWORD ((2u64 << 32) | pc as u64) as i64
                             ; add rsp, BYTE 72 ; ret);
                     } else {
-                        // The head check decremented EDX below zero; the
-                        // packed remaining budget is exactly zero.
-                        dynasm!(ops ; =>label ; xor edx, edx
+                        // The head check charged EDX below zero. Refund
+                        // a strip-mined run so the packed remaining
+                        // budget is what it was before the run; a
+                        // single-instruction charge leaves exactly zero.
+                        dynasm!(ops ; =>label);
+                        if refund > 0 {
+                            dynasm!(ops ; add edx, refund);
+                        } else {
+                            dynasm!(ops ; xor edx, edx);
+                        }
+                        dynasm!(ops
                             ; mov rax, QWORD ((2u64 << 32) | pc as u64) as i64 ; jmp >exit);
                     }
                 }
