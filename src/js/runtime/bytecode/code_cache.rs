@@ -178,10 +178,12 @@ impl LinkOpportunity {
     }
 }
 
-/// One-entry cache for the most recent enter_site lookup. Call-heavy
-/// loops re-enter the same site every iteration; identity is revalidated
-/// by exact key match, and the cache is dropped on eviction of its base
-/// and on clear (GC), the only ways a cached body can be replaced.
+/// Four-entry direct-mapped cache for recent enter_site lookups.
+/// Call-heavy loops alternate between caller OSR and callee function
+/// sites every iteration, so one entry always missed. Identity is
+/// revalidated by exact key match, and entries are dropped on eviction
+/// of their base and on clear (GC), the only ways a cached body can be
+/// replaced.
 struct LastEntry {
     base: Key,
     pc: usize,
@@ -193,7 +195,7 @@ struct LastEntry {
 
 pub(super) struct CodeCache {
     entries: FxHashMap<Key, Rc<CachedBody>>,
-    last_entry: Option<LastEntry>,
+    last_entries: [Option<LastEntry>; 4],
     link_hints: Option<Box<[Option<LinkHint>; LINK_SLOTS]>>,
     link_opportunities: Option<Box<[LinkOpportunity; LINK_SLOTS]>>,
     usage_shift: u32,
@@ -239,7 +241,7 @@ impl CodeCache {
         assert!((1..=AUTO_LIMIT).contains(&limit));
         Self {
             entries: FxHashMap::default(),
-            last_entry: None,
+            last_entries: [None, None, None, None],
             link_hints: None,
             link_opportunities: None,
             usage_shift: 8,
@@ -284,8 +286,10 @@ impl CodeCache {
             }
             self.bytes -= removed.code.size();
             stats.cache_evictions += 1;
-            if self.last_entry.as_ref().is_some_and(|last| last.base == old) {
-                self.last_entry = None;
+            for last in &mut self.last_entries {
+                if last.as_ref().is_some_and(|last| last.base == old) {
+                    *last = None;
+                }
             }
             Some(old)
         } else {
@@ -304,8 +308,10 @@ impl CodeCache {
             let hash = key >> 3;
             self.function_filter[(hash >> 6) % FILTER_WORDS] |= 1 << (hash & 63);
         }
-        if self.last_entry.as_ref().is_some_and(|last| last.base == key) {
-            self.last_entry = None;
+        for last in &mut self.last_entries {
+            if last.as_ref().is_some_and(|last| last.base == key) {
+                *last = None;
+            }
         }
         let function_entry = code
             .entry_target_indexed(0, true)
@@ -322,6 +328,10 @@ impl CodeCache {
     // Outer None means cold or unavailable; inner Err is a site in cooldown,
     // carrying the suppressed attempts remaining after this one.
     // Find the site and its target together, keeping the executable alive in the result.
+    fn last_slot(base: usize, pc: usize, is_function: bool) -> usize {
+        ((base >> 4) ^ pc ^ is_function as usize) & 3
+    }
+
     pub fn enter_site(
         &mut self,
         base: usize,
@@ -329,7 +339,7 @@ impl CodeCache {
         is_function: bool,
         require_active: bool,
     ) -> Option<Result<Activation, u16>> {
-        if let Some(last) = &self.last_entry
+        if let Some(last) = &self.last_entries[Self::last_slot(base, pc, is_function)]
             && last.base == base
             && last.pc == pc
             && last.is_function == is_function
@@ -347,7 +357,7 @@ impl CodeCache {
         }
         let body = self.entries.get(&base)?.clone();
         let (site_index, site, target) = body.code.entry_target_indexed(pc, is_function)?;
-        self.last_entry = Some(LastEntry {
+        self.last_entries[Self::last_slot(base, pc, is_function)] = Some(LastEntry {
             base,
             pc,
             is_function,
@@ -372,7 +382,7 @@ impl CodeCache {
         pc: usize,
         is_function: bool,
     ) -> Option<Activation> {
-        if let Some(last) = &self.last_entry
+        if let Some(last) = &self.last_entries[Self::last_slot(base, pc, is_function)]
             && last.base == base
             && last.pc == pc
             && last.is_function == is_function
@@ -385,7 +395,7 @@ impl CodeCache {
         }
         let body = self.entries.get(&base)?.clone();
         let (site_index, site, target) = body.code.entry_target_indexed(pc, is_function)?;
-        self.last_entry = Some(LastEntry {
+        self.last_entries[Self::last_slot(base, pc, is_function)] = Some(LastEntry {
             base,
             pc,
             is_function,
@@ -598,7 +608,7 @@ impl CodeCache {
             stats.cache_invalidations += 1;
         }
         self.entries.clear();
-        self.last_entry = None;
+        self.last_entries = [None, None, None, None];
         if let Some(hints) = &mut self.link_hints {
             hints.fill_with(|| None);
         }
