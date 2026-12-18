@@ -335,14 +335,32 @@ unsafe extern "win64" fn jit_get_named_property<
                         guard.inner_ptr(),
                         location,
                     )),
+                    Some(GetNamedPropertyCache::ArrayLength) => Some((
+                        receiver.as_pointer().shape().as_ptr().addr(),
+                        0,
+                        0,
+                        CachedPropertyLocation::Inline { byte_offset: 0 },
+                    )),
+                    Some(GetNamedPropertyCache::StringLength) => Some((
+                        receiver.as_pointer().shape().as_ptr().addr(),
+                        0,
+                        0,
+                        CachedPropertyLocation::Inline { byte_offset: 0 },
+                    )),
                     _ => None,
                 };
                 if let Some((shape, proto, guard, location)) = filled {
-                    let location = match location {
-                        CachedPropertyLocation::Inline { byte_offset } => u32::from(byte_offset),
-                        CachedPropertyLocation::External { byte_offset } => {
-                            u32::from(byte_offset) | (1 << 16)
-                        }
+                    let location = match entry {
+                        Some(GetNamedPropertyCache::ArrayLength) => (1 << 17) | (1 << 18),
+                        Some(GetNamedPropertyCache::StringLength) => 1 << 17,
+                        _ => match location {
+                            CachedPropertyLocation::Inline { byte_offset } => {
+                                u32::from(byte_offset)
+                            }
+                            CachedPropertyLocation::External { byte_offset } => {
+                                u32::from(byte_offset) | (1 << 16)
+                            }
+                        },
                     };
                     let slot = super::jit_state::ic_slot(code_id, pc);
                     vm.jit.ic_table[slot] = super::jit_state::IcEntry {

@@ -1519,6 +1519,15 @@ mod x64 {
                 op: i32,
                 after: Option<dynasmrt::DynamicLabel>,
             },
+            NumberHelper {
+                label: dynasmrt::DynamicLabel,
+                fallback: dynasmrt::DynamicLabel,
+                dest: i32,
+                lhs: i32,
+                rhs: Result<i64, i32>,
+                op: i32,
+                after: Option<dynasmrt::DynamicLabel>,
+            },
             CompareSlow {
                 label: dynasmrt::DynamicLabel,
                 fallback: dynasmrt::DynamicLabel,
@@ -1698,12 +1707,16 @@ mod x64 {
                             let slow = ops.new_dynamic_label();
                             let done = ops.new_dynamic_label();
                             let external = ops.new_dynamic_label();
+                            let length = ops.new_dynamic_label();
+                            let array_length = ops.new_dynamic_label();
                             let own = ops.new_dynamic_label();
                             let slot = jit_bridge::ic_slot(id, pc) as i32;
                             let entry_off = slot * 40;
                             let table_off = jit_bridge::ic_table_offset();
                             let key = ((id << 32) | pc as u64) as i64;
                             let true_bits = Value::bool(true).as_raw_bits() as i64;
+                            let dense_kind =
+                                crate::runtime::HeapItemKind::DenseArrayProperties as i8;
                             dynasm!(ops
                                 ; mov rax, QWORD [rcx+object]
                                 ; mov r8, rax ; shr r8, BYTE 48
@@ -1720,6 +1733,7 @@ mod x64 {
                                 ; mov rax, QWORD [r9+entry_off+16]
                                 ; =>own
                                 ; mov r10d, DWORD [r9+entry_off+32]
+                                ; test r10d, 0x20000 ; jnz =>length
                                 ; test r10d, 0x10000 ; jnz =>external
                                 ; movzx r10d, r10w
                                 ; mov rax, QWORD [rax+r10]
@@ -1727,6 +1741,17 @@ mod x64 {
                                 ; =>external ; mov rax, QWORD [rax+8]
                                 ; movzx r10d, r10w
                                 ; mov rax, QWORD [rax+r10]
+                                ; mov QWORD [rcx+dest], rax ; jmp =>done
+                                ; =>length ; test r10d, 0x40000 ; jnz =>array_length
+                                ; mov eax, DWORD [rax+8]
+                                ; cmp eax, 0x7fffffff ; ja =>slow
+                                ; mov r10d, eax ; mov rax, QWORD tag ; or rax, r10
+                                ; mov QWORD [rcx+dest], rax ; jmp =>done
+                                ; =>array_length ; mov rax, QWORD [rax+16]
+                                ; mov r11, QWORD [rax]
+                                ; cmp BYTE [r11+16], dense_kind ; jne =>slow
+                                ; mov eax, DWORD [rax+8]
+                                ; mov r10d, eax ; mov rax, QWORD tag ; or rax, r10
                                 ; mov QWORD [rcx+dest], rax ; jmp =>done
                                 ; =>slow);
                             dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
@@ -2203,8 +2228,46 @@ mod x64 {
                             Err(reg(2)?)
                         };
                         emit_numeric_inline(&mut ops, d, l, rhs, op, fallback, None, trap);
+                    } else if op == 1 {
+                        // SMI remainder inlines with idiv; zero divisor,
+                        // INT_MIN % -1 (idiv traps, JS gives 0), and
+                        // non-SMI operands take the helper in the cold
+                        // section. EDX (budget) is saved around idiv.
+                        let slow = ops.new_dynamic_label();
+                        load_smi!(l, r9, slow);
+                        if immediate {
+                            let v = instr.get_raw_operand_signed(2) as i32;
+                            dynasm!(ops ; mov r10d, v);
+                        } else {
+                            let r = reg(2)?;
+                            load_smi!(r, r10, slow);
+                        }
+                        dynasm!(ops ; test r10d, r10d ; jz =>slow
+                            ; cmp r10d, BYTE -1 ; jne >rem_go
+                            ; cmp r9d, -2147483648 ; je =>slow
+                            ; rem_go:
+                            ; mov r11d, edx ; mov eax, r9d ; cdq ; idiv r10d
+                            ; mov r9d, edx ; mov edx, r11d
+                            ; mov rax, QWORD tag ; or rax, r9
+                            ; mov QWORD [rcx+d], rax);
+                        cold.push(ColdBlock::NumberHelper {
+                            label: slow,
+                            fallback,
+                            dest: d,
+                            lhs: l,
+                            rhs: if immediate {
+                                Ok(Value::number(instr.get_raw_operand_signed(2) as i32)
+                                    .as_raw_bits() as i64)
+                            } else {
+                                Err(reg(2)?)
+                            },
+                            op,
+                            after: instructions
+                                .get(index + 1)
+                                .map(|(_, next_pc, _)| labels[next_pc]),
+                        });
                     } else {
-                        // Rem/Exp stay on the helper.
+                        // Exp stays on the helper.
                         let helper = jit_number_binary as *const () as i64;
                         dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
                             ; mov rax, QWORD [rcx+l]);
@@ -2726,6 +2789,24 @@ mod x64 {
                 ColdBlock::Numeric { label, fallback, dest, lhs, rhs, op, after } => {
                     dynasm!(ops ; =>label);
                     emit_numeric_inline(&mut ops, dest, lhs, rhs, op, fallback, after, trap);
+                }
+                ColdBlock::NumberHelper { label, fallback, dest, lhs, rhs, op, after } => {
+                    let helper = jit_number_binary as *const () as i64;
+                    let empty = Value::empty().as_raw_bits() as i64;
+                    dynasm!(ops ; =>label ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
+                        ; mov rax, QWORD [rcx+lhs]);
+                    match rhs {
+                        Ok(bits) => dynasm!(ops ; mov rdx, QWORD bits),
+                        Err(r) => dynasm!(ops ; mov rdx, QWORD [rcx+r]),
+                    }
+                    dynasm!(ops ; mov rcx, rax ; mov r8d, op ; mov rax, QWORD helper ; call rax
+                        ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
+                        ; mov r8, QWORD empty ; cmp rax, r8 ; je =>fallback
+                        ; mov QWORD [rcx+dest], rax);
+                    match after {
+                        Some(after) => dynasm!(ops ; jmp =>after),
+                        None => dynasm!(ops ; jmp =>trap),
+                    }
                 }
                 ColdBlock::CompareSlow {
                     label,
