@@ -414,7 +414,11 @@ impl Backoff {
         } else {
             completed
         };
-        if (reason == 3 || reason == 4 || reason == 5 || boundary) && progress <= short_limit {
+        // Guard, Completed and Return exits are penalized too: a segment
+        // that repeatedly guards out (e.g. string Add) or returns after
+        // a few bytecodes costs more in entry/exit than it saves, and
+        // the probe after cooldown recovers if types stabilize.
+        if (matches!(reason, 1 | 3 | 4 | 5 | 6 | 11) || boundary) && progress <= short_limit {
             let key = (pc, reason);
             let same = self.last == Some(key);
             if adaptive && retry && same {
@@ -3590,10 +3594,18 @@ mod x64 {
                 state.exit(10, 2, 1024, false, false, state.generation, 8);
                 assert_eq!(state.enter(), (true, false));
             }
-            for _ in 0..20 {
+            // Repeated short guard exits cool down like unsupported
+            // exits; the probe after the cooldown recovers.
+            for _ in 0..8 {
                 state.exit(10, 1, 0, false, false, state.generation, 8);
-                assert_eq!(state.enter(), (true, false));
+                if state.enter() == (false, false) {
+                    break;
+                }
             }
+            for _ in 0..511 {
+                assert_eq!(state.enter(), (false, false));
+            }
+            assert_eq!(state.enter(), (true, true));
             for _ in 0..20 {
                 state.exit(10, 3, 9, false, false, state.generation, 8);
                 assert_eq!(state.enter(), (true, false));
