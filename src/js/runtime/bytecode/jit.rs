@@ -1823,8 +1823,9 @@ mod x64 {
                             let own = ops.new_dynamic_label();
                             let check = ops.new_dynamic_label();
                             let second = ops.new_dynamic_label();
-                            // Two-way cache: even slot and its successor.
-                            let slot = (jit_bridge::ic_slot(id, pc) & !1) as i32;
+                            // Four-way cache: aligned slot group,
+                            // r11d counts the ways tried.
+                            let slot = (jit_bridge::ic_slot(id, pc) & !3) as i32;
                             let entry_off = slot * 40;
                             let table_off = jit_bridge::ic_table_offset();
                             let key = ((id << 32) | pc as u64) as i64;
@@ -1871,8 +1872,8 @@ mod x64 {
                                 ; mov r10d, eax ; mov rax, QWORD tag ; or rax, r10
                                 ; mov QWORD [rcx+dest], rax ; jmp =>done
                                 ; =>second
-                                ; test r11d, r11d ; jnz =>slow
-                                ; mov r11d, 1 ; add r9, BYTE 40 ; jmp =>check
+                                ; inc r11d ; cmp r11d, BYTE 4 ; jae =>slow
+                                ; add r9, BYTE 40 ; jmp =>check
                                 ; =>slow);
                             dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
                                 ; mov rcx, QWORD [rsp+32] ; mov edx, dest ; mov r8d, object

@@ -58,29 +58,32 @@ unsafe extern "win64" fn jit_direct_gc(vm: *mut VM, next_offset: u32) {
 /// an index belonging to the current frame's live bytecode cache array. The
 /// polymorphic specialization stops at the first same-shape entry as the VM does.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-/// Fill one way of the two-way inline cache for a site: keep an
+/// Fill one way of a multi-way inline cache for a site: keep an
 /// existing entry for this shape, fill a free way next, and otherwise
-/// replace the second way so the first stays hot. The pair is the
-/// even slot and its successor.
+/// replace the last way so earlier ways stay hot. The ways are the
+/// aligned slot group.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-fn fill_ic_two_way(vm: &mut VM, code_id: u64, pc: usize, entry: super::jit_state::IcEntry) {
-    let base = super::jit_state::ic_slot(code_id, pc) & !1;
-    let slot = if vm.jit.ic_table[base].key == entry.key
-        && vm.jit.ic_table[base].shape == entry.shape
-    {
-        base
-    } else if vm.jit.ic_table[base + 1].key == entry.key
-        && vm.jit.ic_table[base + 1].shape == entry.shape
-    {
-        base + 1
-    } else if vm.jit.ic_table[base].key != entry.key {
-        base
-    } else {
-        base + 1
-    };
+fn fill_ic(
+    vm: &mut VM,
+    code_id: u64,
+    pc: usize,
+    ways: usize,
+    entry: super::jit_state::IcEntry,
+) {
+    let base = super::jit_state::ic_slot(code_id, pc) & !(ways - 1);
+    let mut slot = base + ways - 1;
+    for way in 0..ways {
+        let candidate = &vm.jit.ic_table[base + way];
+        if candidate.key == entry.key && candidate.shape == entry.shape {
+            slot = base + way;
+            break;
+        }
+        if candidate.key != entry.key && slot == base + ways - 1 {
+            slot = base + way;
+        }
+    }
     vm.jit.ic_table[slot] = entry;
 }
-
 unsafe extern "win64" fn jit_set_named_property<const POLYMORPHIC: bool>(
     vm: *mut VM,
     object: i32,
@@ -217,10 +220,11 @@ unsafe extern "win64" fn jit_set_named_property<const POLYMORPHIC: bool>(
     let code_id = packed >> 40;
     if code_id != 0xff_ffff {
         let pc = ((packed >> 20) & 0xf_ffff) as usize;
-        fill_ic_two_way(
+        fill_ic(
             vm,
             code_id,
             pc,
+            2,
             super::jit_state::IcEntry {
                 key: (code_id << 32) | pc as u64,
                 shape: shape.as_ptr().addr(),
@@ -516,10 +520,11 @@ unsafe extern "win64" fn jit_get_named_property<
                             }
                         },
                     };
-                    fill_ic_two_way(
+                    fill_ic(
                         vm,
                         code_id,
                         pc,
+                        4,
                         super::jit_state::IcEntry {
                             key: (code_id << 32) | pc as u64,
                             shape,
