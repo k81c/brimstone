@@ -16,11 +16,40 @@ use super::{Handle, HeapPtr, VM, Value};
 #[derive(Clone, Copy, Default)]
 struct AdmissionSlot {
     base: usize,
-    /// Bytecode offset for OSR entries; u32::MAX for function entries;
-    /// offset | 1<<31 for return continuations.
-    offset: u32,
-    state: u8,
-    count: u32,
+    /// Packed: bytecode offset (32 bits; u32::MAX for function entries,
+    /// offset | 1<<31 for return continuations), state (8 bits), and
+    /// count (24 bits; cooldowns and thresholds fit easily). Packing
+    /// keeps the slot at 16 bytes so the per-backedge Cell copy is two
+    /// registers.
+    packed: u64,
+}
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+impl AdmissionSlot {
+    fn new(base: usize, offset: u32, state: u8, count: u32) -> Self {
+        Self {
+            base,
+            packed: u64::from(offset)
+                | (u64::from(state) << 32)
+                | (u64::from(count.min(0xff_ffff)) << 40),
+        }
+    }
+    fn offset(self) -> u32 {
+        self.packed as u32
+    }
+    fn state(self) -> u8 {
+        (self.packed >> 32) as u8
+    }
+    fn count(self) -> u32 {
+        (self.packed >> 40) as u32
+    }
+    fn set_state(&mut self, state: u8) {
+        self.packed = (self.packed & !(0xff << 32)) | (u64::from(state) << 32);
+    }
+    fn set_count(&mut self, count: u32) {
+        self.packed =
+            (self.packed & ((1 << 40) - 1)) | (u64::from(count.min(0xff_ffff)) << 40);
+    }
 }
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -263,14 +292,14 @@ impl JitState {
     ) -> Admission {
         let cell = &self.admission[Self::admission_slot(base, offset)];
         let mut slot = cell.get();
-        if slot.base != base || slot.offset != offset {
+        if slot.base != base || slot.offset() != offset {
             return Admission::Proceed(false);
         }
-        let verdict = match slot.state {
+        let verdict = match slot.state() {
             ADMISSION_REJECTED => Admission::Suppress,
             ADMISSION_AWAITING_LINK => {
                 if auto_short {
-                    slot.state = ADMISSION_READY;
+                    slot.set_state(ADMISSION_READY);
                     Admission::Proceed(true)
                 } else {
                     Admission::Suppress
@@ -278,20 +307,20 @@ impl JitState {
             }
             ADMISSION_READY => Admission::Proceed(true),
             ADMISSION_COOLDOWN => {
-                if slot.count == 0 {
-                    slot.state = ADMISSION_READY;
+                if slot.count() == 0 {
+                    slot.set_state(ADMISSION_READY);
                     Admission::ProceedAfterCooldown
                 } else {
-                    slot.count -= 1;
-                    Admission::SuppressCooldown(slot.count)
+                    slot.set_count(slot.count() - 1);
+                    Admission::SuppressCooldown(slot.count())
                 }
             }
             ADMISSION_COUNTING => {
-                slot.count = slot.count.saturating_add(1);
-                if slot.count < threshold {
+                slot.set_count(slot.count().saturating_add(1));
+                if slot.count() < threshold {
                     Admission::SuppressCounting
                 } else {
-                    slot.state = ADMISSION_READY;
+                    slot.set_state(ADMISSION_READY);
                     Admission::Proceed(true)
                 }
             }
@@ -305,7 +334,7 @@ impl JitState {
     #[inline]
     pub(super) fn admission_record(&self, base: usize, offset: u32, state: u8, count: u32) {
         self.admission[Self::admission_slot(base, offset)]
-            .set(AdmissionSlot { base, offset, state, count });
+            .set(AdmissionSlot::new(base, offset, state, count));
     }
 
     /// A cached body was evicted; its entries must warm up again. Rare, so
