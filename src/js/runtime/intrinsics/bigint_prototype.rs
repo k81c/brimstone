@@ -23,8 +23,9 @@ impl BigIntPrototype {
 
         // Constructor property is added once BigIntConstructor has been created
         intrinsic_methods!(cx, builder, {
-            to_string BigIntPrototype_to_string (0),
-            value_of  BigIntPrototype_value_of  (0),
+            to_locale_string BigIntPrototype_to_locale_string (0),
+            to_string        BigIntPrototype_to_string        (0),
+            value_of         BigIntPrototype_value_of         (0),
         });
 
         // BigInt.prototype [ @@toStringTag ] (https://tc39.es/ecma262/#sec-bigint.prototype-%symbol.tostringtag%)
@@ -32,6 +33,15 @@ impl BigIntPrototype {
 
         builder.build()
     }
+
+    runtime_fn! {
+    /// BigInt.prototype.toLocaleString (https://tc39.es/ecma262/#sec-bigint.prototype.tolocalestring)
+    fn to_locale_string(cx, this_value, _) {
+        let bigint_value = this_bigint_value(cx, this_value, "toLocaleString")?;
+        Ok(cx
+            .alloc_string(&bigint_value.bigint().to_str_radix(10))?
+            .as_value())
+    }}
 
     runtime_fn! {
     /// BigInt.prototype.toString (https://tc39.es/ecma262/#sec-bigint.prototype.tostring)

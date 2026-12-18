@@ -4,3 +4,8 @@ btest = "run -p brimstone_integration_test_harness"
 
 brimstone-fmt = "run --release --manifest-path tools/brimstone_fmt/Cargo.toml --"
 bfmt = "run --quiet --release --manifest-path tools/brimstone_fmt/Cargo.toml --"
+
+[env]
+# Baseline flags for `cargo miri` (see tools/miri.sh). Cargo does not override an already
+# set environment variable, so `MIRIFLAGS=... ./tools/miri.sh` wins.
+MIRIFLAGS = "-Zmiri-backtrace=full"

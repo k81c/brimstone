@@ -267,6 +267,7 @@ pub(super) enum JitExitKind {
     Return = 11,
     Raise = 12,
     Suspend = 13,
+    Terminated = 14,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -278,6 +279,7 @@ pub(super) enum JitExitControl {
     ThrowAtOffset,
     /// Propagate allocation failure without resuming bytecode execution.
     AllocTerminal,
+    Terminated,
     /// A new VM frame owns execution; the packed offset is diagnostic only.
     FrameHandoff,
     /// Return to outer dispatch; the packed offset is diagnostic only.
@@ -295,7 +297,7 @@ pub(super) struct DecodedJitExit {
     pub kind: JitExitKind,
     pub offset: u32,
     pub remaining: u32,
-    /// Allocation failure intentionally has no bytecode completion accounting.
+    /// An uncatchable error has no bytecode completion profile.
     pub completed: Option<u32>,
     pub control: JitExitControl,
 }
@@ -324,6 +326,7 @@ pub(super) fn decode_jit_exit(result: u64, entry_budget: u32) -> DecodedJitExit 
         11 => JitExitKind::Return,
         12 => JitExitKind::Raise,
         13 => JitExitKind::Suspend,
+        14 => JitExitKind::Terminated,
         _ => panic!("JIT returned invalid exit kind {raw_kind}"),
     };
     assert!(
@@ -345,11 +348,12 @@ pub(super) fn decode_jit_exit(result: u64, entry_budget: u32) -> DecodedJitExit 
         | JitExitKind::Return
         | JitExitKind::Raise
         | JitExitKind::Suspend => Some(delta),
-        JitExitKind::Alloc => None,
+        JitExitKind::Alloc | JitExitKind::Terminated => None,
     };
     let control = match kind {
         JitExitKind::Throw => JitExitControl::ThrowAtOffset,
         JitExitKind::Alloc => JitExitControl::AllocTerminal,
+        JitExitKind::Terminated => JitExitControl::Terminated,
         JitExitKind::FrameHandoff => JitExitControl::FrameHandoff,
         JitExitKind::DispatchReturn => JitExitControl::DispatchReturn,
         JitExitKind::Return => JitExitControl::Return,
@@ -1179,6 +1183,8 @@ mod windows {
             i32::try_from(std::mem::offset_of!(JitHelperResult, entry_pc)).ok()?;
         let entry_backedges_offset =
             i32::try_from(std::mem::offset_of!(JitHelperResult, native_backedges_to_entry)).ok()?;
+        let helper_remaining_offset =
+            i32::try_from(std::mem::offset_of!(JitHelperResult, helper_remaining)).ok()?;
         // A selector applies only to the named source offset; all other functions
         // reject method calls. None preserves the original unrestricted behavior.
         let allowed_call_pc = call_site.map(|(start, pc)| {
@@ -1584,8 +1590,9 @@ mod windows {
                     } else {
                         dynasm!(ops ; mov r9d, JitNamedStoreResume::Ineligible as i32);
                     }
-                    dynasm!(ops ; mov rcx, QWORD [rsp+32] ; mov edx, pc as i32
-                        ; mov r8, QWORD [rsp+56] ; mov rax, QWORD call ; call rax
+                    dynasm!(ops ; mov rcx, QWORD [rsp+32] ; mov r8, QWORD [rsp+56]
+                        ; mov DWORD [r8+helper_remaining_offset], edx ; mov edx, pc as i32
+                        ; mov rax, QWORD call ; call rax
                         ; mov edx, DWORD [rsp+48]);
                     emit_effect_exit(
                         &mut ops,
@@ -1629,7 +1636,8 @@ mod windows {
                             dynasm!(ops ; mov rax, QWORD eligible ; mov r10, QWORD exhausted
                                 ; cmp DWORD [rsp+48], BYTE 0 ; cmovz rax, r10 ; or r8, rax);
                         }
-                        dynasm!(ops ; mov rax, QWORD combined ; call rax
+                        dynasm!(ops ; mov eax, DWORD [rsp+48] ; mov DWORD [r9+helper_remaining_offset], eax
+                            ; mov rax, QWORD combined ; call rax
                             ; mov edx, DWORD [rsp+48]
                             ; test eax, eax ; jz =>done);
                     } else {
@@ -1648,7 +1656,8 @@ mod windows {
                             dynasm!(ops ; mov r9d, JitNamedStoreResume::Ineligible as i32);
                         }
                         dynasm!(ops
-                        ; mov rcx, QWORD [rsp+32] ; mov edx, pc as i32 ; mov r8, QWORD [rsp+56]
+                        ; mov rcx, QWORD [rsp+32] ; mov r8, QWORD [rsp+56]
+                        ; mov DWORD [r8+helper_remaining_offset], edx ; mov edx, pc as i32
                         ; mov rax, QWORD effectful ; call rax
                         ; mov edx, DWORD [rsp+48]);
                     }

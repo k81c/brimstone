@@ -43,6 +43,7 @@ pub enum ParseError {
     InvalidForLeftHandSide,
     InvalidUpdateExpressionArgument,
     InvalidForAwait,
+    OptionalChainInNewCallee,
     IdentifierIsReservedWord,
     ExpectedNewTarget,
     ExpectedImportMeta,
@@ -87,6 +88,7 @@ pub enum ParseError {
     SuperCallOutsideDerivedConstructor,
     DuplicateProtoProperty,
     ConstWithoutInitializer,
+    PatternInitializerRequired,
     LetNameInLexicalDeclaration,
     GetterWrongNumberOfParams,
     SetterWrongNumberOfParams,
@@ -206,6 +208,9 @@ impl fmt::Display for ParseError {
             ParseError::BigIntLeadingZero => write!(f, "BigInt cannot have a leading zero"),
             ParseError::InvalidNumericLiteralNextChar => {
                 write!(f, "This character cannot appear immediately after a numeric literal")
+            }
+            ParseError::OptionalChainInNewCallee => {
+                write!(f, "Invalid optional chain from new expression")
             }
             ParseError::TrailingNumericSeparator => write!(
                 f,
@@ -381,6 +386,9 @@ impl fmt::Display for ParseError {
             }
             ParseError::ConstWithoutInitializer => {
                 write!(f, "Const declarations must have an initializer")
+            }
+            ParseError::PatternInitializerRequired => {
+                write!(f, "Missing initializer in destructuring declaration")
             }
             ParseError::LetNameInLexicalDeclaration => {
                 write!(f, "Lexical declarations cannot define a `let` binding")

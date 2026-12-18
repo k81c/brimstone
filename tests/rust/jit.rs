@@ -1,5 +1,7 @@
 use std::{rc::Rc, sync::Mutex};
 
+#[path = "jit/execution_control.rs"]
+mod execution_control;
 #[path = "jit/direct_link.rs"]
 mod direct_link;
 #[path = "jit/string_keys.rs"]

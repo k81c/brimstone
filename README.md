@@ -40,7 +40,25 @@ Brimstone relies heavily on a set of first and third party integration test suit
 cargo btest
 ```
 
-Unit and snapshot tests can be run with `cargo test`.
+Unit and snapshot tests can be run with `cargo test`. The `error` and `bytecode` snapshot suites are currently failing on `master` (pre-existing failures).
+
+### Miri
+
+Parts of the engine are checked for undefined behavior with [Miri](https://github.com/rust-lang/miri).
+Miri only exists on nightly Rust, so it cannot use the toolchain pinned in `rust-toolchain.toml`.
+Run it through the wrapper, which pins a known-good nightly:
+
+```
+./tools/miri.sh -- rust::parser
+```
+
+`rust::parser` is the subset CI gates on. The engine tests (`rust::embed`) do not run under Miri
+yet; the current blockers are tracked in the [testing README](./tests/README.md#miri).
+
+Miri flags default to `MIRIFLAGS="-Zmiri-backtrace=full"` (`.cargo/config.toml`). Override them
+from the environment when needed, e.g. `MIRIFLAGS="-Zmiri-tree-borrows" ./tools/miri.sh -- rust::parser`.
+
+The `miri` CI job is allowed to fail while it stabilizes, so a red Miri check does not block a merge yet. The nightly is pinned in both `tools/miri.sh` and `.github/workflows/ci.yml`; update both together. Always pass a test-name filter, as above: running the whole test binary under Miri includes the two pre-existing snapshot failures and obscures the Miri result.
 
 Fuzz testing can be run with `./tests/fuzz/run.sh`.
 

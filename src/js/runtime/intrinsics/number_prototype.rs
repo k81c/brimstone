@@ -1,3 +1,6 @@
+use num_bigint::BigUint;
+use num_traits::ToPrimitive;
+
 use crate::{
     intrinsic_methods,
     runtime::{
@@ -9,7 +12,6 @@ use crate::{
         intrinsics::{intrinsics::Intrinsic, number_object::NumberObject},
         object_value::ObjectValue,
         realm::Realm,
-        string_value::FlatString,
         to_string,
         type_utilities::{number_to_string, to_integer_or_infinity},
         value::Value,
@@ -295,7 +297,9 @@ impl NumberPrototype {
 
         if number_value.is_nan() {
             return Ok(cx.names.nan().as_string().as_value());
-        } else if number_value.is_zero() {
+        } else if number_value.as_number() == 0.0 {
+            // `Value::is_zero()` only matches the double encoding, so SMI-encoded 0 would fall
+            // through to the radix helper (which requires a strictly positive value).
             return Ok(cx.names.zero().as_string().as_value());
         } else if number_value.is_infinity() {
             return if number_value.as_number() == f64::INFINITY {
@@ -309,61 +313,24 @@ impl NumberPrototype {
             let str = if number_value.is_smi() {
                 number_value.as_smi().to_string()
             } else {
-                number_value.as_double().to_string()
+                number_to_string(number_value.as_double())
             };
 
             return Ok(cx.alloc_string(&str)?.as_value());
         }
 
-        // Float to string conversion based on SerenityOS's LibJS
-        let mut number = number_value.as_number();
-
+        // Shortest round-tripping representation in an arbitrary radix (radix != 10).
+        // The sign is applied here; the helper only handles a finite positive value.
+        let number = number_value.as_number();
         let is_negative = number.is_sign_negative();
+        let magnitude = if is_negative { -number } else { number };
+
+        let mut str = float_to_radix_string(magnitude, radix as u32);
         if is_negative {
-            number = -number;
+            str.insert(0, '-');
         }
 
-        let mut int_part = number.floor();
-        let mut dec_part = number - int_part;
-
-        // Calculate int part characters in reverse order
-        let mut result_int_part_bytes_rev = vec![];
-
-        if int_part == 0.0 {
-            result_int_part_bytes_rev.push(b'0');
-        } else {
-            while int_part > 0.0 {
-                let digit = (int_part % radix as f64).floor() as usize;
-                result_int_part_bytes_rev.push(DIGITS_OR_LETTERS[digit]);
-                int_part = (int_part / radix as f64).floor();
-            }
-        }
-
-        // Start result string with a sign followed by int part
-        let mut result_bytes = vec![];
-
-        if is_negative {
-            result_bytes.push(b'-');
-        }
-
-        result_bytes.extend(result_int_part_bytes_rev.into_iter().rev());
-
-        // Add decimal point and decimal part
-        if dec_part != 0.0 {
-            result_bytes.push(b'.');
-
-            // Only calculate decimal digits up to precision
-            for _ in 0..RADIX_TO_PRECISION[radix as usize] {
-                dec_part *= radix as f64;
-                let digit = dec_part.floor() as usize;
-                result_bytes.push(DIGITS_OR_LETTERS[digit]);
-                dec_part -= digit as f64;
-            }
-        }
-
-        Ok(FlatString::from_one_byte_slice(cx, &result_bytes)?
-            .to_handle()
-            .as_value())
+        Ok(cx.alloc_string(&str)?.as_value())
     }
 
     runtime_fn! {
@@ -376,12 +343,6 @@ impl NumberPrototype {
 
 /// Character values that are used for each digit. May be a digit or letter e.g. `1` or `a`.
 const DIGITS_OR_LETTERS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
-
-/// Precision for each radix. Used with the range 2 to 36 (0 and 1 are unused).
-const RADIX_TO_PRECISION: [u8; 37] = [
-    0, 0, 52, 32, 26, 22, 20, 18, 17, 16, 15, 15, 14, 14, 13, 13, 13, 12, 12, 12, 12, 11, 11, 11,
-    11, 11, 11, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10,
-];
 
 fn this_number_value(
     cx: Context,
@@ -472,4 +433,141 @@ fn to_exponent_and_mantissa(number: f64, precision: usize) -> (i32, String) {
     let mantissa = String::from_utf8(number_bytes).unwrap();
 
     (exponent, mantissa)
+}
+
+/// Returns the shortest round-tripping representation of `value` in `radix` (2..=36),
+/// formatted positionally per ECMA-262 `Number::toString` step 6 (radix != 10 never uses
+/// exponential notation).
+///
+/// Preconditions (checked in debug builds): `value` is finite and strictly positive,
+/// and `radix` is in 2..=36. The caller handles NaN, zero, Infinity, the sign, and radix 10.
+///
+/// Algorithm: Burger & Dybvig, "Printing Floating-Point Numbers Quickly and Accurately"
+/// (PLDI 1996), Figure 1, generalized to an arbitrary output radix; based on the free-format
+/// algorithm of Steele & White, "How to Print Floating-Point Numbers Accurately" (PLDI 1990).
+fn float_to_radix_string(value: f64, radix: u32) -> String {
+    debug_assert!(value.is_finite() && value > 0.0);
+    debug_assert!((2..=36).contains(&radix));
+    let b = radix;
+
+    // Step 1: exact decomposition value = m * 2^q (m < 2^53, q >= -1074).
+    let bits = value.to_bits();
+    let biased_exp = ((bits >> 52) & 0x7ff) as i32;
+    let frac_bits = bits & ((1u64 << 52) - 1);
+    let (m, q): (u64, i32) = if biased_exp == 0 {
+        (frac_bits, -1074)
+    } else {
+        (frac_bits | (1u64 << 52), biased_exp - 1075)
+    };
+    // Ties-to-even: the boundary value is included in the rounding interval iff the
+    // significand is even.
+    let inclusive = (m & 1) == 0;
+
+    // Step 2: Burger-Dybvig initial state with r/s = value, mp/s = g+ and mm/s = g-
+    // (the half-gaps to the neighbours).
+    let pow2 = |x: u64, e: i32| -> BigUint { BigUint::from(x) << (e as usize) };
+    let (mut r, mut s, mut mp, mut mm) = if q >= 0 {
+        if m != (1u64 << 52) {
+            (pow2(2 * m, q), BigUint::from(2u32), pow2(1, q), pow2(1, q))
+        } else {
+            (pow2(4 * m, q), BigUint::from(4u32), pow2(2, q), pow2(1, q))
+        }
+    } else if q == -1074 || m != (1u64 << 52) {
+        (BigUint::from(2 * m), pow2(2, -q), BigUint::from(1u32), BigUint::from(1u32))
+    } else {
+        (BigUint::from(4 * m), pow2(4, -q), BigUint::from(2u32), BigUint::from(1u32))
+    };
+
+    // Step 3: choose the output exponent `exp` so that value = 0.d1 d2 ... * radix^exp.
+    // floor(log2(value)):
+    let e2 = q + 63 - m.leading_zeros() as i32;
+    // Conservative estimate. The fixup loop below only ever increases `exp`, so an
+    // estimate that is a little too small is corrected. `- 2` absorbs floating point error.
+    let mut exp = ((e2 as f64) * core::f64::consts::LN_2 / (b as f64).ln()).floor() as i32 - 2;
+    // Scale by radix^exp (not 2^exp): the fixup loop below and digit generation both work in
+    // base `radix`, so the initial scaling must use the same base.
+    let base = BigUint::from(b);
+    if exp >= 0 {
+        s *= &base.pow(exp as u32);
+    } else {
+        let scale = base.pow((-exp) as u32);
+        r *= &scale;
+        mp *= &scale;
+        mm *= &scale;
+    }
+    // Ensure the whole rounding interval lies strictly below radix^exp.
+    loop {
+        let upper = &r + &mp;
+        if upper > s || (inclusive && upper == s) {
+            s *= b;
+            exp += 1;
+        } else {
+            break;
+        }
+    }
+
+    // Step 4: generate digits left to right, stopping at the shortest prefix whose
+    // truncated or incremented value lies in the rounding interval.
+    let mut digits: Vec<u8> = Vec::with_capacity(64);
+    loop {
+        r *= b;
+        mp *= b;
+        mm *= b;
+        let d = &r / &s; // 0 <= d < radix
+        let rem = &r % &s;
+        let low = &rem < &mm || (inclusive && rem == mm);
+        let high = {
+            let upper = &rem + &mp;
+            upper > s || (inclusive && upper == s)
+        };
+        if !low && !high {
+            digits.push(d.to_u32().unwrap() as u8);
+            r = rem;
+            continue;
+        }
+        let mut d = d.to_u32().unwrap();
+        if low && high {
+            // Round to nearest, ties to even.
+            let two_rem = &rem << 1usize;
+            if two_rem > s || (two_rem == s && (d & 1) == 1) {
+                d += 1;
+            }
+        } else if high {
+            d += 1;
+        }
+        // The algorithm guarantees that the last digit never carries (d < radix).
+        debug_assert!(d < b);
+        digits.push(d as u8);
+        break;
+    }
+    debug_assert!(digits[0] != 0);
+
+    // Step 5: format per ECMA-262 Number::toString step 6 (radix != 10: positional only).
+    let k = digits.len() as i32; // number of significant digits (spec's k)
+    let n = exp; // exponent (spec's n)
+    let mut out = String::with_capacity(digits.len() + 8);
+    if n >= k {
+        for &d in &digits {
+            out.push(DIGITS_OR_LETTERS[d as usize] as char);
+        }
+        for _ in 0..(n - k) {
+            out.push('0');
+        }
+    } else if n > 0 {
+        for (i, &d) in digits.iter().enumerate() {
+            if i as i32 == n {
+                out.push('.');
+            }
+            out.push(DIGITS_OR_LETTERS[d as usize] as char);
+        }
+    } else {
+        out.push_str("0.");
+        for _ in 0..(-n) {
+            out.push('0');
+        }
+        for &d in &digits {
+            out.push(DIGITS_OR_LETTERS[d as usize] as char);
+        }
+    }
+    out
 }

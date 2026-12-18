@@ -701,6 +701,8 @@ pub(in crate::runtime::bytecode) struct JitHelperResult {
     instruction_opcode: Option<OpCode>,
     origin: JitEffectOrigin,
     error: Option<EvalError>,
+    pub(in crate::runtime::bytecode) helper_remaining: u32,
+    accounted: u32,
     segment: NativeSegment,
 }
 
@@ -731,8 +733,30 @@ impl NativeSegment {
             instruction_opcode: None,
             origin: JitEffectOrigin::NamedStore,
             error: None,
+            helper_remaining: 0,
+            accounted: 0,
             segment: self,
         }
+    }
+}
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+impl JitHelperResult {
+    fn account(&mut self, vm: &mut VM, completed: u32) {
+        vm.instructions_since_safepoint += u64::from(completed - self.accounted);
+        // Only an unarmed, unshared control permits crossing the interval.
+        // Keep the same phase for a control installed by a subsequent helper.
+        if vm.instructions_since_safepoint >= DEFAULT_SAFEPOINT_INTERVAL {
+            debug_assert!(!vm.control.requires_poll());
+            vm.instructions_since_safepoint -= DEFAULT_SAFEPOINT_INTERVAL;
+        }
+        self.accounted = completed;
+    }
+
+    // A helper can enter the interpreter and reach a safepoint. Publish the
+    // native work that precedes that dispatch, including the committed opcode.
+    fn account_helper(&mut self, vm: &mut VM) {
+        self.account(vm, self.segment.budget - self.helper_remaining);
     }
 }
 
@@ -788,6 +812,7 @@ enum JitEffectOutcome {
     Invalidated,
     BudgetExhausted,
     Throw,
+    Terminated,
     #[cfg(feature = "alloc_error")]
     Alloc,
 }
@@ -810,7 +835,10 @@ fn jit_finish_effect(
         None => return JitEffectOutcome::Retry,
         Some(Ok(after_pc)) => match resume {
             JitNamedStoreResume::Eligible
-                if activation.can_resume(vm, result.code_epoch, after_pc) =>
+                if (vm.instructions_since_safepoint + u64::from(result.helper_remaining)
+                    < DEFAULT_SAFEPOINT_INTERVAL
+                    || !vm.control.requires_poll())
+                    && activation.can_resume(vm, result.code_epoch, after_pc) =>
             {
                 return JitEffectOutcome::Resume;
             }
@@ -821,6 +849,7 @@ fn jit_finish_effect(
         Some(Err(error)) => {
             let outcome = match &error {
                 EvalError::Value(_) => JitEffectOutcome::Throw,
+                EvalError::Terminated => JitEffectOutcome::Terminated,
                 #[cfg(feature = "alloc_error")]
                 EvalError::Alloc(_) => JitEffectOutcome::Alloc,
             };
@@ -844,6 +873,7 @@ impl JitEffectOutcome {
                 JitExitKind::Completed as u32
             }
             Self::Throw => JitExitKind::Throw as u32,
+            Self::Terminated => JitExitKind::Terminated as u32,
             #[cfg(feature = "alloc_error")]
             Self::Alloc => JitExitKind::Alloc as u32,
         }
@@ -874,6 +904,7 @@ unsafe extern "C" fn jit_set_named_property_miss(
         if vm.jit.named_store_helper_depth > 0 {
             vm.jit.backoff_stats.set_named_property_reentrant_calls += 1;
         }
+        unsafe { &mut *result }.account_helper(vm);
         vm.jit.named_store_helper_depth += 1;
         (decoded.width, operands, activation)
     };
@@ -924,7 +955,9 @@ pub(in crate::runtime::bytecode) unsafe extern "C" fn jit_effectful_bytecode(
         instruction::decode_width_and_opcode_at_index, jit::JitExitKind, width::WidthEnum,
     };
     let vm_ref = unsafe { &mut *vm };
-    if vm_ref.jit.effectful_depth != 0 || vm_ref.nested_dispatch_depth + 1 >= MAX_DISPATCH_DEPTH {
+    if vm_ref.jit.effectful_depth != 0
+        || vm_ref.nested_dispatch_depth + 1 >= vm_ref.cx().options.stack.max_dispatch_depth as usize
+    {
         return JitExitKind::PreflightMiss as u32;
     }
     let (decoded, operands, activation) = {
@@ -934,6 +967,7 @@ pub(in crate::runtime::bytecode) unsafe extern "C" fn jit_effectful_bytecode(
         let operands = unsafe { bytes.as_ptr().add(decoded.opcode_index + 1) };
         (decoded, operands, JitEffectActivation::capture(vm_ref, bytes.as_ptr()))
     };
+    unsafe { &mut *result }.account_helper(vm_ref);
     vm_ref.jit.effectful_depth += 1;
     let completion = unsafe {
         match decoded.width {
@@ -1124,7 +1158,9 @@ pub(in crate::runtime::bytecode) unsafe extern "C" fn jit_call_bytecode(
         instruction::decode_width_and_opcode_at_index, jit::JitExitKind, width::WidthEnum,
     };
     let vm_ref = unsafe { &mut *vm };
-    if vm_ref.jit.effectful_depth != 0 || vm_ref.nested_dispatch_depth + 1 >= MAX_DISPATCH_DEPTH {
+    if vm_ref.jit.effectful_depth != 0
+        || vm_ref.nested_dispatch_depth + 1 >= vm_ref.cx().options.stack.max_dispatch_depth as usize
+    {
         return JitExitKind::PreflightMiss as u32;
     }
     let function = vm_ref.stack_frame().closure().function_ptr();
@@ -1132,6 +1168,7 @@ pub(in crate::runtime::bytecode) unsafe extern "C" fn jit_call_bytecode(
     let decoded = decode_width_and_opcode_at_index(bytes, offset as usize);
     let operands = unsafe { bytes.as_ptr().add(decoded.opcode_index + 1) };
     let activation = JitEffectActivation::capture(vm_ref, bytes.as_ptr());
+    unsafe { &mut *result }.account_helper(vm_ref);
     vm_ref.jit.effectful_depth += 1;
     let completion = unsafe {
         match decoded.width {
@@ -1378,7 +1415,9 @@ unsafe extern "C" fn jit_call_with_receiver<const STATS: bool>(
         instruction::decode_width_and_opcode_at_index, jit::JitExitKind, width::WidthEnum,
     };
     let vm_ref = unsafe { &mut *vm };
-    if vm_ref.jit.method_call_depth != 0 || vm_ref.nested_dispatch_depth + 1 >= MAX_DISPATCH_DEPTH {
+    if vm_ref.jit.method_call_depth != 0
+        || vm_ref.nested_dispatch_depth + 1 >= vm_ref.cx().options.stack.max_dispatch_depth as usize
+    {
         if STATS {
             vm_ref.jit.backoff_stats.method_call_unexecuted += 1;
         }
@@ -1395,9 +1434,9 @@ unsafe extern "C" fn jit_call_with_receiver<const STATS: bool>(
     alloc_failure_tests::observe_method_call(vm_ref, offset);
     let completion = unsafe {
         match decoded.width {
-            WidthEnum::Narrow => VM::jit_execute_call::<Narrow>(vm, operands),
-            WidthEnum::Wide => VM::jit_execute_call::<Wide>(vm, operands),
-            WidthEnum::ExtraWide => VM::jit_execute_call::<ExtraWide>(vm, operands),
+            WidthEnum::Narrow => VM::jit_execute_call::<Narrow>(vm, operands, result),
+            WidthEnum::Wide => VM::jit_execute_call::<Wide>(vm, operands, result),
+            WidthEnum::ExtraWide => VM::jit_execute_call::<ExtraWide>(vm, operands, result),
         }
     };
     let vm = unsafe { &mut *vm };
@@ -1573,6 +1612,16 @@ impl VM {
         hot_link: bool,
     ) -> Option<EvalResult<JitDispatchOutcome>> {
         use super::jit_state::FunctionWarmup;
+        let mut budget = super::super::jit::BUDGET;
+        let available = DEFAULT_SAFEPOINT_INTERVAL - 1 - self.instructions_since_safepoint;
+        if available < u64::from(budget) && self.control.requires_poll() {
+            budget = available as u32;
+        }
+        if budget == 0 {
+            // Dispatch the boundary instruction in the interpreter, which checks
+            // the safepoint before attempting that instruction.
+            return None;
+        }
         let mut first_entry_start = None;
         let function = self.stack_frame().closure().function_ptr();
         let bytes = function.bytecode();
@@ -1828,20 +1877,13 @@ impl VM {
         // contains no heap references. A local owner keeps code and its unwind
         // table alive if a helper collects or reenters and invalidates the cache.
         let run = code.entrypoint();
-        let mut helper_result = NativeSegment {
-            code,
-            base,
-            origin,
-            retry,
-            generation,
-            budget: super::super::jit::BUDGET,
-        }
-        .start(offset, resume_target, self.jit.code_epoch);
+        let mut helper_result = NativeSegment { code, base, origin, retry, generation, budget }
+            .start(offset, resume_target, self.jit.code_epoch);
         self.jit.backoff_stats.physical_entries += 1;
         let first_entry_setup = first_entry_start.map(|start| start.elapsed());
         let first_entry_run = first_entry_start.map(|_| std::time::Instant::now());
         let vm = self as *mut VM;
-        let result = unsafe { run(fp, super::super::jit::BUDGET, vm, &raw mut helper_result) };
+        let result = unsafe { run(fp, budget, vm, &raw mut helper_result) };
         if let (Some(setup), Some(run)) = (first_entry_setup, first_entry_run) {
             eprintln!(
                 "jit-first-{} post_publish_setup_ns={} first_slice_ns={}",
@@ -1863,12 +1905,14 @@ impl VM {
         result: u64,
     ) -> Option<EvalResult<JitDispatchOutcome>> {
         use super::super::jit::{JitExitControl, JitExitKind};
-        let NativeSegment { ref code, base, origin, retry, generation, budget, .. } =
-            helper_result.segment;
+        let decoded = super::super::jit::decode_jit_exit(result, helper_result.segment.budget);
+        if let Some(completed) = decoded.completed {
+            helper_result.account(self, completed);
+        }
+        let NativeSegment { ref code, base, origin, retry, generation, .. } = helper_result.segment;
         let entry_pc = helper_result.entry_pc;
         let is_function = origin == JitEntryOrigin::Function;
         let is_entry = matches!(origin, JitEntryOrigin::Osr | JitEntryOrigin::Function);
-        let decoded = super::super::jit::decode_jit_exit(result, budget);
         if LINKED && !matches!(decoded.kind, JitExitKind::FrameHandoff | JitExitKind::Return) {
             unreachable!("invalid linked exit kind");
         }
@@ -1966,6 +2010,11 @@ impl VM {
             }
             unreachable!("JIT allocation exit without allocation error");
         }
+        if decoded.control == JitExitControl::Terminated {
+            assert!(matches!(helper_result.error.take(), Some(EvalError::Terminated)));
+            record_activation(self, None);
+            return Some(Err(EvalError::Terminated));
+        }
 
         // Terminal instructions execute after native code has unwound. Decode
         // their source once, and publish the after-PC before allocating.
@@ -2016,6 +2065,10 @@ impl VM {
                 }
                 Ok(None) => {}
                 Err(error @ EvalError::Value(_)) => helper_result.error = Some(error),
+                Err(EvalError::Terminated) => {
+                    record_activation(self, None);
+                    return Some(Err(EvalError::Terminated));
+                }
                 #[cfg(feature = "alloc_error")]
                 Err(error @ EvalError::Alloc(_)) => {
                     record_activation(self, None);
@@ -2319,6 +2372,7 @@ impl VM {
     unsafe fn jit_execute_call<W: Width>(
         vm: *mut VM,
         operands: *const u8,
+        result: *mut JitHelperResult,
     ) -> Option<EvalResult<usize>> {
         let instr = unsafe { operands.cast::<CallWithReceiverInstruction<W>>().read() };
         let vm = unsafe { &mut *vm };
@@ -2337,6 +2391,7 @@ impl VM {
             vm.get_pc_after(unsafe { &*operands.cast::<CallWithReceiverInstruction<W>>() });
         let cx = vm.cx();
         let dest = instr.dest();
+        unsafe { &mut *result }.account_helper(vm);
         vm.publish_pc(after_pc);
         vm.jit.method_call_depth += 1;
         let completion = handle_scope!(cx, {

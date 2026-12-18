@@ -35,6 +35,33 @@ jobs:
       - name: Run tests
         run: cargo test
 
+  # Run the Miri-checked subset for undefined behavior. Miri requires nightly; the pinned
+  # nightly lives in tools/miri.sh and in the env below.
+  miri:
+    name: Miri
+    runs-on: ubuntu-latest
+    # Cold compile is ~1m10s plus sysroot setup; keep a generous ceiling for Miri's slowness.
+    timeout-minutes: 30
+    # New signal: allowed to fail while it stabilizes, then promoted to required.
+    continue-on-error: true
+    env:
+      RUSTUP_TOOLCHAIN: nightly-2026-11-18
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          cache-directories: ~/.cache/miri
+
+      - name: Install Miri
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component miri
+          cargo miri setup
+
+      - name: Run Miri
+        run: cargo miri test -p brimstone_tests --test tests -- rust::parser
+
   # Run all integration tests for implemented features with debug build.
   integration-tests-debug:
     runs-on: ubuntu-latest

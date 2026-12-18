@@ -46,6 +46,9 @@ fn helper_outcomes_do_not_retry_completed_store_or_count_alloc_as_completion() {
     let alloc = decode(54, JitExitKind::Alloc, 96, 100);
     assert_eq!(alloc.completed, None);
     assert_eq!(alloc.control, JitExitControl::AllocTerminal);
+    let stopped = decode(55, JitExitKind::Terminated, 96, 100);
+    assert_eq!(stopped.completed, None);
+    assert_eq!(stopped.control, JitExitControl::Terminated);
 }
 
 #[test]
@@ -59,7 +62,7 @@ fn accounting_boundary_charges_exactly_one_attempted_instruction() {
 #[test]
 #[should_panic(expected = "invalid exit kind")]
 fn rejects_unknown_native_exit_status() {
-    let _ = decode_jit_exit((14u64 << 32) | 7, 100);
+    let _ = decode_jit_exit((15u64 << 32) | 7, 100);
 }
 
 #[test]

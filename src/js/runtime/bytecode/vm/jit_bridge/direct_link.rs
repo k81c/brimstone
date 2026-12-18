@@ -38,6 +38,12 @@ pub(in crate::runtime::bytecode) unsafe extern "C" fn jit_direct_link(
 fn resolve(vm: &mut VM, result: &mut JitHelperResult, packed: u64) -> Option<JitHelperResult> {
     let budget = (packed >> 40) as u32;
     if budget == 0
+        // Account for both outgoing work that has not yet been charged and
+        // the budget that the next segment would inherit.
+        || (vm.instructions_since_safepoint
+            + u64::from(result.segment.budget - result.accounted)
+            >= DEFAULT_SAFEPOINT_INTERVAL
+            && vm.control.requires_poll())
         || result.error.is_some()
         || vm.jit.code_epoch != result.code_epoch
         || vm.cx().options.jit_read_tier.is_some()

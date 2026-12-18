@@ -6700,8 +6700,14 @@ impl<'a> BytecodeFunctionGenerator<'a> {
 
                 self.exit_has_assign_expr_context();
             } else if var_decl.kind == ast::VarKind::Let {
-                // Let declarations without an initializer are initialized to undefined
-                let id = decl.id.to_id();
+                // Let declarations without an initializer are initialized to undefined.
+                // Pattern declarators without an initializer are rejected before code generation.
+                let id = match &decl.id {
+                    ast::Pattern::Id(id) => id,
+                    _ => unreachable!(
+                        "pattern declarator without initializer must be rejected by the parser"
+                    ),
+                };
                 let store_flags = StoreFlags::INITIALIZATION;
                 let init_value_dest = self.expr_dest_for_id(id, store_flags);
                 let init_value = self.allocate_destination(init_value_dest)?;
@@ -7431,6 +7437,14 @@ impl<'a> BytecodeFunctionGenerator<'a> {
         // And store at the binding's location. Stores at declarations do not need a TDZ check.
         if let Some(id) = func_decl.id.as_ref() {
             self.gen_store_identifier(id, closure_reg, store_flags)?;
+
+            // Annex B B.3.2: a block-level function also initializes a var binding in the
+            // enclosing var scope with the very same closure.
+            if let Some(legacy_scope) = func_decl.annex_b_legacy_var_scope {
+                if let Some(binding) = legacy_scope.as_ref().get_binding_opt(id.name) {
+                    self.gen_initialize_binding(id.name, binding, closure_reg)?;
+                }
+            }
         }
 
         self.register_allocator.release(closure_reg);
