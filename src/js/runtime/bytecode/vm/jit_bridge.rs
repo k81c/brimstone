@@ -1803,7 +1803,7 @@ impl VM {
                 ) {
                     Admission::Proceed(ready) => (ready, false),
                     Admission::ProceedAfterCooldown => (true, true),
-                    Admission::Suppress => return None,
+                    Admission::Suppress | Admission::SuppressCounting => return None,
                     Admission::SuppressCooldown => {
                         self.jit.backoff_stats.suppressed_entries += 1;
                         return None;
@@ -2049,6 +2049,7 @@ impl VM {
                         self.jit.code_epoch = self.jit.code_epoch.wrapping_add(1);
                     }
                     self.jit.admission_record(base, admission_offset, ADMISSION_READY, 0);
+                    self.jit.admission_epoch = self.jit.admission_epoch.wrapping_add(1);
                     self.jit.next_code_id = self.jit.next_code_id.saturating_add(1);
                     self.jit.stats.compilations += 1;
                     self.jit.stats.function_compilations += u64::from(is_function);

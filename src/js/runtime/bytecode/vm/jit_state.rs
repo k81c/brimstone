@@ -43,6 +43,8 @@ const ADMISSION_SLOTS: usize = 1024;
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) enum Admission {
     Suppress,
+    /// Still counting toward the threshold; must be rechecked per call.
+    SuppressCounting,
     SuppressCooldown,
     Proceed(bool),
     /// The mirrored cooldown just expired. The site's own countdown was
@@ -114,6 +116,10 @@ pub(super) struct JitState {
     pub(super) effectful_depth: usize,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) code_epoch: u64,
+    /// Bumped whenever a body is compiled or the cache is cleared, so
+    /// dispatch-level admission verdict caches can revalidate cheaply.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) admission_epoch: u64,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) string_units: [Option<HeapPtr<crate::runtime::string_value::FlatString>>; 256],
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -169,6 +175,8 @@ impl JitState {
             effectful_depth: 0,
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             code_epoch: 0,
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+            admission_epoch: 0,
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             string_units: [None; 256],
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -272,7 +280,7 @@ impl JitState {
             ADMISSION_COUNTING => {
                 slot.count = slot.count.saturating_add(1);
                 if slot.count < threshold {
-                    Admission::Suppress
+                    Admission::SuppressCounting
                 } else {
                     slot.state = ADMISSION_READY;
                     Admission::Proceed(true)
@@ -312,6 +320,7 @@ impl JitState {
         self.ic_table.fill(IcEntry::default());
         self.string_units.fill(None);
         self.code_epoch = self.code_epoch.wrapping_add(1);
+        self.admission_epoch = self.admission_epoch.wrapping_add(1);
     }
 }
 

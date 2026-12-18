@@ -29,6 +29,13 @@ pub(super) struct Dispatch {
     candidate: Option<Candidate>,
     allow_calls: bool,
     enabled: bool,
+    /// Last callee closure and its stable admission verdict (-1 suppress,
+    /// 1 ready, 0 none). Call loops and recursion hit the same closure
+    /// every iteration; counting and cooldown verdicts are not cached
+    /// because they must advance per call. A stale verdict after GC or
+    /// address reuse can only delay or hasten compilation, never admit
+    /// wrongly: try_jit revalidates the body on entry.
+    last_callee: (usize, i8, u64),
 }
 
 impl Dispatch {
@@ -38,7 +45,7 @@ impl Dispatch {
             && vm.jit.effectful_depth == 0
             && vm.jit.named_store_helper_depth == 0
             && vm.jit.method_call_depth == 0;
-        Self { candidate: None, allow_calls, enabled: vm.cx().options.jit }
+        Self { candidate: None, allow_calls, enabled: vm.cx().options.jit, last_callee: (0, 0, 0) }
     }
 
     #[inline(always)]
@@ -61,7 +68,25 @@ impl Dispatch {
         if !self.allow_calls || vm.jit.function_threshold == 0 {
             return;
         }
-        let function = vm.stack_frame().closure().function_ptr();
+        let closure = vm.stack_frame().closure();
+        if self.last_callee.0 == closure.as_ptr().addr()
+            && self.last_callee.2 == vm.jit.admission_epoch
+            && !hot_link
+        {
+            match self.last_callee.1 {
+                -1 => return,
+                1 => {
+                    self.candidate = Some(Candidate::Enter(
+                        JitEntryOrigin::Function,
+                        hot_link,
+                        Some((true, false)),
+                    ));
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let function = closure.function_ptr();
         if function.is_generator() || function.is_async() {
             return;
         }
@@ -80,17 +105,28 @@ impl Dispatch {
             vm.jit.function_threshold,
             auto_short,
         ) {
-            Admission::Proceed(ready) => Some(Candidate::Enter(
-                JitEntryOrigin::Function,
-                hot_link,
-                Some((ready, false)),
-            )),
+            Admission::Proceed(ready) => {
+                if ready {
+                    self.last_callee = (closure.as_ptr().addr(), 1, vm.jit.admission_epoch);
+                }
+                Some(Candidate::Enter(
+                    JitEntryOrigin::Function,
+                    hot_link,
+                    Some((ready, false)),
+                ))
+            }
             Admission::ProceedAfterCooldown => Some(Candidate::Enter(
                 JitEntryOrigin::Function,
                 hot_link,
                 Some((true, true)),
             )),
-            Admission::Suppress => None,
+            Admission::SuppressCounting => None,
+            Admission::Suppress => {
+                if !vm.jit.auto_link {
+                    self.last_callee = (closure.as_ptr().addr(), -1, vm.jit.admission_epoch);
+                }
+                None
+            }
             Admission::SuppressCooldown => Some(Candidate::SuppressedCooldown),
         };
     }
@@ -116,8 +152,13 @@ impl Dispatch {
         if !vm.cx().options.jit {
             return None;
         }
-        let result = vm.try_jit(pc, origin, hot_link, admission_ready)?;
-        Some(result.map(|outcome| self.after_exit(vm, outcome)))
+        let result = vm.try_jit(pc, origin, hot_link, admission_ready);
+        if result.is_none() && origin == JitEntryOrigin::Function {
+            // Suppressed (cooldown) or not compiled: do not keep serving
+            // the cached ready verdict past the cooldown mirror.
+            self.last_callee.1 = 0;
+        }
+        Some(result?.map(|outcome| self.after_exit(vm, outcome)))
     }
 
     fn after_exit(&mut self, vm: &mut VM, outcome: JitDispatchOutcome) -> Next {
