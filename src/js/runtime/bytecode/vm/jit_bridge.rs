@@ -283,10 +283,24 @@ unsafe extern "win64" fn jit_load_constant(vm: *mut VM, dest: i32, index: u32, _
 }
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-unsafe extern "win64" fn jit_load_global(vm: *mut VM, dest: i32, index: u32, _: u32) -> u32 {
+unsafe extern "win64" fn jit_load_global(vm: *mut VM, dest: i32, packed: u64, _: u32) -> u32 {
     let vm = unsafe { &mut *vm };
-    if let Cache::GlobalProperty(cache) = vm.caches().get(index as usize) {
+    let index = (packed & 0xf_ffff) as usize;
+    if let Cache::GlobalProperty(cache) = vm.caches().get(index) {
         if let GlobalPropertyCacheResult::Data(property) = cache.try_match_load() {
+            let code_id = packed >> 40;
+            if code_id != 0xff_ffff {
+                let pc = ((packed >> 20) & 0xf_ffff) as usize;
+                let slot = super::jit_state::ic_slot(code_id, pc);
+                vm.jit.ic_table[slot] = super::jit_state::IcEntry {
+                    key: (code_id << 32) | pc as u64,
+                    shape: 0,
+                    proto: property.as_ptr().addr(),
+                    guard: 0,
+                    location: 1 << 19,
+                    _pad: 0,
+                };
+            }
             unsafe {
                 *(vm.fp().cast::<u8>().offset(dest as isize) as *mut Value) = property.value()
             };

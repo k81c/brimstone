@@ -1316,7 +1316,7 @@ mod x64 {
         store_scope_helper: unsafe extern "win64" fn(*mut VM, i32, u32, u32) -> u32,
         numeric_helper: unsafe extern "win64" fn(*mut VM, i32, i32, JitNumericOp) -> u32,
         constant_helper: unsafe extern "win64" fn(*mut VM, i32, u32, u32) -> u32,
-        global_helper: unsafe extern "win64" fn(*mut VM, i32, u32, u32) -> u32,
+        global_helper: unsafe extern "win64" fn(*mut VM, i32, u64, u32) -> u32,
         compare_helper: unsafe extern "win64" fn(*mut VM, i32, u64, u32) -> u32,
         strict_compare_helper: unsafe extern "win64" fn(*mut VM, i32, u64, u32) -> u32,
         direct_gc: bool,
@@ -1640,6 +1640,23 @@ mod x64 {
                     }
                 }
                 Route::ScopeOp => {
+                    if instr.opcode() == OpCode::PopScope && tier.is_none() {
+                        let parent_off = crate::runtime::scope::SCOPE_PARENT_OFFSET as i32;
+                        dynasm!(ops ; mov rax, QWORD [rcx+24]
+                            ; mov rax, QWORD [rax+parent_off]
+                            ; mov QWORD [rcx+24], rax);
+                    } else if instr.opcode() == OpCode::CheckIteratorResultObject
+                        && tier.is_none()
+                    {
+                        // is_object: pointer tag and IS_OBJECT shape flag
+                        // (Shape flags byte at +17, bit 0).
+                        let source = reg(0)?;
+                        dynasm!(ops ; mov rax, QWORD [rcx+source]
+                            ; mov r8, rax ; shr r8, BYTE 48
+                            ; test r8d, r8d ; jnz =>fallback
+                            ; mov r8, QWORD [rax]
+                            ; test BYTE [r8+17], BYTE 1 ; jz =>fallback);
+                    } else {
                     let (a, b, c, helper) = match instr.opcode() {
                         OpCode::LoadFromModule | OpCode::StoreToModule => (
                             reg(0)?,
@@ -1677,6 +1694,7 @@ mod x64 {
                             ; mov rax, QWORD helper ; call rax
                             ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
                             ; test eax, eax ; jz =>fallback);
+                    }
                     }
                 }
                 Route::SlotAccess => {
@@ -1765,6 +1783,65 @@ mod x64 {
                             dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
                                 ; mov rcx, QWORD [rsp+32] ; mov edx, dest ; mov r8d, object
                                 ; mov r9, QWORD packed
+                                ; mov rax, QWORD helper ; call rax
+                                ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
+                                ; test eax, eax ; jz =>read_miss);
+                        }
+                        cold.push(ColdBlock::Packed { label: read_miss, kind: 4, pc });
+                    } else if matches!(
+                        instr.opcode(),
+                        OpCode::LoadGlobal | OpCode::LoadGlobalOrUnresolved
+                    ) && tier.is_none()
+                    {
+                        let cache_index = instr.get_raw_operand_unsigned(2);
+                        let helper = global_helper as *const () as i64;
+                        let read_miss = ops.new_dynamic_label();
+                        let ic_id = if id < 0xff_ffff && cache_index < (1 << 20) {
+                            id
+                        } else {
+                            0xff_ffff
+                        };
+                        let packed = ((cache_index as u64)
+                            | ((pc as u64) << 20)
+                            | (ic_id << 40)) as i64;
+                        if !collect_stats && ic_id != 0xff_ffff {
+                            let slow = ops.new_dynamic_label();
+                            let done = ops.new_dynamic_label();
+                            let slot = jit_bridge::ic_slot(id, pc) as i32;
+                            let entry_off = slot * 40;
+                            let table_off = jit_bridge::ic_table_offset();
+                            let key = ((id << 32) | pc as u64) as i64;
+                            let value_off =
+                                crate::runtime::global_object::GLOBAL_PROPERTY_VALUE_OFFSET
+                                    as i32;
+                            let flags_off =
+                                crate::runtime::global_object::GLOBAL_PROPERTY_FLAGS_OFFSET
+                                    as i32;
+                            let valid_off =
+                                crate::runtime::global_object::GLOBAL_PROPERTY_VALID_OFFSET
+                                    as i32;
+                            dynasm!(ops
+                                ; mov r9, QWORD [rsp+32] ; mov r9, QWORD [r9+table_off]
+                                ; mov r10, QWORD key
+                                ; cmp QWORD [r9+entry_off], r10 ; jne =>slow
+                                ; test DWORD [r9+entry_off+32], 0x80000 ; jz =>slow
+                                ; mov rax, QWORD [r9+entry_off+16]
+                                ; cmp BYTE [rax+valid_off], BYTE 0 ; je =>slow
+                                ; test BYTE [rax+flags_off], BYTE 8 ; jnz =>slow
+                                ; mov rax, QWORD [rax+value_off]
+                                ; mov QWORD [rcx+dest], rax ; jmp =>done
+                                ; =>slow
+                                ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
+                                ; mov rcx, QWORD [rsp+32] ; mov edx, dest
+                                ; mov r8, QWORD packed ; xor r9d, r9d
+                                ; mov rax, QWORD helper ; call rax
+                                ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
+                                ; test eax, eax ; jz =>read_miss
+                                ; =>done);
+                        } else {
+                            dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
+                                ; mov rcx, QWORD [rsp+32] ; mov edx, dest
+                                ; mov r8, QWORD packed ; xor r9d, r9d
                                 ; mov rax, QWORD helper ; call rax
                                 ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
                                 ; test eax, eax ; jz =>read_miss);

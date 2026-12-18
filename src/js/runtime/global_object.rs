@@ -209,6 +209,14 @@ pub struct GlobalProperty {
     is_valid: bool,
 }
 
+/// Layout offsets for JIT generated code.
+pub(crate) const GLOBAL_PROPERTY_VALUE_OFFSET: usize =
+    std::mem::offset_of!(GlobalProperty, value);
+pub(crate) const GLOBAL_PROPERTY_FLAGS_OFFSET: usize =
+    std::mem::offset_of!(GlobalProperty, flags);
+pub(crate) const GLOBAL_PROPERTY_VALID_OFFSET: usize =
+    std::mem::offset_of!(GlobalProperty, is_valid);
+
 impl GlobalProperty {
     pub fn new(cx: Context, property: Property) -> AllocResult<Handle<GlobalProperty>> {
         let mut global_property = cx.alloc_uninit::<GlobalProperty>()?;
