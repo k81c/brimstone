@@ -23,6 +23,13 @@ pub(in crate::runtime::bytecode) fn ic_table_offset() -> i32 {
         as i32
 }
 
+/// Byte offset of the string-unit cache array from the VM pointer.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) fn string_units_offset() -> i32 {
+    (std::mem::offset_of!(VM, jit)
+        + std::mem::offset_of!(super::jit_state::JitState, string_units)) as i32
+}
+
 /// Direct JIT safepoint: generated code has already spilled all live values to
 /// the VM frame. This is GC-only and must never call JS or reenter the VM.
 /// The C ABI does not permit Rust unwinding across the generated frame; a panic

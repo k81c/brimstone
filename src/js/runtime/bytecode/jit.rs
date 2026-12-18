@@ -1840,12 +1840,22 @@ mod x64 {
                             crate::runtime::HeapItemKind::ArrayObject as i8;
                         let dense_kind =
                             crate::runtime::HeapItemKind::DenseArrayProperties as i8;
+                        let string_kind = crate::runtime::HeapItemKind::StringValue as i8;
                         let empty_bits = Value::empty().as_raw_bits() as i64;
+                        let string_path = ops.new_dynamic_label();
+                        let two_byte = ops.new_dynamic_label();
+                        let len_off = crate::runtime::string_value::STRING_LEN_OFFSET as i32;
+                        let kind_off = crate::runtime::string_value::STRING_KIND_OFFSET as i32;
+                        let data_off =
+                            crate::runtime::string_value::FLAT_STRING_DATA_OFFSET as i32;
+                        let one_byte = crate::runtime::string_value::STRING_KIND_ONE_BYTE as i8;
+                        let units_off = jit_bridge::string_units_offset();
                         dynasm!(ops
                             ; mov rax, QWORD [rcx+object]
                             ; mov r8, rax ; shr r8, BYTE 48
                             ; test r8d, r8d ; jnz =>slow
                             ; mov r8, QWORD [rax]
+                            ; cmp BYTE [r8+16], string_kind ; je =>string_path
                             ; cmp BYTE [r8+16], array_kind ; jne =>slow
                             ; mov r9, QWORD [rcx+key]
                             ; mov r11, r9 ; shr r11, BYTE 48
@@ -1859,6 +1869,24 @@ mod x64 {
                             ; mov rax, QWORD [r10+r9*8+24]
                             ; mov r11, QWORD empty_bits
                             ; cmp rax, r11 ; je =>slow
+                            ; mov QWORD [rcx+dest], rax ; jmp =>done
+                            ; =>string_path
+                            ; mov r9, QWORD [rcx+key]
+                            ; mov r11, r9 ; shr r11, BYTE 48
+                            ; cmp r11d, smi_tag ; jne =>slow
+                            ; test r9d, r9d ; js =>slow
+                            ; mov r9d, r9d
+                            ; cmp r9d, DWORD [rax+len_off] ; jae =>slow
+                            ; cmp BYTE [rax+kind_off], one_byte ; jne =>two_byte
+                            ; movzx eax, BYTE [rax+r9+data_off]
+                            ; jmp >unit_done
+                            ; =>two_byte
+                            ; movzx eax, WORD [rax+r9*2+data_off]
+                            ; unit_done:
+                            ; cmp eax, 256 ; jae =>slow
+                            ; mov r9, QWORD [rsp+32]
+                            ; mov rax, QWORD [r9+rax*8+units_off]
+                            ; test rax, rax ; jz =>slow
                             ; mov QWORD [rcx+dest], rax ; jmp =>done
                             ; =>slow
                             ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx

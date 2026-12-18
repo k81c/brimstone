@@ -39,6 +39,7 @@ use crate::{
 };
 
 #[derive(PartialEq)]
+#[repr(u8)]
 enum StringKind {
     /// A string which is the concatenation of a left and right string.
     Concat,
@@ -51,6 +52,13 @@ enum StringKind {
     /// May only contain code units representable in a OneByte string.
     TwoByte,
 }
+
+/// Layout constants for JIT generated code.
+pub(crate) const STRING_LEN_OFFSET: usize = std::mem::offset_of!(StringValue, len);
+pub(crate) const STRING_KIND_OFFSET: usize = std::mem::offset_of!(StringValue, kind);
+pub(crate) const STRING_KIND_ONE_BYTE: u8 = StringKind::OneByte as u8;
+pub(crate) const STRING_KIND_TWO_BYTE: u8 = StringKind::TwoByte as u8;
+pub(crate) const FLAT_STRING_DATA_OFFSET: usize = FlatString::DATA_OFFSET;
 
 /// Fields common to all strings.
 #[repr(C)]
@@ -793,7 +801,7 @@ struct FlatStringNoInteriorMutability {
 }
 
 impl FlatString {
-    const DATA_OFFSET: usize = std::mem::offset_of!(FlatStringNoInteriorMutability, data);
+    pub(crate) const DATA_OFFSET: usize = std::mem::offset_of!(FlatStringNoInteriorMutability, data);
 
     fn new_one_byte(cx: Context, one_byte_slice: &[u8]) -> EvalResult<HeapPtr<FlatString>> {
         let len = check_string_length(cx, one_byte_slice.len() as u64)?;
