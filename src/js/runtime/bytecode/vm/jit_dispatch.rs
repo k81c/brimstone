@@ -40,6 +40,10 @@ pub(super) struct Dispatch {
     /// mirror every 32 suppressions, so dropping this dispatch mid-
     /// countdown delays recovery by at most 31 attempts.
     last_branch: (usize, u32, u64, u32),
+    /// Last closure and its bytecode base/length, so backedges do not
+    /// chase closure -> function -> bytecode every iteration. Validated
+    /// by admission epoch, which bumps on GC and compilation.
+    last_closure: (usize, usize, usize, u64),
 }
 
 impl Dispatch {
@@ -49,7 +53,22 @@ impl Dispatch {
             && vm.jit.effectful_depth == 0
             && vm.jit.named_store_helper_depth == 0
             && vm.jit.method_call_depth == 0;
-        Self { candidate: None, allow_calls, enabled: vm.cx().options.jit, last_callee: (0, 0, 0, 0), last_branch: (0, 0, 0, 0) }
+        Self { candidate: None, allow_calls, enabled: vm.cx().options.jit, last_callee: (0, 0, 0, 0), last_branch: (0, 0, 0, 0), last_closure: (0, 0, 0, 0) }
+    }
+
+    #[inline(always)]
+    fn closure_base(&mut self, vm: &VM) -> (usize, usize) {
+        let closure = vm.stack_frame().closure();
+        if self.last_closure.0 == closure.as_ptr().addr()
+            && self.last_closure.3 == vm.jit.admission_epoch
+        {
+            return (self.last_closure.1, self.last_closure.2);
+        }
+        let function = closure.function_ptr();
+        let bytes = function.bytecode();
+        let base = bytes.as_ptr() as usize;
+        self.last_closure = (closure.as_ptr().addr(), base, bytes.len(), vm.jit.admission_epoch);
+        (base, bytes.len())
     }
 
     #[inline(always)]
@@ -60,13 +79,11 @@ impl Dispatch {
         // Decide OSR admission here like on_call: counting, rejected and
         // cooling-down loop heads never reach try_jit.
         use super::jit_state::Admission;
-        let function = vm.stack_frame().closure().function_ptr();
-        let bytes = function.bytecode();
-        let base = bytes.as_ptr() as usize;
+        let (base, len) = self.closure_base(vm);
         let Some(offset) = to.addr().checked_sub(base) else {
             return;
         };
-        if offset >= bytes.len() {
+        if offset >= len {
             return;
         }
         if self.last_branch.0 == base
@@ -232,13 +249,11 @@ impl Dispatch {
             return;
         }
         use super::jit_state::Admission;
-        let function = vm.stack_frame().closure().function_ptr();
-        let bytes = function.bytecode();
-        let base = bytes.as_ptr() as usize;
+        let (base, len) = self.closure_base(vm);
         let Some(offset) = pc.addr().checked_sub(base) else {
             return;
         };
-        if offset >= bytes.len() {
+        if offset >= len {
             return;
         }
         self.candidate = match vm

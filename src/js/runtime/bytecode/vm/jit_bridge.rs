@@ -58,6 +58,29 @@ unsafe extern "win64" fn jit_direct_gc(vm: *mut VM, next_offset: u32) {
 /// an index belonging to the current frame's live bytecode cache array. The
 /// polymorphic specialization stops at the first same-shape entry as the VM does.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+/// Fill one way of the two-way inline cache for a site: keep an
+/// existing entry for this shape, fill a free way next, and otherwise
+/// replace the second way so the first stays hot. The pair is the
+/// even slot and its successor.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn fill_ic_two_way(vm: &mut VM, code_id: u64, pc: usize, entry: super::jit_state::IcEntry) {
+    let base = super::jit_state::ic_slot(code_id, pc) & !1;
+    let slot = if vm.jit.ic_table[base].key == entry.key
+        && vm.jit.ic_table[base].shape == entry.shape
+    {
+        base
+    } else if vm.jit.ic_table[base + 1].key == entry.key
+        && vm.jit.ic_table[base + 1].shape == entry.shape
+    {
+        base + 1
+    } else if vm.jit.ic_table[base].key != entry.key {
+        base
+    } else {
+        base + 1
+    };
+    vm.jit.ic_table[slot] = entry;
+}
+
 unsafe extern "win64" fn jit_set_named_property<const POLYMORPHIC: bool>(
     vm: *mut VM,
     object: i32,
@@ -194,15 +217,19 @@ unsafe extern "win64" fn jit_set_named_property<const POLYMORPHIC: bool>(
     let code_id = packed >> 40;
     if code_id != 0xff_ffff {
         let pc = ((packed >> 20) & 0xf_ffff) as usize;
-        let slot = super::jit_state::ic_slot(code_id, pc);
-        vm.jit.ic_table[slot] = super::jit_state::IcEntry {
-            key: (code_id << 32) | pc as u64,
-            shape: shape.as_ptr().addr(),
-            proto,
-            guard,
-            location: location_bits,
-            _pad: 0,
-        };
+        fill_ic_two_way(
+            vm,
+            code_id,
+            pc,
+            super::jit_state::IcEntry {
+                key: (code_id << 32) | pc as u64,
+                shape: shape.as_ptr().addr(),
+                proto,
+                guard,
+                location: location_bits,
+                _pad: 0,
+            },
+        );
     }
     if poly {
         vm.jit.backoff_stats.native_polymorphic_own_store_hits += 1;
@@ -489,36 +516,19 @@ unsafe extern "win64" fn jit_get_named_property<
                             }
                         },
                     };
-                    // Two-way inline cache: the pair is the even slot
-                    // and its successor. Keep an existing entry for this
-                    // shape, fill a free way next, and otherwise replace
-                    // the second way so the first stays hot.
-                    let key = (code_id << 32) | pc as u64;
-                    let base = super::jit_state::ic_slot(code_id, pc) & !1;
-                    let entry = super::jit_state::IcEntry {
-                        key,
-                        shape,
-                        proto,
-                        guard,
-                        location,
-                        _pad: 0,
-                    };
-                    let slot = if vm.jit.ic_table[base].key == key
-                        && vm.jit.ic_table[base].shape == shape
-                    {
-                        base
-                    } else if vm.jit.ic_table[base + 1].key == key
-                        && vm.jit.ic_table[base + 1].shape == shape
-                    {
-                        base + 1
-                    } else if vm.jit.ic_table[base].key != key {
-                        base
-                    } else if vm.jit.ic_table[base + 1].key != key {
-                        base + 1
-                    } else {
-                        base + 1
-                    };
-                    vm.jit.ic_table[slot] = entry;
+                    fill_ic_two_way(
+                        vm,
+                        code_id,
+                        pc,
+                        super::jit_state::IcEntry {
+                            key: (code_id << 32) | pc as u64,
+                            shape,
+                            proto,
+                            guard,
+                            location,
+                            _pad: 0,
+                        },
+                    );
                 }
             }
             if STATS {

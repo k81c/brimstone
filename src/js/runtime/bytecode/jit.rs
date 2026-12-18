@@ -2324,13 +2324,17 @@ mod x64 {
                         && !collect_stats
                         && ic_id != 0xff_ffff
                     {
-                        // Inline-cache store check, mirroring the read IC.
+                        // Two-way inline-cache store check, mirroring
+                        // the read IC: r9 walks the entry pair, r11d is
+                        // the second-way flag until the value load.
                         let slow = ops.new_dynamic_label();
                         let after_helper = ops.new_dynamic_label();
                         let external = ops.new_dynamic_label();
                         let transition = ops.new_dynamic_label();
                         let transition_external = ops.new_dynamic_label();
-                        let slot = jit_bridge::ic_slot(id, pc) as i32;
+                        let check_way = ops.new_dynamic_label();
+                        let miss_way = ops.new_dynamic_label();
+                        let slot = (jit_bridge::ic_slot(id, pc) & !1) as i32;
                         let entry_off = slot * 40;
                         let table_off = jit_bridge::ic_table_offset();
                         let key = ((id << 32) | pc as u64) as i64;
@@ -2341,12 +2345,15 @@ mod x64 {
                             ; test r8d, r8d ; jnz =>slow
                             ; mov r8, QWORD [rax]
                             ; mov r9, QWORD [rsp+32] ; mov r9, QWORD [r9+table_off]
+                            ; lea r9, [r9+entry_off]
+                            ; xor r11d, r11d
+                            ; =>check_way
                             ; mov r10, QWORD key
-                            ; cmp QWORD [r9+entry_off], r10 ; jne =>slow
-                            ; cmp QWORD [r9+entry_off+8], r8 ; jne =>slow
-                            ; mov r10d, DWORD [r9+entry_off+32]
+                            ; cmp QWORD [r9], r10 ; jne =>miss_way
+                            ; cmp QWORD [r9+8], r8 ; jne =>miss_way
+                            ; mov r10d, DWORD [r9+32]
                             ; test r10d, 0x400000 ; jnz =>transition
-                            ; cmp QWORD [r9+entry_off+24], BYTE 0 ; jne =>slow
+                            ; cmp QWORD [r9+24], BYTE 0 ; jne =>slow
                             ; mov r11, QWORD [rcx+value]
                             ; test r10d, 0x10000 ; jnz =>external
                             ; movzx r10d, r10w
@@ -2354,13 +2361,16 @@ mod x64 {
                             ; =>external ; mov rax, QWORD [rax+8]
                             ; movzx r10d, r10w
                             ; mov QWORD [rax+r10], r11 ; jmp =>after_helper
+                            ; =>miss_way
+                            ; test r11d, r11d ; jnz =>slow
+                            ; mov r11d, BYTE 1 ; add r9, BYTE 40 ; jmp =>check_way
                             // Shape transition: validate the guard, then
                             // store and install the new shape (proto field).
                             // External locations hold an index; the named
                             // properties vec is len@8, capacity@16, data@24.
                             ; =>transition
-                            ; cmp QWORD [r9+entry_off+24], BYTE 0 ; je >guard_ok
-                            ; mov r11, QWORD [r9+entry_off+24]
+                            ; cmp QWORD [r9+24], BYTE 0 ; je >guard_ok
+                            ; mov r11, QWORD [r9+24]
                             ; mov r8, QWORD true_bits
                             ; cmp QWORD [r11+8], r8 ; jne =>slow
                             ; guard_ok:
@@ -2368,7 +2378,7 @@ mod x64 {
                             ; test r10d, 0x10000 ; jnz =>transition_external
                             ; movzx r10d, r10w
                             ; mov QWORD [rax+r10], r11
-                            ; mov r10, QWORD [r9+entry_off+16]
+                            ; mov r10, QWORD [r9+16]
                             ; mov QWORD [rax], r10 ; jmp =>after_helper
                             ; =>transition_external
                             ; movzx r10d, r10w
@@ -2377,7 +2387,7 @@ mod x64 {
                             ; cmp r10, QWORD [r8+16] ; jae =>slow
                             ; mov QWORD [r8+r10*8+24], r11
                             ; inc QWORD [r8+8]
-                            ; mov r10, QWORD [r9+entry_off+16]
+                            ; mov r10, QWORD [r9+16]
                             ; mov QWORD [rax], r10 ; jmp =>after_helper
                             ; =>slow);
                         dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
