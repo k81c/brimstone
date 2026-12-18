@@ -586,7 +586,7 @@ impl VM {
 
         let mut vm = VM {
             cx,
-            jit: JitState::new(cx.options.jit_stats),
+            jit: JitState::new(&cx.options),
             published_pc: std::ptr::null(),
             sp: std::ptr::null_mut(),
             fp: std::ptr::null_mut(),

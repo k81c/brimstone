@@ -1429,16 +1429,34 @@ mod x64 {
         };
         let prefix = |index: usize| {
             for i in index..index + 8 {
-                let Some((_, _, route)) = instructions.get(i) else {
+                let Some((instr, pc, route)) = instructions.get(i) else {
                     return Prefix::Reject;
                 };
                 match route {
                     Route::Return => return Prefix::Linkable,
                     Route::GeneralCall if ordinary_call(i) => return Prefix::Linkable,
+                    // A short prefix ending in a jump back into this body
+                    // (the usual loop tail after a call) is linkable: the
+                    // continuation segment runs to the jump and stays
+                    // native, instead of returning to the interpreter for
+                    // the rest of the iteration.
+                    Route::Jump => {
+                        return if get_jump_offset(function, *instr)
+                            .and_then(|delta| pc.checked_add_signed(delta))
+                            .is_some_and(|target| {
+                                instructions
+                                    .binary_search_by_key(&target, |(_, p, _)| *p)
+                                    .is_ok()
+                            })
+                        {
+                            Prefix::Linkable
+                        } else {
+                            Prefix::Reject
+                        };
+                    }
                     Route::Vm
                     | Route::Raise
                     | Route::Suspend
-                    | Route::Jump
                     | Route::Call
                     | Route::GeneralCall => return Prefix::Reject,
                     _ => {}

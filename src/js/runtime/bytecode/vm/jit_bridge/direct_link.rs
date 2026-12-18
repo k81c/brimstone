@@ -46,9 +46,7 @@ fn resolve(vm: &mut VM, result: &mut JitHelperResult, packed: u64) -> Option<Jit
             && vm.control.requires_poll())
         || result.error.is_some()
         || vm.jit.code_epoch != result.code_epoch
-        || vm.cx().options.jit_read_tier.is_some()
-        || vm.cx().options.jit_gc_stress
-        || vm.cx().options.jit_direct_gc_stress
+        || !vm.jit.link_eligible
         || vm.jit.effectful_depth != 0
         || vm.jit.named_store_helper_depth != 0
         || vm.jit.method_call_depth != 0
@@ -59,25 +57,17 @@ fn resolve(vm: &mut VM, result: &mut JitHelperResult, packed: u64) -> Option<Jit
     if frame.is_rust_caller() {
         return None;
     }
-    let caller = frame.previous_frame()?;
-    let caller_function = caller.closure().function_ptr();
-    let caller_bytes = caller_function.bytecode();
-    let caller_base = caller_bytes.as_ptr().addr();
-    let return_pc = frame.return_address().addr().checked_sub(caller_base)?;
-    if return_pc >= caller_bytes.len() {
-        return None;
-    }
-    let function = frame.closure().function_ptr();
-    let base = function.bytecode().as_ptr().addr();
     let current = &result.segment;
     let kind = ((packed >> 32) & 0xff) as u32;
     if kind == JitExitKind::FrameHandoff as u32 {
-        // The Call helper has already installed the new JS frame. A miss
-        // must resume that frame at its entry, never replay the call.
+        // The Call helper has already installed the new JS frame and
+        // published its entry PC. A miss must resume that frame at its
+        // entry, never replay the call.
+        let base = vm.published_pc().addr();
+        let function = frame.closure().function_ptr();
         if !matches!(result.instruction_opcode,
             Some(OpCode::Call | OpCode::CallWithReceiver | OpCode::CallVarargs))
-            || current.base != caller_base
-            || base != vm.published_pc().addr()
+            || function.bytecode().as_ptr().addr() != base
             || function.is_async()
             || function.is_generator()
             || vm.jit.function_threshold == 0
@@ -95,13 +85,24 @@ fn resolve(vm: &mut VM, result: &mut JitHelperResult, packed: u64) -> Option<Jit
         else {
             // Only a fully validated Call can nominate a short function.
             // The dispatcher does any compilation after unwinding this stub.
-            if vm.jit.auto_link {
-                result.hot_link = vm.jit.code.observe_link_opportunity(
-                    caller_base,
-                    result.code_id,
-                    return_pc,
-                    base,
-                );
+            if vm.jit.auto_link
+                && let Some(caller) = frame.previous_frame()
+            {
+                let caller_function = caller.closure().function_ptr();
+                let caller_bytes = caller_function.bytecode();
+                let caller_base = caller_bytes.as_ptr().addr();
+                if caller_base == current.base
+                    && let Some(return_pc) =
+                        frame.return_address().addr().checked_sub(caller_base)
+                    && return_pc < caller_bytes.len()
+                {
+                    result.hot_link = vm.jit.code.observe_link_opportunity(
+                        caller_base,
+                        result.code_id,
+                        return_pc,
+                        base,
+                    );
+                }
             }
             return None;
         };
@@ -118,7 +119,17 @@ fn resolve(vm: &mut VM, result: &mut JitHelperResult, packed: u64) -> Option<Jit
             }
             .start(0, target, result.code_epoch),
         )
-    } else if kind == JitExitKind::Return as u32 && current.base == base {
+    } else if kind == JitExitKind::Return as u32
+        && current.base == frame.closure().function_ptr().bytecode().as_ptr().addr()
+    {
+        let caller = frame.previous_frame()?;
+        let caller_function = caller.closure().function_ptr();
+        let caller_bytes = caller_function.bytecode();
+        let caller_base = caller_bytes.as_ptr().addr();
+        let return_pc = frame.return_address().addr().checked_sub(caller_base)?;
+        if return_pc >= caller_bytes.len() {
+            return None;
+        }
         // A recursive return to this very site must charge its short exit
         // before testing the site's cooldown in ordinary dispatch.
         if current.origin == JitEntryOrigin::JitReturn

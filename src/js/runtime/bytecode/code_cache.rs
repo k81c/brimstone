@@ -119,10 +119,14 @@ struct CachedBody {
 
 impl CachedBody {
     fn admit(&self, clock: &mut u64, shift: u32) {
+        // Usage only feeds eviction priority; sampling the touch keeps
+        // the ordering approximate without a Cell round-trip per entry.
         *clock = clock.saturating_add(1);
-        let mut usage = self.usage.get();
-        usage.touch(*clock, shift);
-        self.usage.set(usage);
+        if *clock & 15 == 0 {
+            let mut usage = self.usage.get();
+            usage.touch(*clock, shift);
+            self.usage.set(usage);
+        }
     }
 
     fn link(&self, clock: &mut u64, shift: u32) -> Option<Activation> {

@@ -1896,7 +1896,7 @@ impl VM {
                             jit_null_compare::<false>
                         },
                         jit_strict_compare,
-                        self.cx().options.jit_direct_gc_stress,
+                        self.jit.direct_gc_stress,
                         self.cx().options.jit_set_named_property_resume,
                         self.cx().options.jit_set_named_property_combined,
                         jit_direct_gc,
@@ -1913,10 +1913,7 @@ impl VM {
                             jit_call_with_receiver::<false>
                         },
                         self.jit.next_code_id,
-                        self.jit.direct_link
-                            && self.cx().options.jit_read_tier.is_none()
-                            && !self.cx().options.jit_gc_stress
-                            && !self.cx().options.jit_direct_gc_stress,
+                        self.jit.direct_link && self.jit.link_eligible,
                         self.jit.link_short_functions || auto_short,
                     ) else {
                         // Retry once if a later compiled caller demonstrates a
@@ -2185,7 +2182,7 @@ impl VM {
 
         if !LINKED
             && (decoded.kind == JitExitKind::Throw || pending_raise || suspend_throw)
-            && self.cx().options.jit_direct_gc_stress
+            && self.jit.direct_gc_stress
         {
             // The generated frame and helper scope are gone. The throw value is
             // now rooted only through the enclosing scopes and normal JS roots.
@@ -2240,7 +2237,7 @@ impl VM {
                 code.record_link(
                     entry_pc,
                     is_function,
-                    self.cx().options.jit_adaptive_backoff,
+                    self.jit.adaptive_backoff,
                     generation,
                 );
             } else if is_entry {
@@ -2250,7 +2247,7 @@ impl VM {
                     instruction_pc,
                     reason,
                     completed,
-                    self.cx().options.jit_adaptive_backoff,
+                    self.jit.adaptive_backoff,
                     retry,
                     generation,
                 );
@@ -2331,7 +2328,7 @@ impl VM {
                     } else {
                         completed - 1
                     },
-                    self.cx().options.jit_adaptive_backoff,
+                    self.jit.adaptive_backoff,
                     retry,
                     generation,
                 );
@@ -2345,7 +2342,7 @@ impl VM {
                     next,
                     reason,
                     completed,
-                    self.cx().options.jit_adaptive_backoff,
+                    self.jit.adaptive_backoff,
                     retry,
                     generation,
                 );

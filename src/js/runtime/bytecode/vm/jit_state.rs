@@ -63,6 +63,13 @@ pub(super) struct JitState {
     /// allocation already depends on it); kept here so entry/exit paths
     /// do not chase through the context options per segment.
     pub(super) stats_enabled: bool,
+    /// Snapshot of the options that gate direct linking and adaptive
+    /// backoff, so resolve/finish paths do not chase context options.
+    pub(super) link_eligible: bool,
+    pub(super) adaptive_backoff: bool,
+    pub(super) read_tier: Option<crate::common::options::JitReadTier>,
+    pub(super) gc_stress: bool,
+    pub(super) direct_gc_stress: bool,
     pub(super) stats: super::super::jit::JitStats,
     pub(super) backoff_stats: super::super::jit::JitBackoffStats,
     pub(super) opcode_stats: Option<Box<[super::super::jit::JitOpcodeStats; OpCode::ALL.len()]>>,
@@ -101,13 +108,21 @@ pub(super) struct JitState {
 }
 
 impl JitState {
-    pub(super) fn new(stats_enabled: bool) -> Self {
+    pub(super) fn new(options: &crate::common::options::Options) -> Self {
+        let stats_enabled = options.jit_stats;
         #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
         let link = std::env::var("BRIMSTONE_JIT_DIRECT_LINK").unwrap_or_default();
         #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
         let direct_link = matches!(link.as_str(), "1" | "wide" | "auto");
         Self {
             stats_enabled,
+            link_eligible: options.jit_read_tier.is_none()
+                && !options.jit_gc_stress
+                && !options.jit_direct_gc_stress,
+            adaptive_backoff: options.jit_adaptive_backoff,
+            read_tier: options.jit_read_tier,
+            gc_stress: options.jit_gc_stress,
+            direct_gc_stress: options.jit_direct_gc_stress,
             stats: super::super::jit::JitStats::default(),
             backoff_stats: Default::default(),
             opcode_stats: stats_enabled.then(|| Box::new([Default::default(); OpCode::ALL.len()])),
@@ -278,7 +293,7 @@ impl VM {
         result: Handle<Value>,
     ) {
         if self.cx().options.jit
-            && self.cx().options.jit_read_tier.is_none()
+            && self.jit.read_tier.is_none()
             && receiver.is_string()
             && key.is_smi()
             && key.as_smi() >= 0
