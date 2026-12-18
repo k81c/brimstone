@@ -681,6 +681,7 @@ pub(super) enum JitDispatchOutcome {
         reason: u32,
         normal_return: bool,
         normal_call: bool,
+        hot_link: bool,
     },
     Return,
 }
@@ -695,6 +696,7 @@ pub(in crate::runtime::bytecode) struct JitHelperResult {
     pub(in crate::runtime::bytecode) native_backedges_to_entry: u64,
     code_epoch: u64,
     code_id: u64,
+    hot_link: bool,
     instruction_offset: Option<u32>,
     instruction_opcode: Option<OpCode>,
     origin: JitEffectOrigin,
@@ -724,6 +726,7 @@ impl NativeSegment {
             native_backedges_to_entry: 0,
             code_epoch,
             code_id: self.code.id,
+            hot_link: false,
             instruction_offset: None,
             instruction_opcode: None,
             origin: JitEffectOrigin::NamedStore,
@@ -1567,7 +1570,9 @@ impl VM {
         &mut self,
         pc: *const u8,
         origin: JitEntryOrigin,
+        hot_link: bool,
     ) -> Option<EvalResult<JitDispatchOutcome>> {
+        use super::jit_state::FunctionWarmup;
         let mut first_entry_start = None;
         let function = self.stack_frame().closure().function_ptr();
         let bytes = function.bytecode();
@@ -1621,25 +1626,40 @@ impl VM {
                 } else {
                     32
                 };
-                let count = if is_function {
+                let auto_short = self.jit.auto_link && hot_link;
+                if is_function {
                     if self.jit.function_hot.len() >= 256
                         && !self.jit.function_hot.contains_key(&base)
                     {
                         self.jit.function_hot.clear();
                     }
-                    self.jit.function_hot.entry(base).or_default()
+                    let warmup = self
+                        .jit
+                        .function_hot
+                        .entry(base)
+                        .or_insert(FunctionWarmup::Counting(0));
+                    match warmup {
+                        FunctionWarmup::Counting(count) => {
+                            *count = count.saturating_add(1).min(threshold);
+                            if *count < threshold {
+                                return None;
+                            }
+                        }
+                        FunctionWarmup::AwaitingLink if auto_short => {}
+                        FunctionWarmup::AwaitingLink | FunctionWarmup::Rejected => return None,
+                    }
                 } else {
                     if self.jit.hot.len() >= 256 && !self.jit.hot.contains_key(&key) {
                         self.jit.hot.clear();
                     }
-                    self.jit.hot.entry(key).or_default()
-                };
-                if *count == u32::MAX {
-                    return None;
-                }
-                *count = count.saturating_add(1).min(threshold);
-                if *count < threshold {
-                    return None;
+                    let count = self.jit.hot.entry(key).or_default();
+                    if *count == u32::MAX {
+                        return None;
+                    }
+                    *count = count.saturating_add(1).min(threshold);
+                    if *count < threshold {
+                        return None;
+                    }
                 }
                 if self.jit.code.contains_key(&base) {
                     if !self.jit.code.supports_entry(base, offset, is_function) {
@@ -1764,9 +1784,17 @@ impl VM {
                             && self.cx().options.jit_read_tier.is_none()
                             && !self.cx().options.jit_gc_stress
                             && !self.cx().options.jit_direct_gc_stress,
-                        self.jit.link_short_functions,
+                        self.jit.link_short_functions || auto_short,
                     ) else {
-                        self.jit.reject_entry(bytes, offset, is_function);
+                        // Retry once if a later compiled caller demonstrates a
+                        // repeated opportunity for a short function entry.
+                        if is_function && self.jit.auto_link && !auto_short {
+                            self.jit
+                                .function_hot
+                                .insert(base, FunctionWarmup::AwaitingLink);
+                        } else {
+                            self.jit.reject_entry(bytes, offset, is_function);
+                        }
                         return None;
                     };
                     if self.jit.stats.native_entries == 0
@@ -1822,18 +1850,17 @@ impl VM {
                 run.elapsed().as_nanos()
             );
         }
-        self.finish_segment(&mut helper_result, result, false)
+        self.finish_segment::<false>(&mut helper_result, result)
     }
 
     // Linked boundaries share exit accounting but do not penalize short function entries.
     // Only committed ordinary calls and prevalidated Ret reach this while the
     // native frame is still live. Neither case can execute JS or collect.
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-    fn finish_segment(
+    fn finish_segment<const LINKED: bool>(
         &mut self,
         helper_result: &mut JitHelperResult,
         result: u64,
-        linked: bool,
     ) -> Option<EvalResult<JitDispatchOutcome>> {
         use super::super::jit::{JitExitControl, JitExitKind};
         let NativeSegment { ref code, base, origin, retry, generation, budget, .. } =
@@ -1842,6 +1869,9 @@ impl VM {
         let is_function = origin == JitEntryOrigin::Function;
         let is_entry = matches!(origin, JitEntryOrigin::Osr | JitEntryOrigin::Function);
         let decoded = super::super::jit::decode_jit_exit(result, budget);
+        if LINKED && !matches!(decoded.kind, JitExitKind::FrameHandoff | JitExitKind::Return) {
+            unreachable!("invalid linked exit kind");
+        }
         let vm_return = origin == JitEntryOrigin::VmReturn;
         let call_handoff = vm_return
             && decoded.kind == JitExitKind::FrameHandoff
@@ -1925,7 +1955,7 @@ impl VM {
                 JitEntryOrigin::Osr | JitEntryOrigin::Function => unreachable!(),
             }
         }
-        if decoded.control == JitExitControl::AllocTerminal {
+        if !LINKED && decoded.control == JitExitControl::AllocTerminal {
             #[cfg(feature = "alloc_error")]
             if let Some(error @ EvalError::Alloc(_)) = helper_result.error.take() {
                 if helper_result.origin == JitEffectOrigin::NamedStore {
@@ -1939,8 +1969,8 @@ impl VM {
 
         // Terminal instructions execute after native code has unwound. Decode
         // their source once, and publish the after-PC before allocating.
-        let pending_raise = decoded.control == JitExitControl::Raise;
-        let pending_suspend = decoded.control == JitExitControl::Suspend;
+        let pending_raise = !LINKED && decoded.control == JitExitControl::Raise;
+        let pending_suspend = !LINKED && decoded.control == JitExitControl::Suspend;
         let mut terminal_after = None;
         let mut suspend_return = None;
         if pending_raise || pending_suspend {
@@ -2000,7 +2030,8 @@ impl VM {
         }
         let suspend_throw = pending_suspend && helper_result.error.is_some();
 
-        if (decoded.kind == JitExitKind::Throw || pending_raise || suspend_throw)
+        if !LINKED
+            && (decoded.kind == JitExitKind::Throw || pending_raise || suspend_throw)
             && self.cx().options.jit_direct_gc_stress
         {
             // The generated frame and helper scope are gone. The throw value is
@@ -2052,7 +2083,7 @@ impl VM {
                     .instruction_offset
                     .expect("handoff has an origin") as usize
             };
-            if is_entry && linked {
+            if is_entry && LINKED {
                 code.record_link(
                     entry_pc,
                     is_function,
@@ -2089,6 +2120,14 @@ impl VM {
                     }
                 },
             );
+            let normal_call = kind == JitExitKind::FrameHandoff
+                && !pending_return
+                && !pending_suspend
+                && matches!(
+                    helper_result.instruction_opcode,
+                    Some(OpCode::Call | OpCode::CallWithReceiver | OpCode::CallVarargs)
+                );
+            let hot_link = normal_call && helper_result.hot_link;
             return Some(Ok(if kind == JitExitKind::DispatchReturn {
                 JitDispatchOutcome::Return
             } else {
@@ -2096,14 +2135,13 @@ impl VM {
                     pc: self.published_pc(),
                     reason,
                     normal_return: pending_return,
-                    normal_call: !pending_return
-                        && !pending_suspend
-                        && matches!(
-                            helper_result.instruction_opcode,
-                            Some(OpCode::Call | OpCode::CallWithReceiver | OpCode::CallVarargs)
-                        ),
+                    normal_call,
+                    hot_link,
                 }
             }));
+        }
+        if LINKED {
+            unreachable!("linked exit failed to hand off the frame");
         }
         // Once native code has written slots we must never retry the original PC.
         // A direct helper may have moved the function. Never retain or reuse a
@@ -2213,6 +2251,7 @@ impl VM {
             reason,
             normal_return: false,
             normal_call: false,
+            hot_link: false,
         }))
     }
 

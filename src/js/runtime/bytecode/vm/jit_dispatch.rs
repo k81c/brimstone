@@ -17,7 +17,7 @@ pub(super) enum Next {
 
 /// Keep the candidate off the VM so reentrant dispatch cannot consume it.
 pub(super) struct Dispatch {
-    candidate: Option<JitEntryOrigin>,
+    candidate: Option<(JitEntryOrigin, bool)>,
     allow_calls: bool,
 }
 
@@ -33,13 +33,18 @@ impl Dispatch {
 
     #[inline(always)]
     pub(super) fn on_branch(&mut self, from: *const u8, to: *const u8) {
-        self.candidate = (to.addr() < from.addr()).then_some(JitEntryOrigin::Osr);
+        self.candidate = (to.addr() < from.addr()).then_some((JitEntryOrigin::Osr, false));
     }
 
     /// Both ordinary Call paths reach here only after the VM has pushed a JS
     /// frame and initialized the receiver, arguments and local registers.
     #[inline(always)]
     pub(super) fn on_call(&mut self, vm: &VM) {
+        self.on_call_with_link(vm, false);
+    }
+
+    #[inline(always)]
+    fn on_call_with_link(&mut self, vm: &VM, hot_link: bool) {
         if !self.allow_calls || vm.jit.function_threshold == 0 {
             return;
         }
@@ -52,14 +57,14 @@ impl Dispatch {
                     .code
                     .may_enter_function(function.bytecode().as_ptr() as usize))
         {
-            self.candidate = Some(JitEntryOrigin::Function);
+            self.candidate = Some((JitEntryOrigin::Function, hot_link));
         }
     }
 
     #[inline(always)]
     pub(super) fn on_return(&mut self, vm: &VM, pc: *const u8) {
         if self.allow_calls && vm.jit.code.may_resume_at(pc.addr()) {
-            self.candidate = Some(JitEntryOrigin::VmReturn);
+            self.candidate = Some((JitEntryOrigin::VmReturn, false));
         }
     }
 
@@ -67,22 +72,23 @@ impl Dispatch {
     /// before executing any code that might throw or reenter the VM.
     #[inline(always)]
     pub(super) fn try_enter(&mut self, vm: &mut VM, pc: *const u8) -> Option<EvalResult<Next>> {
-        let origin = self.candidate.take()?;
+        let (origin, hot_link) = self.candidate.take()?;
         if !vm.cx().options.jit {
             return None;
         }
-        let result = vm.try_jit(pc, origin)?;
+        let result = vm.try_jit(pc, origin, hot_link)?;
         Some(result.map(|outcome| self.after_exit(vm, outcome)))
     }
 
     fn after_exit(&mut self, vm: &mut VM, outcome: JitDispatchOutcome) -> Next {
-        let JitDispatchOutcome::Continue { mut pc, reason, normal_call, normal_return } = outcome
+        let JitDispatchOutcome::Continue { mut pc, reason, normal_call, normal_return, hot_link } =
+            outcome
         else {
             return Next::Return;
         };
 
         if normal_call {
-            self.on_call(vm);
+            self.on_call_with_link(vm, hot_link);
         }
         // Only normal JS returns can borrow a live continuation. No warmup here.
         if normal_return && self.allow_calls {
@@ -96,11 +102,11 @@ impl Dispatch {
                 }
             }
             if vm.jit.code.may_resume_at(pc.addr()) {
-                self.candidate = Some(JitEntryOrigin::JitReturn);
+                self.candidate = Some((JitEntryOrigin::JitReturn, false));
             }
         }
         if reason == JitExitKind::Budget as u32 {
-            self.candidate = Some(JitEntryOrigin::Osr);
+            self.candidate = Some((JitEntryOrigin::Osr, false));
             if vm.cx().options.jit_gc_stress {
                 vm.publish_pc(pc);
                 Heap::run_gc(vm.cx(), GcType::Normal);

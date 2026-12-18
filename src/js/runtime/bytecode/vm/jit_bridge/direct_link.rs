@@ -20,7 +20,8 @@ pub(in crate::runtime::bytecode) unsafe extern "C" fn jit_direct_link(
     // No allocation in the managed heap, JS dispatch or code eviction between
     // resolution and the jump. The unchanged cache owns the outgoing body
     // until execution has left its stub. The new segment pins the destination.
-    let Some(Ok(JitDispatchOutcome::Continue { pc, .. })) = vm.finish_segment(result, packed, true)
+    let Some(Ok(JitDispatchOutcome::Continue { pc, .. })) =
+        vm.finish_segment::<true>(result, packed)
     else {
         unreachable!("invalid linked frame boundary");
     };
@@ -34,7 +35,7 @@ pub(in crate::runtime::bytecode) unsafe extern "C" fn jit_direct_link(
     vm.fp().cast()
 }
 
-fn resolve(vm: &mut VM, result: &JitHelperResult, packed: u64) -> Option<JitHelperResult> {
+fn resolve(vm: &mut VM, result: &mut JitHelperResult, packed: u64) -> Option<JitHelperResult> {
     let budget = (packed >> 40) as u32;
     if budget == 0
         || result.error.is_some()
@@ -80,7 +81,25 @@ fn resolve(vm: &mut VM, result: &JitHelperResult, packed: u64) -> Option<JitHelp
         {
             return None;
         }
-        let (code, retry, generation, target) = vm.jit.code.link_function(base)?;
+        let call_pc = result.instruction_offset?;
+        let Some((code, retry, generation, target, hit)) =
+            vm.jit
+                .code
+                .link_function_cached(result.code_id, call_pc, base, result.code_epoch)
+        else {
+            // Only a fully validated Call can nominate a short function.
+            // The dispatcher does any compilation after unwinding this stub.
+            if vm.jit.auto_link {
+                result.hot_link = vm.jit.code.observe_link_opportunity(
+                    caller_base,
+                    result.code_id,
+                    return_pc,
+                    base,
+                );
+            }
+            return None;
+        };
+        vm.jit.backoff_stats.link_call_cache_hits += u64::from(hit);
         vm.jit.backoff_stats.retries += u64::from(retry);
         Some(
             NativeSegment {

@@ -1,14 +1,22 @@
 //! Bounded cache of function bodies shared by function, loop and return entries. Addresses in the keys are valid only until the next moving GC.
 
-use std::{collections::HashMap, rc::Rc};
+use std::{
+    cell::Cell,
+    collections::HashMap,
+    rc::{Rc, Weak},
+};
 
 use super::jit::{Code, JitStats};
 
 type Key = usize;
 type Activation = (Rc<Code>, bool, u64, *const u8);
+type LinkedActivation = (Rc<Code>, bool, u64, *const u8, bool);
 
 const DEFAULT_LIMIT: usize = 256;
 const MAX_LIMIT: usize = 384;
+const AUTO_LIMIT: usize = 768;
+const LINK_SLOTS: usize = 256;
+const AUTO_LINK_HITS: u8 = 8;
 
 #[derive(Default)]
 struct ShortCooldown {
@@ -79,34 +87,94 @@ impl ReturnSite {
 
 const FILTER_WORDS: usize = 128;
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Usage {
     hits: u8,
     last: u64,
 }
 
 impl Usage {
-    // Halve old popularity every 256 admitted native entries. Decay lazily so an
+    // Halve old popularity after each window of admitted native entries. Decay lazily so an
     // ordinary hit only updates one entry. Break ties by least recent execution.
-    fn priority(&self, now: u64) -> (u8, u64) {
-        let age = (now / 256) - (self.last / 256);
+    fn priority(&self, now: u64, shift: u32) -> (u8, u64) {
+        let age = (now >> shift) - (self.last >> shift);
         let hits = if age >= 8 { 0 } else { self.hits >> age };
         (hits, self.last)
     }
 
-    fn touch(&mut self, now: u64) {
-        self.hits = self.priority(now).0.saturating_add(1);
+    fn touch(&mut self, now: u64, shift: u32) {
+        self.hits = self.priority(now, shift).0.saturating_add(1);
         self.last = now;
     }
+}
 
-    fn admit(&mut self, clock: &mut u64) {
+struct CachedBody {
+    code: Rc<Code>,
+    usage: Cell<Usage>,
+}
+
+impl CachedBody {
+    fn admit(&self, clock: &mut u64, shift: u32) {
         *clock = clock.saturating_add(1);
-        self.touch(*clock);
+        let mut usage = self.usage.get();
+        usage.touch(*clock, shift);
+        self.usage.set(usage);
+    }
+
+    fn link(&self, clock: &mut u64, shift: u32) -> Option<Activation> {
+        if !self.code.accepts_links {
+            return None;
+        }
+        let (site, target) = self.code.entry_target(0, true)?;
+        let (retry, generation) = site.enter_link()?;
+        self.admit(clock, shift);
+        Some((self.code.clone(), retry, generation, target))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CallSite {
+    caller_id: u64,
+    pc: u32,
+    callee: Key,
+}
+
+impl CallSite {
+    fn slot(self) -> usize {
+        let mixed =
+            self.caller_id.wrapping_mul(0x9e37_79b9) ^ u64::from(self.pc).wrapping_mul(0x85eb_ca6b);
+        (mixed ^ (mixed >> 16)) as usize % LINK_SLOTS
+    }
+}
+
+struct LinkHint {
+    site: CallSite,
+    epoch: u64,
+    body: Weak<CachedBody>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct LinkOpportunity {
+    site: Option<CallSite>,
+    hits: u8,
+}
+
+impl LinkOpportunity {
+    fn observe(&mut self, site: CallSite) -> bool {
+        if self.site != Some(site) {
+            self.site = Some(site);
+            self.hits = 0;
+        }
+        self.hits = self.hits.saturating_add(1);
+        self.hits >= AUTO_LINK_HITS
     }
 }
 
 pub(super) struct CodeCache {
-    entries: HashMap<Key, (Rc<Code>, Usage)>,
+    entries: HashMap<Key, Rc<CachedBody>>,
+    link_hints: Option<Box<[Option<LinkHint>; LINK_SLOTS]>>,
+    link_opportunities: Option<Box<[LinkOpportunity; LINK_SLOTS]>>,
+    usage_shift: u32,
     returns: HashMap<usize, ReturnSite>,
     // Negative filter for the interpreter's very common return path. Collisions
     // and stale bits after eviction can only cause an extra exact lookup.
@@ -120,14 +188,24 @@ pub(super) struct CodeCache {
 }
 
 impl CodeCache {
-    pub fn new() -> Self {
+    pub fn new(direct_link: bool, auto_link: bool) -> Self {
         // An experimental override for capacity comparisons and pressure tests.
+        let (default, max) = if auto_link {
+            (AUTO_LIMIT, AUTO_LIMIT)
+        } else {
+            (DEFAULT_LIMIT, MAX_LIMIT)
+        };
         let limit = std::env::var("BRIMSTONE_JIT_CACHE_LIMIT")
             .ok()
             .and_then(|value| value.parse().ok())
-            .filter(|n| (1..=MAX_LIMIT).contains(n))
-            .unwrap_or(DEFAULT_LIMIT);
+            .filter(|n| (1..=max).contains(n))
+            .unwrap_or(default);
         let mut cache = Self::with_limit(limit);
+        cache.link_hints = direct_link.then(|| Box::new(std::array::from_fn(|_| None)));
+        if auto_link {
+            cache.link_opportunities = Some(Box::new([LinkOpportunity::default(); LINK_SLOTS]));
+            cache.usage_shift = 10;
+        }
         cache.return_call_limit = std::env::var("BRIMSTONE_JIT_RETURN_CALL_LIMIT")
             .ok()
             .and_then(|value| value.parse().ok())
@@ -136,9 +214,12 @@ impl CodeCache {
     }
 
     pub fn with_limit(limit: usize) -> Self {
-        assert!((1..=MAX_LIMIT).contains(&limit));
+        assert!((1..=AUTO_LIMIT).contains(&limit));
         Self {
             entries: HashMap::new(),
+            link_hints: None,
+            link_opportunities: None,
+            usage_shift: 8,
             returns: HashMap::new(),
             filter: [0; FILTER_WORDS],
             function_filter: [0; FILTER_WORDS],
@@ -156,7 +237,7 @@ impl CodeCache {
     pub fn supports_entry(&self, base: usize, pc: usize, is_function: bool) -> bool {
         self.entries
             .get(&base)
-            .is_some_and(|(code, _)| code.entry_target(pc, is_function).is_some())
+            .is_some_and(|body| body.code.entry_target(pc, is_function).is_some())
     }
 
     pub fn insert(&mut self, key: Key, code: Code, stats: &mut JitStats) -> Option<Key> {
@@ -165,10 +246,10 @@ impl CodeCache {
             let (&old, _) = self
                 .entries
                 .iter()
-                .min_by_key(|(_, (_, usage))| usage.priority(self.clock))
+                .min_by_key(|(_, body)| body.usage.get().priority(self.clock, self.usage_shift))
                 .unwrap();
-            let (removed, _) = self.entries.remove(&old).unwrap();
-            for &(pc, _) in removed.continuations() {
+            let removed = self.entries.remove(&old).unwrap();
+            for &(pc, _) in removed.code.continuations() {
                 let addr = old + pc;
                 if self
                     .returns
@@ -178,7 +259,7 @@ impl CodeCache {
                     self.returns.remove(&addr);
                 }
             }
-            self.bytes -= removed.size();
+            self.bytes -= removed.code.size();
             stats.cache_evictions += 1;
             Some(old)
         } else {
@@ -197,7 +278,8 @@ impl CodeCache {
             let hash = key >> 3;
             self.function_filter[(hash >> 6) % FILTER_WORDS] |= 1 << (hash & 63);
         }
-        self.entries.insert(key, (Rc::new(code), Usage::default()));
+        self.entries
+            .insert(key, Rc::new(CachedBody { code: Rc::new(code), usage: Cell::default() }));
         stats.cache_peak_entries = stats.cache_peak_entries.max(self.entries.len());
         stats.cache_peak_code_bytes = stats.cache_peak_code_bytes.max(self.bytes);
         victim
@@ -212,13 +294,14 @@ impl CodeCache {
         is_function: bool,
         require_active: bool,
     ) -> Option<Option<Activation>> {
-        let (code, usage) = self.entries.get_mut(&base)?;
+        let body = self.entries.get(&base)?;
+        let code = &body.code;
         let (site, target) = code.entry_target(pc, is_function)?;
         if require_active && !site.active() {
             return None;
         }
         Some(site.enter().map(|(retry, generation)| {
-            usage.admit(&mut self.clock);
+            body.admit(&mut self.clock, self.usage_shift);
             (code.clone(), retry, generation, target)
         }))
     }
@@ -260,27 +343,80 @@ impl CodeCache {
     pub fn active_function_entry(&self, base: usize) -> bool {
         self.entries
             .get(&base)
-            .and_then(|(code, _)| code.entry_target(0, true))
+            .and_then(|body| body.code.entry_target(0, true))
             .is_some_and(|(site, _)| site.active())
     }
 
     // Failed links fall back to ordinary dispatch. Leave any cooldown for
     // that path to consume exactly once, and never heat a cold target here.
+    #[cfg(test)]
     pub fn link_function(&mut self, base: usize) -> Option<Activation> {
-        let (code, usage) = self.entries.get_mut(&base)?;
-        if !code.accepts_links {
-            return None;
+        self.entries
+            .get(&base)?
+            .link(&mut self.clock, self.usage_shift)
+    }
+
+    pub fn link_function_cached(
+        &mut self,
+        caller_id: u64,
+        pc: u32,
+        base: usize,
+        epoch: u64,
+    ) -> Option<LinkedActivation> {
+        let site = CallSite { caller_id, pc, callee: base };
+        let slot = site.slot();
+        if let Some(hint) = self
+            .link_hints
+            .as_ref()
+            .and_then(|hints| hints[slot].as_ref())
+            && hint.site == site
+            && hint.epoch == epoch
+            && let Some(body) = hint.body.upgrade()
+        {
+            let (code, retry, generation, target) = body.link(&mut self.clock, self.usage_shift)?;
+            return Some((code, retry, generation, target, true));
         }
-        let (site, target) = code.entry_target(0, true)?;
-        let (retry, generation) = site.enter_link()?;
-        usage.admit(&mut self.clock);
-        Some((code.clone(), retry, generation, target))
+        let body = self.entries.get(&base)?;
+        let (code, retry, generation, target) = body.link(&mut self.clock, self.usage_shift)?;
+        if let Some(hints) = &mut self.link_hints {
+            hints[slot] = Some(LinkHint { site, epoch, body: Rc::downgrade(body) });
+        }
+        Some((code, retry, generation, target, false))
+    }
+
+    pub fn observe_link_opportunity(
+        &mut self,
+        caller: Key,
+        caller_id: u64,
+        pc: usize,
+        callee: Key,
+    ) -> bool {
+        let Some(opportunities) = &mut self.link_opportunities else {
+            return false;
+        };
+        let Some(body) = self.entries.get(&caller) else {
+            return false;
+        };
+        let code = &body.code;
+        if code.id != caller_id
+            || !code.accepts_links
+            || (code.continuation_target(pc).is_none()
+                && code.direct_continuation_target(pc).is_none())
+        {
+            return false;
+        }
+        let Ok(pc) = u32::try_from(pc) else {
+            return false;
+        };
+        let site = CallSite { caller_id: code.id, pc, callee };
+        opportunities[site.slot()].observe(site)
     }
 
     pub fn link_return(&mut self, base: usize, pc: usize) -> Option<(Rc<Code>, *const u8)> {
         let addr = base.checked_add(pc)?;
         let site = self.returns.get(&addr).filter(|site| site.owner == base);
-        let (code, usage) = self.entries.get_mut(&base)?;
+        let body = self.entries.get(&base)?;
+        let code = &body.code;
         if !code.accepts_links {
             return None;
         }
@@ -292,7 +428,7 @@ impl CodeCache {
         } else {
             code.direct_continuation_target(pc)?
         };
-        usage.admit(&mut self.clock);
+        body.admit(&mut self.clock, self.usage_shift);
         Some((code.clone(), target))
     }
 
@@ -316,13 +452,14 @@ impl CodeCache {
         if !admitted {
             return (None, call_suppressed);
         }
-        let Some((code, usage)) = self.entries.get_mut(&site.owner) else {
+        let Some(body) = self.entries.get(&site.owner) else {
             return (None, false);
         };
+        let code = &body.code;
         if code.id != site.id {
             return (None, false);
         }
-        usage.admit(&mut self.clock);
+        body.admit(&mut self.clock, self.usage_shift);
         (Some(code.clone()), false)
     }
 
@@ -354,6 +491,12 @@ impl CodeCache {
             stats.cache_invalidations += 1;
         }
         self.entries.clear();
+        if let Some(hints) = &mut self.link_hints {
+            hints.fill_with(|| None);
+        }
+        if let Some(opportunities) = &mut self.link_opportunities {
+            opportunities.fill(LinkOpportunity::default());
+        }
         self.returns.clear();
         self.filter.fill(0);
         self.function_filter.fill(0);
@@ -436,14 +579,31 @@ mod tests {
     }
 
     #[test]
+    fn short_link_opportunity_requires_repeated_matching_targets() {
+        let mut opportunity = LinkOpportunity::default();
+        let a = CallSite { caller_id: 5, pc: 12, callee: 0x1000 };
+        let b = CallSite { callee: 0x2000, ..a };
+        assert_eq!(a.slot(), b.slot());
+        for _ in 0..AUTO_LINK_HITS {
+            assert!(!opportunity.observe(a));
+            assert!(!opportunity.observe(b));
+        }
+        for _ in 1..AUTO_LINK_HITS {
+            assert!(!opportunity.observe(a));
+        }
+        assert!(opportunity.observe(a));
+        assert!(!opportunity.observe(CallSite { caller_id: 6, ..a }));
+    }
+
+    #[test]
     fn formerly_hot_code_loses_priority_when_idle() {
         let mut hot = Usage::default();
         for now in 1..=255 {
-            hot.touch(now);
+            hot.touch(now, 8);
         }
-        assert_eq!(hot.priority(256), (127, 255));
-        assert_eq!(hot.priority(2048), (0, 255));
-        hot.touch(2049);
-        assert_eq!(hot.priority(2049), (1, 2049));
+        assert_eq!(hot.priority(256, 8), (127, 255));
+        assert_eq!(hot.priority(2048, 8), (0, 255));
+        hot.touch(2049, 8);
+        assert_eq!(hot.priority(2049, 8), (1, 2049));
     }
 }

@@ -153,6 +153,7 @@ pub struct JitMethodCallProfile {
 pub struct JitBackoffStats {
     pub physical_entries: u64,
     pub linked_calls: u64,
+    pub link_call_cache_hits: u64,
     pub linked_returns: u64,
     pub native_get_named_property_hits: u64,
     pub native_get_named_property_misses: u64,

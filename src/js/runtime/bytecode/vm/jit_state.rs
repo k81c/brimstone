@@ -3,6 +3,13 @@ use super::OpCode;
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 use super::{Handle, HeapPtr, VM, Value};
 
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+pub(super) enum FunctionWarmup {
+    Counting(u32),
+    AwaitingLink,
+    Rejected,
+}
+
 pub(super) struct JitState {
     pub(super) stats: super::super::jit::JitStats,
     pub(super) backoff_stats: super::super::jit::JitBackoffStats,
@@ -26,7 +33,7 @@ pub(super) struct JitState {
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     pub(super) hot: std::collections::HashMap<(usize, usize), u32>,
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-    pub(super) function_hot: std::collections::HashMap<usize, u32>,
+    pub(super) function_hot: std::collections::HashMap<usize, FunctionWarmup>,
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     pub(super) function_threshold: u32,
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
@@ -35,12 +42,16 @@ pub(super) struct JitState {
     pub(super) direct_link: bool,
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     pub(super) link_short_functions: bool,
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    pub(super) auto_link: bool,
 }
 
 impl JitState {
     pub(super) fn new(stats_enabled: bool) -> Self {
         #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
         let link = std::env::var("BRIMSTONE_JIT_DIRECT_LINK").unwrap_or_default();
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        let direct_link = matches!(link.as_str(), "1" | "wide" | "auto");
         Self {
             stats: super::super::jit::JitStats::default(),
             backoff_stats: Default::default(),
@@ -60,7 +71,7 @@ impl JitState {
             #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
             string_units: [None; 256],
             #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-            code: super::super::code_cache::CodeCache::new(),
+            code: super::super::code_cache::CodeCache::new(direct_link, link == "auto"),
             #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
             hot: std::collections::HashMap::new(),
             #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
@@ -75,9 +86,11 @@ impl JitState {
             function_cached_only: std::env::var("BRIMSTONE_JIT_FUNCTION_CACHED_ONLY")
                 .is_ok_and(|value| value == "1"),
             #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-            direct_link: matches!(link.as_str(), "1" | "wide"),
+            direct_link,
             #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
             link_short_functions: link == "wide",
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            auto_link: link == "auto",
         }
     }
 
@@ -87,7 +100,7 @@ impl JitState {
     pub(super) fn reject_entry(&mut self, bytes: &[u8], offset: usize, is_function: bool) {
         let base = bytes.as_ptr().addr();
         if is_function {
-            self.function_hot.insert(base, u32::MAX);
+            self.function_hot.insert(base, FunctionWarmup::Rejected);
             self.stats.rejected_functions += 1;
         } else {
             self.hot.insert((base, offset), u32::MAX);

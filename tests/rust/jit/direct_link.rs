@@ -1,6 +1,47 @@
 use super::*;
 
 #[test]
+fn auto_links_hot_short_callees_only_after_a_repeated_jit_call() {
+    const CHILD: &str = "BRIMSTONE_TEST_AUTO_CALL_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "rust::jit::direct_link::auto_links_hot_short_callees_only_after_a_repeated_jit_call"])
+            .env(CHILD, "1")
+            .env("BRIMSTONE_JIT_DIRECT_LINK", "auto")
+            .env("BRIMSTONE_JIT_FUNCTION_THRESHOLD", "3")
+            .env("BRIMSTONE_JIT_FUNCTION_CACHED_ONLY", "0")
+            .output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    with_test_context(OptionsBuilder::new().jit(true).jit_stats(true), |mut cx| {
+        eval_checked(
+            cx,
+            r#"
+            function plus(x) { return x + 1; }
+            function caller(x) {
+                x += 1; x += 2; x += 3; x += 4;
+                x -= 1; x -= 2; x -= 3; x -= 4;
+                return plus(x);
+            }
+            plus(1); plus(2); plus(3); plus(4);
+            caller(1); caller(2); caller(3); caller(4);
+        "#,
+        );
+        let early = cx.vm().jit_backoff_stats();
+        assert_eq!(early.linked_calls, 0);
+        eval_checked(cx, &"if (caller(17) !== 18) throw Error('auto');".repeat(80));
+        let hot = cx.vm().jit_backoff_stats();
+        assert!(hot.link_call_cache_hits > 0 && hot.linked_returns > 0, "{hot:?}");
+    });
+}
+
+#[test]
 fn direct_link_call_with_short_continuation() {
     const CHILD: &str = "BRIMSTONE_TEST_DIRECT_LINK_SHORT_CHILD";
     if std::env::var_os(CHILD).is_none() {
@@ -96,6 +137,26 @@ fn direct_link_call_with_short_continuation() {
         let after = cx.vm().jit_backoff_stats();
         assert_eq!(after.linked_calls - before.linked_calls, 40);
         assert_eq!(after.linked_returns - before.linked_returns, 40);
+        assert!(after.link_call_cache_hits > before.link_call_cache_hits, "{before:?} {after:?}");
+
+        eval_checked(
+            cx,
+            r#"
+            function other(x) { return x + 2; }
+            function choose(f, x) { return f(x); }
+            // Warm once. Repeated VM-only calls to this short leaf would
+            // suppress the entry before the alternating target test starts.
+            other(1); choose(inc, 1);
+            for (let i = 0; i < 30; i++) {
+                if (choose(i % 2 ? inc : other, i) !== i + (i % 2 ? 1 : 2))
+                    throw Error('polymorphic call');
+            }
+        "#,
+        );
+        let before = cx.vm().jit_backoff_stats();
+        eval_checked(cx, &"if (choose(other, 7) !== 9) throw Error('cached call');".repeat(20));
+        let after = cx.vm().jit_backoff_stats();
+        assert!(after.link_call_cache_hits > before.link_call_cache_hits, "{before:?} {after:?}");
     });
 }
 
@@ -370,6 +431,7 @@ fn direct_link_return_falls_back_after_callee_cache_eviction() {
             let after = cx.vm().jit_backoff_stats();
             let jit_after = cx.vm().jit_stats();
             assert_eq!(after.linked_calls - before.linked_calls, 1, "{before:?} {after:?}");
+            assert!(after.link_call_cache_hits > 0, "{after:?}");
             assert_eq!(after.linked_returns - before.linked_returns, 0, "{before:?} {after:?}");
             assert!(jit_after.cache_evictions > jit_before.cache_evictions, "{jit_after:?}");
             assert!(

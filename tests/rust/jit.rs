@@ -2058,7 +2058,7 @@ fn named_store_resume_uses_after_pc_when_successful_setter_collects() {
 #[test]
 fn named_store_resume_is_invalidated_by_nested_jit_cache_eviction() {
     // Exceed even the largest experimental cache capacity during one setter.
-    const WORKERS: u64 = 385;
+    const WORKERS: u64 = 769;
     let mut script = String::from(
         r#"
         function write(receiver, n) {
