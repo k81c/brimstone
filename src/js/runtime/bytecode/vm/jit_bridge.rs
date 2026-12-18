@@ -77,13 +77,34 @@ unsafe extern "win64" fn jit_set_named_property<const POLYMORPHIC: bool>(
     if shape.is_map_mode() || shape.is_prototype_object() {
         return 0;
     }
+    // Own store, or a shape transition that needs no allocation. The
+    // transition form also serves DefineNamedProperty, whose operand
+    // layout and cache are the same; misses execute the original
+    // instruction through the effectful helper.
+    enum Store {
+        Own(CachedPropertyLocation),
+        Transition {
+            new_shape: HeapPtr<Shape>,
+            guard: Option<crate::runtime::shape::ValidityGuard>,
+            location: PropertyLocation,
+        },
+    }
     let cache = vm.caches().get(cache_index);
-    let (location, poly) = match cache {
+    let (store, poly) = match cache {
         Cache::SetNamedProperty(SetNamedPropertyCache::Own {
             shape: cached_shape,
             location,
             is_accessor: false,
-        }) if cached_shape.ptr_eq(&shape) => (location, false),
+        }) if cached_shape.ptr_eq(&shape) => (Store::Own(location), false),
+        Cache::SetNamedProperty(SetNamedPropertyCache::TransitionStore {
+            shape: cached_shape,
+            guard,
+            new_shape,
+            location,
+        }) if cached_shape.ptr_eq(&shape) => (
+            Store::Transition { new_shape, guard, location },
+            false,
+        ),
         Cache::Polymorphic(entries) if POLYMORPHIC => {
             let mut found = None;
             for entry in entries.as_slice() {
@@ -96,41 +117,93 @@ unsafe extern "win64" fn jit_set_named_property<const POLYMORPHIC: bool>(
                     | SetNamedPropertyCache::TransitionStore { shape, .. } => shape,
                 };
                 if entry_shape.ptr_eq(&shape) {
-                    if let SetNamedPropertyCache::Own { location, is_accessor: false, .. } = entry {
-                        found = Some(*location);
-                    }
+                    found = match entry {
+                        SetNamedPropertyCache::Own { location, is_accessor: false, .. } => {
+                            Some(Store::Own(*location))
+                        }
+                        SetNamedPropertyCache::TransitionStore {
+                            guard,
+                            new_shape,
+                            location,
+                            ..
+                        } => Some(Store::Transition {
+                            new_shape: *new_shape,
+                            guard: *guard,
+                            location: *location,
+                        }),
+                        _ => None,
+                    };
                     break;
                 }
             }
-            let Some(location) = found else {
+            let Some(store) = found else {
                 return 0;
             };
-            (location, true)
+            (store, true)
         }
         _ => return 0,
+    };
+    let value = unsafe { *(fp.offset(value as isize) as *const Value) };
+    // Validate and perform before filling the inline cache, so a
+    // transition that must grow (or whose guard is invalid) leaves no
+    // entry behind and takes the effectful path.
+    let (proto, guard, location_bits) = match store {
+        Store::Own(location) => {
+            receiver.set_cached_location_unchecked(location, value);
+            let location_bits = match location {
+                CachedPropertyLocation::Inline { byte_offset } => u32::from(byte_offset),
+                CachedPropertyLocation::External { byte_offset } => {
+                    u32::from(byte_offset) | (1 << 16)
+                }
+            };
+            (0, 0, location_bits)
+        }
+        Store::Transition { new_shape, guard, location } => {
+            if let Some(guard) = guard
+                && !guard.is_valid()
+            {
+                return 0;
+            }
+            let location_bits = match location {
+                PropertyLocation::Inline { byte_offset } => {
+                    receiver.set_shape(new_shape);
+                    receiver.set_inline_property_unchecked(byte_offset as usize, value);
+                    u32::from(byte_offset) | (1 << 22)
+                }
+                PropertyLocation::ExternalArray { index } => {
+                    if receiver.named_properties_map_opt().is_some() {
+                        return 0;
+                    }
+                    let mut array = receiver.named_properties_array();
+                    if array.is_full() || array.len() != index as usize {
+                        return 0;
+                    }
+                    receiver.set_shape(new_shape);
+                    array.push_without_growing(value);
+                    u32::from(index) | (1 << 16) | (1 << 22)
+                }
+            };
+            (
+                new_shape.as_ptr().addr(),
+                guard.map_or(0, |guard| guard.inner_ptr()),
+                location_bits,
+            )
+        }
     };
     // Fill the JIT inline cache for this store site.
     let code_id = packed >> 40;
     if code_id != 0xff_ffff {
         let pc = ((packed >> 20) & 0xf_ffff) as usize;
-        let location_bits = match location {
-            CachedPropertyLocation::Inline { byte_offset } => u32::from(byte_offset),
-            CachedPropertyLocation::External { byte_offset } => {
-                u32::from(byte_offset) | (1 << 16)
-            }
-        };
         let slot = super::jit_state::ic_slot(code_id, pc);
         vm.jit.ic_table[slot] = super::jit_state::IcEntry {
             key: (code_id << 32) | pc as u64,
             shape: shape.as_ptr().addr(),
-            proto: 0,
-            guard: 0,
+            proto,
+            guard,
             location: location_bits,
             _pad: 0,
         };
     }
-    let value = unsafe { *(fp.offset(value as isize) as *const Value) };
-    receiver.set_cached_location_unchecked(location, value);
     if poly {
         vm.jit.backoff_stats.native_polymorphic_own_store_hits += 1;
     } else {

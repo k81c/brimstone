@@ -998,7 +998,7 @@ mod x64 {
             Ret => Route::Return,
             Throw | Rethrow | ErrorConst | ThrowNewError => Route::Raise,
             GeneratorStart | Yield | Await => Route::Suspend,
-            SetNamedProperty => Route::Store,
+            SetNamedProperty | DefineNamedProperty => Route::Store,
             ToString
             | ToPropertyKey
             | ToObject
@@ -1009,7 +1009,6 @@ mod x64 {
             | NewAsyncClosure
             | SetProperty
             | DefineProperty
-            | DefineNamedProperty
             | SetArrayProperty
             | DeleteProperty
             | CopyDataProperties
@@ -2305,6 +2304,8 @@ mod x64 {
                     let effectful = effectful_helper as *const () as i64;
                     let (successor, successor_pc, successor_route) =
                         *instructions.get(index + 1)?;
+                    let combined_named_store = combined_named_store
+                        && instr.opcode() == OpCode::SetNamedProperty;
                     let can_resume = resume_named_store
                         && can_resume_at(successor, successor_pc, successor_route);
                     let after_pc = i32::try_from(successor_pc).ok()?;
@@ -2327,10 +2328,13 @@ mod x64 {
                         let slow = ops.new_dynamic_label();
                         let after_helper = ops.new_dynamic_label();
                         let external = ops.new_dynamic_label();
+                        let transition = ops.new_dynamic_label();
+                        let transition_external = ops.new_dynamic_label();
                         let slot = jit_bridge::ic_slot(id, pc) as i32;
                         let entry_off = slot * 40;
                         let table_off = jit_bridge::ic_table_offset();
                         let key = ((id << 32) | pc as u64) as i64;
+                        let true_bits = Value::bool(true).as_raw_bits() as i64;
                         dynasm!(ops
                             ; mov rax, QWORD [rcx+object]
                             ; mov r8, rax ; shr r8, BYTE 48
@@ -2340,8 +2344,9 @@ mod x64 {
                             ; mov r10, QWORD key
                             ; cmp QWORD [r9+entry_off], r10 ; jne =>slow
                             ; cmp QWORD [r9+entry_off+8], r8 ; jne =>slow
-                            ; cmp QWORD [r9+entry_off+24], BYTE 0 ; jne =>slow
                             ; mov r10d, DWORD [r9+entry_off+32]
+                            ; test r10d, 0x400000 ; jnz =>transition
+                            ; cmp QWORD [r9+entry_off+24], BYTE 0 ; jne =>slow
                             ; mov r11, QWORD [rcx+value]
                             ; test r10d, 0x10000 ; jnz =>external
                             ; movzx r10d, r10w
@@ -2349,6 +2354,31 @@ mod x64 {
                             ; =>external ; mov rax, QWORD [rax+8]
                             ; movzx r10d, r10w
                             ; mov QWORD [rax+r10], r11 ; jmp =>after_helper
+                            // Shape transition: validate the guard, then
+                            // store and install the new shape (proto field).
+                            // External locations hold an index; the named
+                            // properties vec is len@8, capacity@16, data@24.
+                            ; =>transition
+                            ; cmp QWORD [r9+entry_off+24], BYTE 0 ; je >guard_ok
+                            ; mov r11, QWORD [r9+entry_off+24]
+                            ; mov r8, QWORD true_bits
+                            ; cmp QWORD [r11+8], r8 ; jne =>slow
+                            ; guard_ok:
+                            ; mov r11, QWORD [rcx+value]
+                            ; test r10d, 0x10000 ; jnz =>transition_external
+                            ; movzx r10d, r10w
+                            ; mov QWORD [rax+r10], r11
+                            ; mov r10, QWORD [r9+entry_off+16]
+                            ; mov QWORD [rax], r10 ; jmp =>after_helper
+                            ; =>transition_external
+                            ; movzx r10d, r10w
+                            ; mov r8, QWORD [rax+8]
+                            ; cmp r10, QWORD [r8+8] ; jne =>slow
+                            ; cmp r10, QWORD [r8+16] ; jae =>slow
+                            ; mov QWORD [r8+r10*8+24], r11
+                            ; inc QWORD [r8+8]
+                            ; mov r10, QWORD [r9+entry_off+16]
+                            ; mov QWORD [rax], r10 ; jmp =>after_helper
                             ; =>slow);
                         dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
                             ; mov rcx, QWORD [rsp+32] ; mov edx, object ; mov r8d, value

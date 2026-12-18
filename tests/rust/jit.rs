@@ -492,8 +492,8 @@ fn polymorphic_own_store_probe_matches_each_shape_and_falls_back_without_replay(
                     );
                 }
                 assert!(
-                    backoff.set_named_property_vm_fast_transition_hits > 0,
-                    "transition fallback was not observed: {backoff:?}"
+                    backoff.native_set_named_property_hits > 0,
+                    "transition store was not handled natively: {backoff:?}"
                 );
                 assert!(
                     backoff.set_named_property_generic_calls > 0,
@@ -4647,9 +4647,14 @@ fn object_creation_and_property_store_helpers_resume_in_native_loops() {
                 "#,
         );
         let stats = cx.vm().jit_opcode_stats().collect::<Vec<_>>();
+        // DefineNamedProperty now stores through the inline cache /
+        // store helper instead of the effectful path.
+        assert!(
+            cx.vm().jit_backoff_stats().native_set_named_property_hits > 0,
+            "DefineNamedProperty did not take the native store path"
+        );
         for wanted in [
             OpCode::NewObject,
-            OpCode::DefineNamedProperty,
             OpCode::SetProperty,
             OpCode::DefineProperty,
             OpCode::CopyDataProperties,
