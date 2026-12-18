@@ -35,6 +35,11 @@ pub(super) struct Dispatch {
     /// verdict after GC or address reuse can only delay or hasten
     /// compilation, never admit wrongly: try_jit revalidates the body.
     last_callee: (usize, i8, u64, u32),
+    /// Last OSR loop head cooling down: (base, offset, epoch, remaining).
+    /// The countdown advances locally and syncs back to the admission
+    /// mirror every 32 suppressions, so dropping this dispatch mid-
+    /// countdown delays recovery by at most 31 attempts.
+    last_branch: (usize, u32, u64, u32),
 }
 
 impl Dispatch {
@@ -44,7 +49,7 @@ impl Dispatch {
             && vm.jit.effectful_depth == 0
             && vm.jit.named_store_helper_depth == 0
             && vm.jit.method_call_depth == 0;
-        Self { candidate: None, allow_calls, enabled: vm.cx().options.jit, last_callee: (0, 0, 0, 0) }
+        Self { candidate: None, allow_calls, enabled: vm.cx().options.jit, last_callee: (0, 0, 0, 0), last_branch: (0, 0, 0, 0) }
     }
 
     #[inline(always)]
@@ -64,6 +69,40 @@ impl Dispatch {
         if offset >= bytes.len() {
             return;
         }
+        if self.last_branch.0 == base
+            && self.last_branch.1 == offset as u32
+            && self.last_branch.2 == vm.jit.admission_epoch
+        {
+            if self.last_branch.3 > 0 {
+                self.last_branch.3 -= 1;
+                if self.last_branch.3 % 32 == 0 {
+                    vm.jit.admission_record(
+                        base,
+                        offset as u32,
+                        super::jit_state::ADMISSION_COOLDOWN,
+                        self.last_branch.3,
+                    );
+                }
+                vm.jit
+                    .suppressed_pending
+                    .set(vm.jit.suppressed_pending.get() + 1);
+                return;
+            }
+            // Local countdown expired; sync the mirror and retry entry.
+            self.last_branch = (0, 0, 0, 0);
+            vm.jit.admission_record(
+                base,
+                offset as u32,
+                super::jit_state::ADMISSION_READY,
+                0,
+            );
+            self.candidate = Some(Candidate::Enter(
+                JitEntryOrigin::Osr,
+                false,
+                Some((true, true)),
+            ));
+            return;
+        }
         self.candidate = match vm.jit.admission_check(base, offset as u32, 32, false) {
             Admission::Proceed(ready) => {
                 Some(Candidate::Enter(JitEntryOrigin::Osr, false, Some((ready, false))))
@@ -72,7 +111,8 @@ impl Dispatch {
                 Some(Candidate::Enter(JitEntryOrigin::Osr, false, Some((true, true))))
             }
             Admission::Suppress | Admission::SuppressCounting => None,
-            Admission::SuppressCooldown(_) => {
+            Admission::SuppressCooldown(remaining) => {
+                self.last_branch = (base, offset as u32, vm.jit.admission_epoch, remaining);
                 vm.jit
                     .suppressed_pending
                     .set(vm.jit.suppressed_pending.get() + 1);
