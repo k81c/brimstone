@@ -219,12 +219,45 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_type_or_super(
     vm: *mut VM,
     dest: i32,
     source: i32,
-    operation: u32,
+    // operation (1 bit) | pc (20 bits) << 1 | (code id + 1) << 21;
+    // a zero code-id field disables inline-cache filling.
+    packed: u64,
 ) -> u32 {
     let vm = unsafe { &mut *vm };
+    let operation = (packed & 1) as u32;
     let value = unsafe { *(vm.fp().cast::<u8>().offset(source as isize) as *const Value) };
     let result = if operation == 0 {
-        *eval_typeof(vm.cx(), value).as_value()
+        let result = *eval_typeof(vm.cx(), value).as_value();
+        let code_id = (packed >> 21).wrapping_sub(1);
+        if packed >> 21 != 0 {
+            let pc = ((packed >> 1) & 0xf_ffff) as usize;
+            let slot = super::jit_state::ic_slot(code_id, pc);
+            // Type class key, matching the generated classification:
+            // SMI 1, bool 2, null 3, undefined 4, double 5, pointer
+            // 16 + heap item kind.
+            let class = if value.is_smi() {
+                1
+            } else if value.is_bool() {
+                2
+            } else if value.is_null() {
+                3
+            } else if value.is_undefined() {
+                4
+            } else if value.is_pointer() {
+                16 + value.as_pointer().shape().kind() as usize
+            } else {
+                5
+            };
+            vm.jit.ic_table[slot] = super::jit_state::IcEntry {
+                key: (code_id << 32) | pc as u64,
+                shape: class,
+                proto: result.as_raw_bits() as usize,
+                guard: 0,
+                location: 1 << 21,
+                _pad: 0,
+            };
+        }
+        result
     } else {
         if !value.is::<ClosureObject>() {
             return 0;

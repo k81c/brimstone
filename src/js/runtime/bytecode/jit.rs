@@ -1645,6 +1645,60 @@ mod x64 {
                         dynasm!(ops ; mov rax, QWORD [rcx+24]
                             ; mov rax, QWORD [rax+parent_off]
                             ; mov QWORD [rcx+24], rax);
+                    } else if instr.opcode() == OpCode::TypeOf && tier.is_none() {
+                        let dest = reg(0)?;
+                        let source = reg(1)?;
+                        let helper = jit_bridge::jit_type_or_super as *const () as i64;
+                        let ic_id = if id < 0xff_ffff { id } else { 0xff_ffff };
+                        let packed = (((ic_id + 1) << 21) | ((pc as u64) << 1)) as i64;
+                        if !collect_stats && ic_id != 0xff_ffff {
+                            let slow = ops.new_dynamic_label();
+                            let done = ops.new_dynamic_label();
+                            let pointer = ops.new_dynamic_label();
+                            let class_done = ops.new_dynamic_label();
+                            let slot = jit_bridge::ic_slot(id, pc) as i32;
+                            let entry_off = slot * 40;
+                            let table_off = jit_bridge::ic_table_offset();
+                            let key = ((id << 32) | pc as u64) as i64;
+                            dynasm!(ops
+                                ; mov rax, QWORD [rcx+source]
+                                ; mov r8, rax ; shr r8, BYTE 48
+                                ; test r8d, r8d ; jz =>pointer
+                                ; cmp r8d, 0x8001 ; je >class_smi
+                                ; cmp r8d, 0x8003 ; je >class_bool
+                                ; cmp r8d, 0x8004 ; je >class_null
+                                ; cmp r8d, 0x8006 ; je >class_undefined
+                                ; mov r8d, 5 ; jmp =>class_done
+                                ; class_smi: ; mov r8d, 1 ; jmp =>class_done
+                                ; class_bool: ; mov r8d, 2 ; jmp =>class_done
+                                ; class_null: ; mov r8d, 3 ; jmp =>class_done
+                                ; class_undefined: ; mov r8d, 4 ; jmp =>class_done
+                                ; =>pointer ; mov r8, QWORD [rax]
+                                ; movzx r8d, BYTE [r8+16] ; add r8d, 16
+                                ; =>class_done
+                                ; mov r9, QWORD [rsp+32] ; mov r9, QWORD [r9+table_off]
+                                ; mov r10, QWORD key
+                                ; cmp QWORD [r9+entry_off], r10 ; jne =>slow
+                                ; test DWORD [r9+entry_off+32], 0x200000 ; jz =>slow
+                                ; cmp QWORD [r9+entry_off+8], r8 ; jne =>slow
+                                ; mov rax, QWORD [r9+entry_off+16]
+                                ; mov QWORD [rcx+dest], rax ; jmp =>done
+                                ; =>slow
+                                ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
+                                ; mov rcx, QWORD [rsp+32] ; mov edx, dest
+                                ; mov r8d, source ; mov r9, QWORD packed
+                                ; mov rax, QWORD helper ; call rax
+                                ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
+                                ; test eax, eax ; jz =>fallback
+                                ; =>done);
+                        } else {
+                            dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
+                                ; mov rcx, QWORD [rsp+32] ; mov edx, dest
+                                ; mov r8d, source ; mov r9, QWORD packed
+                                ; mov rax, QWORD helper ; call rax
+                                ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
+                                ; test eax, eax ; jz =>fallback);
+                        }
                     } else if instr.opcode() == OpCode::CheckIteratorResultObject
                         && tier.is_none()
                     {
@@ -1671,10 +1725,18 @@ mod x64 {
                         OpCode::PopScope => {
                             (0, 0, 0, jit_bridge::jit_pop_scope as *const () as i64)
                         }
-                        OpCode::TypeOf | OpCode::GetSuperConstructor => (
+                        OpCode::TypeOf => (
                             reg(0)?,
                             reg(1)?,
-                            i32::from(instr.opcode() == OpCode::GetSuperConstructor),
+                            // operation=0, code-id field zero (fill disabled)
+                            0,
+                            jit_bridge::jit_type_or_super as *const () as i64,
+                        ),
+                        OpCode::GetSuperConstructor => (
+                            reg(0)?,
+                            reg(1)?,
+                            // operation=1, code-id field zero (fill disabled)
+                            1,
                             jit_bridge::jit_type_or_super as *const () as i64,
                         ),
                         OpCode::CheckIteratorResultObject => (
