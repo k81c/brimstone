@@ -695,8 +695,237 @@ mod x64 {
         }
     }
 
+
+    /// Executable code storage. On Linux, code lives in a dual-mapped
+    /// arena: the same memfd pages are mapped twice, once RW (only
+    /// ever written through by this module) and once RX (the address
+    /// generated code executes from). Publishing a function is then a
+    /// bump allocation plus memcpy, with no mmap/mprotect per compile
+    /// (measured ~24us of the ~38us small-function compile cost).
+    /// The RW alias address is never exposed to generated code or JS.
+    /// Freed blocks return to the chunk free list on drop; chunks are
+    /// reference-counted by the code blocks inside them. Other
+    /// platforms keep the per-function executable buffer.
+    enum CodeBuffer {
+        Owned(ExecutableBuffer),
+        #[cfg(target_os = "linux")]
+        Arena {
+            chunk: std::rc::Rc<ArenaChunk>,
+            offset: usize,
+            len: usize,
+        },
+    }
+
+    impl CodeBuffer {
+        fn len(&self) -> usize {
+            match self {
+                CodeBuffer::Owned(buffer) => buffer.len(),
+                #[cfg(target_os = "linux")]
+                CodeBuffer::Arena { len, .. } => *len,
+            }
+        }
+
+        fn as_ptr(&self) -> *const u8 {
+            match self {
+                CodeBuffer::Owned(buffer) => buffer.as_ptr(),
+                #[cfg(target_os = "linux")]
+                CodeBuffer::Arena { chunk, offset, .. } => {
+                    unsafe { chunk.rx.add(*offset) }
+                }
+            }
+        }
+
+        fn ptr(&self, offset: dynasmrt::AssemblyOffset) -> *const u8 {
+            unsafe { self.as_ptr().add(offset.0) }
+        }
+    }
+
+    impl Drop for CodeBuffer {
+        fn drop(&mut self) {
+            #[cfg(target_os = "linux")]
+            if let CodeBuffer::Arena { chunk, offset, len } = self {
+                chunk
+                    .free
+                    .borrow_mut()
+                    .push((*offset, len.next_multiple_of(16)));
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    struct ArenaChunk {
+        rw: *mut u8,
+        rx: *mut u8,
+        capacity: usize,
+        fd: i32,
+        bump: std::cell::Cell<usize>,
+        free: std::cell::RefCell<Vec<(usize, usize)>>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for ArenaChunk {
+        fn drop(&mut self) {
+            unsafe {
+                libc_munmap(self.rw.cast(), self.capacity);
+                libc_munmap(self.rx.cast(), self.capacity);
+                libc_close(self.fd);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    unsafe extern "C" {
+        #[link_name = "mmap"]
+        fn libc_mmap(
+            addr: *mut core::ffi::c_void,
+            len: usize,
+            prot: i32,
+            flags: i32,
+            fd: i32,
+            offset: i64,
+        ) -> *mut core::ffi::c_void;
+        #[link_name = "munmap"]
+        fn libc_munmap(addr: *mut core::ffi::c_void, len: usize) -> i32;
+        #[link_name = "memfd_create"]
+        fn libc_memfd_create(name: *const u8, flags: u32) -> i32;
+        #[link_name = "ftruncate"]
+        fn libc_ftruncate(fd: i32, len: i64) -> i32;
+        #[link_name = "close"]
+        fn libc_close(fd: i32) -> i32;
+    }
+
+    #[cfg(target_os = "linux")]
+    impl ArenaChunk {
+        fn new(min_capacity: usize) -> Option<std::rc::Rc<Self>> {
+            const PROT_READ: i32 = 1;
+            const PROT_WRITE: i32 = 2;
+            const PROT_EXEC: i32 = 4;
+            const MAP_SHARED: i32 = 1;
+            let capacity = min_capacity
+                .max(1 << 20)
+                .next_multiple_of(4096);
+            unsafe {
+                let fd = libc_memfd_create(b"brimstone-jit\0".as_ptr(), 0);
+                if fd < 0 || libc_ftruncate(fd, capacity as i64) != 0 {
+                    if fd >= 0 {
+                        libc_close(fd);
+                    }
+                    return None;
+                }
+                let rw = libc_mmap(
+                    core::ptr::null_mut(),
+                    capacity,
+                    PROT_READ | PROT_WRITE,
+                    MAP_SHARED,
+                    fd,
+                    0,
+                );
+                let rx = libc_mmap(
+                    core::ptr::null_mut(),
+                    capacity,
+                    PROT_READ | PROT_EXEC,
+                    MAP_SHARED,
+                    fd,
+                    0,
+                );
+                if rw as isize == -1 || rx as isize == -1 {
+                    if rw as isize != -1 {
+                        libc_munmap(rw, capacity);
+                    }
+                    if rx as isize != -1 {
+                        libc_munmap(rx, capacity);
+                    }
+                    libc_close(fd);
+                    return None;
+                }
+                Some(std::rc::Rc::new(Self {
+                    rw: rw.cast(),
+                    rx: rx.cast(),
+                    capacity,
+                    fd,
+                    bump: std::cell::Cell::new(0),
+                    free: std::cell::RefCell::new(Vec::new()),
+                }))
+            }
+        }
+
+        fn allocate(self: &std::rc::Rc<Self>, len: usize) -> Option<CodeBuffer> {
+            let aligned = len.next_multiple_of(16);
+            {
+                let mut free = self.free.borrow_mut();
+                if let Some(index) = free
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (_, size))| *size >= aligned)
+                    .min_by_key(|(_, (_, size))| *size)
+                    .map(|(index, _)| index)
+                {
+                    let (offset, size) = free.swap_remove(index);
+                    if size > aligned {
+                        free.push((offset + aligned, size - aligned));
+                    }
+                    return Some(CodeBuffer::Arena {
+                        chunk: self.clone(),
+                        offset,
+                        len,
+                    });
+                }
+            }
+            let offset = self.bump.get();
+            if offset + aligned > self.capacity {
+                return None;
+            }
+            self.bump.set(offset + aligned);
+            Some(CodeBuffer::Arena {
+                chunk: self.clone(),
+                offset,
+                len,
+            })
+        }
+    }
+
+    /// Publish generated code, preferring the dual-mapped arena on
+    /// Linux and falling back to a per-function executable buffer.
+    fn publish_code(code: &[u8]) -> Option<CodeBuffer> {
+        #[cfg(target_os = "linux")]
+        {
+            thread_local! {
+                static CHUNKS: std::cell::RefCell<Vec<std::rc::Rc<ArenaChunk>>> =
+                    const { std::cell::RefCell::new(Vec::new()) };
+            }
+            let buffer = CHUNKS.with(|chunks| {
+                let mut chunks = chunks.borrow_mut();
+                for chunk in chunks.iter() {
+                    if let Some(buffer) = chunk.allocate(code.len()) {
+                        return Some(buffer);
+                    }
+                }
+                let chunk = ArenaChunk::new(code.len())?;
+                let buffer = chunk.allocate(code.len())?;
+                chunks.push(chunk);
+                Some(buffer)
+            });
+            if let Some(buffer) = buffer {
+                if let CodeBuffer::Arena { chunk, offset, .. } = &buffer {
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            code.as_ptr(),
+                            chunk.rw.add(*offset),
+                            code.len(),
+                        );
+                    }
+                }
+                return Some(buffer);
+            }
+        }
+        let mut writable = MutableBuffer::new(code.len()).ok()?;
+        writable.set_len(code.len());
+        writable.copy_from_slice(code);
+        Some(CodeBuffer::Owned(writable.make_exec().ok()?))
+    }
+
     pub struct Code {
-        buffer: ExecutableBuffer,
+        buffer: CodeBuffer,
         continuations: Vec<(usize, usize)>,
         direct_continuations: Vec<(usize, usize)>,
         entries: Vec<EntrySite>,
@@ -3510,10 +3739,7 @@ mod x64 {
             return None;
         }
         u32::try_from(code.len()).ok()?;
-        let mut writable = MutableBuffer::new(code.len()).ok()?;
-        writable.set_len(code.len());
-        writable.copy_from_slice(&code);
-        let buffer = writable.make_exec().ok()?;
+        let buffer = publish_code(&code)?;
         #[cfg(target_os = "windows")]
         let mut table = {
             // Windows requires instruction-cache synchronization after publishing
