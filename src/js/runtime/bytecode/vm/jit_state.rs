@@ -45,7 +45,8 @@ pub(super) enum Admission {
     Suppress,
     /// Still counting toward the threshold; must be rechecked per call.
     SuppressCounting,
-    SuppressCooldown,
+    /// Remaining suppressed attempts after this one.
+    SuppressCooldown(u32),
     Proceed(bool),
     /// The mirrored cooldown just expired. The site's own countdown was
     /// not decremented while the mirror ran, so entry must trust the
@@ -274,7 +275,7 @@ impl JitState {
                     Admission::ProceedAfterCooldown
                 } else {
                     slot.count -= 1;
-                    Admission::SuppressCooldown
+                    Admission::SuppressCooldown(slot.count)
                 }
             }
             ADMISSION_COUNTING => {

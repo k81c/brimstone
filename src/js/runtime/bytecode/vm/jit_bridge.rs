@@ -1848,7 +1848,7 @@ impl VM {
             let after_cooldown = match prechecked_admission {
                 Some((_, after_cooldown)) => after_cooldown,
                 None => match self.jit.admission_check(base, admission_offset, 0, false) {
-                    Admission::SuppressCooldown => {
+                    Admission::SuppressCooldown(_) => {
                         if self.jit.stats_enabled {
                             self.jit.backoff_stats.return_suppressed += 1;
                         }
@@ -1906,7 +1906,7 @@ impl VM {
                     Admission::Proceed(ready) => (ready, false),
                     Admission::ProceedAfterCooldown => (true, true),
                     Admission::Suppress | Admission::SuppressCounting => return None,
-                    Admission::SuppressCooldown => {
+                    Admission::SuppressCooldown(_) => {
                         self.jit.backoff_stats.suppressed_entries += 1;
                         return None;
                     }

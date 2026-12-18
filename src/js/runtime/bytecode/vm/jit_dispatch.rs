@@ -31,12 +31,13 @@ pub(super) struct Dispatch {
     allow_calls: bool,
     enabled: bool,
     /// Last callee closure and its stable admission verdict (-1 suppress,
-    /// 1 ready, 0 none). Call loops and recursion hit the same closure
-    /// every iteration; counting and cooldown verdicts are not cached
-    /// because they must advance per call. A stale verdict after GC or
-    /// address reuse can only delay or hasten compilation, never admit
-    /// wrongly: try_jit revalidates the body on entry.
-    last_callee: (usize, i8, u64),
+    /// 1 ready, -2 cooling down with the remaining count, 0 none). Call
+    /// loops and recursion hit the same closure every iteration; counting
+    /// verdicts are not cached because they must advance per call, while
+    /// a cooldown countdown is cached and advanced locally. A stale
+    /// verdict after GC or address reuse can only delay or hasten
+    /// compilation, never admit wrongly: try_jit revalidates the body.
+    last_callee: (usize, i8, u64, u32),
 }
 
 impl Dispatch {
@@ -46,7 +47,7 @@ impl Dispatch {
             && vm.jit.effectful_depth == 0
             && vm.jit.named_store_helper_depth == 0
             && vm.jit.method_call_depth == 0;
-        Self { candidate: None, allow_calls, enabled: vm.cx().options.jit, last_callee: (0, 0, 0) }
+        Self { candidate: None, allow_calls, enabled: vm.cx().options.jit, last_callee: (0, 0, 0, 0) }
     }
 
     #[inline(always)]
@@ -74,7 +75,7 @@ impl Dispatch {
                 Some(Candidate::Enter(JitEntryOrigin::Osr, false, Some((true, true))))
             }
             Admission::Suppress | Admission::SuppressCounting => None,
-            Admission::SuppressCooldown => Some(Candidate::SuppressedCooldown),
+            Admission::SuppressCooldown(_) => Some(Candidate::SuppressedCooldown),
         };
     }
 
@@ -97,6 +98,28 @@ impl Dispatch {
         {
             match self.last_callee.1 {
                 -1 => return,
+                -2 => {
+                    if self.last_callee.3 > 0 {
+                        self.last_callee.3 -= 1;
+                        self.candidate = Some(Candidate::SuppressedCooldown);
+                        return;
+                    }
+                    // Local countdown expired; sync the mirror and retry.
+                    let base = closure.function_ptr().bytecode().as_ptr() as usize;
+                    vm.jit.admission_record(
+                        base,
+                        u32::MAX,
+                        super::jit_state::ADMISSION_READY,
+                        0,
+                    );
+                    self.last_callee.1 = 1;
+                    self.candidate = Some(Candidate::Enter(
+                        JitEntryOrigin::Function,
+                        hot_link,
+                        Some((true, true)),
+                    ));
+                    return;
+                }
                 1 => {
                     self.candidate = Some(Candidate::Enter(
                         JitEntryOrigin::Function,
@@ -129,7 +152,7 @@ impl Dispatch {
         ) {
             Admission::Proceed(ready) => {
                 if ready {
-                    self.last_callee = (closure.as_ptr().addr(), 1, vm.jit.admission_epoch);
+                    self.last_callee = (closure.as_ptr().addr(), 1, vm.jit.admission_epoch, 0);
                 }
                 Some(Candidate::Enter(
                     JitEntryOrigin::Function,
@@ -145,11 +168,14 @@ impl Dispatch {
             Admission::SuppressCounting => None,
             Admission::Suppress => {
                 if !vm.jit.auto_link {
-                    self.last_callee = (closure.as_ptr().addr(), -1, vm.jit.admission_epoch);
+                    self.last_callee = (closure.as_ptr().addr(), -1, vm.jit.admission_epoch, 0);
                 }
                 None
             }
-            Admission::SuppressCooldown => Some(Candidate::SuppressedCooldown),
+            Admission::SuppressCooldown(remaining) => {
+                self.last_callee = (closure.as_ptr().addr(), -2, vm.jit.admission_epoch, remaining);
+                Some(Candidate::SuppressedCooldown)
+            }
         };
     }
 
@@ -172,7 +198,7 @@ impl Dispatch {
             .jit
             .admission_check(base, (offset as u32) | (1 << 31), 0, false)
         {
-            Admission::SuppressCooldown => Some(Candidate::SuppressedReturnCooldown),
+            Admission::SuppressCooldown(_) => Some(Candidate::SuppressedReturnCooldown),
             Admission::ProceedAfterCooldown => Some(Candidate::Enter(
                 JitEntryOrigin::VmReturn,
                 false,
