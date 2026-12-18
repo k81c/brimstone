@@ -1586,6 +1586,15 @@ mod x64 {
         }
         let target = i32::try_from(std::mem::offset_of!(JitHelperResult, resume_target)).ok()?;
         dynasm!(ops ; .arch x64 ; mov rax, QWORD [r9+target] ; jmp rax);
+        // Backward jump targets are loop headers; align them to 16 bytes
+        // so the hot loop does not straddle fetch windows.
+        let backward_targets: std::collections::HashSet<usize> = instructions
+            .iter()
+            .filter_map(|(instr, pc, _)| {
+                let delta = get_jump_offset(function, *instr)?;
+                (delta < 0).then(|| pc.checked_add_signed(delta)).flatten()
+            })
+            .collect();
         for (index, &(instr, pc, route)) in instructions.iter().enumerate() {
             let label = labels[&pc];
             if osr_entries.binary_search(&pc).is_ok() {
@@ -1604,6 +1613,12 @@ mod x64 {
                         direct_continuations.push((pc, ops.offset().0))
                     }
                     _ => {}
+                }
+            }
+            if backward_targets.contains(&pc) {
+                let pad = (16 - (ops.offset().0 % 16)) % 16;
+                if pad > 0 {
+                    ops.extend(std::iter::repeat_n(0x90, pad));
                 }
             }
             dynasm!(ops ; =>label ; dec edx ; js =>budget);
@@ -1790,7 +1805,10 @@ mod x64 {
                             let length = ops.new_dynamic_label();
                             let array_length = ops.new_dynamic_label();
                             let own = ops.new_dynamic_label();
-                            let slot = jit_bridge::ic_slot(id, pc) as i32;
+                            let check = ops.new_dynamic_label();
+                            let second = ops.new_dynamic_label();
+                            // Two-way cache: even slot and its successor.
+                            let slot = (jit_bridge::ic_slot(id, pc) & !1) as i32;
                             let entry_off = slot * 40;
                             let table_off = jit_bridge::ic_table_offset();
                             let key = ((id << 32) | pc as u64) as i64;
@@ -1803,16 +1821,19 @@ mod x64 {
                                 ; test r8d, r8d ; jnz =>slow
                                 ; mov r8, QWORD [rax]
                                 ; mov r9, QWORD [rsp+32] ; mov r9, QWORD [r9+table_off]
+                                ; lea r9, [r9+entry_off]
+                                ; xor r11d, r11d
+                                ; =>check
                                 ; mov r10, QWORD key
-                                ; cmp QWORD [r9+entry_off], r10 ; jne =>slow
-                                ; cmp QWORD [r9+entry_off+8], r8 ; jne =>slow
-                                ; cmp QWORD [r9+entry_off+24], BYTE 0 ; je =>own
-                                ; mov r10, QWORD [r9+entry_off+24]
+                                ; cmp QWORD [r9], r10 ; jne =>second
+                                ; cmp QWORD [r9+8], r8 ; jne =>second
+                                ; cmp QWORD [r9+24], BYTE 0 ; je =>own
+                                ; mov r10, QWORD [r9+24]
                                 ; mov r11, QWORD true_bits
                                 ; cmp QWORD [r10+8], r11 ; jne =>slow
-                                ; mov rax, QWORD [r9+entry_off+16]
+                                ; mov rax, QWORD [r9+16]
                                 ; =>own
-                                ; mov r10d, DWORD [r9+entry_off+32]
+                                ; mov r10d, DWORD [r9+32]
                                 ; test r10d, 0x20000 ; jnz =>length
                                 ; test r10d, 0x10000 ; jnz =>external
                                 ; movzx r10d, r10w
@@ -1833,6 +1854,9 @@ mod x64 {
                                 ; mov eax, DWORD [rax+8]
                                 ; mov r10d, eax ; mov rax, QWORD tag ; or rax, r10
                                 ; mov QWORD [rcx+dest], rax ; jmp =>done
+                                ; =>second
+                                ; test r11d, r11d ; jnz =>slow
+                                ; mov r11d, 1 ; add r9, BYTE 40 ; jmp =>check
                                 ; =>slow);
                             dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
                                 ; mov rcx, QWORD [rsp+32] ; mov edx, dest ; mov r8d, object
@@ -1988,6 +2012,8 @@ mod x64 {
                         let data_off =
                             crate::runtime::string_value::FLAT_STRING_DATA_OFFSET as i32;
                         let one_byte = crate::runtime::string_value::STRING_KIND_ONE_BYTE as i8;
+                        let two_byte_kind =
+                            crate::runtime::string_value::STRING_KIND_TWO_BYTE as i8;
                         let units_off = jit_bridge::string_units_offset();
                         dynasm!(ops
                             ; mov rax, QWORD [rcx+object]
@@ -2020,6 +2046,7 @@ mod x64 {
                             ; movzx eax, BYTE [rax+r9+data_off]
                             ; jmp >unit_done
                             ; =>two_byte
+                            ; cmp BYTE [rax+kind_off], two_byte_kind ; jne =>slow
                             ; movzx eax, WORD [rax+r9*2+data_off]
                             ; unit_done:
                             ; cmp eax, 256 ; jae =>slow
@@ -2193,6 +2220,8 @@ mod x64 {
                         let data_off =
                             crate::runtime::string_value::FLAT_STRING_DATA_OFFSET as i32;
                         let one_byte = crate::runtime::string_value::STRING_KIND_ONE_BYTE as i8;
+                        let two_byte_kind =
+                            crate::runtime::string_value::STRING_KIND_TWO_BYTE as i8;
                         let string_kind = crate::runtime::HeapItemKind::StringValue as i8;
                         dynasm!(ops
                             ; mov r9, QWORD [rsp+32] ; mov r9, QWORD [r9+table_off]
@@ -2216,6 +2245,7 @@ mod x64 {
                             ; movzx eax, BYTE [rax+r9+data_off]
                             ; jmp >unit_done
                             ; =>two_byte
+                            ; cmp BYTE [rax+kind_off], two_byte_kind ; jne =>slow
                             ; movzx eax, WORD [rax+r9*2+data_off]
                             ; unit_done:
                             ; mov r10d, eax ; mov rax, QWORD tag ; or rax, r10

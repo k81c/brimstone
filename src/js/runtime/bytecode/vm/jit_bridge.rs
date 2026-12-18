@@ -416,15 +416,36 @@ unsafe extern "win64" fn jit_get_named_property<
                             }
                         },
                     };
-                    let slot = super::jit_state::ic_slot(code_id, pc);
-                    vm.jit.ic_table[slot] = super::jit_state::IcEntry {
-                        key: (code_id << 32) | pc as u64,
+                    // Two-way inline cache: the pair is the even slot
+                    // and its successor. Keep an existing entry for this
+                    // shape, fill a free way next, and otherwise replace
+                    // the second way so the first stays hot.
+                    let key = (code_id << 32) | pc as u64;
+                    let base = super::jit_state::ic_slot(code_id, pc) & !1;
+                    let entry = super::jit_state::IcEntry {
+                        key,
                         shape,
                         proto,
                         guard,
                         location,
                         _pad: 0,
                     };
+                    let slot = if vm.jit.ic_table[base].key == key
+                        && vm.jit.ic_table[base].shape == shape
+                    {
+                        base
+                    } else if vm.jit.ic_table[base + 1].key == key
+                        && vm.jit.ic_table[base + 1].shape == shape
+                    {
+                        base + 1
+                    } else if vm.jit.ic_table[base].key != key {
+                        base
+                    } else if vm.jit.ic_table[base + 1].key != key {
+                        base + 1
+                    } else {
+                        base + 1
+                    };
+                    vm.jit.ic_table[slot] = entry;
                 }
             }
             if STATS {
