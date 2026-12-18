@@ -1586,11 +1586,20 @@ mod x64 {
         direct_link: bool,
         link_short_functions: bool,
     ) -> Option<Code> {
-        let timing = std::env::var_os("BRIMSTONE_JIT_TIMING").map(|_| std::time::Instant::now());
-        let codegen = match std::env::var("BRIMSTONE_JIT_CODEGEN").as_deref() {
-            Ok("b") => Codegen::B,
-            Ok("c") => Codegen::C,
-            Ok("a") => Codegen::A,
+        // Environment switches are read once; checking them per
+        // compile would tax the startup path they measure.
+        static TIMING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static CODEGEN: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        static DUMP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let timing = (*TIMING.get_or_init(|| std::env::var_os("BRIMSTONE_JIT_TIMING").is_some()))
+            .then(std::time::Instant::now);
+        let codegen = match CODEGEN
+            .get_or_init(|| std::env::var("BRIMSTONE_JIT_CODEGEN").ok())
+            .as_deref()
+        {
+            Some("b") => Codegen::B,
+            Some("c") => Codegen::C,
+            Some("a") => Codegen::A,
             _ => Codegen::C,
         };
         let mut stencil_count = 0usize;
@@ -3793,7 +3802,7 @@ mod x64 {
         }
         let code = ops.finalize().ok()?;
         static DUMPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        if std::env::var_os("BRIMSTONE_JIT_DUMP").is_some()
+        if *DUMP.get_or_init(|| std::env::var_os("BRIMSTONE_JIT_DUMP").is_some())
             && DUMPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8
         {
             eprintln!(

@@ -2569,7 +2569,13 @@ impl VM {
                         return None;
                     };
                     if self.jit.stats.native_entries == 0
-                        && std::env::var_os("BRIMSTONE_JIT_TIMING").is_some()
+                        && {
+                            static TIMING: std::sync::OnceLock<bool> =
+                                std::sync::OnceLock::new();
+                            *TIMING.get_or_init(|| {
+                                std::env::var_os("BRIMSTONE_JIT_TIMING").is_some()
+                            })
+                        }
                     {
                         first_entry_start = Some(std::time::Instant::now());
                     }
