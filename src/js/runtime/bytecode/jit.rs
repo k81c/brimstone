@@ -1310,7 +1310,7 @@ mod x64 {
         tier: Option<crate::common::options::JitReadTier>,
         call_site: Option<(usize, usize)>,
         collect_stats: bool,
-        read_helper: unsafe extern "win64" fn(*mut VM, i32, i32, u32) -> u32,
+        read_helper: unsafe extern "win64" fn(*mut VM, i32, i32, u64) -> u32,
         index_helper: unsafe extern "win64" fn(*mut VM, i32, i32, i32) -> u32,
         scope_helper: unsafe extern "win64" fn(*mut VM, i32, u32, u32) -> u32,
         store_scope_helper: unsafe extern "win64" fn(*mut VM, i32, u32, u32) -> u32,
@@ -1323,7 +1323,7 @@ mod x64 {
         resume_named_store: bool,
         combined_named_store: bool,
         gc_helper: unsafe extern "win64" fn(*mut VM, u32),
-        property_helper: unsafe extern "win64" fn(*mut VM, i32, i32, u32) -> u32,
+        property_helper: unsafe extern "win64" fn(*mut VM, i32, i32, u64) -> u32,
         effectful_helper: unsafe extern "win64" fn(
             *mut VM,
             u32,
@@ -1672,65 +1672,186 @@ mod x64 {
                 }
                 Route::SlotAccess => {
                     let dest = reg(0)?;
-                    let (object, key, helper) = match instr.opcode() {
-                        OpCode::GetProperty => (reg(1)?, reg(2)?, index_helper as *const () as i64),
-                        OpCode::GetNamedProperty => (
-                            reg(1)?,
-                            i32::try_from(instr.get_raw_operand_unsigned(3)).ok()?,
-                            read_helper as *const () as i64,
-                        ),
-                        OpCode::LoadFromScope => (
-                            u32::try_from(instr.get_raw_operand_unsigned(1)).ok()? as i32,
-                            u32::try_from(instr.get_raw_operand_unsigned(2)).ok()? as i32,
-                            scope_helper as *const () as i64,
-                        ),
-                        OpCode::StoreToScope => (
-                            u32::try_from(instr.get_raw_operand_unsigned(1)).ok()? as i32,
-                            u32::try_from(instr.get_raw_operand_unsigned(2)).ok()? as i32,
-                            store_scope_helper as *const () as i64,
-                        ),
-                        OpCode::LoadConstant => (
-                            u32::try_from(instr.get_raw_operand_unsigned(1)).ok()? as i32,
-                            0,
-                            constant_helper as *const () as i64,
-                        ),
-                        OpCode::LoadGlobal | OpCode::LoadGlobalOrUnresolved => (
-                            u32::try_from(instr.get_raw_operand_unsigned(2)).ok()? as i32,
-                            0,
-                            global_helper as *const () as i64,
-                        ),
-                        _ => unreachable!(),
-                    };
-                    let read_miss = ops.new_dynamic_label();
-                    match codegen {
-                        Codegen::A => {
+                    if instr.opcode() == OpCode::GetNamedProperty {
+                        let object = reg(1)?;
+                        let cache_index = instr.get_raw_operand_unsigned(3);
+                        let helper = read_helper as *const () as i64;
+                        let read_miss = ops.new_dynamic_label();
+                        // Packed helper argument: cache index | pc | code id.
+                        // The code id keys the inline cache; 0xffffff
+                        // disables filling when it cannot be represented.
+                        let ic_id = if id < 0xff_ffff && cache_index < (1 << 20) {
+                            id
+                        } else {
+                            0xff_ffff
+                        };
+                        let packed = (cache_index as u64)
+                            | ((pc as u64) << 20)
+                            | (ic_id << 40);
+                        let packed = packed as i64;
+                        if tier.is_none() && !collect_stats && ic_id != 0xff_ffff {
+                            // Inline-cache check: receiver must be a pointer
+                            // whose shape matches the entry for this site;
+                            // proto entries also validate the guard cell.
+                            // Object layout: shape at +0, named properties
+                            // at +8. Entry layout is IcEntry in jit_state.
+                            let slow = ops.new_dynamic_label();
+                            let done = ops.new_dynamic_label();
+                            let external = ops.new_dynamic_label();
+                            let own = ops.new_dynamic_label();
+                            let slot = jit_bridge::ic_slot(id, pc) as i32;
+                            let entry_off = slot * 40;
+                            let table_off = jit_bridge::ic_table_offset();
+                            let key = ((id << 32) | pc as u64) as i64;
+                            let true_bits = Value::bool(true).as_raw_bits() as i64;
+                            dynasm!(ops
+                                ; mov rax, QWORD [rcx+object]
+                                ; mov r8, rax ; shr r8, BYTE 48
+                                ; test r8d, r8d ; jnz =>slow
+                                ; mov r8, QWORD [rax]
+                                ; mov r9, QWORD [rsp+32] ; mov r9, QWORD [r9+table_off]
+                                ; mov r10, QWORD key
+                                ; cmp QWORD [r9+entry_off], r10 ; jne =>slow
+                                ; cmp QWORD [r9+entry_off+8], r8 ; jne =>slow
+                                ; cmp QWORD [r9+entry_off+24], BYTE 0 ; je =>own
+                                ; mov r10, QWORD [r9+entry_off+24]
+                                ; mov r11, QWORD true_bits
+                                ; cmp QWORD [r10+8], r11 ; jne =>slow
+                                ; mov rax, QWORD [r9+entry_off+16]
+                                ; =>own
+                                ; mov r10d, DWORD [r9+entry_off+32]
+                                ; test r10d, 0x10000 ; jnz =>external
+                                ; movzx r10d, r10w
+                                ; mov rax, QWORD [rax+r10]
+                                ; mov QWORD [rcx+dest], rax ; jmp =>done
+                                ; =>external ; mov rax, QWORD [rax+8]
+                                ; movzx r10d, r10w
+                                ; mov rax, QWORD [rax+r10]
+                                ; mov QWORD [rcx+dest], rax ; jmp =>done
+                                ; =>slow);
                             dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
-                            ; mov rcx, QWORD [rsp+32] ; mov edx, dest ; mov r8d, object ; mov r9d, key
+                                ; mov rcx, QWORD [rsp+32] ; mov edx, dest ; mov r8d, object
+                                ; mov r9, QWORD packed
+                                ; mov rax, QWORD helper ; call rax
+                                ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
+                                ; test eax, eax ; jz =>read_miss
+                                ; =>done);
+                        } else {
+                            dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
+                                ; mov rcx, QWORD [rsp+32] ; mov edx, dest ; mov r8d, object
+                                ; mov r9, QWORD packed
+                                ; mov rax, QWORD helper ; call rax
+                                ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
+                                ; test eax, eax ; jz =>read_miss);
+                        }
+                        cold.push(ColdBlock::Packed { label: read_miss, kind: 4, pc });
+                    } else if instr.opcode() == OpCode::GetProperty
+                        && tier.is_none()
+                        && !collect_stats
+                    {
+                        // Inline dense array element read. Layouts:
+                        // ObjectValue shape@0, array_properties@16;
+                        // Shape kind@16 (repr(C), HeapItemKind u8);
+                        // DenseArrayProperties shape@0, len@8, data@24
+                        // (InlineArray len@16). Holes (empty) and every
+                        // other case take the helper.
+                        let object = reg(1)?;
+                        let key = reg(2)?;
+                        let helper = index_helper as *const () as i64;
+                        let read_miss = ops.new_dynamic_label();
+                        let slow = ops.new_dynamic_label();
+                        let done = ops.new_dynamic_label();
+                        let array_kind =
+                            crate::runtime::HeapItemKind::ArrayObject as i8;
+                        let dense_kind =
+                            crate::runtime::HeapItemKind::DenseArrayProperties as i8;
+                        let empty_bits = Value::empty().as_raw_bits() as i64;
+                        dynasm!(ops
+                            ; mov rax, QWORD [rcx+object]
+                            ; mov r8, rax ; shr r8, BYTE 48
+                            ; test r8d, r8d ; jnz =>slow
+                            ; mov r8, QWORD [rax]
+                            ; cmp BYTE [r8+16], array_kind ; jne =>slow
+                            ; mov r9, QWORD [rcx+key]
+                            ; mov r11, r9 ; shr r11, BYTE 48
+                            ; cmp r11d, smi_tag ; jne =>slow
+                            ; test r9d, r9d ; js =>slow
+                            ; mov r9d, r9d
+                            ; mov r10, QWORD [rax+16]
+                            ; mov r11, QWORD [r10]
+                            ; cmp BYTE [r11+16], dense_kind ; jne =>slow
+                            ; cmp r9d, DWORD [r10+8] ; jae =>slow
+                            ; mov rax, QWORD [r10+r9*8+24]
+                            ; mov r11, QWORD empty_bits
+                            ; cmp rax, r11 ; je =>slow
+                            ; mov QWORD [rcx+dest], rax ; jmp =>done
+                            ; =>slow
+                            ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
+                            ; mov rcx, QWORD [rsp+32] ; mov edx, dest
+                            ; mov r8d, object ; mov r9d, key
                             ; mov rax, QWORD helper ; call rax
-                            ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48] ; test eax, eax)
+                            ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
+                            ; test eax, eax ; jz =>read_miss
+                            ; =>done);
+                        cold.push(ColdBlock::Packed { label: read_miss, kind: 4, pc });
+                    } else {
+                        let (object, key, helper) = match instr.opcode() {
+                            OpCode::GetProperty => {
+                                (reg(1)?, reg(2)?, index_helper as *const () as i64)
+                            }
+                            OpCode::LoadFromScope => (
+                                u32::try_from(instr.get_raw_operand_unsigned(1)).ok()? as i32,
+                                u32::try_from(instr.get_raw_operand_unsigned(2)).ok()? as i32,
+                                scope_helper as *const () as i64,
+                            ),
+                            OpCode::StoreToScope => (
+                                u32::try_from(instr.get_raw_operand_unsigned(1)).ok()? as i32,
+                                u32::try_from(instr.get_raw_operand_unsigned(2)).ok()? as i32,
+                                store_scope_helper as *const () as i64,
+                            ),
+                            OpCode::LoadConstant => (
+                                u32::try_from(instr.get_raw_operand_unsigned(1)).ok()? as i32,
+                                0,
+                                constant_helper as *const () as i64,
+                            ),
+                            OpCode::LoadGlobal | OpCode::LoadGlobalOrUnresolved => (
+                                u32::try_from(instr.get_raw_operand_unsigned(2)).ok()? as i32,
+                                0,
+                                global_helper as *const () as i64,
+                            ),
+                            _ => unreachable!(),
+                        };
+                        let read_miss = ops.new_dynamic_label();
+                        match codegen {
+                            Codegen::A => {
+                                dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
+                                ; mov rcx, QWORD [rsp+32] ; mov edx, dest ; mov r8d, object ; mov r9d, key
+                                ; mov rax, QWORD helper ; call rax
+                                ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48] ; test eax, eax)
+                            }
+                            Codegen::B => {
+                                stencil_count += 1;
+                                stencil(
+                                    &mut ops,
+                                    B_READ_CALL,
+                                    &[
+                                        (15, &dest.to_le_bytes()),
+                                        (21, &object.to_le_bytes()),
+                                        (27, &key.to_le_bytes()),
+                                        (33, &helper.to_le_bytes()),
+                                    ],
+                                );
+                            }
+                            Codegen::C => {
+                                stencil_count += 1;
+                                c_read(&mut ops, dest, object, key, helper, read_miss);
+                            }
                         }
-                        Codegen::B => {
-                            stencil_count += 1;
-                            stencil(
-                                &mut ops,
-                                B_READ_CALL,
-                                &[
-                                    (15, &dest.to_le_bytes()),
-                                    (21, &object.to_le_bytes()),
-                                    (27, &key.to_le_bytes()),
-                                    (33, &helper.to_le_bytes()),
-                                ],
-                            );
+                        if codegen != Codegen::C {
+                            dynasm!(ops ; jz =>read_miss);
                         }
-                        Codegen::C => {
-                            stencil_count += 1;
-                            c_read(&mut ops, dest, object, key, helper, read_miss);
-                        }
+                        cold.push(ColdBlock::Packed { label: read_miss, kind: 4, pc });
                     }
-                    if codegen != Codegen::C {
-                        dynasm!(ops ; jz =>read_miss);
-                    }
-                    cold.push(ColdBlock::Packed { label: read_miss, kind: 4, pc });
                 }
                 Route::Compare | Route::StrictCompare => {
                     let dest = reg(0)?;
@@ -1848,7 +1969,55 @@ mod x64 {
                         && can_resume_at(successor, successor_pc, successor_route);
                     let after_pc = i32::try_from(successor_pc).ok()?;
                     let miss = ops.new_dynamic_label();
-                    if combined_named_store {
+                    let cache_index = instr.get_raw_operand_unsigned(3);
+                    let ic_id = if id < 0xff_ffff && cache_index < (1 << 20) {
+                        id
+                    } else {
+                        0xff_ffff
+                    };
+                    let packed = ((cache_index as u64)
+                        | ((pc as u64) << 20)
+                        | (ic_id << 40)) as i64;
+                    if !combined_named_store
+                        && tier.is_none()
+                        && !collect_stats
+                        && ic_id != 0xff_ffff
+                    {
+                        // Inline-cache store check, mirroring the read IC.
+                        let slow = ops.new_dynamic_label();
+                        let after_helper = ops.new_dynamic_label();
+                        let external = ops.new_dynamic_label();
+                        let slot = jit_bridge::ic_slot(id, pc) as i32;
+                        let entry_off = slot * 40;
+                        let table_off = jit_bridge::ic_table_offset();
+                        let key = ((id << 32) | pc as u64) as i64;
+                        dynasm!(ops
+                            ; mov rax, QWORD [rcx+object]
+                            ; mov r8, rax ; shr r8, BYTE 48
+                            ; test r8d, r8d ; jnz =>slow
+                            ; mov r8, QWORD [rax]
+                            ; mov r9, QWORD [rsp+32] ; mov r9, QWORD [r9+table_off]
+                            ; mov r10, QWORD key
+                            ; cmp QWORD [r9+entry_off], r10 ; jne =>slow
+                            ; cmp QWORD [r9+entry_off+8], r8 ; jne =>slow
+                            ; cmp QWORD [r9+entry_off+24], BYTE 0 ; jne =>slow
+                            ; mov r10d, DWORD [r9+entry_off+32]
+                            ; mov r11, QWORD [rcx+value]
+                            ; test r10d, 0x10000 ; jnz =>external
+                            ; movzx r10d, r10w
+                            ; mov QWORD [rax+r10], r11 ; jmp =>after_helper
+                            ; =>external ; mov rax, QWORD [rax+8]
+                            ; movzx r10d, r10w
+                            ; mov QWORD [rax+r10], r11 ; jmp =>after_helper
+                            ; =>slow);
+                        dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
+                            ; mov rcx, QWORD [rsp+32] ; mov edx, object ; mov r8d, value
+                            ; mov r9, QWORD packed
+                            ; mov rax, QWORD helper ; call rax
+                            ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
+                            ; test eax, eax ; jz =>miss
+                            ; =>after_helper);
+                    } else if combined_named_store {
                         // Bytecode is bounded to 16 KiB above; cache occupies the low 32 bits,
                         // followed by a 16-bit PC and the two-bit resume state.
                         let offsets = ((value as u32 as u64) << 32 | object as u32 as u64) as i64;
@@ -1875,7 +2044,8 @@ mod x64 {
                             ; mov rcx, QWORD [rsp+40]);
                     } else {
                         dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
-                            ; mov rcx, QWORD [rsp+32] ; mov edx, object ; mov r8d, value ; mov r9d, cache
+                            ; mov rcx, QWORD [rsp+32] ; mov edx, object ; mov r8d, value
+                            ; mov r9, QWORD packed
                             ; mov rax, QWORD helper ; call rax
                             ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
                             ; test eax, eax ; jz =>miss);

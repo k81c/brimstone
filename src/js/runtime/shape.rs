@@ -1126,6 +1126,14 @@ impl ValidityGuard {
         self.inner.get().is_true()
     }
 
+    /// Address of the boxed validity flag, for the JIT inline cache:
+    /// generated code compares the Value at offset 8 (BoxedValue::value)
+    /// against true bits. The pointer is only dereferenced while the
+    /// owning cache entry is live and no GC has run since it was filled.
+    pub fn inner_ptr(&self) -> usize {
+        self.inner.as_ptr().addr()
+    }
+
     fn invalidate(&mut self) {
         self.inner.set(Value::bool(false));
     }

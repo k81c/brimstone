@@ -8,6 +8,21 @@ mod direct_link;
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(in crate::runtime::bytecode) use direct_link::jit_direct_link;
 
+/// Slot of a GetNamedProperty site in the JIT inline-cache table.
+/// Generated code embeds the slot; the helper fills the same slot.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) fn ic_slot(code_id: u64, pc: usize) -> usize {
+    super::jit_state::ic_slot(code_id, pc)
+}
+
+/// Byte offset of the inline-cache table pointer from the VM pointer,
+/// for generated code (which holds the VM in [rsp+32]).
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) fn ic_table_offset() -> i32 {
+    (std::mem::offset_of!(VM, jit) + std::mem::offset_of!(super::jit_state::JitState, ic_table))
+        as i32
+}
+
 /// Direct JIT safepoint: generated code has already spilled all live values to
 /// the VM frame. This is GC-only and must never call JS or reenter the VM.
 /// The C ABI does not permit Rust unwinding across the generated frame; a panic
@@ -40,8 +55,10 @@ unsafe extern "win64" fn jit_set_named_property<const POLYMORPHIC: bool>(
     vm: *mut VM,
     object: i32,
     value: i32,
-    cache: u32,
+    // cache index (20 bits) | bytecode pc (20 bits) | code id (24 bits)
+    packed: u64,
 ) -> u32 {
+    let cache_index = (packed & 0xf_ffff) as usize;
     let vm = unsafe { &mut *vm };
     let fp = vm.fp() as *mut u8;
     let receiver = unsafe { *(fp.offset(object as isize) as *const Value) };
@@ -53,7 +70,7 @@ unsafe extern "win64" fn jit_set_named_property<const POLYMORPHIC: bool>(
     if shape.is_map_mode() || shape.is_prototype_object() {
         return 0;
     }
-    let cache = vm.caches().get(cache as usize);
+    let cache = vm.caches().get(cache_index);
     let (location, poly) = match cache {
         Cache::SetNamedProperty(SetNamedPropertyCache::Own {
             shape: cached_shape,
@@ -85,6 +102,26 @@ unsafe extern "win64" fn jit_set_named_property<const POLYMORPHIC: bool>(
         }
         _ => return 0,
     };
+    // Fill the JIT inline cache for this store site.
+    let code_id = packed >> 40;
+    if code_id != 0xff_ffff {
+        let pc = ((packed >> 20) & 0xf_ffff) as usize;
+        let location_bits = match location {
+            CachedPropertyLocation::Inline { byte_offset } => u32::from(byte_offset),
+            CachedPropertyLocation::External { byte_offset } => {
+                u32::from(byte_offset) | (1 << 16)
+            }
+        };
+        let slot = super::jit_state::ic_slot(code_id, pc);
+        vm.jit.ic_table[slot] = super::jit_state::IcEntry {
+            key: (code_id << 32) | pc as u64,
+            shape: shape.as_ptr().addr(),
+            proto: 0,
+            guard: 0,
+            location: location_bits,
+            _pad: 0,
+        };
+    }
     let value = unsafe { *(fp.offset(value as isize) as *const Value) };
     receiver.set_cached_location_unchecked(location, value);
     if poly {
@@ -262,15 +299,62 @@ unsafe extern "win64" fn jit_get_named_property<
     vm: *mut VM,
     dest: i32,
     object: i32,
-    cache: u32,
+    // cache index (20 bits) | bytecode pc (20 bits) | code id (24 bits);
+    // code id 0xffffff disables inline-cache filling for this site.
+    packed: u64,
 ) -> u32 {
     let vm = unsafe { &mut *vm };
     let fp = vm.fp() as *mut u8;
     let receiver = unsafe { *(fp.offset(object as isize) as *const Value) };
+    let cache_index = (packed & 0xf_ffff) as usize;
     let value = if DEFAULT_READ && receiver.is_pointer() {
-        let cache = vm.caches().get(cache as usize);
+        let cache = vm.caches().get(cache_index);
         let result = VM::try_match_get_named_property_with_entry(cache, receiver);
         if let Some((GetNamedPropertyCacheResult::Data(value), entry)) = result {
+            // Fill the JIT inline cache so generated code can serve this
+            // site without a helper call. Only data properties with a
+            // stable location qualify.
+            let code_id = packed >> 40;
+            if code_id != 0xff_ffff {
+                let pc = ((packed >> 20) & 0xf_ffff) as usize;
+                let filled = match entry {
+                    Some(GetNamedPropertyCache::Own {
+                        shape,
+                        location,
+                        is_accessor: false,
+                    }) => Some((shape.as_ptr().addr(), 0, 0, location)),
+                    Some(GetNamedPropertyCache::Proto {
+                        shape,
+                        guard,
+                        proto,
+                        location,
+                        is_accessor: false,
+                    }) => Some((
+                        shape.as_ptr().addr(),
+                        proto.as_ptr().addr(),
+                        guard.inner_ptr(),
+                        location,
+                    )),
+                    _ => None,
+                };
+                if let Some((shape, proto, guard, location)) = filled {
+                    let location = match location {
+                        CachedPropertyLocation::Inline { byte_offset } => u32::from(byte_offset),
+                        CachedPropertyLocation::External { byte_offset } => {
+                            u32::from(byte_offset) | (1 << 16)
+                        }
+                    };
+                    let slot = super::jit_state::ic_slot(code_id, pc);
+                    vm.jit.ic_table[slot] = super::jit_state::IcEntry {
+                        key: (code_id << 32) | pc as u64,
+                        shape,
+                        proto,
+                        guard,
+                        location,
+                        _pad: 0,
+                    };
+                }
+            }
             if STATS {
                 if matches!(cache, Cache::Polymorphic(_)) {
                     vm.jit.backoff_stats.native_polymorphic_read_hits += 1;
@@ -298,7 +382,7 @@ unsafe extern "win64" fn jit_get_named_property<
     } else if receiver.is_object() {
         let object = receiver.as_object();
         let shape = object.shape_ptr();
-        match vm.caches().get(cache as usize) {
+        match vm.caches().get(cache_index) {
             Cache::GetNamedProperty(GetNamedPropertyCache::Own {
                 shape: cached,
                 location,
@@ -650,7 +734,7 @@ unsafe extern "win64" fn jit_set_named_property_combined(
     let object = offsets as u32 as i32;
     let value = (offsets >> 32) as u32 as i32;
     let cache = site as u32;
-    if unsafe { jit_set_named_property::<false>(vm, object, value, cache) } != 0 {
+    if unsafe { jit_set_named_property::<false>(vm, object, value, u64::from(cache) | (0xff_ffff << 40)) } != 0 {
         return 0;
     }
     let offset = ((site >> NAMED_STORE_PC_SHIFT) & ((1 << NAMED_STORE_PC_BITS) - 1)) as u32;

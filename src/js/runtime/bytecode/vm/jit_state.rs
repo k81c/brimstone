@@ -51,6 +51,35 @@ pub(super) enum Admission {
     ProceedAfterCooldown,
 }
 
+/// One JIT inline-cache entry for a GetNamedProperty site, keyed by
+/// (code id, bytecode pc) packed into `key`. Generated code reads this
+/// layout directly; keep field offsets stable. `proto`/`guard` are zero
+/// for own properties. `location` is the cached byte offset with bit 16
+/// set for external (named-properties array) storage. Entries hold raw
+/// shape/proto/guard addresses, so the table is cleared on every GC
+/// along with the code cache; stale entries from evicted bodies are
+/// harmless because code ids are never reused.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+pub(super) struct IcEntry {
+    pub(super) key: u64,
+    pub(super) shape: usize,
+    pub(super) proto: usize,
+    pub(super) guard: usize,
+    pub(super) location: u32,
+    pub(super) _pad: u32,
+}
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(super) const IC_SLOTS: usize = 1024;
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(super) fn ic_slot(code_id: u64, pc: usize) -> usize {
+    let mixed = code_id.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (pc as u64).wrapping_mul(0x85eb_ca6b);
+    (mixed ^ (mixed >> 29)) as usize & (IC_SLOTS - 1)
+}
+
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) enum FunctionWarmup {
     Counting(u32),
@@ -105,6 +134,8 @@ pub(super) struct JitState {
     pub(super) auto_link: bool,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     admission: Box<[std::cell::Cell<AdmissionSlot>; ADMISSION_SLOTS]>,
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) ic_table: Box<[IcEntry; IC_SLOTS]>,
 }
 
 impl JitState {
@@ -163,6 +194,8 @@ impl JitState {
             auto_link: link == "auto",
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             admission: Box::new(std::array::from_fn(|_| std::cell::Cell::default())),
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+            ic_table: Box::new([IcEntry::default(); IC_SLOTS]),
         }
     }
 
@@ -276,6 +309,7 @@ impl JitState {
         self.hot.clear();
         self.function_hot.clear();
         for slot in self.admission.iter() { slot.set(AdmissionSlot::default()); }
+        self.ic_table.fill(IcEntry::default());
         self.string_units.fill(None);
         self.code_epoch = self.code_epoch.wrapping_add(1);
     }
