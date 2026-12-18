@@ -964,7 +964,7 @@ impl VM {
                     // Does not allocate or throw so the use the local PC
                     let new_pc = self.$func(local_pc, instr);
                     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-                    jit.on_branch(local_pc, new_pc);
+                    jit.on_branch(self, local_pc, new_pc);
                     set_local_pc!(new_pc)
                 }};
             }
@@ -986,7 +986,7 @@ impl VM {
                             let new_pc =
                                 self.try_fuse_conditional_jump(after_pc, instr.dest(), result);
                             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-                            jit.on_branch(after_pc, new_pc);
+                            jit.on_branch(self, after_pc, new_pc);
                             set_local_pc!(new_pc);
                         }
                         None => {

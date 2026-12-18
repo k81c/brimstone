@@ -22,6 +22,7 @@ enum Candidate {
     /// A function entry suppressed by its cooldown mirror; try_enter only
     /// accounts the statistic, without entering try_jit at all.
     SuppressedCooldown,
+    SuppressedReturnCooldown,
 }
 
 /// Keep the candidate off the VM so reentrant dispatch cannot consume it.
@@ -49,11 +50,32 @@ impl Dispatch {
     }
 
     #[inline(always)]
-    pub(super) fn on_branch(&mut self, from: *const u8, to: *const u8) {
-        if self.enabled {
-            self.candidate = (to.addr() < from.addr())
-                .then_some(Candidate::Enter(JitEntryOrigin::Osr, false, None));
+    pub(super) fn on_branch(&mut self, vm: &VM, from: *const u8, to: *const u8) {
+        if !self.enabled || to.addr() >= from.addr() {
+            return;
         }
+        // Decide OSR admission here like on_call: counting, rejected and
+        // cooling-down loop heads never reach try_jit.
+        use super::jit_state::Admission;
+        let function = vm.stack_frame().closure().function_ptr();
+        let bytes = function.bytecode();
+        let base = bytes.as_ptr() as usize;
+        let Some(offset) = to.addr().checked_sub(base) else {
+            return;
+        };
+        if offset >= bytes.len() {
+            return;
+        }
+        self.candidate = match vm.jit.admission_check(base, offset as u32, 32, false) {
+            Admission::Proceed(ready) => {
+                Some(Candidate::Enter(JitEntryOrigin::Osr, false, Some((ready, false))))
+            }
+            Admission::ProceedAfterCooldown => {
+                Some(Candidate::Enter(JitEntryOrigin::Osr, false, Some((true, true))))
+            }
+            Admission::Suppress | Admission::SuppressCounting => None,
+            Admission::SuppressCooldown => Some(Candidate::SuppressedCooldown),
+        };
     }
 
     /// Both ordinary Call paths reach here only after the VM has pushed a JS
@@ -133,9 +155,35 @@ impl Dispatch {
 
     #[inline(always)]
     pub(super) fn on_return(&mut self, vm: &VM, pc: *const u8) {
-        if self.allow_calls && vm.jit.code.may_resume_at(pc.addr()) {
-            self.candidate = Some(Candidate::Enter(JitEntryOrigin::VmReturn, false, None));
+        if !self.allow_calls || !vm.jit.code.may_resume_at(pc.addr()) {
+            return;
         }
+        use super::jit_state::Admission;
+        let function = vm.stack_frame().closure().function_ptr();
+        let bytes = function.bytecode();
+        let base = bytes.as_ptr() as usize;
+        let Some(offset) = pc.addr().checked_sub(base) else {
+            return;
+        };
+        if offset >= bytes.len() {
+            return;
+        }
+        self.candidate = match vm
+            .jit
+            .admission_check(base, (offset as u32) | (1 << 31), 0, false)
+        {
+            Admission::SuppressCooldown => Some(Candidate::SuppressedReturnCooldown),
+            Admission::ProceedAfterCooldown => Some(Candidate::Enter(
+                JitEntryOrigin::VmReturn,
+                false,
+                Some((true, true)),
+            )),
+            _ => Some(Candidate::Enter(
+                JitEntryOrigin::VmReturn,
+                false,
+                Some((true, false)),
+            )),
+        };
     }
 
     /// None leaves the next instruction to the interpreter. Consume the candidate
@@ -146,6 +194,12 @@ impl Dispatch {
             Candidate::Enter(origin, hot_link, ready) => (origin, hot_link, ready),
             Candidate::SuppressedCooldown => {
                 vm.jit.backoff_stats.suppressed_entries += 1;
+                return None;
+            }
+            Candidate::SuppressedReturnCooldown => {
+                if vm.jit.stats_enabled {
+                    vm.jit.backoff_stats.return_suppressed += 1;
+                }
                 return None;
             }
         };

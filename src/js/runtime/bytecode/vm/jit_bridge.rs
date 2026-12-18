@@ -1745,16 +1745,18 @@ impl VM {
             // Return continuations mirror their cooldown in the admission
             // table under a tagged offset, like entry sites.
             let admission_offset = (offset as u32) | (1 << 31);
-            let after_cooldown = match self.jit.admission_check(base, admission_offset, 0, false)
-            {
-                Admission::SuppressCooldown => {
-                    if self.jit.stats_enabled {
-                        self.jit.backoff_stats.return_suppressed += 1;
+            let after_cooldown = match prechecked_admission {
+                Some((_, after_cooldown)) => after_cooldown,
+                None => match self.jit.admission_check(base, admission_offset, 0, false) {
+                    Admission::SuppressCooldown => {
+                        if self.jit.stats_enabled {
+                            self.jit.backoff_stats.return_suppressed += 1;
+                        }
+                        return None;
                     }
-                    return None;
-                }
-                Admission::ProceedAfterCooldown => true,
-                _ => false,
+                    Admission::ProceedAfterCooldown => true,
+                    _ => false,
+                },
             };
             let (code, call_suppressed, remaining) = self.jit.code.enter_return_with_origin(
                 base,
