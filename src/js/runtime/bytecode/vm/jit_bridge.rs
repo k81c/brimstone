@@ -1294,12 +1294,17 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_call_bytecode(
     let activation = JitEffectActivation::capture(vm_ref, bytes.as_ptr());
     unsafe { &mut *result }.account_helper(vm_ref);
     vm_ref.jit.effectful_depth += 1;
+    let code_id = unsafe { &*result }.code_id;
     let completion = unsafe {
         match decoded.width {
-            WidthEnum::Narrow => jit_execute_call_bytecode::<Narrow>(vm, decoded.opcode, operands),
-            WidthEnum::Wide => jit_execute_call_bytecode::<Wide>(vm, decoded.opcode, operands),
+            WidthEnum::Narrow => {
+                jit_execute_call_bytecode::<Narrow>(vm, decoded.opcode, operands, code_id, offset)
+            }
+            WidthEnum::Wide => {
+                jit_execute_call_bytecode::<Wide>(vm, decoded.opcode, operands, code_id, offset)
+            }
             WidthEnum::ExtraWide => {
-                jit_execute_call_bytecode::<ExtraWide>(vm, decoded.opcode, operands)
+                jit_execute_call_bytecode::<ExtraWide>(vm, decoded.opcode, operands, code_id, offset)
             }
         }
     };
@@ -1412,6 +1417,8 @@ unsafe fn jit_execute_call_bytecode<W: Width>(
     vm: *mut VM,
     opcode: OpCode,
     operands: *const u8,
+    code_id: u64,
+    pc: u32,
 ) -> EvalResult<*const u8> {
     macro_rules! call {
         ($instr:ident, $method:ident, pc) => {{
@@ -1441,7 +1448,7 @@ unsafe fn jit_execute_call_bytecode<W: Width>(
                 unsafe { operands.add(std::mem::size_of::<CallWithReceiverInstruction<W>>()) };
             let vm = unsafe { &mut *vm };
             vm.publish_pc(after);
-            if jit_try_char_code_at(vm, &instr) {
+            if jit_try_char_code_at(vm, &instr, code_id, pc) {
                 Ok(after)
             } else {
                 vm.execute_generic_call(&instr)
@@ -1465,7 +1472,12 @@ unsafe fn jit_execute_call_bytecode<W: Width>(
 
 /// Execute only the allocation-free, coercion-free subset of the builtin call.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-fn jit_try_char_code_at<W: Width>(vm: &mut VM, instr: &CallWithReceiverInstruction<W>) -> bool {
+fn jit_try_char_code_at<W: Width>(
+    vm: &mut VM,
+    instr: &CallWithReceiverInstruction<W>,
+    code_id: u64,
+    pc: u32,
+) -> bool {
     use crate::runtime::intrinsics::rust_runtime::{RuntimeFunction, is_builtin_function};
 
     if vm.cx().options.jit_read_tier.is_some() {
@@ -1493,6 +1505,19 @@ fn jit_try_char_code_at<W: Width>(vm: &mut VM, instr: &CallWithReceiverInstructi
         Some(vm.closure().realm_ptr()),
     ) {
         return false;
+    }
+    // Fill the inline cache keyed by this call site; generated code
+    // revalidates method identity, receiver flatness, and bounds.
+    if code_id < 0xff_ffff {
+        let slot = super::jit_state::ic_slot(code_id, pc as usize);
+        vm.jit.ic_table[slot] = super::jit_state::IcEntry {
+            key: (code_id << 32) | u64::from(pc),
+            shape: 0,
+            proto: vm.read_register(instr.function()).as_raw_bits() as usize,
+            guard: 0,
+            location: 1 << 20,
+            _pad: 0,
+        };
     }
     let code_unit = flat.code_unit_at(index);
     vm.write_register(instr.dest(), Value::smi(i32::from(code_unit)));

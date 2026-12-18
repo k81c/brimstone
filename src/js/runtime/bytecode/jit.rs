@@ -2106,6 +2106,61 @@ mod x64 {
                     }
                 }
                 Route::Call | Route::GeneralCall | Route::Effectful => {
+                    if instr.opcode() == OpCode::CallWithReceiver
+                        && instr.get_raw_operand_unsigned(4) == 1
+                        && tier.is_none()
+                        && !collect_stats
+                        && id < 0xff_ffff
+                        && instructions.get(index + 1).is_some()
+                    {
+                        // charCodeAt inline cache: method identity plus
+                        // flat-string bounds, filled by the helper.
+                        let dest = reg(0)?;
+                        let function = reg(1)?;
+                        let receiver = reg(2)?;
+                        let argv = reg(3)?;
+                        let successor_pc = instructions[index + 1].1;
+                        let slow = ops.new_dynamic_label();
+                        let two_byte = ops.new_dynamic_label();
+                        let slot = jit_bridge::ic_slot(id, pc) as i32;
+                        let entry_off = slot * 40;
+                        let table_off = jit_bridge::ic_table_offset();
+                        let key = ((id << 32) | pc as u64) as i64;
+                        let len_off = crate::runtime::string_value::STRING_LEN_OFFSET as i32;
+                        let kind_off = crate::runtime::string_value::STRING_KIND_OFFSET as i32;
+                        let data_off =
+                            crate::runtime::string_value::FLAT_STRING_DATA_OFFSET as i32;
+                        let one_byte = crate::runtime::string_value::STRING_KIND_ONE_BYTE as i8;
+                        let string_kind = crate::runtime::HeapItemKind::StringValue as i8;
+                        dynasm!(ops
+                            ; mov r9, QWORD [rsp+32] ; mov r9, QWORD [r9+table_off]
+                            ; mov r10, QWORD key
+                            ; cmp QWORD [r9+entry_off], r10 ; jne =>slow
+                            ; test DWORD [r9+entry_off+32], 0x100000 ; jz =>slow
+                            ; mov rax, QWORD [rcx+function]
+                            ; cmp QWORD [r9+entry_off+16], rax ; jne =>slow
+                            ; mov rax, QWORD [rcx+receiver]
+                            ; mov r8, rax ; shr r8, BYTE 48
+                            ; test r8d, r8d ; jnz =>slow
+                            ; mov r8, QWORD [rax]
+                            ; cmp BYTE [r8+16], string_kind ; jne =>slow
+                            ; mov r9, QWORD [rcx+argv]
+                            ; mov r11, r9 ; shr r11, BYTE 48
+                            ; cmp r11d, smi_tag ; jne =>slow
+                            ; test r9d, r9d ; js =>slow
+                            ; mov r9d, r9d
+                            ; cmp r9d, DWORD [rax+len_off] ; jae =>slow
+                            ; cmp BYTE [rax+kind_off], one_byte ; jne =>two_byte
+                            ; movzx eax, BYTE [rax+r9+data_off]
+                            ; jmp >unit_done
+                            ; =>two_byte
+                            ; movzx eax, WORD [rax+r9*2+data_off]
+                            ; unit_done:
+                            ; mov r10d, eax ; mov rax, QWORD tag ; or rax, r10
+                            ; mov QWORD [rcx+dest], rax
+                            ; jmp =>labels[&successor_pc]
+                            ; =>slow);
+                    }
                     let successor = instructions.get(index + 1).copied();
                     let can_resume =
                         successor.is_some_and(|(instr, pc, route)| can_resume_at(instr, pc, route));
