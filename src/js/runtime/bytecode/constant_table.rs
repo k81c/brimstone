@@ -17,6 +17,11 @@ pub struct ConstantTable {
     _metadata: [u64; 1],
 }
 
+/// Byte offset of the first constant value, for JIT generated code
+/// (InlineArray header is one usize).
+pub(crate) const CONSTANT_TABLE_DATA_OFFSET: usize =
+    std::mem::offset_of!(ConstantTable, constants) + std::mem::size_of::<usize>();
+
 impl ConstantTable {
     pub fn new(
         cx: Context,

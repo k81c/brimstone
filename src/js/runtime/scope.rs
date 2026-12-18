@@ -34,6 +34,12 @@ pub struct Scope {
     slots: InlineArray<Value>,
 }
 
+/// Byte offsets for JIT generated code: parent scope pointer, and the
+/// first slot value (InlineArray header is one usize).
+pub(crate) const SCOPE_PARENT_OFFSET: usize = std::mem::offset_of!(Scope, parent);
+pub(crate) const SCOPE_SLOTS_DATA_OFFSET: usize =
+    std::mem::offset_of!(Scope, slots) + std::mem::size_of::<usize>();
+
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum ScopeKind {
     Global,

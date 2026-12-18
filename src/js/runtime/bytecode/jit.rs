@@ -1745,6 +1745,56 @@ mod x64 {
                                 ; test eax, eax ; jz =>read_miss);
                         }
                         cold.push(ColdBlock::Packed { label: read_miss, kind: 4, pc });
+                    } else if matches!(
+                        instr.opcode(),
+                        OpCode::LoadFromScope | OpCode::StoreToScope | OpCode::LoadConstant
+                    ) && tier.is_none()
+                    {
+                        // Inline scope/constant access. Frame layout:
+                        // scope at +24, constant table at +32. Scope slot
+                        // data and constant data offsets are exported by
+                        // their defining modules.
+                        match instr.opcode() {
+                            OpCode::LoadConstant => {
+                                let index = instr.get_raw_operand_unsigned(1) as i32;
+                                let data_off =
+                                    crate::runtime::bytecode::constant_table::CONSTANT_TABLE_DATA_OFFSET
+                                        as i32;
+                                dynasm!(ops ; mov rax, QWORD [rcx+32]
+                                    ; mov rax, QWORD [rax+index*8+data_off]
+                                    ; mov QWORD [rcx+dest], rax);
+                            }
+                            OpCode::LoadFromScope => {
+                                let index = instr.get_raw_operand_unsigned(1) as i32;
+                                let depth = instr.get_raw_operand_unsigned(2);
+                                let parent_off =
+                                    crate::runtime::scope::SCOPE_PARENT_OFFSET as i32;
+                                let data_off =
+                                    crate::runtime::scope::SCOPE_SLOTS_DATA_OFFSET as i32;
+                                dynasm!(ops ; mov rax, QWORD [rcx+24]);
+                                for _ in 0..depth {
+                                    dynasm!(ops ; mov rax, QWORD [rax+parent_off]);
+                                }
+                                dynasm!(ops ; mov rax, QWORD [rax+index*8+data_off]
+                                    ; mov QWORD [rcx+dest], rax);
+                            }
+                            _ => {
+                                // StoreToScope: dest operand is the source
+                                // register in this route's encoding.
+                                let index = instr.get_raw_operand_unsigned(1) as i32;
+                                let depth = instr.get_raw_operand_unsigned(2);
+                                let parent_off =
+                                    crate::runtime::scope::SCOPE_PARENT_OFFSET as i32;
+                                let data_off =
+                                    crate::runtime::scope::SCOPE_SLOTS_DATA_OFFSET as i32;
+                                dynasm!(ops ; mov rax, QWORD [rcx+24]);
+                                for _ in 0..depth {
+                                    dynasm!(ops ; mov rax, QWORD [rax+parent_off]);
+                                }
+                                dynasm!(ops ; mov r8, QWORD [rcx+dest]
+                                    ; mov QWORD [rax+index*8+data_off], r8);
+                            }
+                        }
                     } else if instr.opcode() == OpCode::GetProperty
                         && tier.is_none()
                         && !collect_stats
