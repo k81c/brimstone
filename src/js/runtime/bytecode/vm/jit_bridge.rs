@@ -702,13 +702,6 @@ pub(in crate::runtime::bytecode) struct JitHelperResult {
     segment: NativeSegment,
 }
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-impl JitHelperResult {
-    // A Ret without an outstanding linked Call always takes the ordinary exit.
-    pub(in crate::runtime::bytecode) const LINK_DEPTH_OFFSET: usize =
-        std::mem::offset_of!(Self, segment.depth);
-}
-
 /// One logical entry. Its owner pins both code and unwind metadata even when
 /// reentrant VM execution empties the cache. No managed pointers are stored.
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
@@ -719,7 +712,6 @@ struct NativeSegment {
     retry: bool,
     generation: u64,
     budget: u32,
-    depth: u32,
 }
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
@@ -1772,6 +1764,7 @@ impl VM {
                             && self.cx().options.jit_read_tier.is_none()
                             && !self.cx().options.jit_gc_stress
                             && !self.cx().options.jit_direct_gc_stress,
+                        self.jit.link_short_functions,
                     ) else {
                         self.jit.reject_entry(bytes, offset, is_function);
                         return None;
@@ -1814,7 +1807,6 @@ impl VM {
             retry,
             generation,
             budget: super::super::jit::BUDGET,
-            depth: 0,
         }
         .start(offset, resume_target, self.jit.code_epoch);
         self.jit.backoff_stats.physical_entries += 1;
@@ -1830,10 +1822,10 @@ impl VM {
                 run.elapsed().as_nanos()
             );
         }
-        self.finish_segment(&mut helper_result, result)
+        self.finish_segment(&mut helper_result, result, false)
     }
 
-    // Linked boundaries and the final physical exit use identical accounting.
+    // Linked boundaries share exit accounting but do not penalize short function entries.
     // Only committed ordinary calls and prevalidated Ret reach this while the
     // native frame is still live. Neither case can execute JS or collect.
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
@@ -1841,6 +1833,7 @@ impl VM {
         &mut self,
         helper_result: &mut JitHelperResult,
         result: u64,
+        linked: bool,
     ) -> Option<EvalResult<JitDispatchOutcome>> {
         use super::super::jit::{JitExitControl, JitExitKind};
         let NativeSegment { ref code, base, origin, retry, generation, budget, .. } =
@@ -2059,7 +2052,14 @@ impl VM {
                     .instruction_offset
                     .expect("handoff has an origin") as usize
             };
-            if is_entry {
+            if is_entry && linked {
+                code.record_link(
+                    entry_pc,
+                    is_function,
+                    self.cx().options.jit_adaptive_backoff,
+                    generation,
+                );
+            } else if is_entry {
                 code.record_exit(
                     entry_pc,
                     is_function,

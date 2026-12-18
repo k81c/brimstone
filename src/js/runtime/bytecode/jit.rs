@@ -629,12 +629,23 @@ mod windows {
             self.active.get()
         }
 
-        pub fn can_link(&self) -> bool {
-            self.active() && self.backoff.borrow().cooldown == 0
+        pub fn enter(&self) -> Option<(bool, u64)> {
+            self.enter_impl(false)
         }
 
-        pub fn enter(&self) -> Option<(bool, u64)> {
+        // A failed direct link must leave cooldown for ordinary dispatch.
+        pub fn enter_link(&self) -> Option<(bool, u64)> {
+            self.enter_impl(true)
+        }
+
+        fn enter_impl(&self, link: bool) -> Option<(bool, u64)> {
+            if link && !self.active() {
+                return None;
+            }
             let mut backoff = self.backoff.borrow_mut();
+            if link && backoff.cooldown != 0 {
+                return None;
+            }
             let (enter, retry) = backoff.enter();
             if !enter {
                 return None;
@@ -657,6 +668,7 @@ mod windows {
     pub struct Code {
         buffer: ExecutableBuffer,
         continuations: Vec<(usize, usize)>,
+        direct_continuations: Vec<(usize, usize)>,
         entries: Vec<EntrySite>,
         table: Option<Box<RuntimeFunction>>,
         pub id: u64,
@@ -692,10 +704,31 @@ mod windows {
                 .binary_search_by_key(&pc, |&(pc, _)| pc)
                 .ok()?;
             let offset = self.continuations[index].1;
+            self.target_at_offset(offset)
+        }
+
+        pub fn direct_continuation_target(&self, pc: usize) -> Option<*const u8> {
+            let index = self
+                .direct_continuations
+                .binary_search_by_key(&pc, |&(pc, _)| pc)
+                .ok()?;
+            self.target_at_offset(self.direct_continuations[index].1)
+        }
+
+        pub fn target_at_offset(&self, offset: usize) -> Option<*const u8> {
             (offset < self.buffer.len()).then(|| self.buffer.ptr(dynasmrt::AssemblyOffset(offset)))
         }
 
         fn entry_site(&self, pc: usize, is_function: bool) -> Option<&EntrySite> {
+            // The hot function entry is normally first, except when PC 0
+            // is also a loop header. Both admission and exit accounting use it.
+            if is_function && pc == 0 {
+                return self
+                    .entries
+                    .iter()
+                    .take(2)
+                    .find(|site| site.pc == 0 && site.is_function);
+            }
             let index = self
                 .entries
                 .binary_search_by_key(&(pc, is_function), |site| (site.pc, site.is_function))
@@ -712,6 +745,25 @@ mod windows {
             (site.offset < self.buffer.len())
                 .then(|| (site, self.buffer.ptr(dynasmrt::AssemblyOffset(site.offset))))
         }
+        // Successful links keep the physical activation running. Break the
+        // short-exit streak without changing the logical instruction counts.
+        pub fn record_link(&self, pc: usize, is_function: bool, adaptive: bool, generation: u64) {
+            let mut state = self
+                .entry_site(pc, is_function)
+                .expect("invalid linked entry")
+                .backoff
+                .borrow_mut();
+            if adaptive {
+                if state.generation != generation {
+                    return;
+                }
+                state.generation = state.generation.wrapping_add(1);
+            }
+            state.last = None;
+            state.streak = 0;
+            state.delay = 0;
+        }
+
         pub fn record_exit(
             &self,
             entry_pc: usize,
@@ -1109,6 +1161,7 @@ mod windows {
         ) -> u32,
         id: u64,
         direct_link: bool,
+        link_short_functions: bool,
     ) -> Option<Code> {
         let timing = std::env::var_os("BRIMSTONE_JIT_TIMING").map(|_| std::time::Instant::now());
         let codegen = match std::env::var("BRIMSTONE_JIT_CODEGEN").as_deref() {
@@ -1179,39 +1232,47 @@ mod windows {
             .collect();
         osr_entries.sort_unstable();
         osr_entries.dedup();
-        // Function entry and post-call continuations share this filter. OSR does not.
-        let useful_prefix = |index: usize| {
-            instructions[index..]
-                .iter()
-                .take_while(|(_, _, route)| {
-                    !matches!(
-                        route,
-                        Route::Vm
-                            | Route::Return
-                            | Route::Raise
-                            | Route::Suspend
-                            | Route::Jump
-                            | Route::Call
-                            | Route::GeneralCall
-                    )
-                })
-                .take(8)
-                .count()
-                == 8
-        };
-        let has_call_continuation = |call_index: usize| {
-            tier.is_none()
-                && call_index + 1 < instructions.len()
-                && instructions[call_index].2 == Route::GeneralCall
+        // Short wrappers pay off when the boundary is another direct transfer.
+        // Keep them out of the ordinary VM return-site filter.
+        #[derive(PartialEq)]
+        enum Prefix {
+            Long,
+            Linkable,
+            Reject,
+        }
+        let ordinary_call = |index: usize| {
+            instructions[index].2 == Route::GeneralCall
                 && matches!(
-                    instructions[call_index].0.opcode(),
+                    instructions[index].0.opcode(),
                     OpCode::Call | OpCode::CallWithReceiver | OpCode::CallVarargs
                 )
-                && useful_prefix(call_index + 1)
+        };
+        let prefix = |index: usize| {
+            for i in index..index + 8 {
+                let Some((_, _, route)) = instructions.get(i) else {
+                    return Prefix::Reject;
+                };
+                match route {
+                    Route::Return => return Prefix::Linkable,
+                    Route::GeneralCall if ordinary_call(i) => return Prefix::Linkable,
+                    Route::Vm
+                    | Route::Raise
+                    | Route::Suspend
+                    | Route::Jump
+                    | Route::Call
+                    | Route::GeneralCall => return Prefix::Reject,
+                    _ => {}
+                }
+            }
+            Prefix::Long
         };
         let function_entry = tier.is_none()
             && instructions.first().is_some_and(|(_, pc, _)| *pc == 0)
-            && useful_prefix(0);
+            && match prefix(0) {
+                Prefix::Long => true,
+                Prefix::Linkable => direct_link && link_short_functions,
+                Prefix::Reject => false,
+            };
         let eligible = if is_function {
             entry == 0 && function_entry
         } else {
@@ -1239,10 +1300,9 @@ mod windows {
                         .and_then(|delta| pc.checked_add_signed(delta))
                         .is_some_and(|target| labels.contains_key(&target)))
         };
-        // Linear admission is intentionally conservative: branches may exit early or
-        // skip work, but requiring eight potentially useful operations avoids many
-        // immediate exits without attempting control-flow profitability analysis.
+        // Only long prefixes are visible to ordinary return dispatch.
         let mut continuations = Vec::new();
+        let mut direct_continuations = Vec::new();
         let mut entries = Vec::new();
         if nonleaf {
             // Every activation shares this prologue, including return continuations.
@@ -1261,8 +1321,14 @@ mod windows {
             let budget = ops.new_dynamic_label();
             let fallback = ops.new_dynamic_label();
             let unsupported = ops.new_dynamic_label();
-            if index > 0 && has_call_continuation(index - 1) {
-                continuations.push((pc, ops.offset().0));
+            if index > 0 && tier.is_none() && ordinary_call(index - 1) {
+                match prefix(index) {
+                    Prefix::Long => continuations.push((pc, ops.offset().0)),
+                    Prefix::Linkable if direct_link => {
+                        direct_continuations.push((pc, ops.offset().0))
+                    }
+                    _ => {}
+                }
             }
             dynasm!(ops ; =>label ; test edx, edx ; jz =>budget ; dec edx);
             let reg = |n: usize| -> Option<i32> {
@@ -1493,9 +1559,7 @@ mod windows {
                     let result = ((kind as u64) << 32 | pc as u64) as i64;
                     dynasm!(ops ; mov rax, QWORD result);
                     if direct_link && route == Route::Return {
-                        let depth = i32::try_from(JitHelperResult::LINK_DEPTH_OFFSET).ok()?;
-                        dynasm!(ops ; mov r9, QWORD [rsp+56] ; cmp DWORD [r9+depth], BYTE 0
-                            ; je >exit ; jmp =>direct_link_stub);
+                        dynasm!(ops ; jmp =>direct_link_stub);
                     } else {
                         dynasm!(ops ; jmp >exit);
                     }
@@ -1528,7 +1592,7 @@ mod windows {
                         Some(pc as u32),
                         after_pc,
                         (route == Route::GeneralCall).then_some(pc as i32),
-                        (direct_link && has_call_continuation(index)).then_some(direct_link_stub),
+                        (direct_link && route == Route::GeneralCall).then_some(direct_link_stub),
                     );
                 }
                 Route::Store => {
@@ -2115,6 +2179,7 @@ mod windows {
         let result = publish_with_frame(code, if nonleaf { Some(72) } else { None }, id, entry)
             .map(|mut code| {
                 code.continuations = continuations;
+                code.direct_continuations = direct_continuations;
                 code.entries = entries;
                 code.entry_is_function = is_function;
                 code.accepts_links = direct_link;
@@ -2186,6 +2251,7 @@ mod windows {
         Some(Code {
             buffer,
             continuations: Vec::new(),
+            direct_continuations: Vec::new(),
             entries: Vec::new(),
             table,
             id,
@@ -2250,6 +2316,23 @@ mod windows {
         }
 
         #[test]
+        fn direct_only_return_does_not_admit_ordinary_dispatch() {
+            use crate::runtime::bytecode::{code_cache::CodeCache, jit::JitStats};
+            let mut cache = CodeCache::with_limit(1);
+            let mut stats = JitStats::default();
+            let mut code = return_code(1, 7);
+            code.continuations.clear();
+            code.direct_continuations.push((7, 4));
+            cache.insert(0x1000, code, &mut stats);
+            assert!(!cache.may_resume_at(0x1007));
+            assert!(cache.enter_return(0x1000, 7).is_none());
+            assert!(cache.link_return(0x1000, 7).is_some());
+            assert!(cache.link_return(0x1000, 8).is_none());
+            cache.insert(0x2000, return_code(2, 7), &mut stats);
+            assert!(cache.link_return(0x1000, 7).is_none());
+        }
+
+        #[test]
         fn direct_links_reject_an_active_incompatible_cached_body() {
             use crate::runtime::bytecode::{code_cache::CodeCache, jit::JitStats};
 
@@ -2264,6 +2347,44 @@ mod windows {
             assert!(cache.enter_return(0x1000, 7).is_some());
             assert!(cache.link_function(0x1000).is_none());
             assert!(cache.link_return(0x1000, 7).is_none());
+        }
+
+        #[test]
+        fn direct_call_link_preserves_cooldown_for_dispatch() {
+            use crate::runtime::bytecode::{code_cache::CodeCache, jit::JitStats};
+
+            let mut cache = CodeCache::with_limit(1);
+            let mut stats = JitStats::default();
+            let mut code = return_code(1, 7);
+            code.entries.push(EntrySite::new(0, true, 0));
+            cache.insert(0x1000, code, &mut stats);
+            assert!(cache.link_function(0x1000).is_none());
+            for _ in 0..8 {
+                let (code, retry, generation) = cache.enter(0x1000, 0, true).unwrap();
+                code.record_exit(0, true, 9, 3, 0, false, retry, generation);
+            }
+            for _ in 0..64 {
+                assert!(cache.link_function(0x1000).is_none());
+                assert!(cache.enter(0x1000, 0, true).is_none());
+            }
+            assert!(cache.link_function(0x1000).is_some());
+        }
+
+        #[test]
+        fn direct_return_link_checks_offset_bounds_and_replacement() {
+            use crate::runtime::bytecode::{code_cache::CodeCache, jit::JitStats};
+
+            let mut cache = CodeCache::with_limit(1);
+            let mut stats = JitStats::default();
+            let mut invalid = return_code(1, 7);
+            invalid.continuations[0].1 = invalid.buffer.len();
+            cache.insert(0x1000, invalid, &mut stats);
+            assert!(cache.link_return(0x1000, 7).is_none());
+            cache.insert(0x2000, return_code(2, 7), &mut stats);
+            cache.insert(0x1000, return_code(3, 7), &mut stats);
+            let (code, target) = cache.link_return(0x1000, 7).unwrap();
+            assert_eq!(code.id, 3);
+            assert_eq!(Some(target), code.continuation_target(7));
         }
 
         #[test]
@@ -2340,6 +2461,9 @@ mod windows {
             assert!(!other.active());
             assert!(other.enter().is_some());
             assert!(code.entry_target(0, true).unwrap().0.enter().is_some());
+            code.entries.insert(0, EntrySite::new(0, false, 1));
+            assert!(code.entry_target(0, true).unwrap().0.active());
+            assert!(!code.entry_target(0, false).unwrap().0.active());
         }
 
         #[test]

@@ -1,6 +1,105 @@
 use super::*;
 
 #[test]
+fn direct_link_call_with_short_continuation() {
+    const CHILD: &str = "BRIMSTONE_TEST_DIRECT_LINK_SHORT_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "rust::jit::direct_link::direct_link_call_with_short_continuation",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("BRIMSTONE_JIT_DIRECT_LINK", "wide")
+            .env("BRIMSTONE_JIT_FUNCTION_THRESHOLD", "1")
+            .env("BRIMSTONE_JIT_FUNCTION_CACHED_ONLY", "0")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "short continuation child failed: {stdout}\n{stderr}");
+        assert!(stdout.contains("1 passed"), "child test did not run: {stdout}\n{stderr}");
+        return;
+    }
+
+    with_test_context(OptionsBuilder::new().jit(true).jit_stats(true), |mut cx| {
+        eval_checked(
+            cx,
+            r#"
+            let shortEffects = 0;
+            function shortCallee(x) {
+                shortEffects++;
+                x += 1; x += 2; x += 3; x += 4;
+                x -= 1; x -= 2; x -= 3; x -= 4;
+                return x + 1;
+            }
+            function shortCaller(x) {
+                x += 1; x += 2; x += 3; x += 4;
+                x -= 1; x -= 2; x -= 3; x -= 4;
+                return shortCallee(x);
+            }
+            shortCallee(1);
+            shortCaller(1);
+        "#,
+        );
+        let before = cx.vm().jit_backoff_stats();
+        eval_checked(
+            cx,
+            "if (shortCaller(7) !== 8 || shortEffects !== 3) throw Error('short call');",
+        );
+        let after = cx.vm().jit_backoff_stats();
+        assert_eq!(after.linked_calls - before.linked_calls, 1, "{before:?} {after:?}");
+        assert_eq!(after.linked_returns - before.linked_returns, 1, "{before:?} {after:?}");
+
+        // On its first call the cold callee compiles in ordinary dispatch.
+        // Its Ret must be able to find the caller without a linked Call.
+        eval_checked(
+            cx,
+            r#"
+            function cold(x) {
+                x += 1; x += 2; x += 3; x += 4;
+                x -= 1; x -= 2; x -= 3; x -= 4;
+                return x + 2;
+            }
+            function indirect(f, x) {
+                x += 1; x += 2; x += 3; x += 4;
+                x -= 1; x -= 2; x -= 3; x -= 4;
+                return f(x);
+            }
+            indirect(shortCallee, 1); indirect(shortCallee, 2); indirect(shortCallee, 3);
+        "#,
+        );
+        let before = cx.vm().jit_backoff_stats();
+        eval_checked(cx, "if (indirect(cold, 7) !== 9 || shortEffects !== 6) throw Error('cold');");
+        let after = cx.vm().jit_backoff_stats();
+        assert_eq!(after.linked_calls, before.linked_calls);
+        assert_eq!(after.linked_returns - before.linked_returns, 1, "{before:?} {after:?}");
+
+        // Both entries are shorter than the ordinary eight-instruction prefix.
+        // A run longer than the backoff streak must still link both directions.
+        eval_checked(
+            cx,
+            r#"
+            function inc(x) { return x + 1; }
+            function wrapper(x) { return inc(x); }
+            function driveShort(x) {
+                x += 1; x += 2; x += 3; x += 4;
+                x -= 1; x -= 2; x -= 3; x -= 4;
+                return wrapper(x);
+            }
+            driveShort(1); driveShort(2); driveShort(3); driveShort(4);
+        "#,
+        );
+        let before = cx.vm().jit_backoff_stats();
+        eval_checked(cx, &"if (driveShort(8) !== 9) throw Error('chain');".repeat(20));
+        let after = cx.vm().jit_backoff_stats();
+        assert_eq!(after.linked_calls - before.linked_calls, 40);
+        assert_eq!(after.linked_returns - before.linked_returns, 40);
+    });
+}
+
+#[test]
 fn direct_links_preserve_calls_and_fallbacks() {
     const CHILD: &str = "BRIMSTONE_TEST_DIRECT_LINK_CHILD";
     if let Ok(mode) = std::env::var(CHILD) {

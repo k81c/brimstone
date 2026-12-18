@@ -3769,7 +3769,10 @@ fn default_jit_reenters_osr_caller_after_interpreter_return() {
         let effects = 0, catches = 0;
         const marker = {};
         // Keep the return into caller in the VM even once check() gets hot.
-        function small(value) { return check(value); }
+        function small(value) {
+            if (value < 0) throw marker;
+            return check(value);
+        }
         function check(value) {
             effects++;
             if (value === 84) throw marker;
@@ -3956,7 +3959,8 @@ fn return_after_callee_gc_must_rewarm_the_caller() {
             assert!(stats.cache_invalidations > 0 && stats.compilations >= 2, "{stats:?}");
             // At least one activation on each side of collection. Neither
             // stretch alone has enough calls to reach this threshold.
-            let hits = cx.vm().jit_backoff_stats().return_vm_entries;
+            let returns = cx.vm().jit_backoff_stats();
+            let hits = returns.return_vm_entries + returns.return_jit_entries;
             assert!(hits > 140 && hits < 200, "{hits} return entries");
         },
     );

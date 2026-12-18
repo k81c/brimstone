@@ -1,6 +1,5 @@
 //! A tail transfer between two bodies with the same Win64 frame layout.
-//! The VM stack itself is the continuation stack. Only paired normal JS calls
-//! made in this physical activation can use the linked Ret path.
+//! The VM stack itself is the continuation stack.
 
 use super::*;
 use crate::runtime::bytecode::jit::JitExitKind;
@@ -21,7 +20,7 @@ pub(in crate::runtime::bytecode) unsafe extern "C" fn jit_direct_link(
     // No allocation in the managed heap, JS dispatch or code eviction between
     // resolution and the jump. The unchanged cache owns the outgoing body
     // until execution has left its stub. The new segment pins the destination.
-    let Some(Ok(JitDispatchOutcome::Continue { pc, .. })) = vm.finish_segment(result, packed)
+    let Some(Ok(JitDispatchOutcome::Continue { pc, .. })) = vm.finish_segment(result, packed, true)
     else {
         unreachable!("invalid linked frame boundary");
     };
@@ -81,7 +80,6 @@ fn resolve(vm: &mut VM, result: &JitHelperResult, packed: u64) -> Option<JitHelp
         {
             return None;
         }
-        current.code.continuation_target(return_pc)?;
         let (code, retry, generation, target) = vm.jit.code.link_function(base)?;
         vm.jit.backoff_stats.retries += u64::from(retry);
         Some(
@@ -92,11 +90,10 @@ fn resolve(vm: &mut VM, result: &JitHelperResult, packed: u64) -> Option<JitHelp
                 generation,
                 budget,
                 origin: JitEntryOrigin::Function,
-                depth: current.depth + 1,
             }
             .start(0, target, result.code_epoch),
         )
-    } else if kind == JitExitKind::Return as u32 && current.depth > 0 && current.base == base {
+    } else if kind == JitExitKind::Return as u32 && current.base == base {
         // A recursive return to this very site must charge its short exit
         // before testing the site's cooldown in ordinary dispatch.
         if current.origin == JitEntryOrigin::JitReturn
@@ -117,7 +114,6 @@ fn resolve(vm: &mut VM, result: &JitHelperResult, packed: u64) -> Option<JitHelp
                 generation: 0,
                 budget,
                 origin: JitEntryOrigin::JitReturn,
-                depth: current.depth - 1,
             }
             .start(return_pc, target, result.code_epoch),
         )

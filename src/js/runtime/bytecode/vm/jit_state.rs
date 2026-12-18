@@ -33,10 +33,14 @@ pub(super) struct JitState {
     pub(super) function_cached_only: bool,
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     pub(super) direct_link: bool,
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    pub(super) link_short_functions: bool,
 }
 
 impl JitState {
     pub(super) fn new(stats_enabled: bool) -> Self {
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        let link = std::env::var("BRIMSTONE_JIT_DIRECT_LINK").unwrap_or_default();
         Self {
             stats: super::super::jit::JitStats::default(),
             backoff_stats: Default::default(),
@@ -71,7 +75,9 @@ impl JitState {
             function_cached_only: std::env::var("BRIMSTONE_JIT_FUNCTION_CACHED_ONLY")
                 .is_ok_and(|value| value == "1"),
             #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-            direct_link: std::env::var("BRIMSTONE_JIT_DIRECT_LINK").is_ok_and(|value| value == "1"),
+            direct_link: matches!(link.as_str(), "1" | "wide"),
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            link_short_functions: link == "wide",
         }
     }
 

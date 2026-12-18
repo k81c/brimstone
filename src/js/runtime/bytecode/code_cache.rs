@@ -44,6 +44,9 @@ impl ShortCooldown {
 struct ReturnSite {
     owner: Key,
     id: u64,
+    // publish_with_frame bounds the buffer length to u32. An out-of-range
+    // offset maps to u32::MAX, which cannot pass the live buffer check.
+    offset: u32,
     shared: ShortCooldown,
     vm_call: ShortCooldown,
 }
@@ -94,6 +97,11 @@ impl Usage {
     fn touch(&mut self, now: u64) {
         self.hits = self.priority(now).0.saturating_add(1);
         self.last = now;
+    }
+
+    fn admit(&mut self, clock: &mut u64) {
+        *clock = clock.saturating_add(1);
+        self.touch(*clock);
     }
 }
 
@@ -177,12 +185,13 @@ impl CodeCache {
             None
         };
         self.bytes += code.size();
-        for &(pc, _) in code.continuations() {
+        for &(pc, offset) in code.continuations() {
             let addr = key + pc;
             self.filter[(addr >> 6) % FILTER_WORDS] |= 1 << (addr & 63);
             let site = self.returns.entry(addr).or_default();
             site.owner = key;
             site.id = code.id;
+            site.offset = u32::try_from(offset).unwrap_or(u32::MAX);
         }
         if code.entry_target(0, true).is_some() {
             let hash = key >> 3;
@@ -209,8 +218,7 @@ impl CodeCache {
             return None;
         }
         Some(site.enter().map(|(retry, generation)| {
-            self.clock = self.clock.saturating_add(1);
-            usage.touch(self.clock);
+            usage.admit(&mut self.clock);
             (code.clone(), retry, generation, target)
         }))
     }
@@ -259,29 +267,33 @@ impl CodeCache {
     // Failed links fall back to ordinary dispatch. Leave any cooldown for
     // that path to consume exactly once, and never heat a cold target here.
     pub fn link_function(&mut self, base: usize) -> Option<Activation> {
-        let (code, _) = self.entries.get(&base)?;
+        let (code, usage) = self.entries.get_mut(&base)?;
         if !code.accepts_links {
             return None;
         }
-        let (site, _) = code.entry_target(0, true)?;
-        if !site.can_link() {
-            return None;
-        }
-        self.enter_site(base, 0, true, true)?
+        let (site, target) = code.entry_target(0, true)?;
+        let (retry, generation) = site.enter_link()?;
+        usage.admit(&mut self.clock);
+        Some((code.clone(), retry, generation, target))
     }
 
     pub fn link_return(&mut self, base: usize, pc: usize) -> Option<(Rc<Code>, *const u8)> {
-        let site = self.returns.get(&base.checked_add(pc)?)?;
-        if site.owner != base
-            || site.shared.remaining != 0
-            || !self.entries.get(&base)?.0.accepts_links
-        {
+        let addr = base.checked_add(pc)?;
+        let site = self.returns.get(&addr).filter(|site| site.owner == base);
+        let (code, usage) = self.entries.get_mut(&base)?;
+        if !code.accepts_links {
             return None;
         }
-        // enter_return_with_origin also checks the live code ID against the site.
-        let code = self.enter_return_with_origin(base, pc, false).0?;
-        let target = code.continuation_target(pc)?;
-        Some((code, target))
+        let target = if let Some(site) = site {
+            if site.shared.remaining != 0 || code.id != site.id {
+                return None;
+            }
+            code.target_at_offset(site.offset as usize)?
+        } else {
+            code.direct_continuation_target(pc)?
+        };
+        usage.admit(&mut self.clock);
+        Some((code.clone(), target))
     }
 
     // The second result identifies suppression by the VM-only call policy.
@@ -310,8 +322,7 @@ impl CodeCache {
         if code.id != site.id {
             return (None, false);
         }
-        self.clock = self.clock.saturating_add(1);
-        usage.touch(self.clock);
+        usage.admit(&mut self.clock);
         (Some(code.clone()), false)
     }
 
