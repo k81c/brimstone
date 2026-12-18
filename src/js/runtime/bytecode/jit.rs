@@ -397,6 +397,7 @@ impl Backoff {
         adaptive: bool,
         retry: bool,
         generation: u64,
+        short_limit: u32,
     ) {
         // An effectful helper can reenter this same code. Its newer observation
         // takes precedence over the suspended activation, including cooldown.
@@ -413,7 +414,7 @@ impl Backoff {
         } else {
             completed
         };
-        if (reason == 3 || reason == 4 || reason == 5 || boundary) && progress <= 8 {
+        if (reason == 3 || reason == 4 || reason == 5 || boundary) && progress <= short_limit {
             let key = (pc, reason);
             let same = self.last == Some(key);
             if adaptive && retry && same {
@@ -833,7 +834,19 @@ mod x64 {
                 .expect("invalid JIT entry site")
                 .backoff
                 .borrow_mut()
-                .exit(pc, reason, completed, adaptive, retry, generation);
+                .exit(
+                pc,
+                reason,
+                completed,
+                adaptive,
+                retry,
+                generation,
+                // A straight-line function activation completing this few
+                // bytecodes cannot pay for native entry/exit; loop (OSR)
+                // segments keep the tighter limit because the same entry
+                // can run many iterations before exiting.
+                if is_function { 16 } else { 8 },
+            );
         }
         /// The active segment must own this code before invocation and until
         /// exit or tail transfer. The result's resume_target is an internal
@@ -3527,28 +3540,43 @@ mod x64 {
             let mut state = super::super::Backoff::default();
             for _ in 0..8 {
                 assert_eq!(state.enter(), (true, false));
-                state.exit(10, 3, 3, false, false, state.generation);
+                state.exit(10, 3, 3, false, false, state.generation, 8);
             }
             for _ in 0..512 {
                 assert_eq!(state.enter(), (false, false));
             }
             assert_eq!(state.enter(), (true, true));
             for _ in 0..20 {
-                state.exit(10, 2, 1024, false, false, state.generation);
+                state.exit(10, 2, 1024, false, false, state.generation, 8);
                 assert_eq!(state.enter(), (true, false));
             }
             for _ in 0..20 {
-                state.exit(10, 1, 0, false, false, state.generation);
+                state.exit(10, 1, 0, false, false, state.generation, 8);
                 assert_eq!(state.enter(), (true, false));
             }
             for _ in 0..20 {
-                state.exit(10, 3, 9, false, false, state.generation);
+                state.exit(10, 3, 9, false, false, state.generation, 8);
                 assert_eq!(state.enter(), (true, false));
             }
             for i in 0..20 {
-                state.exit(10 + i % 2, 4, 0, false, false, state.generation);
+                state.exit(10 + i % 2, 4, 0, false, false, state.generation, 8);
                 assert_eq!(state.enter(), (true, false));
             }
+        }
+
+        #[test]
+        fn function_short_limit_cools_down_ten_bytecode_activations() {
+            let mut state = super::super::Backoff::default();
+            for _ in 0..8 {
+                assert_eq!(state.enter(), (true, false));
+                // Return boundary: progress is completed - 1 = 9, above the
+                // OSR limit of 8 but within the function limit of 16.
+                state.exit(10, 9, 10, false, false, state.generation, 16);
+            }
+            for _ in 0..512 {
+                assert_eq!(state.enter(), (false, false));
+            }
+            assert_eq!(state.enter(), (true, true));
         }
 
         #[test]
@@ -3556,29 +3584,29 @@ mod x64 {
             let mut state = super::super::Backoff::default();
             for _ in 0..8 {
                 assert_eq!(state.enter(), (true, false));
-                state.exit(10, 3, 8, true, false, state.generation);
+                state.exit(10, 3, 8, true, false, state.generation, 8);
             }
             for delay in [512, 1024, 2048, 4096, 8192, 8192] {
                 for _ in 0..delay {
                     assert_eq!(state.enter(), (false, false));
                 }
                 assert_eq!(state.enter(), (true, true));
-                state.exit(10, 3, 8, true, true, state.generation);
+                state.exit(10, 3, 8, true, true, state.generation, 8);
             }
             for _ in 0..8192 {
                 assert_eq!(state.enter(), (false, false));
             }
             assert_eq!(state.enter(), (true, true));
-            state.exit(11, 3, 8, true, true, state.generation);
+            state.exit(11, 3, 8, true, true, state.generation, 8);
             for _ in 0..7 {
                 assert_eq!(state.enter(), (true, false));
-                state.exit(11, 3, 8, true, false, state.generation);
+                state.exit(11, 3, 8, true, false, state.generation, 8);
             }
             for _ in 0..512 {
                 assert_eq!(state.enter(), (false, false));
             }
             assert_eq!(state.enter(), (true, true));
-            state.exit(11, 3, 9, true, true, state.generation);
+            state.exit(11, 3, 9, true, true, state.generation, 8);
             assert_eq!(state.enter(), (true, false));
             assert_eq!(state.delay, 0);
         }
@@ -3588,7 +3616,7 @@ mod x64 {
             let mut state = super::super::Backoff::default();
             for _ in 0..8 {
                 assert_eq!(state.enter(), (true, false));
-                state.exit(10, 3, 0, true, false, state.generation);
+                state.exit(10, 3, 0, true, false, state.generation, 8);
             }
             for _ in 0..512 {
                 assert_eq!(state.enter(), (false, false));
@@ -3599,9 +3627,9 @@ mod x64 {
             // own cooldown before the older outer activation returns.
             for _ in 0..8 {
                 assert_eq!(state.enter(), (true, false));
-                state.exit(11, 4, 0, true, false, state.generation);
+                state.exit(11, 4, 0, true, false, state.generation, 8);
             }
-            state.exit(10, 3, 0, true, true, outer_generation);
+            state.exit(10, 3, 0, true, true, outer_generation, 8);
             assert_eq!(state.last, Some((11, 4)));
             assert_eq!(state.cooldown, 512);
             assert_eq!(state.delay, 512);
@@ -3609,7 +3637,7 @@ mod x64 {
                 assert_eq!(state.enter(), (false, false));
             }
             assert_eq!(state.enter(), (true, true));
-            state.exit(11, 4, 0, true, true, state.generation);
+            state.exit(11, 4, 0, true, true, state.generation, 8);
             assert_eq!(state.cooldown, 1024);
         }
 
