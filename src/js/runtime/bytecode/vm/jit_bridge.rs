@@ -1185,7 +1185,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_call_bytecode(
     let result = unsafe { &mut *result };
     if let Ok(after_pc) = completion {
         if vm.fp().addr() != activation.fp || vm.sp().addr() != activation.sp {
-            if vm.cx().options.jit_stats
+            if vm.jit.stats_enabled
                 && vm.fp().addr() != activation.fp
                 && matches!(
                     decoded.opcode,
@@ -1373,7 +1373,7 @@ fn jit_try_char_code_at<W: Width>(vm: &mut VM, instr: &CallWithReceiverInstructi
     }
     let code_unit = flat.code_unit_at(index);
     vm.write_register(instr.dest(), Value::smi(i32::from(code_unit)));
-    if vm.cx().options.jit_stats {
+    if vm.jit.stats_enabled {
         vm.jit.backoff_stats.native_char_code_at_hits += 1;
     }
     true
@@ -1571,7 +1571,7 @@ impl VM {
         helper: &JitHelperResult,
         opcode: impl FnOnce() -> OpCode,
     ) {
-        if !self.cx().options.jit_stats {
+        if !self.jit.stats_enabled {
             return;
         }
         if let Some(row) = self.jit.exit_profiles.iter_mut().find(|row| {
@@ -1646,7 +1646,7 @@ impl VM {
             let after_cooldown = match self.jit.admission_check(base, admission_offset, 0, false)
             {
                 Admission::SuppressCooldown => {
-                    if self.cx().options.jit_stats {
+                    if self.jit.stats_enabled {
                         self.jit.backoff_stats.return_suppressed += 1;
                     }
                     return None;
@@ -1668,7 +1668,7 @@ impl VM {
                         ADMISSION_COOLDOWN,
                         u32::from(remaining),
                     );
-                    if self.cx().options.jit_stats {
+                    if self.jit.stats_enabled {
                         self.jit.backoff_stats.return_suppressed += 1;
                         self.jit.backoff_stats.return_vm_call_suppressed +=
                             u64::from(call_suppressed);
@@ -1806,8 +1806,8 @@ impl VM {
                         is_function,
                         self.cx().options.jit_read_tier,
                         self.cx().options.jit_method_call_site,
-                        self.cx().options.jit_stats,
-                        match (self.cx().options.jit_stats, self.cx().options.jit_read_tier) {
+                        self.jit.stats_enabled,
+                        match (self.jit.stats_enabled, self.cx().options.jit_read_tier) {
                             (true, None) => jit_get_named_property::<true, true, true, true>,
                             (false, None) => jit_get_named_property::<false, true, true, true>,
                             (
@@ -1855,7 +1855,7 @@ impl VM {
                             (true, _) => jit_get_named_property::<true, false, false, false>,
                             (false, _) => jit_get_named_property::<false, false, false, false>,
                         },
-                        match (self.cx().options.jit_stats, self.cx().options.jit_read_tier) {
+                        match (self.jit.stats_enabled, self.cx().options.jit_read_tier) {
                             (true, None) => jit_get_index_or_string::<true, true>,
                             (false, None) => jit_get_index_or_string::<false, true>,
                             (
@@ -1890,7 +1890,7 @@ impl VM {
                         jit_numeric,
                         jit_load_constant,
                         jit_load_global,
-                        if self.cx().options.jit_stats {
+                        if self.jit.stats_enabled {
                             jit_null_compare::<true>
                         } else {
                             jit_null_compare::<false>
@@ -1907,7 +1907,7 @@ impl VM {
                         },
                         jit_set_named_property_miss,
                         jit_set_named_property_combined,
-                        if self.cx().options.jit_stats {
+                        if self.jit.stats_enabled {
                             jit_call_with_receiver::<true>
                         } else {
                             jit_call_with_receiver::<false>
@@ -2025,7 +2025,7 @@ impl VM {
                 Some(OpCode::Call | OpCode::CallWithReceiver | OpCode::CallVarargs)
             );
         if call_handoff
-            && self.cx().options.jit_stats
+            && self.jit.stats_enabled
             && let Some(completed) = decoded.completed
         {
             let stats = &mut self.jit.backoff_stats;
@@ -2038,7 +2038,7 @@ impl VM {
             }
         }
         // Capture the raw opcode before terminal execution can move or pop the frame.
-        let profile_opcode = if self.cx().options.jit_stats {
+        let profile_opcode = if self.jit.stats_enabled {
             self.jit.backoff_stats.native_backedges += helper_result.native_backedges;
             Some(helper_result.instruction_opcode.unwrap_or_else(|| {
                 let function = self.stack_frame().closure().function_ptr();
@@ -2516,7 +2516,7 @@ impl VM {
             let vm = &mut *vm;
             let instr = &*instr;
             let after_pc = vm.get_pc_after(instr);
-            let stored = if !vm.cx().options.jit_stats {
+            let stored = if !vm.jit.stats_enabled {
                 vm.execute_set_named_property_fast(instr)
             } else {
                 #[cfg(all(test, feature = "alloc_error"))]

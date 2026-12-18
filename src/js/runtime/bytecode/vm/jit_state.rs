@@ -59,6 +59,10 @@ pub(super) enum FunctionWarmup {
 }
 
 pub(super) struct JitState {
+    /// Snapshot of options.jit_stats at VM creation (the opcode-stats
+    /// allocation already depends on it); kept here so entry/exit paths
+    /// do not chase through the context options per segment.
+    pub(super) stats_enabled: bool,
     pub(super) stats: super::super::jit::JitStats,
     pub(super) backoff_stats: super::super::jit::JitBackoffStats,
     pub(super) opcode_stats: Option<Box<[super::super::jit::JitOpcodeStats; OpCode::ALL.len()]>>,
@@ -103,6 +107,7 @@ impl JitState {
         #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
         let direct_link = matches!(link.as_str(), "1" | "wide" | "auto");
         Self {
+            stats_enabled,
             stats: super::super::jit::JitStats::default(),
             backoff_stats: Default::default(),
             opcode_stats: stats_enabled.then(|| Box::new([Default::default(); OpCode::ALL.len()])),

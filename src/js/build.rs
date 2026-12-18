@@ -49,10 +49,14 @@ impl Emitter {
     fn finish(&self) -> String {
         let mut out = format!("let mut bytes = {:?};\n", self.bytes);
         for &(name, offset, width) in &self.holes {
-            out.push_str(&format!(
-                "let patch: [u8; {width}] = {name}.to_le_bytes();\nbytes[{offset}..{}].copy_from_slice(&patch);\n",
-                offset + width
-            ));
+            if width == 1 {
+                out.push_str(&format!("bytes[{offset}] = {name} as u8;\n"));
+            } else {
+                out.push_str(&format!(
+                    "let patch: [u8; {width}] = {name}.to_le_bytes();\nbytes[{offset}..{}].copy_from_slice(&patch);\n",
+                    offset + width
+                ));
+            }
         }
         out.push_str("ops.extend(bytes);\n");
         for &(label, field) in &self.branches {
@@ -62,15 +66,22 @@ impl Emitter {
         }
         out
     }
-    fn load(&mut self, offset: &'static str, save: &[u8]) {
-        self.bytes(&[0x48, 0x8b, 0x81]);
+    // Load a SMI payload into r9d (left) or r10d (right), branching to
+    // fallback for non-SMI. RAX is the tag-check scratch.
+    fn load(&mut self, offset: &'static str, right: bool) {
+        // mov r9/r10, [rcx+offset]
+        self.bytes(if right { &[0x4c, 0x8b, 0x91] } else { &[0x4c, 0x8b, 0x89] });
         self.i32(offset);
-        self.bytes(&[0x49, 0x89, 0xc0, 0x49, 0xc1, 0xe8, 48, 0x41, 0x81, 0xf8]);
+        // mov rax, r9/r10 ; shr rax, 48 ; cmp eax, smi_tag
+        self.bytes(if right { &[0x4c, 0x89, 0xd0] } else { &[0x4c, 0x89, 0xc8] });
+        self.bytes(&[0x48, 0xc1, 0xe8, 48, 0x3d]);
         self.i32("smi_tag");
         self.branch("jne", "fallback");
-        self.bytes(save);
     }
     fn store(&mut self) {
+        // movabs rax, tag ; or rax, r9 ; mov [rcx+dest], rax
+        // (A 32-bit mov into EAX would zero the tag bits, so the tag must
+        // be materialized; there is no cheaper correct sequence.)
         self.bytes(&[0x48, 0xb8]);
         self.i64("tag");
         self.bytes(&[0x4c, 0x09, 0xc8, 0x48, 0x89, 0x81]);
@@ -81,27 +92,28 @@ fn typed_emitters() -> String {
     let mut out = String::new();
     let args = "ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>";
     let label = "dynasmrt::DynamicLabel";
-    for (name, opcode, immediate, overflow) in [
-        ("add_reg", 0x01, false, true),
-        ("sub_reg", 0x29, false, true),
-        ("add_imm", 0x01, true, true),
-        ("sub_imm", 0x29, true, true),
-        ("and_reg", 0x21, false, false),
-        ("and_imm", 0x21, true, false),
-        ("or_reg", 0x09, false, false),
-        ("or_imm", 0x09, true, false),
-        ("xor_reg", 0x31, false, false),
-        ("xor_imm", 0x31, true, false),
+    for (name, opcode, imm_modrm, immediate, overflow) in [
+        ("add_reg", 0x01, 0xc1, false, true),
+        ("sub_reg", 0x29, 0xe9, false, true),
+        ("add_imm", 0x01, 0xc1, true, true),
+        ("sub_imm", 0x29, 0xe9, true, true),
+        ("and_reg", 0x21, 0xe1, false, false),
+        ("and_imm", 0x21, 0xe1, true, false),
+        ("or_reg", 0x09, 0xc9, false, false),
+        ("or_imm", 0x09, 0xc9, true, false),
+        ("xor_reg", 0x31, 0xf1, false, false),
+        ("xor_imm", 0x31, 0xf1, true, false),
     ] {
         let mut e = Emitter::default();
-        e.load("left", &[0x41, 0x89, 0xc1]);
+        e.load("left", false);
         if immediate {
-            e.bytes(&[0x41, 0xba]);
+            // op r9d, imm32
+            e.bytes(&[0x41, 0x81, imm_modrm]);
             e.i32("right");
         } else {
-            e.load("right", &[0x41, 0x89, 0xc2]);
+            e.load("right", true);
+            e.bytes(&[0x45, opcode, 0xd1]);
         }
-        e.bytes(&[0x45, opcode, 0xd1]);
         if overflow {
             e.branch("jo", "fallback");
         }
@@ -117,17 +129,19 @@ fn typed_emitters() -> String {
         ("shr_imm", 0xe9, true, true),
     ] {
         let mut e = Emitter::default();
-        e.load("left", &[0x41, 0x89, 0xc1]);
+        e.load("left", false);
         if immediate {
-            e.bytes(&[0x41, 0xba]);
-            e.i32("right");
+            // shift r9d, imm8 (the count is masked to 5 bits by hardware,
+            // matching JS shift semantics); RCX is never touched.
+            e.bytes(&[0x41, 0xc1, operation]);
+            e.hole("right", 1);
         } else {
-            e.load("right", &[0x41, 0x89, 0xc2]);
+            e.load("right", true);
+            // Save the frame before using CL; restore it before any exit or store.
+            e.bytes(&[
+                0x49, 0x89, 0xcb, 0x44, 0x89, 0xd1, 0x41, 0xd3, operation, 0x4c, 0x89, 0xd9,
+            ]);
         }
-        // Save the frame before using CL; restore it before any exit or store.
-        e.bytes(&[
-            0x49, 0x89, 0xcb, 0x44, 0x89, 0xd1, 0x41, 0xd3, operation, 0x4c, 0x89, 0xd9,
-        ]);
         if logical {
             e.bytes(&[0x45, 0x85, 0xc9]);
             e.branch("js", "fallback");
@@ -137,12 +151,12 @@ fn typed_emitters() -> String {
     }
     for (name, immediate) in [("mul_reg", false), ("mul_imm", true)] {
         let mut e = Emitter::default();
-        e.load("left", &[0x41, 0x89, 0xc1]);
+        e.load("left", false);
         if immediate {
             e.bytes(&[0x41, 0xba]);
             e.i32("right");
         } else {
-            e.load("right", &[0x41, 0x89, 0xc2]);
+            e.load("right", true);
         }
         e.bytes(&[0x45, 0x89, 0xcb, 0x45, 0x31, 0xd3, 0x45, 0x0f, 0xaf, 0xca]);
         e.branch("jo", "fallback");
@@ -155,8 +169,8 @@ fn typed_emitters() -> String {
         out.push_str(&format!("fn c_{name}({args}, dest: i32, left: i32, right: i32, smi_tag: i32, tag: i64, fallback: {label}) {{ {} }}\n", e.finish()));
     }
     let mut e = Emitter::default();
-    e.load("left", &[0x41, 0x89, 0xc1]);
-    e.load("right", &[0x41, 0x89, 0xc2]);
+    e.load("left", false);
+    e.load("right", true);
     out.push_str(&format!("fn c_compare_load({args}, left: i32, right: i32, smi_tag: i32, fallback: {label}) {{ {} }}\n", e.finish()));
     let mut e = Emitter::default();
     e.bytes(&[

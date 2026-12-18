@@ -286,7 +286,7 @@ fn direct_links_preserve_calls_and_fallbacks() {
                         return sum;
                     }
                     for (let i = 0; i < 100; i++) risky(i);
-                    if (guarded(240) !== 37320 || effects !== 1640)
+                    if (guarded(2000) !== 2071000 || effects !== 3400)
                         throw Error('warm risky caller');
                 "#,
                 );
@@ -300,9 +300,9 @@ fn direct_links_preserve_calls_and_fallbacks() {
                     riskMode = 1;
                     let caught = false;
                     try { guarded(100); } catch (e) { caught = e.message === 'expected'; }
-                    if (!caught || effects !== 1716) throw Error('callee exception');
+                    if (!caught || effects !== 3476) throw Error('callee exception');
                     riskMode = 2;
-                    if (guarded(180) !== 22590 || effects !== 1896)
+                    if (guarded(180) !== 22590 || effects !== 3656)
                         throw Error('GC during callee');
                     function recur(n) {
                         if (n === 0) return 0;
@@ -312,7 +312,7 @@ fn direct_links_preserve_calls_and_fallbacks() {
                         return x;
                     }
                     if (recur(50) !== 1800) throw Error('recursive calls');
-                    if (caller(1200) !== 763800 || effects !== 3096)
+                    if (caller(1200) !== 763800 || effects !== 4856)
                         throw Error('calls after GC');
                 "#,
                 );

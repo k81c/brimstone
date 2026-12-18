@@ -22,7 +22,7 @@ const AUTO_LINK_HITS: u8 = 8;
 #[derive(Default)]
 struct ShortCooldown {
     short: u8,
-    remaining: u8,
+    remaining: u16,
 }
 
 impl ShortCooldown {
@@ -41,7 +41,7 @@ impl ShortCooldown {
             self.short += 1;
             if self.short == 8 {
                 self.short = 0;
-                self.remaining = 64;
+                self.remaining = 512;
             }
         }
     }
@@ -112,6 +112,9 @@ impl Usage {
 struct CachedBody {
     code: Rc<Code>,
     usage: Cell<Usage>,
+    /// Function-entry site index and target, resolved once at insert so
+    /// direct links do not search the entry table per call.
+    function_entry: Option<(usize, *const u8)>,
 }
 
 impl CachedBody {
@@ -126,8 +129,8 @@ impl CachedBody {
         if !self.code.accepts_links {
             return None;
         }
-        let (site, target) = self.code.entry_target(0, true)?;
-        let (retry, generation) = site.enter_link()?;
+        let (index, target) = self.function_entry?;
+        let (retry, generation) = self.code.site_at(index).enter_link()?;
         self.admit(clock, shift);
         Some((self.code.clone(), retry, generation, target))
     }
@@ -171,8 +174,22 @@ impl LinkOpportunity {
     }
 }
 
+/// One-entry cache for the most recent enter_site lookup. Call-heavy
+/// loops re-enter the same site every iteration; identity is revalidated
+/// by exact key match, and the cache is dropped on eviction of its base
+/// and on clear (GC), the only ways a cached body can be replaced.
+struct LastEntry {
+    base: Key,
+    pc: usize,
+    is_function: bool,
+    body: Rc<CachedBody>,
+    site_index: usize,
+    target: *const u8,
+}
+
 pub(super) struct CodeCache {
     entries: FxHashMap<Key, Rc<CachedBody>>,
+    last_entry: Option<LastEntry>,
     link_hints: Option<Box<[Option<LinkHint>; LINK_SLOTS]>>,
     link_opportunities: Option<Box<[LinkOpportunity; LINK_SLOTS]>>,
     usage_shift: u32,
@@ -218,6 +235,7 @@ impl CodeCache {
         assert!((1..=AUTO_LIMIT).contains(&limit));
         Self {
             entries: FxHashMap::default(),
+            last_entry: None,
             link_hints: None,
             link_opportunities: None,
             usage_shift: 8,
@@ -262,6 +280,9 @@ impl CodeCache {
             }
             self.bytes -= removed.code.size();
             stats.cache_evictions += 1;
+            if self.last_entry.as_ref().is_some_and(|last| last.base == old) {
+                self.last_entry = None;
+            }
             Some(old)
         } else {
             None
@@ -279,8 +300,16 @@ impl CodeCache {
             let hash = key >> 3;
             self.function_filter[(hash >> 6) % FILTER_WORDS] |= 1 << (hash & 63);
         }
-        self.entries
-            .insert(key, Rc::new(CachedBody { code: Rc::new(code), usage: Cell::default() }));
+        if self.last_entry.as_ref().is_some_and(|last| last.base == key) {
+            self.last_entry = None;
+        }
+        let function_entry = code
+            .entry_target_indexed(0, true)
+            .map(|(index, _, target)| (index, target));
+        self.entries.insert(
+            key,
+            Rc::new(CachedBody { code: Rc::new(code), usage: Cell::default(), function_entry }),
+        );
         stats.cache_peak_entries = stats.cache_peak_entries.max(self.entries.len());
         stats.cache_peak_code_bytes = stats.cache_peak_code_bytes.max(self.bytes);
         victim
@@ -296,15 +325,38 @@ impl CodeCache {
         is_function: bool,
         require_active: bool,
     ) -> Option<Result<Activation, u16>> {
-        let body = self.entries.get(&base)?;
-        let code = &body.code;
-        let (site, target) = code.entry_target(pc, is_function)?;
+        if let Some(last) = &self.last_entry
+            && last.base == base
+            && last.pc == pc
+            && last.is_function == is_function
+        {
+            let body = last.body.clone();
+            let site = body.code.site_at(last.site_index);
+            if require_active && !site.active() {
+                return None;
+            }
+            let target = last.target;
+            return Some(site.enter().map(|(retry, generation)| {
+                body.admit(&mut self.clock, self.usage_shift);
+                (body.code.clone(), retry, generation, target)
+            }));
+        }
+        let body = self.entries.get(&base)?.clone();
+        let (site_index, site, target) = body.code.entry_target_indexed(pc, is_function)?;
+        self.last_entry = Some(LastEntry {
+            base,
+            pc,
+            is_function,
+            body: body.clone(),
+            site_index,
+            target,
+        });
         if require_active && !site.active() {
             return None;
         }
         Some(site.enter().map(|(retry, generation)| {
             body.admit(&mut self.clock, self.usage_shift);
-            (code.clone(), retry, generation, target)
+            (body.code.clone(), retry, generation, target)
         }))
     }
 
@@ -316,12 +368,30 @@ impl CodeCache {
         pc: usize,
         is_function: bool,
     ) -> Option<Activation> {
-        let body = self.entries.get(&base)?;
-        let code = &body.code;
-        let (site, target) = code.entry_target(pc, is_function)?;
+        if let Some(last) = &self.last_entry
+            && last.base == base
+            && last.pc == pc
+            && last.is_function == is_function
+        {
+            let body = last.body.clone();
+            let (retry, generation) =
+                body.code.site_at(last.site_index).enter_after_cooldown();
+            body.admit(&mut self.clock, self.usage_shift);
+            return Some((body.code.clone(), retry, generation, last.target));
+        }
+        let body = self.entries.get(&base)?.clone();
+        let (site_index, site, target) = body.code.entry_target_indexed(pc, is_function)?;
+        self.last_entry = Some(LastEntry {
+            base,
+            pc,
+            is_function,
+            body: body.clone(),
+            site_index,
+            target,
+        });
         let (retry, generation) = site.enter_after_cooldown();
         body.admit(&mut self.clock, self.usage_shift);
-        Some((code.clone(), retry, generation, target))
+        Some((body.code.clone(), retry, generation, target))
     }
 
     #[cfg(test)]
@@ -483,7 +553,7 @@ impl CodeCache {
             } else {
                 0
             });
-            return (None, call_suppressed, u16::from(remaining));
+            return (None, call_suppressed, remaining);
         }
         let Some(body) = self.entries.get(&site.owner) else {
             return (None, false, 0);
@@ -524,6 +594,7 @@ impl CodeCache {
             stats.cache_invalidations += 1;
         }
         self.entries.clear();
+        self.last_entry = None;
         if let Some(hints) = &mut self.link_hints {
             hints.fill_with(|| None);
         }
@@ -553,7 +624,7 @@ mod tests {
             assert_eq!(site.admit(false, true), (true, false));
             site.observe(Some(8), false, false, 24);
         }
-        for _ in 0..64 {
+        for _ in 0..512 {
             assert_eq!(site.admit(false, true), (false, false));
         }
         assert_eq!(site.admit(false, true), (true, false));
@@ -573,7 +644,7 @@ mod tests {
         for _ in 0..8 {
             site.observe(Some(16), true, true, 24);
         }
-        for _ in 0..64 {
+        for _ in 0..512 {
             assert_eq!(site.admit(true, true), (false, true));
         }
         assert_eq!(site.admit(true, true), (true, false));
@@ -585,7 +656,7 @@ mod tests {
         for _ in 0..8 {
             site.observe(Some(8), true, true, 24);
         }
-        for _ in 0..64 {
+        for _ in 0..512 {
             assert_eq!(site.admit(true, true), (false, true));
         }
         assert_eq!(site.admit(true, true), (true, false));
@@ -602,10 +673,10 @@ mod tests {
             site.observe(Some(16), false, false, 24);
         }
         site.observe(Some(16), true, true, 24);
-        for _ in 0..64 {
+        for _ in 0..512 {
             assert_eq!(site.admit(false, true), (true, false));
         }
-        for _ in 0..64 {
+        for _ in 0..512 {
             assert_eq!(site.admit(true, true), (false, true));
         }
         assert_eq!(site.admit(true, true), (true, false));
