@@ -36,11 +36,20 @@ extend_object! {
     }
 }
 
+#[repr(u8)]
 pub enum ArrayIteratorKind {
     Key,
     Value,
     KeyAndValue,
 }
+
+/// Field offsets for the JIT inline cache path, which reads the
+/// iterator state directly in generated code.
+pub const ARRAY_ITERATOR_ARRAY_OFFSET: usize = std::mem::offset_of!(ArrayIteratorObject, array);
+pub const ARRAY_ITERATOR_KIND_OFFSET: usize = std::mem::offset_of!(ArrayIteratorObject, kind);
+pub const ARRAY_ITERATOR_DONE_OFFSET: usize = std::mem::offset_of!(ArrayIteratorObject, is_done);
+pub const ARRAY_ITERATOR_INDEX_OFFSET: usize =
+    std::mem::offset_of!(ArrayIteratorObject, current_index);
 
 impl ArrayIteratorObject {
     pub fn new(

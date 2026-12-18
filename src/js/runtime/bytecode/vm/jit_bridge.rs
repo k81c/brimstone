@@ -1607,6 +1607,101 @@ unsafe fn jit_execute_call_bytecode<W: Width>(
     }
 }
 
+
+/// Fast path for IteratorNext over a dense array with the intrinsic
+/// %ArrayIteratorPrototype%.next: writes value/is_done directly,
+/// avoiding the result-object allocation and the builtin call.
+/// Packed arguments carry frame byte offsets and the site identity;
+/// on success the inline cache is filled for generated code. Any
+/// other shape of iterator returns 0 and the effectful helper
+/// executes the original instruction.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_try_iterator_next(
+    vm: *mut VM,
+    dest_offsets: u64,
+    source_offsets: u64,
+    site: u64,
+) -> u32 {
+    use crate::runtime::{
+        HeapItemKind,
+        intrinsics::{
+            array_iterator_object::{
+                ARRAY_ITERATOR_ARRAY_OFFSET, ARRAY_ITERATOR_DONE_OFFSET,
+                ARRAY_ITERATOR_INDEX_OFFSET, ARRAY_ITERATOR_KIND_OFFSET, ArrayIteratorKind,
+            },
+            rust_runtime::{RuntimeFunction, is_builtin_function},
+        },
+    };
+    let vm = unsafe { &mut *vm };
+    let fp = vm.fp() as *mut u8;
+    let read = |offset: u64| unsafe { *(fp.offset(offset as u32 as i32 as isize) as *const Value) };
+    let iterator = read(source_offsets);
+    let next_method = read(source_offsets >> 32);
+    if !iterator.is_object() {
+        return 0;
+    }
+    let iterator = iterator.as_object();
+    if iterator.shape_ptr().kind() != HeapItemKind::ArrayIteratorObject {
+        return 0;
+    }
+    if !is_builtin_function(
+        next_method,
+        RuntimeFunction::ArrayIteratorPrototype_next,
+        Some(vm.closure().realm_ptr()),
+    ) {
+        return 0;
+    }
+    let base = iterator.as_ptr() as *mut u8;
+    let kind = unsafe { *base.add(ARRAY_ITERATOR_KIND_OFFSET) };
+    if kind != ArrayIteratorKind::Value as u8 {
+        return 0;
+    }
+    let is_done = unsafe { &mut *base.add(ARRAY_ITERATOR_DONE_OFFSET) };
+    let index = unsafe { &mut *(base.add(ARRAY_ITERATOR_INDEX_OFFSET) as *mut usize) };
+    let (value, done) = if *is_done != 0 {
+        (Value::undefined(), true)
+    } else {
+        let array = unsafe { *(base.add(ARRAY_ITERATOR_ARRAY_OFFSET) as *const HeapPtr<ObjectValue>) };
+        if array.shape_ptr().kind() != HeapItemKind::ArrayObject {
+            return 0;
+        }
+        let Some(dense) = array.array_properties().as_dense_opt() else {
+            return 0;
+        };
+        if *index >= dense.len() as usize {
+            *is_done = 1;
+            (Value::undefined(), true)
+        } else {
+            let element = dense.get_unchecked(*index as u32);
+            if element.is_empty() {
+                return 0;
+            }
+            *index += 1;
+            (element, false)
+        }
+    };
+    // Fill the inline cache for generated code.
+    let code_id = site >> 32;
+    if code_id < 0xff_ffff {
+        let pc = site as u32 as usize;
+        let slot = super::jit_state::ic_slot(code_id, pc);
+        vm.jit.ic_table[slot] = super::jit_state::IcEntry {
+            key: (code_id << 32) | pc as u64,
+            shape: iterator.shape_ptr().as_ptr().addr(),
+            proto: next_method.as_raw_bits() as usize,
+            guard: 0,
+            location: 1 << 23,
+            _pad: 0,
+        };
+    }
+    unsafe {
+        *(fp.offset(dest_offsets as u32 as i32 as isize) as *mut Value) = value;
+        *(fp.offset((dest_offsets >> 32) as u32 as i32 as isize) as *mut Value) =
+            Value::bool(done);
+    }
+    1
+}
+
 /// Execute only the allocation-free, coercion-free subset of the builtin call.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 fn jit_try_char_code_at<W: Width>(

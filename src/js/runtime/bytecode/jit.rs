@@ -2211,6 +2211,101 @@ mod x64 {
                     }
                 }
                 Route::Call | Route::GeneralCall | Route::Effectful => {
+                    if instr.opcode() == OpCode::IteratorNext
+                        && tier.is_none()
+                        && !collect_stats
+                        && id < 0xff_ffff
+                        && instructions.get(index + 1).is_some()
+                    {
+                        // Array iterator inline cache: iterator shape
+                        // plus next-method identity, filled by the
+                        // helper after validating the intrinsic next.
+                        // Generated code revalidates kind, array kind,
+                        // denseness, bounds and holes per step.
+                        use crate::runtime::intrinsics::array_iterator_object::{
+                            ARRAY_ITERATOR_ARRAY_OFFSET, ARRAY_ITERATOR_DONE_OFFSET,
+                            ARRAY_ITERATOR_INDEX_OFFSET, ARRAY_ITERATOR_KIND_OFFSET,
+                        };
+                        let value = reg(0)?;
+                        let is_done = reg(1)?;
+                        let iterator = reg(2)?;
+                        let next_method = reg(3)?;
+                        let successor_pc = instructions[index + 1].1;
+                        let slow = ops.new_dynamic_label();
+                        let done_path = ops.new_dynamic_label();
+                        let done_set = ops.new_dynamic_label();
+                        let slot = jit_bridge::ic_slot(id, pc) as i32;
+                        let entry_off = slot * 40;
+                        let table_off = jit_bridge::ic_table_offset();
+                        let key = ((id << 32) | pc as u64) as i64;
+                        let array_kind =
+                            crate::runtime::HeapItemKind::ArrayObject as i8;
+                        let dense_kind =
+                            crate::runtime::HeapItemKind::DenseArrayProperties as i8;
+                        let empty_bits = Value::empty().as_raw_bits() as i64;
+                        let undefined_bits = Value::undefined().as_raw_bits() as i64;
+                        let true_bits = Value::bool(true).as_raw_bits() as i64;
+                        let false_bits = Value::bool(false).as_raw_bits() as i64;
+                        let array_off = ARRAY_ITERATOR_ARRAY_OFFSET as i32;
+                        let kind_off = ARRAY_ITERATOR_KIND_OFFSET as i32;
+                        let done_off = ARRAY_ITERATOR_DONE_OFFSET as i32;
+                        let index_off = ARRAY_ITERATOR_INDEX_OFFSET as i32;
+                        dynasm!(ops
+                            ; mov rax, QWORD [rcx+iterator]
+                            ; mov r8, rax ; shr r8, BYTE 48
+                            ; test r8d, r8d ; jnz =>slow
+                            ; mov r8, QWORD [rax]
+                            ; mov r9, QWORD [rsp+32] ; mov r9, QWORD [r9+table_off]
+                            ; lea r9, [r9+entry_off]
+                            ; mov r10, QWORD key
+                            ; cmp QWORD [r9], r10 ; jne =>slow
+                            ; cmp QWORD [r9+8], r8 ; jne =>slow
+                            ; test DWORD [r9+32], 0x800000 ; jz =>slow
+                            ; mov r10, QWORD [rcx+next_method]
+                            ; cmp QWORD [r9+16], r10 ; jne =>slow
+                            ; cmp BYTE [rax+kind_off], BYTE 1 ; jne =>slow
+                            ; cmp BYTE [rax+done_off], BYTE 0 ; jne =>done_path
+                            ; mov r10, QWORD [rax+array_off]
+                            ; mov r8, QWORD [r10]
+                            ; cmp BYTE [r8+16], array_kind ; jne =>slow
+                            ; mov r9, QWORD [rax+index_off]
+                            ; mov r10, QWORD [r10+16]
+                            ; mov r8, QWORD [r10]
+                            ; cmp BYTE [r8+16], dense_kind ; jne =>slow
+                            ; mov r8d, DWORD [r10+8]
+                            ; cmp r9, r8 ; jae =>done_set
+                            ; mov r11, QWORD [r10+r9*8+24]
+                            ; mov r8, QWORD empty_bits
+                            ; cmp r11, r8 ; je =>slow
+                            ; inc QWORD [rax+index_off]
+                            ; mov QWORD [rcx+value], r11
+                            ; mov rax, QWORD false_bits
+                            ; mov QWORD [rcx+is_done], rax
+                            ; jmp =>labels[&successor_pc]
+                            ; =>done_set
+                            ; mov BYTE [rax+done_off], BYTE 1
+                            ; =>done_path
+                            ; mov rax, QWORD undefined_bits
+                            ; mov QWORD [rcx+value], rax
+                            ; mov rax, QWORD true_bits
+                            ; mov QWORD [rcx+is_done], rax
+                            ; jmp =>labels[&successor_pc]
+                            ; =>slow);
+                        let helper = jit_bridge::jit_try_iterator_next as *const () as i64;
+                        let dest_offsets =
+                            ((is_done as u32 as u64) << 32 | value as u32 as u64) as i64;
+                        let source_offsets =
+                            ((next_method as u32 as u64) << 32 | iterator as u32 as u64) as i64;
+                        let site = ((id << 32) | pc as u64) as i64;
+                        dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
+                            ; mov rcx, QWORD [rsp+32]
+                            ; mov rdx, QWORD dest_offsets
+                            ; mov r8, QWORD source_offsets
+                            ; mov r9, QWORD site
+                            ; mov rax, QWORD helper ; call rax
+                            ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
+                            ; test eax, eax ; jnz =>labels[&successor_pc]);
+                    }
                     if instr.opcode() == OpCode::CallWithReceiver
                         && instr.get_raw_operand_unsigned(4) == 1
                         && tier.is_none()
