@@ -2313,8 +2313,9 @@ mod x64 {
                         && id < 0xff_ffff
                         && instructions.get(index + 1).is_some()
                     {
-                        // charCodeAt inline cache: method identity plus
-                        // flat-string bounds, filled by the helper.
+                        // Builtin inline caches: charCodeAt (bit 20)
+                        // and Array.prototype.push (bit 24), keyed by
+                        // method identity and filled by the helpers.
                         let dest = reg(0)?;
                         let function = reg(1)?;
                         let receiver = reg(2)?;
@@ -2322,6 +2323,7 @@ mod x64 {
                         let successor_pc = instructions[index + 1].1;
                         let slow = ops.new_dynamic_label();
                         let two_byte = ops.new_dynamic_label();
+                        let char_path = ops.new_dynamic_label();
                         let slot = jit_bridge::ic_slot(id, pc) as i32;
                         let entry_off = slot * 40;
                         let table_off = jit_bridge::ic_table_offset();
@@ -2334,13 +2336,43 @@ mod x64 {
                         let two_byte_kind =
                             crate::runtime::string_value::STRING_KIND_TWO_BYTE as i8;
                         let string_kind = crate::runtime::HeapItemKind::StringValue as i8;
+                        let array_kind =
+                            crate::runtime::HeapItemKind::ArrayObject as i8;
+                        let dense_kind =
+                            crate::runtime::HeapItemKind::DenseArrayProperties as i8;
+                        let writable_off =
+                            crate::runtime::array_object::ARRAY_LENGTH_WRITABLE_OFFSET as i32;
                         dynasm!(ops
                             ; mov r9, QWORD [rsp+32] ; mov r9, QWORD [r9+table_off]
+                            ; lea r9, [r9+entry_off]
                             ; mov r10, QWORD key
-                            ; cmp QWORD [r9+entry_off], r10 ; jne =>slow
-                            ; test DWORD [r9+entry_off+32], 0x100000 ; jz =>slow
+                            ; cmp QWORD [r9], r10 ; jne =>slow
+                            ; test DWORD [r9+32], 0x100000 ; jnz =>char_path
+                            ; test DWORD [r9+32], 0x1000000 ; jz =>slow
                             ; mov rax, QWORD [rcx+function]
-                            ; cmp QWORD [r9+entry_off+16], rax ; jne =>slow
+                            ; cmp QWORD [r9+16], rax ; jne =>slow
+                            ; mov rax, QWORD [rcx+receiver]
+                            ; mov r8, rax ; shr r8, BYTE 48
+                            ; test r8d, r8d ; jnz =>slow
+                            ; mov r8, QWORD [rax]
+                            ; cmp BYTE [r8+16], array_kind ; jne =>slow
+                            ; test BYTE [r8+17], BYTE 4 ; jz =>slow
+                            ; cmp BYTE [rax+writable_off], BYTE 0 ; je =>slow
+                            ; mov r10, QWORD [rax+16]
+                            ; mov r8, QWORD [r10]
+                            ; cmp BYTE [r8+16], dense_kind ; jne =>slow
+                            ; mov r11d, DWORD [r10+8]
+                            ; cmp r11, QWORD [r10+16] ; jae =>slow
+                            ; mov rax, QWORD [rcx+argv]
+                            ; mov QWORD [r10+r11*8+24], rax
+                            ; inc DWORD [r10+8]
+                            ; lea r11d, [r11+1]
+                            ; mov rax, QWORD tag ; or rax, r11
+                            ; mov QWORD [rcx+dest], rax
+                            ; jmp =>labels[&successor_pc]
+                            ; =>char_path
+                            ; mov rax, QWORD [rcx+function]
+                            ; cmp QWORD [r9+16], rax ; jne =>slow
                             ; mov rax, QWORD [rcx+receiver]
                             ; mov r8, rax ; shr r8, BYTE 48
                             ; test r8d, r8d ; jnz =>slow

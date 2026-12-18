@@ -1585,7 +1585,9 @@ unsafe fn jit_execute_call_bytecode<W: Width>(
                 unsafe { operands.add(std::mem::size_of::<CallWithReceiverInstruction<W>>()) };
             let vm = unsafe { &mut *vm };
             vm.publish_pc(after);
-            if jit_try_char_code_at(vm, &instr, code_id, pc) {
+            if jit_try_char_code_at(vm, &instr, code_id, pc)
+                || jit_try_array_push(vm, &instr, code_id, pc)
+            {
                 Ok(after)
             } else {
                 vm.execute_generic_call(&instr)
@@ -1700,6 +1702,72 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_try_iterator_next(
             Value::bool(done);
     }
     1
+}
+
+
+/// Fast path for Array.prototype.push with one argument on a dense,
+/// extensible, length-writable array with spare capacity. Fills the
+/// inline cache (bit 24) for generated code; anything else returns
+/// false and the generic call runs.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn jit_try_array_push<W: Width>(
+    vm: &mut VM,
+    instr: &CallWithReceiverInstruction<W>,
+    code_id: u64,
+    pc: u32,
+) -> bool {
+    use crate::runtime::{
+        HeapItemKind,
+        array_object::ARRAY_LENGTH_WRITABLE_OFFSET,
+        intrinsics::rust_runtime::{RuntimeFunction, is_builtin_function},
+    };
+    if vm.cx().options.jit_read_tier.is_some() || instr.argc().value().to_usize() != 1 {
+        return false;
+    }
+    let receiver = vm.read_register(instr.receiver());
+    if !receiver.is_object() {
+        return false;
+    }
+    let receiver = receiver.as_object();
+    if receiver.shape_ptr().kind() != HeapItemKind::ArrayObject
+        || !receiver.shape_ptr().is_extensible()
+    {
+        return false;
+    }
+    let writable = unsafe {
+        *(receiver.as_ptr() as *const u8).add(ARRAY_LENGTH_WRITABLE_OFFSET)
+    };
+    if writable == 0 {
+        return false;
+    }
+    if !is_builtin_function(
+        vm.read_register(instr.function()),
+        RuntimeFunction::ArrayPrototype_push,
+        Some(vm.closure().realm_ptr()),
+    ) {
+        return false;
+    }
+    let Some(mut dense) = receiver.array_properties().as_dense_opt() else {
+        return false;
+    };
+    let value = vm.read_register(instr.argv());
+    let len = dense.len();
+    if !dense.try_append(len, value) {
+        return false;
+    }
+    if code_id < 0xff_ffff {
+        let slot = super::jit_state::ic_slot(code_id, pc as usize);
+        vm.jit.ic_table[slot] = super::jit_state::IcEntry {
+            key: (code_id << 32) | u64::from(pc),
+            shape: 0,
+            proto: vm.read_register(instr.function()).as_raw_bits() as usize,
+            guard: 0,
+            location: 1 << 24,
+            _pad: 0,
+        };
+    }
+    vm.write_register(instr.dest(), Value::smi(len as i32 + 1));
+    true
 }
 
 /// Execute only the allocation-free, coercion-free subset of the builtin call.

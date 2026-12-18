@@ -37,6 +37,10 @@ extend_object! {
     }
 }
 
+/// Field offset for the JIT inline push path.
+pub const ARRAY_LENGTH_WRITABLE_OFFSET: usize =
+    std::mem::offset_of!(ArrayObject, is_length_writable);
+
 pub enum ArrayCreateShape {
     Default,
     Common(CommonShape),
