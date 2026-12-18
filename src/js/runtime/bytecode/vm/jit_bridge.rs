@@ -3,17 +3,17 @@
 
 use super::*;
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 mod direct_link;
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(in crate::runtime::bytecode) use direct_link::jit_direct_link;
 
 /// Direct JIT safepoint: generated code has already spilled all live values to
 /// the VM frame. This is GC-only and must never call JS or reenter the VM.
 /// The C ABI does not permit Rust unwinding across the generated frame; a panic
 /// in this helper therefore aborts rather than propagating through native code.
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-unsafe extern "C" fn jit_direct_gc(vm: *mut VM, next_offset: u32) {
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+unsafe extern "win64" fn jit_direct_gc(vm: *mut VM, next_offset: u32) {
     let cx = unsafe {
         let vm = &mut *vm;
         let function = vm.stack_frame().closure().function_ptr();
@@ -35,8 +35,8 @@ unsafe extern "C" fn jit_direct_gc(vm: *mut VM, next_offset: u32) {
 /// The generated caller supplies trusted, aligned boxed-frame byte offsets and
 /// an index belonging to the current frame's live bytecode cache array. The
 /// polymorphic specialization stops at the first same-shape entry as the VM does.
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-unsafe extern "C" fn jit_set_named_property<const POLYMORPHIC: bool>(
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+unsafe extern "win64" fn jit_set_named_property<const POLYMORPHIC: bool>(
     vm: *mut VM,
     object: i32,
     value: i32,
@@ -96,16 +96,16 @@ unsafe extern "C" fn jit_set_named_property<const POLYMORPHIC: bool>(
 }
 
 // These helpers use live frame state and neither allocate nor call JavaScript.
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-unsafe extern "C" fn jit_load_scope(vm: *mut VM, dest: i32, index: u32, depth: u32) -> u32 {
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+unsafe extern "win64" fn jit_load_scope(vm: *mut VM, dest: i32, index: u32, depth: u32) -> u32 {
     let vm = unsafe { &mut *vm };
     let value = vm.load_from_scope_at_depth(index as usize, depth as usize);
     unsafe { *(vm.fp().cast::<u8>().offset(dest as isize) as *mut Value) = value };
     1
 }
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-unsafe extern "C" fn jit_store_scope(vm: *mut VM, source: i32, index: u32, depth: u32) -> u32 {
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+unsafe extern "win64" fn jit_store_scope(vm: *mut VM, source: i32, index: u32, depth: u32) -> u32 {
     let vm = unsafe { &mut *vm };
     let value = unsafe { *(vm.fp().cast::<u8>().offset(source as isize) as *const Value) };
     vm.store_to_scope_at_depth(index as usize, depth as usize, value);
@@ -113,8 +113,8 @@ unsafe extern "C" fn jit_store_scope(vm: *mut VM, source: i32, index: u32, depth
 }
 
 // These operations use the active frame and do not allocate or reenter JS.
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-pub(in crate::runtime::bytecode) unsafe extern "C" fn jit_load_module(
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_load_module(
     vm: *mut VM,
     dest: i32,
     index: u32,
@@ -131,8 +131,8 @@ pub(in crate::runtime::bytecode) unsafe extern "C" fn jit_load_module(
     1
 }
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-pub(in crate::runtime::bytecode) unsafe extern "C" fn jit_store_module(
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_store_module(
     vm: *mut VM,
     source: i32,
     index: u32,
@@ -145,8 +145,8 @@ pub(in crate::runtime::bytecode) unsafe extern "C" fn jit_store_module(
     1
 }
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-pub(in crate::runtime::bytecode) unsafe extern "C" fn jit_pop_scope(
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_pop_scope(
     vm: *mut VM,
     _: i32,
     _: u32,
@@ -158,8 +158,8 @@ pub(in crate::runtime::bytecode) unsafe extern "C" fn jit_pop_scope(
     1
 }
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-pub(in crate::runtime::bytecode) unsafe extern "C" fn jit_check_iterator_object(
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_check_iterator_object(
     vm: *mut VM,
     source: i32,
     _: u32,
@@ -170,8 +170,8 @@ pub(in crate::runtime::bytecode) unsafe extern "C" fn jit_check_iterator_object(
     u32::from(value.is_object())
 }
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-pub(in crate::runtime::bytecode) unsafe extern "C" fn jit_type_or_super(
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_type_or_super(
     vm: *mut VM,
     dest: i32,
     source: i32,
@@ -197,8 +197,8 @@ pub(in crate::runtime::bytecode) unsafe extern "C" fn jit_type_or_super(
 
 // No allocation or observable conversion occurs on this path. A miss leaves
 // the destination untouched so the interpreter can execute the original PC.
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-unsafe extern "C" fn jit_numeric(
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+unsafe extern "win64" fn jit_numeric(
     vm: *mut VM,
     dest: i32,
     source: i32,
@@ -230,16 +230,16 @@ unsafe extern "C" fn jit_numeric(
     1
 }
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-unsafe extern "C" fn jit_load_constant(vm: *mut VM, dest: i32, index: u32, _: u32) -> u32 {
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+unsafe extern "win64" fn jit_load_constant(vm: *mut VM, dest: i32, index: u32, _: u32) -> u32 {
     let vm = unsafe { &mut *vm };
     let value = vm.constant_table().get_constant(index as usize);
     unsafe { *(vm.fp().cast::<u8>().offset(dest as isize) as *mut Value) = value };
     1
 }
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-unsafe extern "C" fn jit_load_global(vm: *mut VM, dest: i32, index: u32, _: u32) -> u32 {
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+unsafe extern "win64" fn jit_load_global(vm: *mut VM, dest: i32, index: u32, _: u32) -> u32 {
     let vm = unsafe { &mut *vm };
     if let Cache::GlobalProperty(cache) = vm.caches().get(index as usize) {
         if let GlobalPropertyCacheResult::Data(property) = cache.try_match_load() {
@@ -252,8 +252,8 @@ unsafe extern "C" fn jit_load_global(vm: *mut VM, dest: i32, index: u32, _: u32)
     0
 }
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-unsafe extern "C" fn jit_get_named_property<
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+unsafe extern "win64" fn jit_get_named_property<
     const STATS: bool,
     const ARRAY_LENGTH: bool,
     const PROTO: bool,
@@ -349,8 +349,8 @@ unsafe extern "C" fn jit_get_named_property<
     }
 }
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-unsafe extern "C" fn jit_get_index_or_string<const STATS: bool, const STRING_INDEX: bool>(
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+unsafe extern "win64" fn jit_get_index_or_string<const STATS: bool, const STRING_INDEX: bool>(
     vm: *mut VM,
     dest: i32,
     object: i32,
@@ -412,7 +412,7 @@ unsafe extern "C" fn jit_get_index_or_string<const STATS: bool, const STRING_IND
 
 // Walk only ordinary objects, without allocating or calling JS. Digit-leading
 // strings fall back because canonical array indices use separate storage.
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 fn try_get_string_property_chain<const STATS: bool>(
     state: &mut VM,
     receiver: Value,
@@ -522,8 +522,8 @@ fn try_get_string_property_chain<const STATS: bool>(
     }
 }
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-unsafe extern "C" fn jit_get_dense_index<const STATS: bool>(
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+unsafe extern "win64" fn jit_get_dense_index<const STATS: bool>(
     vm: *mut VM,
     dest: i32,
     object: i32,
@@ -570,8 +570,8 @@ unsafe extern "C" fn jit_get_dense_index<const STATS: bool>(
     }
 }
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-unsafe extern "C" fn jit_strict_compare(vm: *mut VM, dest: i32, operands: u64, negate: u32) -> u32 {
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+unsafe extern "win64" fn jit_strict_compare(vm: *mut VM, dest: i32, operands: u64, negate: u32) -> u32 {
     let vm = unsafe { &mut *vm };
     let fp = vm.fp() as *mut u8;
     let left = unsafe { *(fp.offset(operands as u32 as i32 as isize) as *const Value) };
@@ -598,8 +598,8 @@ unsafe extern "C" fn jit_strict_compare(vm: *mut VM, dest: i32, operands: u64, n
     1
 }
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-unsafe extern "C" fn jit_null_compare<const STATS: bool>(
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+unsafe extern "win64" fn jit_null_compare<const STATS: bool>(
     vm: *mut VM,
     dest: i32,
     operands: u64,
@@ -637,8 +637,8 @@ unsafe extern "C" fn jit_null_compare<const STATS: bool>(
 /// One generated call for either an own-cache hit or the existing effectful path.
 /// Packed fields are immutable integers, never managed pointers. A hit returns zero;
 /// all other statuses are the existing effectful-helper statuses.
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-unsafe extern "C" fn jit_set_named_property_combined(
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+unsafe extern "win64" fn jit_set_named_property_combined(
     vm: *mut VM,
     offsets: u64,
     site: u64,
@@ -665,7 +665,7 @@ unsafe extern "C" fn jit_set_named_property_combined(
     unsafe { jit_set_named_property_miss(vm, offset, result, resume) }
 }
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum JitEntryOrigin {
     Osr,
@@ -674,7 +674,7 @@ pub(super) enum JitEntryOrigin {
     JitReturn,
 }
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) enum JitDispatchOutcome {
     Continue {
         pc: *const u8,
@@ -687,7 +687,7 @@ pub(super) enum JitDispatchOutcome {
 }
 
 /// Error storage for one activation. Thrown values escape to the dispatch scope.
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 #[repr(C)]
 pub(in crate::runtime::bytecode) struct JitHelperResult {
     pub(in crate::runtime::bytecode) resume_target: *const u8,
@@ -708,7 +708,7 @@ pub(in crate::runtime::bytecode) struct JitHelperResult {
 
 /// One logical entry. Its owner pins both code and unwind metadata even when
 /// reentrant VM execution empties the cache. No managed pointers are stored.
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 struct NativeSegment {
     code: std::rc::Rc<super::super::jit::Code>,
     base: usize,
@@ -718,7 +718,7 @@ struct NativeSegment {
     budget: u32,
 }
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 impl NativeSegment {
     fn start(self, entry_pc: usize, resume_target: *const u8, code_epoch: u64) -> JitHelperResult {
         JitHelperResult {
@@ -740,7 +740,7 @@ impl NativeSegment {
     }
 }
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 impl JitHelperResult {
     fn account(&mut self, vm: &mut VM, completed: u32) {
         vm.instructions_since_safepoint += u64::from(completed - self.accounted);
@@ -760,7 +760,7 @@ impl JitHelperResult {
     }
 }
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum JitEffectOrigin {
     NamedStore,
@@ -769,7 +769,7 @@ enum JitEffectOrigin {
 }
 
 /// Integer identities only: a nested dispatch can move managed objects and invalidate code.
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 #[derive(Clone, Copy)]
 struct JitEffectActivation {
     fp: usize,
@@ -777,7 +777,7 @@ struct JitEffectActivation {
     bytecode: usize,
 }
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 impl JitEffectActivation {
     fn capture(vm: &VM, bytecode: *const u8) -> Self {
         Self {
@@ -803,7 +803,7 @@ impl JitEffectActivation {
     }
 }
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum JitEffectOutcome {
     Retry,
@@ -819,7 +819,7 @@ enum JitEffectOutcome {
 
 /// The only retry is before an effect. Once committed, every exit records the
 /// original site and carries any error out through the activation's rooted result.
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 fn jit_finish_effect(
     vm: &VM,
     result: &mut JitHelperResult,
@@ -862,7 +862,7 @@ fn jit_finish_effect(
     outcome
 }
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 impl JitEffectOutcome {
     fn status(self) -> u32 {
         use super::super::jit::{JIT_RESUME_NATIVE, JitExitKind};
@@ -880,8 +880,8 @@ impl JitEffectOutcome {
     }
 }
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-unsafe extern "C" fn jit_set_named_property_miss(
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+unsafe extern "win64" fn jit_set_named_property_miss(
     vm: *mut VM,
     offset: u32,
     result: *mut JitHelperResult,
@@ -944,8 +944,8 @@ unsafe extern "C" fn jit_set_named_property_miss(
 
 /// Execute one supported effectful instruction with its operands copied out of
 /// movable bytecode before publishing the continuation and entering the VM.
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-pub(in crate::runtime::bytecode) unsafe extern "C" fn jit_effectful_bytecode(
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_effectful_bytecode(
     vm: *mut VM,
     offset: u32,
     result: *mut JitHelperResult,
@@ -994,7 +994,7 @@ pub(in crate::runtime::bytecode) unsafe extern "C" fn jit_effectful_bytecode(
     outcome.status()
 }
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 unsafe fn jit_execute_effectful<W: Width>(
     vm: *mut VM,
     opcode: OpCode,
@@ -1147,8 +1147,8 @@ unsafe fn jit_execute_effectful<W: Width>(
 
 /// Execute a call with copied operands. A pushed JS frame transfers control to
 /// the interpreter; same-frame completions may resume the native activation.
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-pub(in crate::runtime::bytecode) unsafe extern "C" fn jit_call_bytecode(
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_call_bytecode(
     vm: *mut VM,
     offset: u32,
     result: *mut JitHelperResult,
@@ -1214,7 +1214,7 @@ pub(in crate::runtime::bytecode) unsafe extern "C" fn jit_call_bytecode(
 }
 
 /// Classify the freshly installed callee without retaining managed pointers.
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 fn jit_profile_call_frame(
     vm: &mut VM,
     resume: super::super::jit::JitNamedStoreResume,
@@ -1283,7 +1283,7 @@ fn jit_profile_call_frame(
     }
 }
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 unsafe fn jit_execute_call_bytecode<W: Width>(
     vm: *mut VM,
     opcode: OpCode,
@@ -1340,7 +1340,7 @@ unsafe fn jit_execute_call_bytecode<W: Width>(
 }
 
 /// Execute only the allocation-free, coercion-free subset of the builtin call.
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 fn jit_try_char_code_at<W: Width>(vm: &mut VM, instr: &CallWithReceiverInstruction<W>) -> bool {
     use crate::runtime::intrinsics::rust_runtime::{RuntimeFunction, is_builtin_function};
 
@@ -1378,7 +1378,7 @@ fn jit_try_char_code_at<W: Width>(vm: &mut VM, instr: &CallWithReceiverInstructi
     true
 }
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 fn jit_return_bytecode(vm: &mut VM, offset: u32) -> bool {
     use super::super::{instruction::decode_width_and_opcode_at_index, width::WidthEnum};
     let function = vm.stack_frame().closure().function_ptr();
@@ -1404,8 +1404,8 @@ fn jit_return_bytecode(vm: &mut VM, offset: u32) -> bool {
 
 /// Execute an ordinary zero-argument JS method exactly once. All values crossing
 /// the nested dispatch are handles; bytecode operands are copied before allocation.
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-unsafe extern "C" fn jit_call_with_receiver<const STATS: bool>(
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+unsafe extern "win64" fn jit_call_with_receiver<const STATS: bool>(
     vm: *mut VM,
     offset: u32,
     result: *mut JitHelperResult,
@@ -1539,7 +1539,7 @@ impl VM {
         &self.jit.method_call_profiles
     }
 
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     fn record_jit_effect_completion(&mut self, opcode: OpCode, outcome: JitEffectOutcome) {
         if let Some(stats) = &mut self.jit.opcode_stats {
             let row = &mut stats[opcode as usize];
@@ -1558,7 +1558,7 @@ impl VM {
         }
     }
 
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     fn record_jit_exit_profile(
         &mut self,
         code_id: u64,
@@ -1604,7 +1604,7 @@ impl VM {
         }
     }
 
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) fn try_jit(
         &mut self,
         pc: *const u8,
@@ -1898,7 +1898,7 @@ impl VM {
     // Linked boundaries share exit accounting but do not penalize short function entries.
     // Only committed ordinary calls and prevalidated Ret reach this while the
     // native frame is still live. Neither case can execute JS or collect.
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     fn finish_segment<const LINKED: bool>(
         &mut self,
         helper_result: &mut JitHelperResult,
@@ -2308,7 +2308,7 @@ impl VM {
         }))
     }
 
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     unsafe fn jit_execute_suspend<W: Width>(
         &mut self,
         opcode: OpCode,
@@ -2332,7 +2332,7 @@ impl VM {
         }
     }
 
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     unsafe fn jit_execute_raise<W: Width>(
         &mut self,
         opcode: OpCode,
@@ -2368,7 +2368,7 @@ impl VM {
         }
     }
 
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     unsafe fn jit_execute_call<W: Width>(
         vm: *mut VM,
         operands: *const u8,
@@ -2406,7 +2406,7 @@ impl VM {
         Some(completion)
     }
 
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     unsafe fn jit_execute_set_named_property<W: Width>(
         vm: *mut VM,
         operands: *const u8,

@@ -368,7 +368,7 @@ pub(super) fn decode_jit_exit(result: u64, entry_budget: u32) -> DecodedJitExit 
 #[path = "jit_exit_contract_tests.rs"]
 mod exit_contract_tests;
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 #[derive(Default)]
 struct Backoff {
     last: Option<(usize, u32)>,
@@ -379,7 +379,7 @@ struct Backoff {
     generation: u64,
 }
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 impl Backoff {
     fn enter(&mut self) -> (bool, bool) {
         if self.cooldown != 0 {
@@ -445,10 +445,10 @@ impl Backoff {
     }
 }
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) const BUDGET: u32 = 1024;
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 #[derive(Clone, Copy)]
 #[repr(u32)]
 pub(super) enum JitNumericOp {
@@ -458,20 +458,20 @@ pub(super) enum JitNumericOp {
 }
 
 /// Helper-only success status. Generated code consumes it before packing a native exit.
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 // Helper-only status, kept outside the byte-sized packed exit kind range.
 pub(super) const JIT_RESUME_NATIVE: u32 = 1 << u8::BITS;
 
 // Combined helper site layout: cache index (32 bits), bytecode PC (16 bits),
 // and resume state in the remaining high bits.
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) const NAMED_STORE_PC_SHIFT: u32 = 32;
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) const NAMED_STORE_PC_BITS: u32 = 16;
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) const NAMED_STORE_RESUME_SHIFT: u32 = NAMED_STORE_PC_SHIFT + NAMED_STORE_PC_BITS;
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
 pub(super) enum JitNamedStoreResume {
@@ -480,8 +480,8 @@ pub(super) enum JitNamedStoreResume {
     BudgetExhausted = 2,
 }
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-mod windows {
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+mod x64 {
     use std::collections::HashMap;
 
     use dynasmrt::{
@@ -526,15 +526,15 @@ mod windows {
     use crate::runtime::HeapPtr;
     use crate::runtime::{type_utilities::to_boolean, value::Value};
 
-    unsafe extern "C" fn jit_log_not(bits: u64) -> u64 {
+    unsafe extern "win64" fn jit_log_not(bits: u64) -> u64 {
         Value::bool(!to_boolean(Value::from_raw_bits(bits))).as_raw_bits()
     }
 
-    unsafe extern "C" fn jit_truthiness(bits: u64) -> u32 {
+    unsafe extern "win64" fn jit_truthiness(bits: u64) -> u32 {
         to_boolean(Value::from_raw_bits(bits)) as u32
     }
 
-    unsafe extern "C" fn jit_number_binary(left: u64, right: u64, op: u32) -> u64 {
+    unsafe extern "win64" fn jit_number_binary(left: u64, right: u64, op: u32) -> u64 {
         let left = Value::from_raw_bits(left);
         let right = Value::from_raw_bits(right);
         if !left.is_number() || !right.is_number() {
@@ -602,6 +602,7 @@ mod windows {
             )
     }
 
+    #[cfg(target_os = "windows")]
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetCurrentProcess() -> *mut std::ffi::c_void;
@@ -614,6 +615,7 @@ mod windows {
         fn RtlDeleteFunctionTable(table: *mut RuntimeFunction) -> u8;
     }
 
+    #[cfg(target_os = "windows")]
     #[repr(C)]
     struct RuntimeFunction {
         begin_address: u32,
@@ -675,6 +677,7 @@ mod windows {
         continuations: Vec<(usize, usize)>,
         direct_continuations: Vec<(usize, usize)>,
         entries: Vec<EntrySite>,
+        #[cfg(target_os = "windows")]
         table: Option<Box<RuntimeFunction>>,
         pub id: u64,
         pub entry: usize,
@@ -683,6 +686,7 @@ mod windows {
         // Only bodies emitted for the common 72-byte ABI accept a tail jump.
         pub accepts_links: bool,
     }
+    #[cfg(target_os = "windows")]
     impl Drop for Code {
         fn drop(&mut self) {
             if let Some(table) = &mut self.table {
@@ -791,7 +795,7 @@ mod windows {
         /// entry or continuation from this exact Code.
         pub fn entrypoint(
             &self,
-        ) -> unsafe extern "C" fn(*mut u8, u32, *mut VM, *mut JitHelperResult) -> u64 {
+        ) -> unsafe extern "win64" fn(*mut u8, u32, *mut VM, *mut JitHelperResult) -> u64 {
             unsafe { std::mem::transmute(self.buffer.ptr(dynasmrt::AssemblyOffset(0))) }
         }
     }
@@ -1137,28 +1141,28 @@ mod windows {
         tier: Option<crate::common::options::JitReadTier>,
         call_site: Option<(usize, usize)>,
         collect_stats: bool,
-        read_helper: unsafe extern "C" fn(*mut VM, i32, i32, u32) -> u32,
-        index_helper: unsafe extern "C" fn(*mut VM, i32, i32, i32) -> u32,
-        scope_helper: unsafe extern "C" fn(*mut VM, i32, u32, u32) -> u32,
-        store_scope_helper: unsafe extern "C" fn(*mut VM, i32, u32, u32) -> u32,
-        numeric_helper: unsafe extern "C" fn(*mut VM, i32, i32, JitNumericOp) -> u32,
-        constant_helper: unsafe extern "C" fn(*mut VM, i32, u32, u32) -> u32,
-        global_helper: unsafe extern "C" fn(*mut VM, i32, u32, u32) -> u32,
-        compare_helper: unsafe extern "C" fn(*mut VM, i32, u64, u32) -> u32,
-        strict_compare_helper: unsafe extern "C" fn(*mut VM, i32, u64, u32) -> u32,
+        read_helper: unsafe extern "win64" fn(*mut VM, i32, i32, u32) -> u32,
+        index_helper: unsafe extern "win64" fn(*mut VM, i32, i32, i32) -> u32,
+        scope_helper: unsafe extern "win64" fn(*mut VM, i32, u32, u32) -> u32,
+        store_scope_helper: unsafe extern "win64" fn(*mut VM, i32, u32, u32) -> u32,
+        numeric_helper: unsafe extern "win64" fn(*mut VM, i32, i32, JitNumericOp) -> u32,
+        constant_helper: unsafe extern "win64" fn(*mut VM, i32, u32, u32) -> u32,
+        global_helper: unsafe extern "win64" fn(*mut VM, i32, u32, u32) -> u32,
+        compare_helper: unsafe extern "win64" fn(*mut VM, i32, u64, u32) -> u32,
+        strict_compare_helper: unsafe extern "win64" fn(*mut VM, i32, u64, u32) -> u32,
         direct_gc: bool,
         resume_named_store: bool,
         combined_named_store: bool,
-        gc_helper: unsafe extern "C" fn(*mut VM, u32),
-        property_helper: unsafe extern "C" fn(*mut VM, i32, i32, u32) -> u32,
-        effectful_helper: unsafe extern "C" fn(
+        gc_helper: unsafe extern "win64" fn(*mut VM, u32),
+        property_helper: unsafe extern "win64" fn(*mut VM, i32, i32, u32) -> u32,
+        effectful_helper: unsafe extern "win64" fn(
             *mut VM,
             u32,
             *mut JitHelperResult,
             JitNamedStoreResume,
         ) -> u32,
-        combined_helper: unsafe extern "C" fn(*mut VM, u64, u64, *mut JitHelperResult) -> u32,
-        call_helper: unsafe extern "C" fn(
+        combined_helper: unsafe extern "win64" fn(*mut VM, u64, u64, *mut JitHelperResult) -> u32,
+        call_helper: unsafe extern "win64" fn(
             *mut VM,
             u32,
             *mut JitHelperResult,
@@ -2212,12 +2216,20 @@ mod windows {
     }
 
     fn publish_with_frame(
-        mut code: Vec<u8>,
+        #[cfg_attr(not(target_os = "windows"), allow(unused_mut))] mut code: Vec<u8>,
         frame_size: Option<u8>,
         id: u64,
         entry: usize,
     ) -> Option<Code> {
+        // Generated code speaks the Win64 ABI on every platform: on Linux the
+        // helpers and entrypoint are `extern "win64"`, so the emitted bytes are
+        // identical. Only code publication differs. Windows needs registered
+        // unwind data and an instruction-cache flush; Linux x86-64 needs
+        // neither (coherent icache, and helper panics abort at the ABI boundary
+        // instead of unwinding through generated frames).
+        #[cfg(target_os = "windows")]
         let code_end = u32::try_from(code.len()).ok()?;
+        #[cfg(target_os = "windows")]
         let unwind_offset = if let Some(frame_size) = frame_size {
             if !(8..=128).contains(&frame_size) || frame_size % 8 != 0 {
                 return None;
@@ -2233,36 +2245,47 @@ mod windows {
         } else {
             None
         };
+        #[cfg(not(target_os = "windows"))]
+        if let Some(frame_size) = frame_size
+            && (!(8..=128).contains(&frame_size) || frame_size % 8 != 0)
+        {
+            return None;
+        }
         u32::try_from(code.len()).ok()?;
         let mut writable = MutableBuffer::new(code.len()).ok()?;
         writable.set_len(code.len());
         writable.copy_from_slice(&code);
         let buffer = writable.make_exec().ok()?;
-        // Windows requires instruction-cache synchronization after publishing
-        // code. Discard the buffer on failure and continue interpreting.
-        let flushed = unsafe {
-            FlushInstructionCache(GetCurrentProcess(), buffer.as_ptr().cast(), buffer.len())
-        };
-        if flushed == 0 {
-            return None;
-        }
-        let mut table = unwind_offset.map(|offset| {
-            Box::new(RuntimeFunction {
-                begin_address: 0,
-                end_address: code_end,
-                unwind_data: offset,
-            })
-        });
-        if let Some(table) = &mut table {
-            if unsafe { RtlAddFunctionTable(&mut **table, 1, buffer.as_ptr() as u64) } == 0 {
+        #[cfg(target_os = "windows")]
+        let mut table = {
+            // Windows requires instruction-cache synchronization after publishing
+            // code. Discard the buffer on failure and continue interpreting.
+            let flushed = unsafe {
+                FlushInstructionCache(GetCurrentProcess(), buffer.as_ptr().cast(), buffer.len())
+            };
+            if flushed == 0 {
                 return None;
             }
-        }
+            let mut table = unwind_offset.map(|offset| {
+                Box::new(RuntimeFunction {
+                    begin_address: 0,
+                    end_address: code_end,
+                    unwind_data: offset,
+                })
+            });
+            if let Some(table) = &mut table {
+                if unsafe { RtlAddFunctionTable(&mut **table, 1, buffer.as_ptr() as u64) } == 0 {
+                    return None;
+                }
+            }
+            table
+        };
         Some(Code {
             buffer,
             continuations: Vec::new(),
             direct_continuations: Vec::new(),
             entries: Vec::new(),
+            #[cfg(target_os = "windows")]
             table,
             id,
             entry,
@@ -2567,6 +2590,7 @@ mod windows {
             assert_eq!(state.cooldown, 128);
         }
 
+        #[cfg(target_os = "windows")]
         #[link(name = "kernel32")]
         unsafe extern "system" {
             fn RtlLookupFunctionEntry(
@@ -2586,6 +2610,7 @@ mod windows {
             ) -> *mut std::ffi::c_void;
         }
 
+        #[cfg(target_os = "windows")]
         #[test]
         fn virtual_unwind_restores_caller_stack_and_pc() {
             // A NOP keeps control_pc in the body, away from the epilogue.
@@ -2640,7 +2665,7 @@ mod windows {
                 calls: u32,
                 status: u32,
             }
-            extern "C" fn helper(fp: usize, budget: u32, vm: usize, record: *mut Record) -> u32 {
+            extern "win64" fn helper(fp: usize, budget: u32, vm: usize, record: *mut Record) -> u32 {
                 let record = unsafe { &mut *record };
                 record.fp = fp;
                 record.budget = budget;
@@ -2671,7 +2696,7 @@ mod windows {
                 ; add rsp, BYTE 56
                 ; ret);
             let code = publish(ops.finalize().unwrap().to_vec(), true, 0, 0).unwrap();
-            let f: extern "C" fn(usize, u32, usize, *mut Record) -> u32 =
+            let f: extern "win64" fn(usize, u32, usize, *mut Record) -> u32 =
                 unsafe { std::mem::transmute(code.buffer.as_ptr()) };
             for status in 0..5 {
                 let mut record = Record { status, ..Default::default() };
@@ -2693,7 +2718,7 @@ mod windows {
                 vm: u64,
                 calls: u32,
             }
-            extern "C" fn helper(fp: u64, budget: u32, vm: u64, record: *mut Record) -> u32 {
+            extern "win64" fn helper(fp: u64, budget: u32, vm: u64, record: *mut Record) -> u32 {
                 let record = unsafe { &mut *record };
                 record.fp = fp;
                 record.budget = budget;
@@ -2730,7 +2755,7 @@ mod windows {
             dynasm!(ops ; jmp QWORD [r9+target]);
             let code =
                 publish_with_frame(ops.finalize().unwrap().to_vec(), Some(72), 0, 0).unwrap();
-            let f: extern "C" fn(u64, u32, u64, *mut Record) -> u32 =
+            let f: extern "win64" fn(u64, u32, u64, *mut Record) -> u32 =
                 unsafe { std::mem::transmute(code.buffer.as_ptr()) };
             for status in 0..5 {
                 let mut record = Record { fp: 0, budget: 0, status, vm: 0, calls: 0 };
@@ -2740,6 +2765,8 @@ mod windows {
                     (0x1122, 0x3344, 0x5566, 1)
                 );
             }
+            #[cfg(target_os = "windows")]
+            {
             let pc = code.buffer.as_ptr() as u64;
             let mut base = 0;
             let entry = unsafe { RtlLookupFunctionEntry(pc + 4, &mut base, std::ptr::null_mut()) };
@@ -2776,27 +2803,33 @@ mod windows {
                     assert_eq!(*(context.0.as_ptr().add(248) as *const u64), 0x1234_5678);
                 }
             }
+            }
         }
 
         #[test]
         fn leaf_publish_has_no_unwind_table() {
             let code = publish(vec![0xc3], false, 0, 0).unwrap();
+            #[cfg(target_os = "windows")]
             assert!(code.table.is_none());
-            let f: extern "C" fn() = unsafe { std::mem::transmute(code.buffer.as_ptr()) };
+            let f: extern "win64" fn() = unsafe { std::mem::transmute(code.buffer.as_ptr()) };
             f();
-            let mut base = 0;
-            assert!(
-                unsafe {
-                    RtlLookupFunctionEntry(
-                        code.buffer.as_ptr() as u64,
-                        &mut base,
-                        std::ptr::null_mut(),
-                    )
-                }
-                .is_null()
-            );
+            #[cfg(target_os = "windows")]
+            {
+                let mut base = 0;
+                assert!(
+                    unsafe {
+                        RtlLookupFunctionEntry(
+                            code.buffer.as_ptr() as u64,
+                            &mut base,
+                            std::ptr::null_mut(),
+                        )
+                    }
+                    .is_null()
+                );
+            }
         }
 
+        #[cfg(target_os = "windows")]
         #[test]
         fn direct_code_unwind_table_is_registered_and_removed() {
             // Same stack adjustment and conventional epilog as the JIT emits.
@@ -2825,5 +2858,5 @@ mod windows {
     }
 }
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-pub(super) use windows::{Code, compile};
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(super) use x64::{Code, compile};

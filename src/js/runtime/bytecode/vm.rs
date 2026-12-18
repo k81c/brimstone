@@ -1,5 +1,5 @@
 pub(super) mod jit_bridge;
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 mod jit_dispatch;
 mod jit_state;
 
@@ -867,7 +867,7 @@ impl VM {
         //   published PC, since the GC may have moved the bytecode and rewritten the VM's PC field.
         let mut local_pc = self.published_pc();
 
-        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
         let mut jit = jit_dispatch::Dispatch::new(self);
 
         'dispatch: loop {
@@ -945,10 +945,10 @@ impl VM {
 
                     // Publish and reload PC around the potentially allocating call
                     self.publish_pc_after(instr);
-                    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+                    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
                     let caller_fp = self.fp().addr();
                     let new_pc = maybe_throw!(self.$func::<$width>(instr));
-                    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+                    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
                     if self.fp().addr() != caller_fp {
                         jit.on_call(self);
                     }
@@ -963,7 +963,7 @@ impl VM {
 
                     // Does not allocate or throw so the use the local PC
                     let new_pc = self.$func(local_pc, instr);
-                    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+                    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
                     jit.on_branch(local_pc, new_pc);
                     set_local_pc!(new_pc)
                 }};
@@ -985,7 +985,7 @@ impl VM {
                             let after_pc = self.get_pc_after(instr);
                             let new_pc =
                                 self.try_fuse_conditional_jump(after_pc, instr.dest(), result);
-                            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+                            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
                             jit.on_branch(after_pc, new_pc);
                             set_local_pc!(new_pc);
                         }
@@ -1006,7 +1006,7 @@ impl VM {
                     let return_value = self.read_register(instr.return_value());
 
                     return_!(return_value);
-                    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+                    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
                     jit.on_return(self, local_pc);
                 }};
             }
@@ -1117,7 +1117,7 @@ impl VM {
                 };
             }
 
-            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             if let Some(result) = jit.try_enter(self, local_pc) {
                 match maybe_throw!(result) {
                     jit_dispatch::Next::Continue(pc) => local_pc = pc,
@@ -5097,7 +5097,7 @@ impl VM {
 
             let result = coerced_receiver.get(self.cx(), property_key, receiver)?;
 
-            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             self.capture_jit_string_unit(receiver, key, result);
             self.write_register(dest, *result);
 
@@ -7058,7 +7058,7 @@ impl VM {
     /// Visit all heap roots in the VM during GC root collection. Rewrites the stack in place,
     /// taking care to rewrite the current PC and return addresses.
     pub fn visit_roots(&mut self, visitor: &mut impl HeapVisitor) {
-        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
         self.jit.invalidate_for_gc();
         visitor.visit_pointer_opt(&mut self.thrown_non_error_info);
 

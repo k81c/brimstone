@@ -21,7 +21,7 @@ enum Site {
     Nested,
     Promotion,
     Continuation,
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     TerminalRaise,
 }
 
@@ -62,7 +62,7 @@ struct Observer {
     method_alloc_exits: usize,
     method_alloc_attempt: Option<(usize, u32)>,
     method_opcode_valid: bool,
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     activation_stats:
         Option<(super::super::jit::JitStats, Vec<super::super::jit::JitActivationExitProfile>)>,
 }
@@ -90,7 +90,7 @@ pub(super) fn observe_store<W: Width>(vm: &VM, instr: &SetNamedPropertyInstructi
     });
 }
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) fn observe_method_call(vm: &VM, offset: u32) {
     OBSERVER.with_borrow_mut(|observer| {
         if let Some(observer) = observer {
@@ -107,7 +107,7 @@ pub(super) fn observe_method_call(vm: &VM, offset: u32) {
     });
 }
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) fn observe_method_alloc() {
     OBSERVER.with_borrow_mut(|observer| {
         if let Some(observer) = observer {
@@ -137,7 +137,7 @@ fn take_failure(vm: &VM, site: Site) -> bool {
     })
 }
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) fn inject_terminal_raise() -> EvalResult<()> {
     let fail = OBSERVER.with_borrow_mut(|observer| {
         let Some(observer) = observer else {
@@ -240,14 +240,14 @@ fn evaluate_with_failure(
             method_alloc_exits: 0,
             method_alloc_attempt: None,
             method_opcode_valid: true,
-            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             activation_stats: None,
         });
     });
     let (alloc, restored, native_alloc_exits) = cx.execute_then_drop(|mut cx| {
         let result = cx.evaluate_script(source);
         let vm = cx.vm();
-        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
         OBSERVER.with_borrow_mut(|observer| {
             observer.as_mut().unwrap().activation_stats =
                 Some((vm.jit_stats(), vm.jit_activation_exit_profiles().to_vec()));
@@ -341,7 +341,7 @@ fn set_named_property_post_store_alloc_at_live_cache_promotion() {
 }
 
 #[test]
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 fn jit_set_named_property_alloc_exit_propagates_after_store_without_running_js_handlers() {
     let script = r#"
         const markers = {};
@@ -384,7 +384,7 @@ fn jit_set_named_property_alloc_exit_propagates_after_store_without_running_js_h
 }
 
 #[test]
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 fn jit_method_call_nested_alloc_is_terminal_and_does_not_replay() {
     use crate::common::options::JitReadTier;
     let script = r#"
@@ -440,7 +440,7 @@ fn jit_method_call_nested_alloc_is_terminal_and_does_not_replay() {
 }
 
 #[test]
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 fn jit_terminal_raise_alloc_records_unknown_progress() {
     let script = r#"
         function fail() {

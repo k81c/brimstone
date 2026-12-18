@@ -43,7 +43,7 @@ fn parse_method_call_site(value: &str) -> Result<(usize, usize), String> {
 #[derive(Parser)]
 #[command(about)]
 pub struct Args {
-    /// Enable the experimental x86-64 Windows JIT.
+    /// Enable the experimental x86-64 JIT (Windows or Linux).
     #[arg(long, default_value_t = false)]
     pub jit: bool,
     /// Resume native code after a successful named-property store helper when safe.
@@ -387,8 +387,8 @@ impl OptionsBuilder {
     }
 
     fn validate(&self) -> Result<(), OptionCreationError> {
-        if self.0.jit && !cfg!(all(target_os = "windows", target_arch = "x86_64")) {
-            return Err(OptionCreationError::new("JIT requires x86-64 Windows".into()));
+        if self.0.jit && !cfg!(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64")) {
+            return Err(OptionCreationError::new("JIT requires x86-64 Windows or Linux".into()));
         }
         if (self.0.jit_read_tier.is_some()
             || self.0.jit_adaptive_backoff

@@ -59,7 +59,7 @@ impl Default for ExecutionControl {
 impl ExecutionControl {
     /// Only a private, unarmed control can cross a poll boundary in native code.
     /// A cloned control can acquire a deadline or stop request on another thread.
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(crate) fn requires_poll(&self) -> bool {
         Arc::strong_count(&self.stop_epoch) != 1
             || self.is_stopped()

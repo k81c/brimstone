@@ -7,7 +7,7 @@ use crate::runtime::bytecode::jit::JitExitKind;
 /// Called from the shared exit stub with all JS values in VM slots. Null means
 /// the original packed exit still needs to be handled by the outer dispatcher.
 /// A non-null FP commits the exit and installs a new internal body label.
-pub(in crate::runtime::bytecode) unsafe extern "C" fn jit_direct_link(
+pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_direct_link(
     vm: *mut VM,
     result: *mut JitHelperResult,
     packed: u64,

@@ -1,9 +1,9 @@
 use super::OpCode;
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 use super::{Handle, HeapPtr, VM, Value};
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) enum FunctionWarmup {
     Counting(u32),
     AwaitingLink,
@@ -18,39 +18,39 @@ pub(super) struct JitState {
     pub(super) activation_exit_profiles: Vec<super::super::jit::JitActivationExitProfile>,
     pub(super) method_call_profiles: Vec<super::super::jit::JitMethodCallProfile>,
     pub(super) next_code_id: u64,
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) named_store_helper_depth: usize,
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) method_call_depth: usize,
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) effectful_depth: usize,
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) code_epoch: u64,
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) string_units: [Option<HeapPtr<crate::runtime::string_value::FlatString>>; 256],
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) code: super::super::code_cache::CodeCache,
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) hot: std::collections::HashMap<(usize, usize), u32>,
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) function_hot: std::collections::HashMap<usize, FunctionWarmup>,
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) function_threshold: u32,
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) function_cached_only: bool,
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) direct_link: bool,
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) link_short_functions: bool,
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) auto_link: bool,
 }
 
 impl JitState {
     pub(super) fn new(stats_enabled: bool) -> Self {
-        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
         let link = std::env::var("BRIMSTONE_JIT_DIRECT_LINK").unwrap_or_default();
-        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
         let direct_link = matches!(link.as_str(), "1" | "wide" | "auto");
         Self {
             stats: super::super::jit::JitStats::default(),
@@ -60,43 +60,43 @@ impl JitState {
             activation_exit_profiles: Vec::new(),
             method_call_profiles: Vec::new(),
             next_code_id: 0,
-            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             named_store_helper_depth: 0,
-            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             method_call_depth: 0,
-            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             effectful_depth: 0,
-            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             code_epoch: 0,
-            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             string_units: [None; 256],
-            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             code: super::super::code_cache::CodeCache::new(direct_link, link == "auto"),
-            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             hot: std::collections::HashMap::new(),
-            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             function_hot: std::collections::HashMap::new(),
-            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             function_threshold: std::env::var("BRIMSTONE_JIT_FUNCTION_THRESHOLD")
                 .ok()
                 .and_then(|value| value.parse().ok())
                 .unwrap_or(64)
                 .min(u32::MAX - 1),
-            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             function_cached_only: std::env::var("BRIMSTONE_JIT_FUNCTION_CACHED_ONLY")
                 .is_ok_and(|value| value == "1"),
-            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             direct_link,
-            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             link_short_functions: link == "wide",
-            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             auto_link: link == "auto",
         }
     }
 
     // Remember rejections until GC or the bounded warmup table is cleared.
     // Rejecting one PC must not block a different entry into the same body.
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) fn reject_entry(&mut self, bytes: &[u8], offset: usize, is_function: bool) {
         let base = bytes.as_ptr().addr();
         if is_function {
@@ -114,7 +114,7 @@ impl JitState {
         }
     }
 
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     #[inline(always)]
     pub(super) fn invalidate_for_gc(&mut self) {
         self.code.clear(&mut self.stats);
@@ -125,7 +125,7 @@ impl JitState {
     }
 }
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 impl VM {
     // These pointers are weak: root visitation clears the table before moving GC.
     // Read handles after the potentially allocating property access.
