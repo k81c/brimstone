@@ -2136,10 +2136,11 @@ unsafe fn jit_execute_effectful<W: Width>(
 /// receiver shape/disp guard for `this`-property plans.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 fn fusion_plan_for(
+    method: super::super::jit::FusionMethod,
     method_function: usize,
     callback: HeapPtr<ClosureObject>,
 ) -> Option<std::rc::Rc<super::super::jit::FusionPlan>> {
-    let plan = super::super::jit::analyze_inline(callback, 3, true)?;
+    let plan = super::super::jit::analyze_inline(callback, method.callback_argc(), true)?;
     // Scope-store callbacks could alias driver state through the
     // captured scope; this-prop plans need a patched shape guard
     // the fusion driver does not maintain yet. Both stay generic.
@@ -2147,7 +2148,7 @@ fn fusion_plan_for(
         return None;
     }
     Some(std::rc::Rc::new(super::super::jit::FusionPlan {
-        method: super::super::jit::FusionMethod::Map,
+        method,
         method_function,
         callback: std::rc::Rc::new(plan),
     }))
@@ -2187,15 +2188,27 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
     };
     let closure_addr = closure.function_ptr().as_ptr().addr();
     let key = (base, offset as usize);
-    // Callback fusion recording (Phase 1: Array.prototype.map).
+    // Callback fusion recording (Phase 1 map, Phase 2 the rest).
     // The callee is the builtin; the callback is argv[0].
     if with_receiver && (1..=2).contains(&argc) {
+        use super::super::jit::FusionMethod;
         use crate::runtime::intrinsics::rust_runtime::{RuntimeFunction, is_builtin_function};
-        if is_builtin_function(
-            callee,
-            RuntimeFunction::ArrayPrototype_map,
-            Some(vm.closure().realm_ptr()),
-        ) {
+        let realm = Some(vm.closure().realm_ptr());
+        let method = [
+            (RuntimeFunction::ArrayPrototype_map, FusionMethod::Map),
+            (RuntimeFunction::ArrayPrototype_filter, FusionMethod::Filter),
+            (RuntimeFunction::ArrayPrototype_for_each, FusionMethod::ForEach),
+            (RuntimeFunction::ArrayPrototype_reduce, FusionMethod::Reduce),
+            (RuntimeFunction::ArrayPrototype_reduce_right, FusionMethod::ReduceRight),
+            (RuntimeFunction::ArrayPrototype_some, FusionMethod::Some),
+            (RuntimeFunction::ArrayPrototype_every, FusionMethod::Every),
+            (RuntimeFunction::ArrayPrototype_find, FusionMethod::Find),
+            (RuntimeFunction::ArrayPrototype_find_index, FusionMethod::FindIndex),
+        ]
+        .into_iter()
+        .find(|(runtime, _)| is_builtin_function(callee, *runtime, realm))
+        .map(|(_, method)| method);
+        if let Some(method) = method {
             let argv_signed = instr.get_raw_operand_signed(3);
             let callback = unsafe {
                 *(fp.offset((argv_signed * 8) as isize) as *const Value)
@@ -2204,7 +2217,7 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
                 let callback_addr = callback_closure.function_ptr().as_ptr().addr();
                 let mut just_matured = false;
                 match vm.jit.fusion_sites.get_mut(&key) {
-                    Some(site) if site.callback == callback_addr => {
+                    Some(site) if site.method == method && site.callback == callback_addr => {
                         site.count = site.count.saturating_add(1);
                         if !site.mature
                             && site.plan.is_some()
@@ -2217,17 +2230,19 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
                     }
                     Some(site) => {
                         if !site.mature {
+                            site.method = method;
                             site.callback = callback_addr;
                             site.count = 1;
-                            site.plan = fusion_plan_for(closure_addr, callback_closure);
+                            site.plan = fusion_plan_for(method, closure_addr, callback_closure);
                         }
                     }
                     None => {
                         if vm.jit.fusion_sites.len() < 128 {
-                            let plan = fusion_plan_for(closure_addr, callback_closure);
+                            let plan = fusion_plan_for(method, closure_addr, callback_closure);
                             vm.jit.fusion_sites.insert(
                                 key,
                                 super::jit_state::FusionSite {
+                                    method,
                                     callback: callback_addr,
                                     count: 1,
                                     plan,
@@ -2400,17 +2415,21 @@ fn fusion_read_reg(vm: &VM, signed: isize) -> Value {
 }
 
 /// Fusion prepare: validate receiver/callback/species, allocate
-/// the result array, initialize driver state
-/// [result, length, index, expected_callback_fn, ..., flags].
-/// Returns 1 on success, 0 on miss (no observable side effect;
-/// the generic builtin then runs the whole map).
+/// the result array (map/filter), initialize driver state
+/// [result/acc, length, index, expected_callback_fn, args...,
+/// thisArg, flags, ..., result_index]. Returns 1 on success,
+/// 0 on miss (no observable side effect; the generic builtin
+/// then runs the whole method, including its species and
+/// empty-reduce TypeError behavior).
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_prepare_map(
+fn fusion_prepare(
+    method: super::super::jit::FusionMethod,
     vm: *mut VM,
     offset: u32,
     result: *mut JitHelperResult,
     state: *mut u64,
 ) -> u32 {
+    use super::super::jit::FusionMethod;
     let vm = unsafe { &mut *vm };
     unsafe { &mut *result }.account_helper(vm);
     let Some((_dest, receiver_reg, argv_reg, argc, _after)) =
@@ -2423,7 +2442,9 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_prepare_map
     }
     let receiver = fusion_read_reg(vm, receiver_reg);
     let callback = fusion_read_reg(vm, argv_reg);
-    let this_arg = if argc >= 2 {
+    // argv[1] is thisArg, except reduce where it is the initial
+    // accumulator and the callback this is always undefined.
+    let this_arg = if argc >= 2 && !method.is_reduce() {
         fusion_read_reg(vm, argv_reg - 1)
     } else {
         Value::undefined()
@@ -2449,35 +2470,90 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_prepare_map
         return 0;
     }
     let cx = vm.cx();
-    if !fusion_default_species(cx, object) {
+    if method.needs_species() && !fusion_default_species(cx, object) {
         return 0;
     }
     let length = object.array_properties_length();
-    // Allocation may GC; receiver/callback/thisArg are rooted in
-    // caller frame slots, the result handle roots itself.
-    let Ok(result_array) = array_create(cx, u64::from(length), None) else {
-        return 0;
+    // Allocation may GC; receiver/callback/thisArg/accumulator
+    // are rooted in caller frame slots, result handles root
+    // themselves.
+    let (result_bits, index): (u64, i64) = match method {
+        FusionMethod::Map => {
+            let Ok(result_array) = array_create(cx, u64::from(length), None) else {
+                return 0;
+            };
+            (result_array.as_object().as_value().as_raw_bits(), 0)
+        }
+        FusionMethod::Filter => {
+            let Ok(result_array) =
+                crate::runtime::array_object::array_create_with_capacity(cx, length)
+            else {
+                return 0;
+            };
+            (result_array.as_object().as_value().as_raw_bits(), 0)
+        }
+        FusionMethod::Reduce | FusionMethod::ReduceRight => {
+            if argc >= 2 {
+                let acc = fusion_read_reg(vm, argv_reg - 1);
+                let index = if method.is_reverse() {
+                    i64::from(length) - 1
+                } else {
+                    0
+                };
+                (acc.as_raw_bits(), index)
+            } else {
+                // No initial value: only fuse when the first
+                // visited element is present, so the accumulator
+                // search (holes, proto fill, empty TypeError)
+                // stays with the generic builtin otherwise.
+                if length == 0 {
+                    return 0;
+                }
+                let first = if method.is_reverse() { length - 1 } else { 0 };
+                let Some(dense) = object.array_properties().as_dense_opt() else {
+                    return 0;
+                };
+                if first >= dense.len() {
+                    return 0;
+                }
+                let acc = dense.get_unchecked(first);
+                if acc.is_empty() {
+                    return 0;
+                }
+                let index = if method.is_reverse() {
+                    i64::from(first) - 1
+                } else {
+                    i64::from(first) + 1
+                };
+                (acc.as_raw_bits(), index)
+            }
+        }
+        _ => (Value::undefined().as_raw_bits(), 0),
     };
     unsafe {
-        *state = result_array.as_object().as_value().as_raw_bits();
+        *state = result_bits;
         *state.add(1) = u64::from(length);
-        *state.add(2) = 0;
+        *state.add(2) = index as u64;
+        *state.add(11) = 0;
     }
     1
 }
 
-/// Fusion resume: continue map from the materialized state in
-/// Rust with full spec semantics (has/get/call/create-data),
-/// starting at state index. Used for holes, source mutation,
-/// callback plan misses, and budget exhaustion.
+/// Fusion resume: continue the method from the materialized
+/// state in Rust with full spec semantics (has/get/call/
+/// create-data), starting at the state index. Used for holes,
+/// source mutation, callback plan misses, and budget
+/// exhaustion. Early-exit methods return as soon as the
+/// predicate decides, without extra callback invocations.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_resume_map(
+fn fusion_resume(
+    method: super::super::jit::FusionMethod,
     vm: *mut VM,
     offset: u32,
     result: *mut JitHelperResult,
     state: *mut u64,
 ) -> u32 {
-    use super::super::jit::JitNamedStoreResume;
+    use super::super::jit::{FusionMethod, JitNamedStoreResume};
     let (dest_reg, receiver_reg, argv_reg, argc, after, activation, budget_exhausted) = {
         let vm = unsafe { &mut *vm };
         unsafe { &mut *result }.account_helper(vm);
@@ -2497,50 +2573,134 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_resume_map(
         vm.publish_pc(unsafe { bytes.as_ptr().add(after) });
         let after_pc = unsafe { bytes.as_ptr().add(after) }.addr();
         // Root everything before any allocation or JS entry. The
-        // result array lives only in driver stack state until now.
+        // result/accumulator lives only in driver stack state
+        // until now.
         let src = fusion_read_reg(vm, receiver_reg).to_handle(cx);
         let callback = fusion_read_reg(vm, argv_reg).to_handle(cx);
-        let this_arg = if argc >= 2 {
+        let this_arg = if argc >= 2 && !method.is_reduce() {
             fusion_read_reg(vm, argv_reg - 1).to_handle(cx)
         } else {
             cx.undefined()
         };
-        let (result_bits, length, index) = unsafe {
-            (*state, *state.add(1), *state.add(2))
+        let (result_bits, length, index, mut result_index) = unsafe {
+            (*state, *state.add(1), *state.add(2) as i64, *state.add(11))
         };
-        let result_array = Value::from_raw_bits(result_bits).to_handle(cx);
-        if !src.is_object() || !callback.is_object() || !result_array.is_object() {
+        let result_value = Value::from_raw_bits(result_bits).to_handle(cx);
+        if !src.is_object() || !callback.is_object() {
             return Ok(after_pc);
         }
         let src = src.as_object();
         let callback = callback.as_object();
-        let result_array = result_array.as_object();
         vm.jit.effectful_depth += 1;
-        let outcome = (|| -> EvalResult<()> {
+        let outcome = (|| -> EvalResult<Handle<Value>> {
+            let mut accumulator = result_value;
             let mut index_key = PropertyKey::uninit().to_handle(cx);
-            for i in index..length {
-                index_key.replace(PropertyKey::from_u64(cx, i)?);
-                if has_property(cx, src, index_key)? {
-                    let value = crate::runtime::abstract_operations::get(cx, src, index_key)?;
-                    let index_value = cx.number(i);
-                    let mapped = call_object(
-                        cx,
-                        callback,
-                        this_arg,
-                        &[value, index_value, src.into()],
-                    )?;
-                    create_data_property_or_throw(cx, result_array, index_key, mapped)?;
+            let mut i = index;
+            loop {
+                let in_range = if method.is_reverse() {
+                    i >= 0
+                } else {
+                    i >= 0 && (i as u64) < length
+                };
+                if !in_range {
+                    break;
                 }
+                let index_u = i as u64;
+                index_key.replace(PropertyKey::from_u64(cx, index_u)?);
+                // find/findIndex get holes as undefined; the
+                // rest skip absent indices.
+                let present = method.visits_holes() || has_property(cx, src, index_key)?;
+                if present {
+                    let value = crate::runtime::abstract_operations::get(cx, src, index_key)?;
+                    let index_value = cx.number(index_u);
+                    match method {
+                        FusionMethod::Map => {
+                            let mapped = call_object(
+                                cx,
+                                callback,
+                                this_arg,
+                                &[value, index_value, src.into()],
+                            )?;
+                            create_data_property_or_throw(
+                                cx,
+                                result_value.as_object(),
+                                index_key,
+                                mapped,
+                            )?;
+                        }
+                        FusionMethod::Filter => {
+                            let selected = call_object(
+                                cx,
+                                callback,
+                                this_arg,
+                                &[value, index_value, src.into()],
+                            )?;
+                            if crate::runtime::type_utilities::to_boolean(*selected) {
+                                let mut result_key = index_key;
+                                result_key
+                                    .replace(PropertyKey::from_u64(cx, result_index)?);
+                                create_data_property_or_throw(
+                                    cx,
+                                    result_value.as_object(),
+                                    result_key,
+                                    value,
+                                )?;
+                                result_index += 1;
+                            }
+                        }
+                        FusionMethod::ForEach => {
+                            call_object(
+                                cx,
+                                callback,
+                                this_arg,
+                                &[value, index_value, src.into()],
+                            )?;
+                        }
+                        FusionMethod::Reduce | FusionMethod::ReduceRight => {
+                            accumulator = call_object(
+                                cx,
+                                callback,
+                                cx.undefined(),
+                                &[accumulator, value, index_value, src.into()],
+                            )?;
+                        }
+                        FusionMethod::Some | FusionMethod::Every | FusionMethod::Find | FusionMethod::FindIndex => {
+                            let test = call_object(
+                                cx,
+                                callback,
+                                this_arg,
+                                &[value, index_value, src.into()],
+                            )?;
+                            let truthy =
+                                crate::runtime::type_utilities::to_boolean(*test);
+                            match (method, truthy) {
+                                (FusionMethod::Some, true) => return Ok(cx.bool(true)),
+                                (FusionMethod::Every, false) => return Ok(cx.bool(false)),
+                                (FusionMethod::Find, true) => return Ok(value),
+                                (FusionMethod::FindIndex, true) => return Ok(index_value),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                i += if method.is_reverse() { -1 } else { 1 };
             }
-            Ok(())
+            Ok(match method {
+                FusionMethod::Map | FusionMethod::Filter => result_value,
+                FusionMethod::Reduce | FusionMethod::ReduceRight => accumulator,
+                FusionMethod::ForEach | FusionMethod::Find => cx.undefined(),
+                FusionMethod::Some => cx.bool(false),
+                FusionMethod::Every => cx.bool(true),
+                FusionMethod::FindIndex => cx.negative_one(),
+            })
         })();
         vm.jit.effectful_depth -= 1;
-        outcome?;
+        let final_value = outcome?;
         // Write the result into the dest slot (fresh fp: GC may
         // have moved the frame).
         let fp = vm.fp().cast::<u8>();
         unsafe {
-            *(fp.offset((dest_reg * 8) as isize) as *mut Value) = *result_array.as_value();
+            *(fp.offset((dest_reg * 8) as isize) as *mut Value) = *final_value;
         }
         Ok(after_pc)
     })();
@@ -2562,6 +2722,39 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_resume_map(
     );
     outcome.status()
 }
+
+macro_rules! fusion_helpers {
+    ($prepare:ident, $resume:ident, $method:expr) => {
+        #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+        pub(in crate::runtime::bytecode) unsafe extern "win64" fn $prepare(
+            vm: *mut VM,
+            offset: u32,
+            result: *mut JitHelperResult,
+            state: *mut u64,
+        ) -> u32 {
+            fusion_prepare($method, vm, offset, result, state)
+        }
+        #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+        pub(in crate::runtime::bytecode) unsafe extern "win64" fn $resume(
+            vm: *mut VM,
+            offset: u32,
+            result: *mut JitHelperResult,
+            state: *mut u64,
+        ) -> u32 {
+            fusion_resume($method, vm, offset, result, state)
+        }
+    };
+}
+
+fusion_helpers!(jit_fusion_prepare_map, jit_fusion_resume_map, super::super::jit::FusionMethod::Map);
+fusion_helpers!(jit_fusion_prepare_filter, jit_fusion_resume_filter, super::super::jit::FusionMethod::Filter);
+fusion_helpers!(jit_fusion_prepare_for_each, jit_fusion_resume_for_each, super::super::jit::FusionMethod::ForEach);
+fusion_helpers!(jit_fusion_prepare_reduce, jit_fusion_resume_reduce, super::super::jit::FusionMethod::Reduce);
+fusion_helpers!(jit_fusion_prepare_reduce_right, jit_fusion_resume_reduce_right, super::super::jit::FusionMethod::ReduceRight);
+fusion_helpers!(jit_fusion_prepare_some, jit_fusion_resume_some, super::super::jit::FusionMethod::Some);
+fusion_helpers!(jit_fusion_prepare_every, jit_fusion_resume_every, super::super::jit::FusionMethod::Every);
+fusion_helpers!(jit_fusion_prepare_find, jit_fusion_resume_find, super::super::jit::FusionMethod::Find);
+fusion_helpers!(jit_fusion_prepare_find_index, jit_fusion_resume_find_index, super::super::jit::FusionMethod::FindIndex);
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_call_bytecode(

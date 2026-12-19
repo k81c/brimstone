@@ -2332,6 +2332,7 @@ mod x64 {
         Bin { op: InlineBinOp, dest: InlineLoc, l: InlineLoc, r: InlineLoc },
         BinImm { op: InlineBinOp, dest: InlineLoc, l: InlineLoc, imm: i32 },
         Rel { op: InlineRelOp, dest: InlineLoc, l: InlineLoc, r: InlineLoc },
+        StrictEq { dest: InlineLoc, l: InlineLoc, r: InlineLoc, negate: bool },
         IncDec { loc: InlineLoc, delta: i32 },
         Neg { dest: InlineLoc, src: InlineLoc },
         BitNot { dest: InlineLoc, src: InlineLoc },
@@ -2365,14 +2366,55 @@ mod x64 {
         pub is_strict: bool,
     }
 
-    /// Callback fusion (Phase 1: Array.prototype.map). A mature
+    /// Callback fusion (Phase 1: map; Phase 2: filter/forEach/
+    /// reduce/reduceRight/some/every/find/findIndex). A mature
     /// fusion site expands a generated loop driver at the call
     /// site: identity guards, prepare/resume helpers, and the
     /// callback InlinePlan per element. The descriptor is the
-    /// per-method difference table; Phase 2 adds rows.
-    #[derive(Clone, Copy, PartialEq, Debug)]
+    /// per-method difference table below.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     pub enum FusionMethod {
         Map,
+        Filter,
+        ForEach,
+        Reduce,
+        ReduceRight,
+        Some,
+        Every,
+        Find,
+        FindIndex,
+    }
+
+    impl FusionMethod {
+        /// Callback arity: reduce passes (acc, value, index, array).
+        pub fn callback_argc(self) -> usize {
+            match self {
+                Self::Reduce | Self::ReduceRight => 4,
+                _ => 3,
+            }
+        }
+        pub fn is_reduce(self) -> bool {
+            matches!(self, Self::Reduce | Self::ReduceRight)
+        }
+        pub fn is_reverse(self) -> bool {
+            matches!(self, Self::ReduceRight)
+        }
+        /// map/filter allocate a species result array in prepare.
+        pub fn needs_species(self) -> bool {
+            matches!(self, Self::Map | Self::Filter)
+        }
+        /// find/findIndex visit holes as undefined (get, no has);
+        /// every other method skips holes.
+        pub fn visits_holes(self) -> bool {
+            matches!(self, Self::Find | Self::FindIndex)
+        }
+        /// Result is decided by callback truthiness per element.
+        pub fn truthiness_result(self) -> bool {
+            matches!(
+                self,
+                Self::Filter | Self::Some | Self::Every | Self::Find | Self::FindIndex
+            )
+        }
     }
 
     pub struct FusionPlan {
@@ -2493,6 +2535,8 @@ mod x64 {
                     | OpCode::LessThanOrEqual
                     | OpCode::GreaterThan
                     | OpCode::GreaterThanOrEqual
+                    | OpCode::StrictEqual
+                    | OpCode::StrictNotEqual
                     | OpCode::Inc
                     | OpCode::Dec
                     | OpCode::Neg
@@ -2595,6 +2639,16 @@ mod x64 {
                         dest,
                         l: reg(1, false)?,
                         r: reg(2, false)?,
+                    });
+                }
+                OpCode::StrictEqual | OpCode::StrictNotEqual => {
+                    let dest = reg(0, true)?;
+                    bool_locs.push(dest);
+                    instrs.push(InlineInstr::StrictEq {
+                        dest,
+                        l: reg(1, false)?,
+                        r: reg(2, false)?,
+                        negate: op == OpCode::StrictNotEqual,
                     });
                 }
                 OpCode::Inc | OpCode::Dec => instrs.push(InlineInstr::IncDec {
@@ -2738,7 +2792,9 @@ mod x64 {
             || instrs.iter().any(|instr| match instr {
                 InlineInstr::GetThis { .. } | InlineInstr::SetThis { .. } => true,
                 InlineInstr::Mov { src, .. } => *src == InlineLoc::This,
-                InlineInstr::Bin { l, r, .. } | InlineInstr::Rel { l, r, .. } => {
+                InlineInstr::Bin { l, r, .. }
+                | InlineInstr::Rel { l, r, .. }
+                | InlineInstr::StrictEq { l, r, .. } => {
                     *l == InlineLoc::This || *r == InlineLoc::This
                 }
                 InlineInstr::BinImm { l, .. } => *l == InlineLoc::This,
@@ -3015,6 +3071,7 @@ mod x64 {
                 InlineInstr::Bin { dest, .. }
                 | InlineInstr::BinImm { dest, .. }
                 | InlineInstr::Rel { dest, .. }
+                | InlineInstr::StrictEq { dest, .. }
                 | InlineInstr::Neg { dest, .. }
                 | InlineInstr::BitNot { dest, .. }
                 | InlineInstr::GetThis { dest }
@@ -3116,8 +3173,9 @@ mod x64 {
                                         ; cmp r10d, -1 ; jne >rem_ok
                                         ; cmp r9d, -2147483648 ; je =>dbl
                                         ; rem_ok:
+                                        ; mov r8d, edx
                                         ; mov eax, r9d ; cdq ; idiv r10d
-                                        ; mov r9d, edx);
+                                        ; mov r9d, edx ; mov edx, r8d);
                                 }
                                 _ => unreachable!(),
                             }
@@ -3196,8 +3254,9 @@ mod x64 {
                                             ; cmp r10d, -1 ; jne >rem_ok
                                             ; cmp r9d, -2147483648 ; je =>dbl
                                             ; rem_ok:
+                                            ; mov r8d, edx
                                             ; mov eax, r9d ; cdq ; idiv r10d
-                                            ; mov r9d, edx);
+                                            ; mov r9d, edx ; mov edx, r8d);
                                     }
                                 }
                                 _ => unreachable!(),
@@ -3257,6 +3316,38 @@ mod x64 {
                         ; mov rax, QWORD bool_tag);
                     store_loc!(dest, rax);
                     dynasm!(ops ; =>done);
+                }
+                InlineInstr::StrictEq { dest, l, r, negate } => {
+                    // Raw-bit equality decides same object / bool /
+                    // null / undefined / interned string / SMI, except
+                    // canonical NaN (equal bits, unequal value).
+                    // Unequal bits may still be cross-representation
+                    // numbers: try the numeric path, which misses on
+                    // non-numbers (string/BigInt content equality
+                    // then re-executes through the helper).
+                    let raw_equal = ops.new_dynamic_label();
+                    let numeric = ops.new_dynamic_label();
+                    let store = ops.new_dynamic_label();
+                    load_loc!(l, r9);
+                    load_loc!(r, r10);
+                    dynasm!(ops ; cmp r9, r10 ; je =>raw_equal ; jmp =>numeric
+                        ; =>raw_equal
+                        ; mov rax, r9 ; shr rax, BYTE 48
+                        ; cmp eax, 0x8007 ; je >eq_false
+                        ; mov eax, BYTE 1 ; jmp =>store
+                        ; eq_false: ; xor eax, eax ; jmp =>store
+                        ; =>numeric);
+                    if known_double.contains(&l) { load_known_double!(l, xmm0); } else { load_num_loc!(l, xmm0); }
+                    if known_double.contains(&r) { load_known_double!(r, xmm1); } else { load_num_loc!(r, xmm1); }
+                    dynasm!(ops ; ucomisd xmm0, xmm1 ; jp >eq_false2
+                        ; sete al ; movzx eax, al ; jmp =>store
+                        ; eq_false2: ; xor eax, eax
+                        ; =>store);
+                    if negate {
+                        dynasm!(ops ; xor eax, BYTE 1);
+                    }
+                    dynasm!(ops ; mov r10, QWORD bool_tag ; or rax, r10);
+                    store_loc!(dest, rax);
                 }
                 InlineInstr::IncDec { loc, delta } => {
                     let dbl = ops.new_dynamic_label();
@@ -3433,17 +3524,20 @@ mod x64 {
         dynasm!(ops ; =>miss ; add rsp, spill);
     }
 
-    /// Emit the Array.prototype.map fusion driver at a call site.
+    /// Emit the callback fusion loop driver at a call site.
     /// Guard/prepare miss falls through to the ordinary call
     /// emission; mid-loop miss (hole, sparse/shrunk source,
     /// callback plan miss, budget) goes to the resume helper,
-    /// which continues the map in Rust from the materialized
-    /// state (result/length/index in driver stack slots above
-    /// the Win64 shadow space). The result array is unreachable
-    /// from the callback, and scope-store callbacks are excluded
-    /// at recording time, so state slots cannot be aliased.
+    /// which continues the method in Rust from the materialized
+    /// state (result/accumulator, length, index, result_index in
+    /// driver stack slots above the Win64 shadow space). The
+    /// result array is unreachable from the callback, and
+    /// scope-store / this-prop callbacks are excluded at
+    /// recording time, so state slots cannot be aliased and the
+    /// callback body is side-effect free: a plan miss means the
+    /// callback has not observably run for this element.
     #[allow(clippy::too_many_arguments)]
-    fn emit_fusion_map(
+    fn emit_fusion(
         ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>,
         fusion: &FusionPlan,
         pc: usize,
@@ -3456,21 +3550,30 @@ mod x64 {
         after_pc: i32,
         patch_sites: &mut Vec<(usize, u32, u32, u32, u32, u32)>,
     ) {
+        let method = fusion.method;
         // Driver stack layout (128 bytes; 0..32 is helper shadow):
-        // 32 result, 40 length, 48 index, 56 expected callback fn,
-        // 64 arg0 value, 72 arg1 index, 80 arg2 src, 88 thisArg,
-        // 96 plan dest, 104 saved frame, 112 saved budget.
+        // 32 result/accumulator, 40 length snapshot, 48 index,
+        // 56 expected callback fn (prepare) then arg0, 64 arg1,
+        // 72 arg2, 80 arg3 (reduce), 88 thisArg, 96 flags
+        // (prepare) then plan dest, 104 saved frame,
+        // 112 saved budget, 120 result_index (filter).
         let plan = &fusion.callback;
         let spill = ((plan.num_spill * 8 + 15) / 16 * 16) as i32;
         let miss = ops.new_dynamic_label();
         let loop_head = ops.new_dynamic_label();
-        let store_result = ops.new_dynamic_label();
+        let handle = ops.new_dynamic_label();
+        let truthy = ops.new_dynamic_label();
+        let falsy = ops.new_dynamic_label();
+        let next = ops.new_dynamic_label();
         let done = ops.new_dynamic_label();
+        let finish = ops.new_dynamic_label();
         let resume = ops.new_dynamic_label();
         let array_kind = crate::runtime::HeapItemKind::ArrayObject as i8;
         let dense_kind = crate::runtime::HeapItemKind::DenseArrayProperties as i8;
         let empty_tag = (Value::empty().as_raw_bits() >> 48) as i32;
         let undefined_bits = Value::undefined().as_raw_bits() as i64;
+        let true_bits = Value::bool(true).as_raw_bits() as i64;
+        let false_bits = Value::bool(false).as_raw_bits() as i64;
         let tag = Value::raw_smi(0).as_raw_bits() as i64;
         let charge = (plan.instrs.len() as i32).max(4);
         // Method identity guard (builtin closure function ptr).
@@ -3484,14 +3587,17 @@ mod x64 {
             ; sub rsp, 128
             ; mov QWORD [rsp+104], rcx
             ; mov DWORD [rsp+112], edx
-            ; mov QWORD [rsp+48], BYTE 0);
+            ; mov QWORD [rsp+48], BYTE 0
+            ; mov QWORD [rsp+120], BYTE 0);
         let expected = plan.function as i64;
         let flags = (u64::from(plan.uses_this) | (u64::from(plan.is_strict) << 1)) as i64;
         dynasm!(ops
             ; mov rax, QWORD expected ; mov QWORD [rsp+56], rax
             ; mov rax, QWORD flags ; mov QWORD [rsp+96], rax);
-        // thisArg slot (argv[1] or undefined).
-        if argc >= 2 {
+        // thisArg slot: argv[1] for thisArg methods, else undefined
+        // (reduce's argv[1] is the initial accumulator, handled in
+        // prepare; its callback this is always undefined).
+        if argc >= 2 && !method.is_reduce() {
             let this_off = argv_off - 8;
             dynasm!(ops ; mov rax, QWORD [rcx+this_off]
                 ; mov QWORD [rsp+88], rax);
@@ -3502,7 +3608,17 @@ mod x64 {
         // prepare(vm, pc, result, state) -> eax 1 ok / 0 miss.
         // Original segment slots are at rsp+128: VM +160,
         // result ptr +184. helper_remaining = remaining budget.
-        let prepare = jit_bridge::jit_fusion_prepare_map as *const () as i64;
+        let prepare = match method {
+            FusionMethod::Map => jit_bridge::jit_fusion_prepare_map as *const () as i64,
+            FusionMethod::Filter => jit_bridge::jit_fusion_prepare_filter as *const () as i64,
+            FusionMethod::ForEach => jit_bridge::jit_fusion_prepare_for_each as *const () as i64,
+            FusionMethod::Reduce => jit_bridge::jit_fusion_prepare_reduce as *const () as i64,
+            FusionMethod::ReduceRight => jit_bridge::jit_fusion_prepare_reduce_right as *const () as i64,
+            FusionMethod::Some => jit_bridge::jit_fusion_prepare_some as *const () as i64,
+            FusionMethod::Every => jit_bridge::jit_fusion_prepare_every as *const () as i64,
+            FusionMethod::Find => jit_bridge::jit_fusion_prepare_find as *const () as i64,
+            FusionMethod::FindIndex => jit_bridge::jit_fusion_prepare_find_index as *const () as i64,
+        };
         dynasm!(ops
             ; mov rcx, QWORD [rsp+160]
             ; mov edx, pc as i32
@@ -3523,11 +3639,14 @@ mod x64 {
             ; miss_restore:
             ; add rsp, 128
             ; jmp =>miss);
-        // Loop head: budget, bounds, source validation.
+        // Loop head: bounds, budget, source validation, element.
+        dynasm!(ops ; =>loop_head ; mov rax, QWORD [rsp+48]);
+        if method.is_reverse() {
+            dynasm!(ops ; test rax, rax ; js =>done);
+        } else {
+            dynasm!(ops ; cmp rax, QWORD [rsp+40] ; jae =>done);
+        }
         dynasm!(ops
-            ; =>loop_head
-            ; mov rax, QWORD [rsp+48]
-            ; cmp rax, QWORD [rsp+40] ; jae =>done
             ; sub edx, charge ; js =>resume
             ; cmp rax, 2147483647 ; ja =>resume
             ; mov r9, QWORD [rcx+receiver_off]
@@ -3540,17 +3659,37 @@ mod x64 {
             ; cmp BYTE [r8+16], dense_kind ; jne =>resume
             ; cmp eax, DWORD [r10+8] ; jae =>resume
             ; mov r8, QWORD [r10+rax*8+24]
-            ; mov QWORD [rsp+64], r8
-            ; mov r8, r8 ; shr r8, BYTE 48
-            ; cmp r8d, empty_tag ; je =>resume
-            ; mov rax, QWORD [rsp+48]
-            ; mov r9, QWORD tag ; or rax, r9
-            ; mov QWORD [rsp+72], rax
-            ; mov rax, QWORD [rcx+receiver_off]
-            ; mov QWORD [rsp+80], rax);
-        // Callback body; success -> store_result, miss falls
-        // through to resume (callback not yet observably run:
-        // miss-capable ops precede side effects in the plan).
+            ; mov r9, r8 ; shr r9, BYTE 48
+            ; cmp r9d, empty_tag);
+        if method.visits_holes() {
+            // find/findIndex get holes as undefined.
+            dynasm!(ops ; jne >have_value
+                ; mov r8, QWORD undefined_bits
+                ; have_value:);
+        } else {
+            dynasm!(ops ; je =>resume);
+        }
+        // Callback arguments. Value in R8; index SMI; src last.
+        if method.is_reduce() {
+            dynasm!(ops
+                ; mov rax, QWORD [rsp+32] ; mov QWORD [rsp+56], rax
+                ; mov QWORD [rsp+64], r8
+                ; mov rax, QWORD [rsp+48]
+                ; mov r9, QWORD tag ; or rax, r9
+                ; mov QWORD [rsp+72], rax
+                ; mov rax, QWORD [rcx+receiver_off]
+                ; mov QWORD [rsp+80], rax);
+        } else {
+            dynasm!(ops
+                ; mov QWORD [rsp+56], r8
+                ; mov rax, QWORD [rsp+48]
+                ; mov r9, QWORD tag ; or rax, r9
+                ; mov QWORD [rsp+64], rax
+                ; mov rax, QWORD [rcx+receiver_off]
+                ; mov QWORD [rsp+72], rax);
+        }
+        // Callback body; success -> handle, miss falls through to
+        // resume (callback not yet observably run).
         emit_inline_plan(
             ops,
             plan,
@@ -3558,21 +3697,120 @@ mod x64 {
             InlineAddr::Stack(96 + spill),
             argv_off,
             Some(InlineAddr::Stack(88 + spill)),
-            InlineAddr::Stack(64 + spill),
-            store_result,
+            InlineAddr::Stack(56 + spill),
+            handle,
             patch_sites,
         );
-        dynasm!(ops ; jmp =>resume
-            ; =>store_result
-            ; mov rax, QWORD [rsp+32]
-            ; mov r10, QWORD [rax+16]
-            ; mov r9, QWORD [rsp+48]
-            ; mov rax, QWORD [rsp+96]
-            ; mov QWORD [r10+r9*8+24], rax
-            ; inc QWORD [rsp+48]
-            ; jmp =>loop_head
-            ; =>done
-            ; mov rax, QWORD [rsp+32]
+        dynasm!(ops ; jmp =>resume ; =>handle);
+        if method.truthiness_result() {
+            // Fast bool path; other values via jit_truthiness
+            // (shadow space is free, frame/budget saved/restored).
+            let truthiness = jit_truthiness as *const () as i64;
+            dynasm!(ops
+                ; mov rax, QWORD [rsp+96]
+                ; mov r9, QWORD true_bits ; cmp rax, r9 ; je =>truthy
+                ; mov r9, QWORD false_bits ; cmp rax, r9 ; je =>falsy
+                ; mov QWORD [rsp+104], rcx
+                ; mov DWORD [rsp+112], edx
+                ; mov rcx, rax
+                ; mov rax, QWORD truthiness
+                ; call rax
+                ; mov rcx, QWORD [rsp+104]
+                ; mov edx, DWORD [rsp+112]
+                ; test eax, eax ; jnz =>truthy
+                ; jmp =>falsy);
+        }
+        match method {
+            FusionMethod::Map => {
+                dynasm!(ops
+                    ; mov rax, QWORD [rsp+32]
+                    ; mov r10, QWORD [rax+16]
+                    ; mov r9, QWORD [rsp+48]
+                    ; mov rax, QWORD [rsp+96]
+                    ; mov QWORD [r10+r9*8+24], rax
+                    ; jmp =>next);
+            }
+            FusionMethod::Filter => {
+                dynasm!(ops
+                    ; =>truthy
+                    ; mov rax, QWORD [rsp+32]
+                    ; mov r10, QWORD [rax+16]
+                    ; mov r9, QWORD [rsp+120]
+                    ; mov rax, QWORD [rsp+56]
+                    ; mov QWORD [r10+r9*8+24], rax
+                    ; inc DWORD [r10+8]
+                    ; inc QWORD [rsp+120]
+                    ; =>falsy
+                    ; jmp =>next);
+            }
+            FusionMethod::ForEach => {
+                dynasm!(ops ; jmp =>next);
+            }
+            FusionMethod::Reduce | FusionMethod::ReduceRight => {
+                dynasm!(ops
+                    ; mov rax, QWORD [rsp+96]
+                    ; mov QWORD [rsp+32], rax
+                    ; jmp =>next);
+            }
+            FusionMethod::Some => {
+                dynasm!(ops
+                    ; =>truthy
+                    ; mov rax, QWORD true_bits ; jmp =>finish
+                    ; =>falsy
+                    ; jmp =>next);
+            }
+            FusionMethod::Every => {
+                dynasm!(ops
+                    ; =>falsy
+                    ; mov rax, QWORD false_bits ; jmp =>finish
+                    ; =>truthy
+                    ; jmp =>next);
+            }
+            FusionMethod::Find => {
+                dynasm!(ops
+                    ; =>truthy
+                    ; mov rax, QWORD [rsp+56] ; jmp =>finish
+                    ; =>falsy
+                    ; jmp =>next);
+            }
+            FusionMethod::FindIndex => {
+                dynasm!(ops
+                    ; =>truthy
+                    ; mov rax, QWORD [rsp+48]
+                    ; mov r9, QWORD tag ; or rax, r9 ; jmp =>finish
+                    ; =>falsy
+                    ; jmp =>next);
+            }
+        }
+        dynasm!(ops ; =>next);
+        if method.is_reverse() {
+            dynasm!(ops ; dec QWORD [rsp+48] ; jmp =>loop_head);
+        } else {
+            dynasm!(ops ; inc QWORD [rsp+48] ; jmp =>loop_head);
+        }
+        // Exhaustion result in RAX, then finish.
+        dynasm!(ops ; =>done);
+        match method {
+            FusionMethod::Map | FusionMethod::Filter | FusionMethod::Reduce | FusionMethod::ReduceRight => {
+                dynasm!(ops ; mov rax, QWORD [rsp+32]);
+            }
+            FusionMethod::ForEach | FusionMethod::Find => {
+                dynasm!(ops ; mov rax, QWORD undefined_bits);
+            }
+            FusionMethod::Some => {
+                dynasm!(ops ; mov rax, QWORD false_bits);
+            }
+            FusionMethod::Every => {
+                dynasm!(ops ; mov rax, QWORD true_bits);
+            }
+            FusionMethod::FindIndex => {
+                dynasm!(ops
+                    ; mov rax, QWORD tag
+                    ; mov r9d, -1 ; or rax, r9);
+            }
+        }
+        dynasm!(ops
+            ; =>finish
             ; mov QWORD [rcx+dest_off], rax
             ; add rsp, 128
             ; jmp =>successor
@@ -3580,7 +3818,17 @@ mod x64 {
             ; mov QWORD [rsp+168], rcx
             ; mov QWORD [rsp+104], rcx
             ; mov DWORD [rsp+112], edx);
-        let resume_helper = jit_bridge::jit_fusion_resume_map as *const () as i64;
+        let resume_helper = match method {
+            FusionMethod::Map => jit_bridge::jit_fusion_resume_map as *const () as i64,
+            FusionMethod::Filter => jit_bridge::jit_fusion_resume_filter as *const () as i64,
+            FusionMethod::ForEach => jit_bridge::jit_fusion_resume_for_each as *const () as i64,
+            FusionMethod::Reduce => jit_bridge::jit_fusion_resume_reduce as *const () as i64,
+            FusionMethod::ReduceRight => jit_bridge::jit_fusion_resume_reduce_right as *const () as i64,
+            FusionMethod::Some => jit_bridge::jit_fusion_resume_some as *const () as i64,
+            FusionMethod::Every => jit_bridge::jit_fusion_resume_every as *const () as i64,
+            FusionMethod::Find => jit_bridge::jit_fusion_resume_find as *const () as i64,
+            FusionMethod::FindIndex => jit_bridge::jit_fusion_resume_find_index as *const () as i64,
+        };
         dynasm!(ops
             ; mov rcx, QWORD [rsp+160]
             ; mov edx, pc as i32
@@ -5592,7 +5840,7 @@ mod x64 {
                     {
                         // Callback fusion driver; miss falls through
                         // to the ordinary call emission below.
-                        emit_fusion_map(
+                        emit_fusion(
                             &mut ops,
                             fusion,
                             pc,

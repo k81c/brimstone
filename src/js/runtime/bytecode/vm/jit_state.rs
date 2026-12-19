@@ -151,6 +151,7 @@ pub(super) struct InlineSite {
 /// records a rejected callback so analysis is not repeated.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) struct FusionSite {
+    pub(super) method: super::super::jit::FusionMethod,
     pub(super) callback: usize,
     pub(super) count: u32,
     pub(super) plan: Option<std::rc::Rc<super::super::jit::FusionPlan>>,

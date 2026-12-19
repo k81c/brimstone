@@ -1137,6 +1137,98 @@ fn callback_fusion_map() {
 }
 
 #[test]
+fn callback_fusion_phase2_methods() {
+    // Phase 2 descriptors: filter/forEach/reduce/reduceRight/
+    // some/every/find/findIndex. Dense/holes/mutation/thisArg/
+    // species/early-exit counts/reduce empty+initial/exception/
+    // polymorphic callback. Stats mode disables fusion.
+    with_test_context(OptionsBuilder::new().jit(true).jit_stats(false), |mut cx| {
+        eval_checked(
+            cx,
+            r#"
+            function check(name, got, want) {
+                if (got !== want) throw Error(name + " got " + got + " want " + want);
+            }
+            function rep(f) { let v; for (let r = 0; r < 200; r++) v = f(); return v; }
+            check("filter", rep(() => [1,2,3,4,5].filter(x => x % 2 === 0).join(",")), "2,4");
+            check("filter holes", rep(() => [1,,3,,5].filter(x => x > 1).join(",")), "3,5");
+            check("filter truthy", rep(() => [0,1,"","a",null,2].filter(x => x).join(",")), "1,a,2");
+            check("filter thisArg", rep(() => [1,2,3].filter(function(x) { return x > this.v; }, {v:1}).join(",")), "2,3");
+            class MyArr extends Array {}
+            check("filter species", rep(() => new MyArr(1,2,3).filter(x => x > 1) instanceof MyArr), true);
+            class NoSpecies extends Array { static get [Symbol.species]() { return Array; } }
+            check("filter species override", rep(() => {
+                const o = new NoSpecies(1,2,3).filter(x => x > 1);
+                return o instanceof Array && !(o instanceof NoSpecies);
+            }), true);
+            const grow = [1,2,3]; let visited = 0;
+            for (let r = 0; r < 200; r++) {
+                visited = 0; grow.length = 3;
+                grow.filter(x => { visited++; grow.push(9); return true; });
+            }
+            check("filter snapshot", visited, 3);
+            const shrink = [1,2,3,4]; let shrunk;
+            for (let r = 0; r < 200; r++) {
+                shrink.length = 4;
+                shrunk = shrink.filter((x, i) => { if (i === 0) shrink.length = 2; return true; });
+            }
+            check("filter shrink", shrunk.join(","), "1,2");
+            let threw = 0;
+            for (let r = 0; r < 200; r++) {
+                try { [1,2,3].filter(x => { if (x === 2) throw Error("b"); return true; }); }
+                catch (e) { threw++; }
+            }
+            check("filter exception", threw, 200);
+            const cbs = [x => x > 1, x => x > 2]; let poly = 0;
+            for (let r = 0; r < 400; r++) poly += [1,2,3].filter(cbs[r & 1]).length;
+            check("filter poly", poly, 200 * 2 + 200 * 1);
+            check("filter array-like", rep(() =>
+                Array.prototype.filter.call({0:5,1:6,length:2}, x => x > 5).join(",")), "6");
+            check("forEach ret", rep(() => [1].forEach(x => x)), undefined);
+            let feh = [];
+            for (let r = 0; r < 200; r++) { feh = []; [1,,3].forEach(x => { feh.push(x); return x; }); }
+            check("forEach holes", feh.join(","), "1,3");
+            check("reduce", rep(() => [1,2,3,4].reduce((a, x) => a + x, 100)), 110);
+            check("reduce noinit", rep(() => [1,2,3,4].reduce((a, x) => a + x)), 10);
+            check("reduce holes", rep(() => [1,,3,,5].reduce((a, x) => a + x, 0)), 9);
+            check("reduce index", rep(() => [10,10,10].reduce((a, x, i) => a + x + i, 0)), 33);
+            check("reduce empty init", rep(() => [].reduce((a, x) => a + x, 42)), 42);
+            let emptyThrew = 0;
+            for (let r = 0; r < 200; r++) { try { [].reduce((a, x) => a + x); } catch (e) { emptyThrew++; } }
+            check("reduce empty throws", emptyThrew, 200);
+            let holeThrew = 0;
+            for (let r = 0; r < 200; r++) { try { [,].reduce((a, x) => a + x); } catch (e) { holeThrew++; } }
+            check("reduce all-hole throws", holeThrew, 200);
+            check("reduceRight", rep(() => [1,2,3].reduceRight((a, x) => a * 10 + x, 0)), 321);
+            check("reduceRight noinit", rep(() => [1,2,3].reduceRight((a, x) => a * 10 + x)), 321);
+            check("some", rep(() => [1,2,3].some(x => x === 2)), true);
+            check("some miss", rep(() => [1,2,3].some(x => x === 9)), false);
+            check("some holes", rep(() => [,,].some(x => true)), false);
+            check("every", rep(() => [2,4].every(x => x % 2 === 0)), true);
+            check("every fail", rep(() => [2,3].every(x => x % 2 === 0)), false);
+            check("every holes", rep(() => [,,].every(x => false)), true);
+            let calls = 0;
+            for (let r = 0; r < 200; r++) { calls = 0; [1,2,3,4].some(x => { calls++; return x === 2; }); }
+            check("some early exit count", calls, 2);
+            for (let r = 0; r < 200; r++) { calls = 0; [2,4,5,6].every(x => { calls++; return x % 2 === 0; }); }
+            check("every early exit count", calls, 3);
+            check("find", rep(() => [1,2,3].find(x => x > 1)), 2);
+            check("find miss", rep(() => [1,2].find(x => x > 9)), undefined);
+            let findCalls = 0;
+            for (let r = 0; r < 200; r++) { findCalls = 0; [1,,3].find(x => { findCalls++; return x === undefined; }); }
+            check("find hole visited", findCalls, 2);
+            check("findIndex", rep(() => [1,2,3].findIndex(x => x > 1)), 1);
+            check("findIndex miss", rep(() => [1,2].findIndex(x => x > 9)), -1);
+            check("findIndex hole", rep(() => [1,,3].findIndex(x => x === undefined)), 1);
+            check("strict nan", rep(() => [NaN,1].filter(x => x === x).join(",")), "1");
+            check("strict negzero", rep(() => [0].some(x => x === -0)), true);
+            check("strict string", rep(() => ["a","b"].filter(x => x === "a").join(",")), "a");
+            "#,
+        );
+    });
+}
+
+#[test]
 fn delayed_double_canonicalization() {
     // Loop-carried doubles keep integral results in double encoding
     // until an escape point. -0 sign, NaN propagation, and integral
