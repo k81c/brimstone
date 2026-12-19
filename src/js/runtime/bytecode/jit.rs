@@ -1060,6 +1060,67 @@ mod x64 {
         /// JIT inline cache can be seeded from the interpreter's
         /// cache at compile time (IC-seeded versioning).
         pub seeds: Vec<(usize, usize, bool)>,
+        /// In-place repatchable guard sites (pc, shape imm64
+        /// offset, value disp32 offset) for GetNamedProperty
+        /// own-inline reads. The dual-mapped arena's RW alias
+        /// lets the bridge patch the shape immediate and load
+        /// displacement after the first IC fill, so the hot
+        /// path is one compare against an immediate instead of
+        /// an IC table walk. GC clears the whole code cache, so
+        /// a patched shape address can never outlive its shape.
+        pub patch_sites: Vec<(usize, u32, u32, u32, u32, u32)>,
+    }
+
+    impl Code {
+        pub fn patch_guard(&self, pc: usize, shape: usize, disp: i32) {
+            let Some(&(_, shape_off, disp_off, _, _, _)) =
+                self.patch_sites.iter().find(|&&(site_pc, ..)| site_pc == pc)
+            else {
+                return;
+            };
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            if let CodeBuffer::Arena { chunk, offset, .. } = &self.buffer {
+                unsafe {
+                    let base = chunk.rw.add(*offset);
+                    // Disp first, shape last: a concurrent reader
+                    // (none today; single-threaded VM) would see
+                    // either the old guard or the new pair.
+                    base.add(disp_off as usize)
+                        .cast::<i32>()
+                        .write_unaligned(disp);
+                    base.add(shape_off as usize)
+                        .cast::<u64>()
+                        .write_unaligned(shape as u64);
+                }
+            }
+            let _ = (shape_off, disp_off);
+        }
+
+        /// Shadow flip: redirect the guard-miss jumps from the
+        /// slow helper to the eight-way IC walk once the site
+        /// turns polymorphic. Monomorphic sites keep the short
+        /// guard-only path; polymorphic sites pay one helper
+        /// fill, then walk the IC like before.
+        pub fn flip_guard_to_ic(&self, pc: usize) {
+            let Some(&(_, _, _, jne1, jne2, ic_entry)) =
+                self.patch_sites.iter().find(|&&(site_pc, ..)| site_pc == pc)
+            else {
+                return;
+            };
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            if let CodeBuffer::Arena { chunk, offset, .. } = &self.buffer {
+                unsafe {
+                    let base = chunk.rw.add(*offset);
+                    for jne in [jne1, jne2] {
+                        let rel = ic_entry as i32 - (jne as i32 + 4);
+                        base.add(jne as usize)
+                            .cast::<i32>()
+                            .write_unaligned(rel);
+                    }
+                }
+            }
+            let _ = (jne1, jne2, ic_entry);
+        }
     }
     #[cfg(target_os = "windows")]
     impl Drop for Code {
@@ -1701,6 +1762,7 @@ mod x64 {
             pub entries: Vec<EntrySite>,
             pub entry_is_function: bool,
             pub accepts_links: bool,
+            pub patch_sites: Vec<(usize, u32, u32, u32, u32, u32)>,
         }
 
         fn fnv(bytes: &[u8], mut hash: u64) -> u64 {
@@ -1892,6 +1954,31 @@ mod x64 {
             }
             let entry_is_function = reader.u32()? != 0;
             let accepts_links = reader.u32()? != 0;
+            // Optional trailing patch sites (older records lack them).
+            let mut patch_sites = Vec::new();
+            if reader.pos < payload.len() {
+                let count = reader.u32()? as usize;
+                if count > 8192 {
+                    return None;
+                }
+                for _ in 0..count {
+                    let site_pc = reader.u64()? as usize;
+                    let shape_off = reader.u32()?;
+                    let disp_off = reader.u32()?;
+                    let jne1 = reader.u32()?;
+                    let jne2 = reader.u32()?;
+                    let ic_entry = reader.u32()?;
+                    if shape_off as usize + 8 > code_len
+                        || disp_off as usize + 4 > code_len
+                        || jne1 as usize + 4 > code_len
+                        || jne2 as usize + 4 > code_len
+                        || ic_entry as usize >= code_len
+                    {
+                        return None;
+                    }
+                    patch_sites.push((site_pc, shape_off, disp_off, jne1, jne2, ic_entry));
+                }
+            }
             if reader.pos != payload.len() {
                 return None;
             }
@@ -1903,6 +1990,7 @@ mod x64 {
                 entries,
                 entry_is_function,
                 accepts_links,
+                patch_sites,
             })
         }
 
@@ -1942,6 +2030,17 @@ mod x64 {
             }
             payload.u32(u32::from(cached.entry_is_function));
             payload.u32(u32::from(cached.accepts_links));
+            payload.u32(cached.patch_sites.len() as u32);
+            for &(site_pc, shape_off, disp_off, jne1, jne2, ic_entry) in
+                &cached.patch_sites
+            {
+                payload.u64(site_pc as u64);
+                payload.u32(shape_off);
+                payload.u32(disp_off);
+                payload.u32(jne1);
+                payload.u32(jne2);
+                payload.u32(ic_entry);
+            }
             let mut out = Writer(Vec::new());
             out.0.extend_from_slice(b"BSJIT001");
             out.u64(key);
@@ -2281,6 +2380,7 @@ mod x64 {
                     code.entry_is_function = cached.entry_is_function;
                     code.accepts_links = cached.accepts_links;
                     code.seeds = seeds.clone();
+                    code.patch_sites = cached.patch_sites.clone();
                     code
                 });
             }
@@ -2293,6 +2393,7 @@ mod x64 {
         // entry is rewritten with the current process's helper
         // address when cached code is loaded.
         let mut pool: Vec<i64> = Vec::new();
+        let mut patch_sites: Vec<(usize, u32, u32, u32, u32, u32)> = Vec::new();
         let mut pool_patches: Vec<(usize, usize)> = Vec::new();
         // Absolute helper addresses embedded by read stencils
         // (offset of the imm64, helper address).
@@ -3039,6 +3140,37 @@ mod x64 {
                             let site = ((pc as u64) | (id << 20)) as i64;
                             let slots =
                                 ((dest as u32 as u64) | ((object as u32 as u64) << 32)) as i64;
+                            // In-place repatchable guard: shape
+                            // immediate and load displacement start
+                            // zeroed (always miss) and are patched
+                            // through the arena RW alias on the
+                            // first own-inline IC fill.
+                            {
+                                let patched_miss = ops.new_dynamic_label();
+                                dynasm!(ops
+                                    ; mov rax, QWORD [rcx+object]
+                                    ; mov r8, rax ; shr r8, BYTE 48
+                                    ; test r8d, r8d);
+                                let jne1 = ops.offset().0 as u32 + 2;
+                                dynasm!(ops
+                                    ; jnz =>slow
+                                    ; mov r8, QWORD [rax]
+                                    ; mov r10, QWORD 0);
+                                let shape_off = (ops.offset().0 - 8) as u32;
+                                dynasm!(ops ; cmp r8, r10);
+                                let jne2 = ops.offset().0 as u32 + 2;
+                                dynasm!(ops
+                                    ; jne =>slow
+                                    ; mov rax, QWORD [rax+256]);
+                                let disp_off = (ops.offset().0 - 4) as u32;
+                                dynasm!(ops
+                                    ; mov QWORD [rcx+dest], rax ; jmp =>done
+                                    ; =>patched_miss);
+                                let ic_entry = ops.offset().0 as u32;
+                                patch_sites.push((
+                                    pc, shape_off, disp_off, jne1, jne2, ic_entry,
+                                ));
+                            }
                             dynasm!(ops
                                 ; mov rax, QWORD [rcx+object]
                                 ; mov r8, rax ; shr r8, BYTE 48
@@ -5291,6 +5423,7 @@ mod x64 {
                     .collect(),
                 entry_is_function: is_function,
                 accepts_links: direct_link,
+                patch_sites: patch_sites.clone(),
             })
         } else {
             None
@@ -5306,6 +5439,7 @@ mod x64 {
                 code.accepts_links = direct_link;
                 code.relocations = relocations;
                 code.seeds = seeds;
+                code.patch_sites = patch_sites;
                 code
             });
         if result.is_some()
@@ -5404,6 +5538,7 @@ mod x64 {
             accepts_links: false,
             relocations: Vec::new(),
             seeds: Vec::new(),
+            patch_sites: Vec::new(),
         })
     }
 

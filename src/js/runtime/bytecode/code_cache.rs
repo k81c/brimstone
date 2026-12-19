@@ -255,6 +255,24 @@ impl CodeCache {
         }
     }
 
+    pub fn patch_guard(&self, id: u64, pc: usize, shape: usize, disp: i32) {
+        for body in self.entries.values() {
+            if body.code.id == id {
+                body.code.patch_guard(pc, shape, disp);
+                return;
+            }
+        }
+    }
+
+    pub fn flip_guard_to_ic(&self, id: u64, pc: usize) {
+        for body in self.entries.values() {
+            if body.code.id == id {
+                body.code.flip_guard_to_ic(pc);
+                return;
+            }
+        }
+    }
+
     pub fn contains_key(&self, key: &Key) -> bool {
         self.entries.contains_key(key)
     }

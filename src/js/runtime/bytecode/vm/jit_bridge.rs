@@ -82,7 +82,25 @@ fn fill_ic(
             slot = base + way;
         }
     }
+    let polymorphic = vm.jit.ic_table[base..base + ways]
+        .iter()
+        .any(|candidate| candidate.key == entry.key && candidate.shape != entry.shape);
     vm.jit.ic_table[slot] = entry;
+    if polymorphic
+        || entry.proto != 0
+        || entry.guard != 0
+        || entry.location >= (1 << 16)
+    {
+        vm.jit.code.flip_guard_to_ic(code_id, pc);
+    }
+    // In-place guard repatching for own-inline reads: patch the
+    // shape immediate and load displacement in the published
+    // code through the arena RW alias.
+    if entry.proto == 0 && entry.guard == 0 && entry.location < (1 << 16) {
+        vm.jit
+            .code
+            .patch_guard(code_id, pc, entry.shape, entry.location as i32);
+    }
 }
 
 /// IC-seeded versioning: at compile time the interpreter cache
