@@ -696,19 +696,21 @@ mod x64 {
     }
 
 
-    /// Executable code storage. On Linux, code lives in a dual-mapped
-    /// arena: the same memfd pages are mapped twice, once RW (only
-    /// ever written through by this module) and once RX (the address
-    /// generated code executes from). Publishing a function is then a
-    /// bump allocation plus memcpy, with no mmap/mprotect per compile
+    /// Executable code storage. Code lives in a dual-mapped arena:
+    /// the same pages are mapped twice, once RW (only ever written
+    /// through by this module) and once RX (the address generated
+    /// code executes from). Publishing a function is then a bump
+    /// allocation plus memcpy, with no mapping syscalls per compile
     /// (measured ~24us of the ~38us small-function compile cost).
     /// The RW alias address is never exposed to generated code or JS.
     /// Freed blocks return to the chunk free list on drop; chunks are
-    /// reference-counted by the code blocks inside them. Other
-    /// platforms keep the per-function executable buffer.
+    /// reference-counted by the code blocks inside them. Only chunk
+    /// creation is platform-specific: memfd + two mmap views on
+    /// Linux, a section object + two MapViewOfFile views on Windows.
+    /// Arena failure falls back to a per-function executable buffer.
     enum CodeBuffer {
         Owned(ExecutableBuffer),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         Arena {
             chunk: std::rc::Rc<ArenaChunk>,
             offset: usize,
@@ -720,7 +722,7 @@ mod x64 {
         fn len(&self) -> usize {
             match self {
                 CodeBuffer::Owned(buffer) => buffer.len(),
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
                 CodeBuffer::Arena { len, .. } => *len,
             }
         }
@@ -728,7 +730,7 @@ mod x64 {
         fn as_ptr(&self) -> *const u8 {
             match self {
                 CodeBuffer::Owned(buffer) => buffer.as_ptr(),
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
                 CodeBuffer::Arena { chunk, offset, .. } => {
                     unsafe { chunk.rx.add(*offset) }
                 }
@@ -742,7 +744,7 @@ mod x64 {
 
     impl Drop for CodeBuffer {
         fn drop(&mut self) {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             if let CodeBuffer::Arena { chunk, offset, len } = self {
                 chunk
                     .free
@@ -752,23 +754,33 @@ mod x64 {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     struct ArenaChunk {
         rw: *mut u8,
         rx: *mut u8,
         capacity: usize,
+        #[cfg(target_os = "linux")]
         fd: i32,
+        #[cfg(target_os = "windows")]
+        section: isize,
         bump: std::cell::Cell<usize>,
         free: std::cell::RefCell<Vec<(usize, usize)>>,
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     impl Drop for ArenaChunk {
         fn drop(&mut self) {
+            #[cfg(target_os = "linux")]
             unsafe {
                 libc_munmap(self.rw.cast(), self.capacity);
                 libc_munmap(self.rx.cast(), self.capacity);
                 libc_close(self.fd);
+            }
+            #[cfg(target_os = "windows")]
+            unsafe {
+                win32_unmap_view_of_file(self.rw.cast());
+                win32_unmap_view_of_file(self.rx.cast());
+                win32_close_handle(self.section);
             }
         }
     }
@@ -794,8 +806,35 @@ mod x64 {
         fn libc_close(fd: i32) -> i32;
     }
 
-    #[cfg(target_os = "linux")]
+
+    #[cfg(target_os = "windows")]
+    unsafe extern "system" {
+        #[link_name = "CreateFileMappingW"]
+        fn win32_create_file_mapping_w(
+            file: isize,
+            attributes: *mut core::ffi::c_void,
+            protect: u32,
+            maximum_size_high: u32,
+            maximum_size_low: u32,
+            name: *const u16,
+        ) -> isize;
+        #[link_name = "MapViewOfFile"]
+        fn win32_map_view_of_file(
+            section: isize,
+            desired_access: u32,
+            offset_high: u32,
+            offset_low: u32,
+            bytes: usize,
+        ) -> *mut core::ffi::c_void;
+        #[link_name = "UnmapViewOfFile"]
+        fn win32_unmap_view_of_file(base: *mut core::ffi::c_void) -> i32;
+        #[link_name = "CloseHandle"]
+        fn win32_close_handle(handle: isize) -> i32;
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     impl ArenaChunk {
+        #[cfg(target_os = "linux")]
         fn new(min_capacity: usize) -> Option<std::rc::Rc<Self>> {
             const PROT_READ: i32 = 1;
             const PROT_WRITE: i32 = 2;
@@ -849,6 +888,69 @@ mod x64 {
             }
         }
 
+
+        #[cfg(target_os = "windows")]
+        fn new(min_capacity: usize) -> Option<std::rc::Rc<Self>> {
+            // Section object with two views of the same pages: RW for
+            // publishing, RX for execution, mirroring the Linux memfd
+            // dual mapping. The section itself is created
+            // PAGE_EXECUTE_READWRITE so both view types are permitted;
+            // each view is restricted individually. Hardened
+            // processes (ACG/CFG) may refuse executable views, in
+            // which case publication falls back to a per-function
+            // buffer.
+            const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+            const FILE_MAP_READ: u32 = 0x0004;
+            const FILE_MAP_WRITE: u32 = 0x0002;
+            const FILE_MAP_EXECUTE: u32 = 0x0020;
+            let capacity = min_capacity.max(1 << 20).next_multiple_of(4096);
+            unsafe {
+                let section = win32_create_file_mapping_w(
+                    -1,
+                    core::ptr::null_mut(),
+                    PAGE_EXECUTE_READWRITE,
+                    (capacity >> 32) as u32,
+                    capacity as u32,
+                    core::ptr::null(),
+                );
+                if section == 0 {
+                    return None;
+                }
+                let rw = win32_map_view_of_file(
+                    section,
+                    FILE_MAP_READ | FILE_MAP_WRITE,
+                    0,
+                    0,
+                    capacity,
+                );
+                let rx = win32_map_view_of_file(
+                    section,
+                    FILE_MAP_READ | FILE_MAP_EXECUTE,
+                    0,
+                    0,
+                    capacity,
+                );
+                if rw.is_null() || rx.is_null() {
+                    if !rw.is_null() {
+                        win32_unmap_view_of_file(rw);
+                    }
+                    if !rx.is_null() {
+                        win32_unmap_view_of_file(rx);
+                    }
+                    win32_close_handle(section);
+                    return None;
+                }
+                Some(std::rc::Rc::new(Self {
+                    rw: rw.cast(),
+                    rx: rx.cast(),
+                    capacity,
+                    section,
+                    bump: std::cell::Cell::new(0),
+                    free: std::cell::RefCell::new(Vec::new()),
+                }))
+            }
+        }
+
         fn allocate(self: &std::rc::Rc<Self>, len: usize) -> Option<CodeBuffer> {
             let aligned = len.next_multiple_of(16);
             {
@@ -884,10 +986,10 @@ mod x64 {
         }
     }
 
-    /// Publish generated code, preferring the dual-mapped arena on
-    /// Linux and falling back to a per-function executable buffer.
+    /// Publish generated code, preferring the dual-mapped arena and
+    /// falling back to a per-function executable buffer.
     fn publish_code(code: &[u8]) -> Option<CodeBuffer> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         {
             thread_local! {
                 static CHUNKS: std::cell::RefCell<Vec<std::rc::Rc<ArenaChunk>>> =
