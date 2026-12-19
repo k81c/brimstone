@@ -2370,8 +2370,25 @@ mod x64 {
                 index = end;
             }
         }
+        // Block-local known-type facts (lightweight LBBV): slots
+        // proven SMI/bool by the immediately preceding straight-line
+        // code skip their tag check. Facts are discarded at every
+        // jump target and OSR entry (merge points), and a slot's
+        // fact is dropped when an instruction writes it with an
+        // unproven type. Frame slots stay authoritative, so a wrong
+        // fact would be a miscompile -- producers below are only
+        // operations whose result type is unconditional.
+        let mut smi_known: std::collections::HashSet<i32> = Default::default();
+        let mut bool_known: std::collections::HashSet<i32> = Default::default();
         for (index, &(instr, pc, route)) in instructions.iter().enumerate() {
             let label = labels[&pc];
+            if index == 0
+                || jump_targets.contains(&pc)
+                || osr_entries.binary_search(&pc).is_ok()
+            {
+                smi_known.clear();
+                bool_known.clear();
+            }
             if osr_entries.binary_search(&pc).is_ok() {
                 entries.push(EntrySite::new(pc, false, ops.offset().0));
             }
@@ -2411,13 +2428,20 @@ mod x64 {
             // to $miss for non-SMI. RAX is the tag-check scratch.
             macro_rules! load_smi {
                 ($offset:expr, $reg:ident) => { load_smi!($offset, $reg, fallback); };
-                ($offset:expr, $reg:ident, $miss:ident) => { dynasm!(ops
-                ; mov $reg, QWORD [rcx + $offset]
-                ; mov rax, $reg
-                ; shr rax, BYTE 48
-                ; cmp eax, smi_tag
-                ; jne =>$miss
-            ); }; }
+                ($offset:expr, $reg:ident, $miss:ident) => {{
+                    let offset = $offset;
+                    if smi_known.contains(&offset) {
+                        dynasm!(ops ; mov $reg, QWORD [rcx + offset]);
+                    } else {
+                        dynasm!(ops
+                        ; mov $reg, QWORD [rcx + offset]
+                        ; mov rax, $reg
+                        ; shr rax, BYTE 48
+                        ; cmp eax, smi_tag
+                        ; jne =>$miss
+                        );
+                    }
+                }}; }
             let numeric_slow = if matches!(route, Route::AddSub | Route::Mul | Route::Relational) {
                 ops.new_dynamic_label()
             } else {
@@ -3966,7 +3990,10 @@ mod x64 {
                             | OpCode::JumpNotNullish
                             | OpCode::JumpNotNullishConstant
                     );
-                    if nullish_branch {
+                    if !nullish_branch && bool_known.contains(&c) {
+                        dynasm!(ops ; mov eax, DWORD [rcx+c] ; test eax, eax
+                            ; je =>false_value);
+                    } else if nullish_branch {
                         // Tag checks: undefined 0x8006; nullish tags mask
                         // (0xfffd) to null's 0x8004. See Value encoding.
                         if codegen == Codegen::C {
@@ -4097,6 +4124,91 @@ mod x64 {
                         .get(index + 1)
                         .map(|(_, next_pc, _)| labels[next_pc]),
                 });
+            }
+            {
+                // Fact update: unconditional producers set a fact,
+                // any other write to a slot drops it. Store/Branch/
+                // Jump/Return/Raise/Suspend/CheckEmpty write no slot.
+                let dest = match route {
+                    Route::Store
+                    | Route::Branch
+                    | Route::TruthinessBranch
+                    | Route::Jump
+                    | Route::Return
+                    | Route::Raise
+                    | Route::Suspend
+                    | Route::CheckEmpty
+                    | Route::Vm => None,
+                    Route::ScopeOp
+                        if matches!(
+                            instr.opcode(),
+                            OpCode::StoreToScope | OpCode::PopScope
+                        ) =>
+                    {
+                        None
+                    }
+                    _ if instr.num_operands() > 0 => reg(0),
+                    _ => None,
+                };
+                if route.uses_helper()
+                    || matches!(
+                        route,
+                        Route::Call
+                            | Route::GeneralCall
+                            | Route::Effectful
+                            | Route::Store
+                    )
+                {
+                    // Helper/JS execution can mutate aliased slots
+                    // (arguments, with-scope, captured variables via
+                    // setters), and the successor may be entered
+                    // directly as a return/resume continuation
+                    // without executing the preceding instructions.
+                    smi_known.clear();
+                    bool_known.clear();
+                } else if let Some(dest) = dest {
+                    smi_known.remove(&dest);
+                    bool_known.remove(&dest);
+                    match route {
+                        Route::Immediate | Route::BitNot => {
+                            smi_known.insert(dest);
+                        }
+                        Route::Bitwise
+                            if !matches!(
+                                instr.opcode(),
+                                OpCode::ShiftRightLogical
+                                    | OpCode::ShiftRightLogicalImm
+                            ) =>
+                        {
+                            smi_known.insert(dest);
+                        }
+                        Route::Mov => {
+                            if instr.num_operands() > 1
+                                && let Some(source) = reg(1)
+                            {
+                                if smi_known.contains(&source) {
+                                    smi_known.insert(dest);
+                                }
+                                if bool_known.contains(&source) {
+                                    bool_known.insert(dest);
+                                }
+                            }
+                        }
+                        Route::Literal
+                            if matches!(
+                                instr.opcode(),
+                                OpCode::LoadTrue | OpCode::LoadFalse
+                            ) =>
+                        {
+                            bool_known.insert(dest);
+                        }
+                        Route::Relational | Route::Compare | Route::StrictCompare
+                        | Route::LogNot => {
+                            bool_known.insert(dest);
+                        }
+                        _ => {}
+                    }
+                }
             }
             cold.push(ColdBlock::Packed { label: fallback, kind: 1, pc, refund });
             if route == Route::Vm {
