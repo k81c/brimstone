@@ -2387,6 +2387,46 @@ mod x64 {
                 index = end;
             }
         }
+        // Compare-branch fusion (supernode): a relational directly
+        // followed by JumpTrue/JumpFalse on its result branches on
+        // the compare flags, skipping the bool load/test. The bool
+        // slot is still materialized, and the branch instruction
+        // remains as the entry for the numeric slow path. The
+        // branch's budget charge moves to the relational (refund
+        // adjusted) so accounting stays exact on the fast path.
+        let mut fused_branch: std::collections::HashMap<usize, (usize, bool)> =
+            Default::default();
+        if !collect_stats {
+            for index in 0..instructions.len().saturating_sub(2) {
+                let (instr, _, route) = instructions[index];
+                let (branch, branch_pc, branch_route) = instructions[index + 1];
+                if route != Route::Relational
+                    || branch_route != Route::Branch
+                    || !matches!(branch.opcode(), OpCode::JumpTrue | OpCode::JumpFalse)
+                    || instr.get_raw_operand_signed(0) != branch.get_raw_operand_signed(0)
+                    || jump_targets.contains(&branch_pc)
+                    || osr_entries.binary_search(&branch_pc).is_ok()
+                {
+                    continue;
+                }
+                let Some(delta) = get_jump_offset(function, branch) else {
+                    continue;
+                };
+                let Some(target_pc) = branch_pc.checked_add_signed(delta) else {
+                    continue;
+                };
+                if !labels.contains_key(&target_pc) {
+                    continue;
+                }
+                fused_branch.insert(
+                    index,
+                    (target_pc, branch.opcode() == OpCode::JumpTrue),
+                );
+                budget_plan[index].0 += 1;
+                budget_plan[index].1 += 1;
+                budget_plan[index + 1].0 = 0;
+            }
+        }
         // Block-local known-type facts (lightweight LBBV): slots
         // proven SMI/bool by the immediately preceding straight-line
         // code skip their tag check. Facts are discarded at every
@@ -2669,10 +2709,10 @@ mod x64 {
                                 ; mov r9, QWORD [rsp+32] ; mov r9, QWORD [r9+table_off]
                                 ; lea r9, [r9+entry_off]
                                 ; xor r11d, r11d
-                                ; =>check
                                 ; mov r10, QWORD key
-                                ; cmp QWORD [r9], r10 ; jne =>second
+                                ; =>check
                                 ; cmp QWORD [r9+8], r8 ; jne =>second
+                                ; cmp QWORD [r9], r10 ; jne =>second
                                 ; cmp QWORD [r9+24], BYTE 0 ; je =>own
                                 ; mov r10, QWORD [r9+24]
                                 ; mov r11, QWORD true_bits
@@ -3404,10 +3444,10 @@ mod x64 {
                             ; mov r9, QWORD [rsp+32] ; mov r9, QWORD [r9+table_off]
                             ; lea r9, [r9+entry_off]
                             ; xor r11d, r11d
-                            ; =>check_way
                             ; mov r10, QWORD key
-                            ; cmp QWORD [r9], r10 ; jne =>miss_way
+                            ; =>check_way
                             ; cmp QWORD [r9+8], r8 ; jne =>miss_way
+                            ; cmp QWORD [r9], r10 ; jne =>miss_way
                             ; mov r10d, DWORD [r9+32]
                             ; test r10d, 0x400000 ; jnz =>transition
                             ; cmp QWORD [r9+24], BYTE 0 ; jne =>slow
@@ -3793,6 +3833,15 @@ mod x64 {
                             reg(2)?
                         };
                         match instr.opcode() {
+                            // Known-immediate supernode: LoadImmediate
+                            // + Add/Sub uses the immediate stencil,
+                            // skipping the rhs slot load/tag check.
+                            OpCode::Add if imm_known.contains_key(&r) => {
+                                c_add_imm(&mut ops, d, l, imm_known[&r], smi_tag, tag, numeric_slow, numeric_slow)
+                            }
+                            OpCode::Sub if imm_known.contains_key(&r) => {
+                                c_sub_imm(&mut ops, d, l, imm_known[&r], smi_tag, tag, numeric_slow, numeric_slow)
+                            }
                             OpCode::Add => c_add_reg(&mut ops, d, l, r, smi_tag, tag, numeric_slow, numeric_slow),
                             OpCode::Sub => c_sub_reg(&mut ops, d, l, r, smi_tag, tag, numeric_slow, numeric_slow),
                             OpCode::AddImm => {
@@ -3860,7 +3909,19 @@ mod x64 {
                     let l = reg(1)?;
                     if codegen == Codegen::C {
                         stencil_count += 1;
-                        if instr.opcode() == OpCode::Mul {
+                        if instr.opcode() == OpCode::Mul
+                            && imm_known.contains_key(&reg(2)?)
+                        {
+                            c_mul_imm(
+                                &mut ops,
+                                d,
+                                l,
+                                imm_known[&reg(2)?],
+                                smi_tag,
+                                tag,
+                                numeric_slow,
+                            );
+                        } else if instr.opcode() == OpCode::Mul {
                             c_mul_reg(&mut ops, d, l, reg(2)?, smi_tag, tag, numeric_slow);
                         } else {
                             c_mul_imm(
@@ -3942,7 +4003,21 @@ mod x64 {
                             _ => unreachable!(),
                         }
                         let false_bits = Value::bool(false).as_raw_bits() as i64;
-                        dynasm!(ops ; movzx r9d, r9b ; mov rax, QWORD false_bits ; or rax, r9 ; mov QWORD [rcx+d], rax);
+                        dynasm!(ops ; movzx r9d, r9b ; mov rax, QWORD false_bits ; lea rax, [rax+r9] ; mov QWORD [rcx+d], rax);
+                        if let Some(&(target_pc, jump_on_true)) = fused_branch.get(&index) {
+                            let target = labels[&target_pc];
+                            let next = labels[&instructions[index + 2].1];
+                            let (taken, other) =
+                                if jump_on_true { (target, next) } else { (next, target) };
+                            match instr.opcode() {
+                                OpCode::LessThan => dynasm!(ops ; jl =>taken),
+                                OpCode::LessThanOrEqual => dynasm!(ops ; jle =>taken),
+                                OpCode::GreaterThan => dynasm!(ops ; jg =>taken),
+                                OpCode::GreaterThanOrEqual => dynasm!(ops ; jge =>taken),
+                                _ => unreachable!(),
+                            }
+                            dynasm!(ops ; jmp =>other);
+                        }
                     } else if codegen == Codegen::A {
                         load_smi!(l, r9, numeric_slow);
                         load_smi!(r, r10, numeric_slow);
@@ -3977,7 +4052,23 @@ mod x64 {
                             _ => unreachable!(),
                         }
                         let false_bits = Value::bool(false).as_raw_bits() as i64;
-                        dynasm!(ops ; movzx r9d, r9b ; mov rax, QWORD false_bits ; or rax, r9 ; mov QWORD [rcx+d], rax);
+                        dynasm!(ops ; movzx r9d, r9b ; mov rax, QWORD false_bits ; lea rax, [rax+r9] ; mov QWORD [rcx+d], rax);
+                    }
+                    if !imm_known.contains_key(&r)
+                        && let Some(&(target_pc, jump_on_true)) = fused_branch.get(&index)
+                    {
+                        let target = labels[&target_pc];
+                        let next = labels[&instructions[index + 2].1];
+                        let (taken, other) =
+                            if jump_on_true { (target, next) } else { (next, target) };
+                        match instr.opcode() {
+                            OpCode::LessThan => dynasm!(ops ; jl =>taken),
+                            OpCode::LessThanOrEqual => dynasm!(ops ; jle =>taken),
+                            OpCode::GreaterThan => dynasm!(ops ; jg =>taken),
+                            OpCode::GreaterThanOrEqual => dynasm!(ops ; jge =>taken),
+                            _ => unreachable!(),
+                        }
+                        dynasm!(ops ; jmp =>other);
                     }
                 }
                 Route::Jump => {
