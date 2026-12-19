@@ -3965,6 +3965,34 @@ mod x64 {
                         let slots =
                             ((object as u32 as u64) | ((value as u32 as u64) << 32)) as i64;
                         let is_set = instr.opcode() == OpCode::SetNamedProperty;
+                        if is_set {
+                            // Store guard repatching, mirroring reads.
+                            let patched_miss = ops.new_dynamic_label();
+                            dynasm!(ops
+                                ; mov rax, QWORD [rcx+object]
+                                ; mov r8, rax ; shr r8, BYTE 48
+                                ; test r8d, r8d);
+                            let jne1 = ops.offset().0 as u32 + 2;
+                            dynasm!(ops
+                                ; jnz =>slow
+                                ; mov r8, QWORD [rax]
+                                ; mov r10, QWORD 0);
+                            let shape_off = (ops.offset().0 - 8) as u32;
+                            dynasm!(ops ; cmp r8, r10);
+                            let jne2 = ops.offset().0 as u32 + 2;
+                            dynasm!(ops
+                                ; jne =>slow
+                                ; mov r11, QWORD [rcx+value]
+                                ; mov QWORD [rax+256], r11);
+                            let disp_off = (ops.offset().0 - 4) as u32;
+                            dynasm!(ops
+                                ; jmp =>after_helper
+                                ; =>patched_miss);
+                            let ic_entry = ops.offset().0 as u32;
+                            patch_sites.push((
+                                pc, shape_off, disp_off, jne1, jne2, ic_entry,
+                            ));
+                        }
                         dynasm!(ops
                             ; mov rax, QWORD [rcx+object]
                             ; mov r8, rax ; shr r8, BYTE 48
