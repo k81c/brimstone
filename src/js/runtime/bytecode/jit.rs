@@ -1421,6 +1421,8 @@ mod x64 {
             GeneratorStart | Yield | Await => Route::Suspend,
             SetNamedProperty | DefineNamedProperty => Route::Store,
             SetProperty if tier.is_none() => Route::DenseStore,
+            SetArrayProperty if tier.is_none() => Route::DenseStore,
+            SetArrayProperty => Route::Effectful,
             SetProperty => Route::Effectful,
             ToString
             | ToPropertyKey
@@ -1431,7 +1433,6 @@ mod x64 {
             | NewClosure
             | NewAsyncClosure
             | DefineProperty
-            | SetArrayProperty
             | DeleteProperty
             | CopyDataProperties
             | NewForInIterator
@@ -3902,6 +3903,7 @@ mod x64 {
                     let dense_kind =
                         crate::runtime::HeapItemKind::DenseArrayProperties as i8;
                     let empty_bits = Value::empty().as_raw_bits() as i64;
+                    let is_append = instr.opcode() == OpCode::SetArrayProperty;
                     dynasm!(ops
                         ; mov rax, QWORD [rcx+object]
                         ; mov r8, rax ; shr r8, BYTE 48
@@ -3915,14 +3917,27 @@ mod x64 {
                         ; mov r9d, r9d
                         ; mov r10, QWORD [rax+16]
                         ; mov r11, QWORD [r10]
-                        ; cmp BYTE [r11+16], dense_kind ; jne =>miss_save
-                        ; cmp r9d, DWORD [r10+8] ; jae =>miss_save
-                        ; mov rax, QWORD [r10+r9*8+24]
-                        ; mov r11, QWORD empty_bits
-                        ; cmp rax, r11 ; je =>miss_save
-                        ; mov rax, QWORD [rcx+value]
-                        ; mov QWORD [r10+r9*8+24], rax
-                        ; jmp =>labels[&successor_pc]
+                        ; cmp BYTE [r11+16], dense_kind ; jne =>miss_save);
+                    if is_append {
+                        // Array literal append: index == len < cap.
+                        dynasm!(ops
+                            ; cmp r9d, DWORD [r10+8] ; jne =>miss_save
+                            ; cmp r9, QWORD [r10+16] ; jae =>miss_save
+                            ; mov rax, QWORD [rcx+value]
+                            ; mov QWORD [r10+r9*8+24], rax
+                            ; inc DWORD [r10+8]
+                            ; jmp =>labels[&successor_pc]);
+                    } else {
+                        dynasm!(ops
+                            ; cmp r9d, DWORD [r10+8] ; jae =>miss_save
+                            ; mov rax, QWORD [r10+r9*8+24]
+                            ; mov r11, QWORD empty_bits
+                            ; cmp rax, r11 ; je =>miss_save
+                            ; mov rax, QWORD [rcx+value]
+                            ; mov QWORD [r10+r9*8+24], rax
+                            ; jmp =>labels[&successor_pc]);
+                    }
+                    dynasm!(ops
                         ; =>miss_save
                         ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
                         ; jmp =>miss);
