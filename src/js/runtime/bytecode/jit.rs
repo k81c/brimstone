@@ -746,10 +746,24 @@ mod x64 {
         fn drop(&mut self) {
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             if let CodeBuffer::Arena { chunk, offset, len } = self {
-                chunk
-                    .free
-                    .borrow_mut()
-                    .push((*offset, len.next_multiple_of(16)));
+                // Coalesce with adjacent free blocks so repeated
+                // eviction/recompilation does not fragment the
+                // chunk into unusable slivers.
+                let mut free = chunk.free.borrow_mut();
+                let mut start = *offset;
+                let mut end = *offset + len.next_multiple_of(16);
+                free.retain(|&(free_offset, free_len)| {
+                    if free_offset + free_len == start {
+                        start = free_offset;
+                        false
+                    } else if end == free_offset {
+                        end = free_offset + free_len;
+                        false
+                    } else {
+                        true
+                    }
+                });
+                free.push((start, end - start));
             }
         }
     }
@@ -2508,6 +2522,133 @@ mod x64 {
                 }
             }
         }
+        // Loop register contract (limited form): a helper-free
+        // loop with a single Inc induction slot used only by
+        // Inc/Relational/AddSub keeps the SMI payload in R11.
+        // The slot is stored back on every Inc, so it stays
+        // authoritative for exits, slow paths, and the
+        // interpreter; only loads are saved.
+        let mut loop_contract: Option<(usize, usize, i32, usize)> = None;
+        if !collect_stats && tier.is_none() {
+            'outer: for backedge in 0..instructions.len() {
+                let (jump_instr, jump_pc, jump_route) = instructions[backedge];
+                if jump_route != Route::Jump {
+                    continue;
+                }
+                let Some(head_pc) = get_jump_offset(function, jump_instr)
+                    .and_then(|delta| jump_pc.checked_add_signed(delta))
+                else {
+                    continue;
+                };
+                if head_pc >= jump_pc {
+                    continue;
+                }
+                let Ok(head) =
+                    instructions.binary_search_by_key(&head_pc, |(_, p, _)| *p)
+                else {
+                    continue;
+                };
+                let body = &instructions[head..=backedge];
+                if body.len() > 64
+                    || body.iter().any(|(_, _, route)| {
+                        !matches!(
+                            route,
+                            Route::Mov
+                                | Route::Immediate
+                                | Route::Literal
+                                | Route::Bitwise
+                                | Route::BitNot
+                                | Route::IncDec
+                                | Route::AddSub
+                                | Route::Mul
+                                | Route::Relational
+                                | Route::Compare
+                                | Route::StrictCompare
+                                | Route::LogNot
+                                | Route::Branch
+                                | Route::Jump
+                        )
+                    })
+                {
+                    continue;
+                }
+                let incs: Vec<_> = body
+                    .iter()
+                    .filter(|(instr, _, route)| {
+                        *route == Route::IncDec && instr.opcode() == OpCode::Inc
+                    })
+                    .collect();
+                if incs.len() != 1
+                    || body.iter().any(|(instr, _, route)| {
+                        *route == Route::IncDec && instr.opcode() == OpCode::Dec
+                    })
+                {
+                    continue;
+                }
+                let induction = incs[0].0.get_raw_operand_signed(0);
+                // Head destination (e.g. loop bound immediate) must
+                // not be rewritten in the body: backedges skip it.
+                let head_dest = if body[0].0.num_operands() > 0 {
+                    Some(body[0].0.get_raw_operand_signed(0))
+                } else {
+                    None
+                };
+                for (offset, (instr, _, route)) in body.iter().enumerate() {
+                    for op in 0..instr.num_operands() {
+                        if instr.get_raw_operand_signed(op) != induction {
+                            continue;
+                        }
+                        let allowed = match route {
+                            Route::IncDec => op == 0,
+                            Route::Relational | Route::AddSub => op == 1 || op == 2,
+                            _ => false,
+                        };
+                        if !allowed {
+                            continue 'outer;
+                        }
+                    }
+                    if offset > 0
+                        && instr.num_operands() > 0
+                        && head_dest == Some(instr.get_raw_operand_signed(0))
+                        && matches!(
+                            route,
+                            Route::Mov
+                                | Route::Immediate
+                                | Route::Literal
+                                | Route::Bitwise
+                                | Route::BitNot
+                                | Route::IncDec
+                                | Route::AddSub
+                                | Route::Mul
+                                | Route::Relational
+                        )
+                    {
+                        continue 'outer;
+                    }
+                }
+                loop_contract = Some((
+                    head,
+                    backedge,
+                    (induction * 8) as i32,
+                    head_pc,
+                ));
+                break;
+            }
+        }
+        // Fused compare-branch backedges skip the loop head, so
+        // move the head charge onto the relational.
+        if let Some((head, backedge, _, head_pc)) = loop_contract {
+            for index in head..=backedge {
+                if let Some(&(target_pc, _)) = fused_branch.get(&index)
+                    && target_pc == head_pc
+                {
+                    let head_charge = budget_plan[head].0;
+                    budget_plan[index].0 += head_charge;
+                    budget_plan[index].1 += head_charge;
+                }
+            }
+        }
+        let mut contract_body_label: Option<dynasmrt::DynamicLabel> = None;
         // Block-local known-type facts (lightweight LBBV): slots
         // proven SMI/bool by the immediately preceding straight-line
         // code skip their tag check. Facts are discarded at every
@@ -2573,6 +2714,22 @@ mod x64 {
             let reg = |n: usize| -> Option<i32> {
                 i32::try_from(instr.get_raw_operand_signed(n).checked_mul(8)?).ok()
             };
+            let contract_slot = match loop_contract {
+                Some((head, backedge, slot, _)) if (head..=backedge).contains(&index) => {
+                    Some(slot)
+                }
+                _ => None,
+            };
+            if let Some((head, _, slot, _)) = loop_contract
+                && index == head
+            {
+                let body_label = ops.new_dynamic_label();
+                contract_body_label = Some(body_label);
+                let smi_tag = (Value::raw_smi(0).as_raw_bits() >> 48) as i32;
+                dynasm!(ops ; mov r11, QWORD [rcx+slot] ; mov rax, r11
+                    ; shr rax, BYTE 48 ; cmp eax, smi_tag ; jne =>fallback
+                    ; =>body_label);
+            }
             let tag = Value::raw_smi(0).as_raw_bits() as i64;
             let smi_tag = (Value::raw_smi(0).as_raw_bits() >> 48) as i32;
             // Load a SMI into $reg (payload in its low 32 bits), branching
@@ -3990,7 +4147,11 @@ mod x64 {
                 }
                 Route::IncDec => {
                     let d = reg(0)?;
-                    if codegen == Codegen::C {
+                    if contract_slot == Some(d) && instr.opcode() == OpCode::Inc {
+                        dynasm!(ops ; inc r11d ; jo =>fallback
+                            ; mov rax, QWORD tag ; or rax, r11
+                            ; mov QWORD [rcx+d], rax);
+                    } else if codegen == Codegen::C {
                         stencil_count += 1;
                         if instr.opcode() == OpCode::Inc {
                             c_add_imm(&mut ops, d, d, 1, smi_tag, tag, fallback, fallback);
@@ -4010,7 +4171,30 @@ mod x64 {
                 Route::AddSub => {
                     let d = reg(0)?;
                     let l = reg(1)?;
-                    if codegen == Codegen::C {
+                    if contract_slot.is_some()
+                        && matches!(instr.opcode(), OpCode::Add | OpCode::Sub)
+                        && (contract_slot == Some(l) || contract_slot == Some(reg(2)?))
+                    {
+                        let r = reg(2)?;
+                        if contract_slot == Some(l) {
+                            dynasm!(ops ; mov r9d, r11d);
+                            if contract_slot == Some(r) {
+                                dynasm!(ops ; mov r10d, r11d);
+                            } else {
+                                load_smi!(r, r10, numeric_slow);
+                            }
+                        } else {
+                            load_smi!(l, r9, numeric_slow);
+                            dynasm!(ops ; mov r10d, r11d);
+                        }
+                        if instr.opcode() == OpCode::Add {
+                            dynasm!(ops ; add r9d, r10d);
+                        } else {
+                            dynasm!(ops ; sub r9d, r10d);
+                        }
+                        dynasm!(ops ; jo =>numeric_slow ; mov rax, QWORD tag
+                            ; or rax, r9 ; mov QWORD [rcx+d], rax);
+                    } else if codegen == Codegen::C {
                         stencil_count += 1;
                         let immediate = matches!(instr.opcode(), OpCode::AddImm | OpCode::SubImm);
                         let r = if immediate {
@@ -4179,8 +4363,12 @@ mod x64 {
                     let l = reg(1)?;
                     let r = reg(2)?;
                     if let Some(&imm) = imm_known.get(&r) {
-                        load_smi!(l, r9, numeric_slow);
-                        dynasm!(ops ; cmp r9d, imm);
+                        if contract_slot == Some(l) {
+                            dynasm!(ops ; cmp r11d, imm);
+                        } else {
+                            load_smi!(l, r9, numeric_slow);
+                            dynasm!(ops ; cmp r9d, imm);
+                        }
                         match instr.opcode() {
                             OpCode::LessThan => dynasm!(ops ; setl r9b),
                             OpCode::LessThanOrEqual => dynasm!(ops ; setle r9b),
@@ -4191,7 +4379,14 @@ mod x64 {
                         let false_bits = Value::bool(false).as_raw_bits() as i64;
                         dynasm!(ops ; movzx r9d, r9b ; mov rax, QWORD false_bits ; lea rax, [rax+r9] ; mov QWORD [rcx+d], rax);
                         if let Some(&(target_pc, jump_on_true)) = fused_branch.get(&index) {
-                            let target = labels[&target_pc];
+                            let target = match (loop_contract, contract_body_label) {
+                                (Some((_, _, _, head_pc)), Some(body_label))
+                                    if head_pc == target_pc =>
+                                {
+                                    body_label
+                                }
+                                _ => labels[&target_pc],
+                            };
                             let next = labels[&instructions[index + 2].1];
                             let (taken, other) =
                                 if jump_on_true { (target, next) } else { (next, target) };
@@ -4243,7 +4438,14 @@ mod x64 {
                     if !imm_known.contains_key(&r)
                         && let Some(&(target_pc, jump_on_true)) = fused_branch.get(&index)
                     {
-                        let target = labels[&target_pc];
+                        let target = match (loop_contract, contract_body_label) {
+                            (Some((_, _, _, head_pc)), Some(body_label))
+                                if head_pc == target_pc =>
+                            {
+                                body_label
+                            }
+                            _ => labels[&target_pc],
+                        };
                         let next = labels[&instructions[index + 2].1];
                         let (taken, other) =
                             if jump_on_true { (target, next) } else { (next, target) };
@@ -4334,6 +4536,24 @@ mod x64 {
                                 ; jne =>branch_label
                                 ; test eax, eax ; je =>on_false ; jmp =>on_true);
                         }
+                    } else if let Some((head, backedge, _, head_pc)) = loop_contract
+                        && index == backedge
+                        && target == head_pc
+                        && let Some(body_label) = contract_body_label
+                    {
+                        let (head_charge, _) = budget_plan[head];
+                        let budget_label = ops.new_dynamic_label();
+                        cold.push(ColdBlock::Budget {
+                            label: budget_label,
+                            pc: head_pc,
+                            refund: if head_charge > 1 { head_charge } else { 0 },
+                        });
+                        match head_charge {
+                            0 => {}
+                            1 => dynasm!(ops ; dec edx ; js =>budget_label),
+                            n => dynasm!(ops ; sub edx, n ; js =>budget_label),
+                        }
+                        dynasm!(ops ; jmp =>body_label);
                     } else if let Some(target_label) = labels.get(&target) {
                         if collect_stats && target < pc {
                             dynasm!(ops ; mov r8, QWORD [rsp+56] ; inc QWORD [r8 + backedges_offset]);
@@ -4724,15 +4944,22 @@ mod x64 {
         // The final instruction cannot fall through, as checked above. Trap if
         // this invariant is ever broken instead of retrying a completed opcode.
         dynasm!(ops ; =>trap ; ud2);
+        // Shared exit stubs per kind: each cold block loads only
+        // its pc into EAX and jumps here to add the kind bits,
+        // instead of materializing a 64-bit packed immediate.
+        let mut shared_exits: std::collections::HashMap<u64, dynasmrt::DynamicLabel> =
+            Default::default();
         for block in cold {
             match block {
                 ColdBlock::Packed { label, kind, pc, refund } => {
-                    let packed = ((kind << 32) | pc as u64) as i64;
+                    let shared = *shared_exits
+                        .entry(kind)
+                        .or_insert_with(|| ops.new_dynamic_label());
                     dynasm!(ops ; =>label);
                     if refund > 0 {
                         dynasm!(ops ; add edx, refund);
                     }
-                    dynasm!(ops ; mov rax, QWORD packed ; jmp >exit);
+                    dynasm!(ops ; mov eax, pc as i32 ; jmp =>shared);
                 }
                 ColdBlock::Budget { label, pc, refund } => {
                     if direct_gc {
@@ -4748,14 +4975,16 @@ mod x64 {
                         // a strip-mined run so the packed remaining
                         // budget is what it was before the run; a
                         // single-instruction charge leaves exactly zero.
+                        let shared = *shared_exits
+                            .entry(2)
+                            .or_insert_with(|| ops.new_dynamic_label());
                         dynasm!(ops ; =>label);
                         if refund > 0 {
                             dynasm!(ops ; add edx, refund);
                         } else {
                             dynasm!(ops ; xor edx, edx);
                         }
-                        dynasm!(ops
-                            ; mov rax, QWORD ((2u64 << 32) | pc as u64) as i64 ; jmp >exit);
+                        dynasm!(ops ; mov eax, pc as i32 ; jmp =>shared);
                     }
                 }
                 ColdBlock::Numeric { label, fallback, dest, lhs, rhs, op, after } => {
@@ -4905,6 +5134,10 @@ mod x64 {
                     }
                 }
             }
+        }
+        for (kind, shared) in shared_exits {
+            let kind_bits = (kind << 32) as i64;
+            dynasm!(ops ; =>shared ; mov r8, QWORD kind_bits ; or rax, r8 ; jmp >exit);
         }
         // The one shared exit sequence: pack the remaining budget above
         // the kind/offset in RAX and return to the bridge.
