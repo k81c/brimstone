@@ -2380,6 +2380,11 @@ mod x64 {
         // operations whose result type is unconditional.
         let mut smi_known: std::collections::HashSet<i32> = Default::default();
         let mut bool_known: std::collections::HashSet<i32> = Default::default();
+        // Slots holding a known immediate (LoadImmediate + LessThan
+        // is the most frequent pair in compiled code): consumers
+        // compare/operate against the immediate directly, the
+        // supernode effect without a fused stencil.
+        let mut imm_known: std::collections::HashMap<i32, i32> = Default::default();
         for (index, &(instr, pc, route)) in instructions.iter().enumerate() {
             let label = labels[&pc];
             if index == 0
@@ -2388,6 +2393,7 @@ mod x64 {
             {
                 smi_known.clear();
                 bool_known.clear();
+                imm_known.clear();
             }
             if osr_entries.binary_search(&pc).is_ok() {
                 entries.push(EntrySite::new(pc, false, ops.offset().0));
@@ -3908,7 +3914,19 @@ mod x64 {
                     let d = reg(0)?;
                     let l = reg(1)?;
                     let r = reg(2)?;
-                    if codegen == Codegen::A {
+                    if let Some(&imm) = imm_known.get(&r) {
+                        load_smi!(l, r9, numeric_slow);
+                        dynasm!(ops ; cmp r9d, imm);
+                        match instr.opcode() {
+                            OpCode::LessThan => dynasm!(ops ; setl r9b),
+                            OpCode::LessThanOrEqual => dynasm!(ops ; setle r9b),
+                            OpCode::GreaterThan => dynasm!(ops ; setg r9b),
+                            OpCode::GreaterThanOrEqual => dynasm!(ops ; setge r9b),
+                            _ => unreachable!(),
+                        }
+                        let false_bits = Value::bool(false).as_raw_bits() as i64;
+                        dynasm!(ops ; movzx r9d, r9b ; mov rax, QWORD false_bits ; or rax, r9 ; mov QWORD [rcx+d], rax);
+                    } else if codegen == Codegen::A {
                         load_smi!(l, r9, numeric_slow);
                         load_smi!(r, r10, numeric_slow);
                     } else if codegen == Codegen::C {
@@ -3932,16 +3950,18 @@ mod x64 {
                         dynasm!(ops ; jne =>numeric_slow);
                         stencil(&mut ops, right, &[]);
                     }
-                    dynasm!(ops ; cmp r9d, r10d);
-                    match instr.opcode() {
-                        OpCode::LessThan => dynasm!(ops ; setl r9b),
-                        OpCode::LessThanOrEqual => dynasm!(ops ; setle r9b),
-                        OpCode::GreaterThan => dynasm!(ops ; setg r9b),
-                        OpCode::GreaterThanOrEqual => dynasm!(ops ; setge r9b),
-                        _ => unreachable!(),
+                    if !imm_known.contains_key(&r) {
+                        dynasm!(ops ; cmp r9d, r10d);
+                        match instr.opcode() {
+                            OpCode::LessThan => dynasm!(ops ; setl r9b),
+                            OpCode::LessThanOrEqual => dynasm!(ops ; setle r9b),
+                            OpCode::GreaterThan => dynasm!(ops ; setg r9b),
+                            OpCode::GreaterThanOrEqual => dynasm!(ops ; setge r9b),
+                            _ => unreachable!(),
+                        }
+                        let false_bits = Value::bool(false).as_raw_bits() as i64;
+                        dynasm!(ops ; movzx r9d, r9b ; mov rax, QWORD false_bits ; or rax, r9 ; mov QWORD [rcx+d], rax);
                     }
-                    let false_bits = Value::bool(false).as_raw_bits() as i64;
-                    dynasm!(ops ; movzx r9d, r9b ; mov rax, QWORD false_bits ; or rax, r9 ; mov QWORD [rcx+d], rax);
                 }
                 Route::Jump => {
                     let target = pc.checked_add_signed(get_jump_offset(function, instr)?)?;
@@ -4166,11 +4186,20 @@ mod x64 {
                     // without executing the preceding instructions.
                     smi_known.clear();
                     bool_known.clear();
+                    imm_known.clear();
                 } else if let Some(dest) = dest {
                     smi_known.remove(&dest);
                     bool_known.remove(&dest);
+                    imm_known.remove(&dest);
                     match route {
-                        Route::Immediate | Route::BitNot => {
+                        Route::Immediate => {
+                            smi_known.insert(dest);
+                            imm_known.insert(
+                                dest,
+                                instr.get_raw_operand_signed(1) as i32,
+                            );
+                        }
+                        Route::BitNot => {
                             smi_known.insert(dest);
                         }
                         Route::Bitwise
@@ -4191,6 +4220,9 @@ mod x64 {
                                 }
                                 if bool_known.contains(&source) {
                                     bool_known.insert(dest);
+                                }
+                                if let Some(&value) = imm_known.get(&source) {
+                                    imm_known.insert(dest, value);
                                 }
                             }
                         }
