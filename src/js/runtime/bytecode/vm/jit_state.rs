@@ -119,6 +119,21 @@ pub(super) enum FunctionWarmup {
     Rejected,
 }
 
+/// One validated linked transition (continuation-linked call IC):
+/// call side keyed by (caller code id, call pc, callee bytecode
+/// base), return side by (caller bytecode base, return pc, callee
+/// code id), both with the code epoch. A repeat transition skips
+/// the code-cache hash lookups and LRU touches; every other
+/// validation in the resolver still runs. Cleared on GC.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(super) struct LinkTransition {
+    pub(super) key: (u64, u64, usize, u64),
+    pub(super) code: std::rc::Rc<super::super::jit::Code>,
+    pub(super) target: *const u8,
+    pub(super) retry: bool,
+    pub(super) generation: u64,
+}
+
 pub(super) struct JitState {
     /// Snapshot of options.jit_stats at VM creation (the opcode-stats
     /// allocation already depends on it); kept here so entry/exit paths
@@ -178,6 +193,19 @@ pub(super) struct JitState {
     admission: Box<[std::cell::Cell<AdmissionSlot>; ADMISSION_SLOTS]>,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) ic_table: Box<[IcEntry; IC_SLOTS]>,
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) link_call_cache: Option<LinkTransition>,
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) link_return_cache: Option<LinkTransition>,
+    /// Last linked segment whose backoff bookkeeping was recorded,
+    /// per class (entry / return continuation): recording the same
+    /// segment again is idempotent for record_link and only feeds
+    /// a short-exit cooldown for record_return, which a validated
+    /// linked transition should not accrue.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) link_recorded_entry: Option<(u64, usize, u64)>,
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) link_recorded_return: Option<(u64, usize, u64)>,
 }
 
 impl JitState {
@@ -242,6 +270,14 @@ impl JitState {
             admission: Box::new(std::array::from_fn(|_| std::cell::Cell::default())),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             ic_table: Box::new([IcEntry::default(); IC_SLOTS]),
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+            link_call_cache: None,
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+            link_return_cache: None,
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+            link_recorded_entry: None,
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+            link_recorded_return: None,
         }
     }
 
@@ -356,6 +392,10 @@ impl JitState {
         self.function_hot.clear();
         for slot in self.admission.iter() { slot.set(AdmissionSlot::default()); }
         self.ic_table.fill(IcEntry::default());
+        self.link_call_cache = None;
+        self.link_return_cache = None;
+        self.link_recorded_entry = None;
+        self.link_recorded_return = None;
         self.string_units.fill(None);
         self.code_epoch = self.code_epoch.wrapping_add(1);
         self.admission_epoch = self.admission_epoch.wrapping_add(1);

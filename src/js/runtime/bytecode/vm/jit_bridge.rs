@@ -2634,6 +2634,90 @@ impl VM {
         self.finish_segment::<false>(&mut helper_result, result)
     }
 
+    /// Fast finish for a linked boundary (continuation-linked call
+    /// IC): the resolver has already validated the transition, so
+    /// only accounting, backoff bookkeeping, and -- for Ret --
+    /// executing the return remain. The general finish_segment
+    /// also handles raise/suspend/throw/alloc terminals and
+    /// profiling, none of which can occur here; with stats on we
+    /// keep using it so counters stay exact.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) fn finish_linked_segment(
+        &mut self,
+        helper_result: &mut JitHelperResult,
+        result: u64,
+    ) -> *const u8 {
+        use super::super::jit::JitExitKind;
+        if self.jit.stats_enabled {
+            let Some(Ok(JitDispatchOutcome::Continue { pc, .. })) =
+                self.finish_segment::<true>(helper_result, result)
+            else {
+                unreachable!("invalid linked frame boundary");
+            };
+            return pc;
+        }
+        let decoded = super::super::jit::decode_jit_exit(result, helper_result.segment.budget);
+        debug_assert!(matches!(
+            decoded.kind,
+            JitExitKind::FrameHandoff | JitExitKind::Return
+        ));
+        let completed = decoded
+            .completed
+            .expect("linked exits are accounted");
+        helper_result.account(self, completed);
+        let NativeSegment {
+            ref code,
+            base,
+            origin,
+            generation,
+            ..
+        } = helper_result.segment;
+        let entry_pc = helper_result.entry_pc;
+        let is_function = origin == JitEntryOrigin::Function;
+        let is_entry = matches!(origin, JitEntryOrigin::Osr | JitEntryOrigin::Function);
+        self.jit.stats.native_entries += 1;
+        self.jit.stats.native_instructions += u64::from(completed);
+        if origin == JitEntryOrigin::Osr {
+            self.jit.stats.osr_entries += 1;
+            self.jit.stats.shared_osr_entries +=
+                u64::from(entry_pc != code.entry || code.entry_is_function);
+        } else if is_function {
+            self.jit.stats.function_entries += 1;
+        } else {
+            match origin {
+                JitEntryOrigin::VmReturn => self.jit.backoff_stats.return_vm_entries += 1,
+                JitEntryOrigin::JitReturn => self.jit.backoff_stats.return_jit_entries += 1,
+                JitEntryOrigin::Osr | JitEntryOrigin::Function => unreachable!(),
+            }
+            self.jit.backoff_stats.return_native_instructions += u64::from(completed);
+            self.jit.backoff_stats.return_short_exits += u64::from(completed <= 8);
+            let record_key = (code.id, entry_pc, helper_result.code_epoch);
+            if self.jit.link_recorded_return != Some(record_key) {
+                self.jit.link_recorded_return = Some(record_key);
+                self.jit.code.record_return(
+                    base,
+                    entry_pc,
+                    code.id,
+                    Some(completed),
+                    origin == JitEntryOrigin::VmReturn,
+                    false,
+                );
+            }
+        }
+        if is_entry {
+            let record_key = (code.id, entry_pc, helper_result.code_epoch);
+            if self.jit.link_recorded_entry != Some(record_key) {
+                self.jit.link_recorded_entry = Some(record_key);
+                code.record_link(entry_pc, is_function, self.jit.adaptive_backoff, generation);
+            }
+        }
+        if decoded.kind == JitExitKind::Return {
+            let rust_caller = jit_return_bytecode(self, decoded.offset);
+            debug_assert!(!rust_caller, "linked return to a Rust caller");
+        }
+        self.published_pc()
+    }
+
     // Linked boundaries share exit accounting but do not penalize short function entries.
     // Only committed ordinary calls and prevalidated Ret reach this while the
     // native frame is still live. Neither case can execute JS or collect.

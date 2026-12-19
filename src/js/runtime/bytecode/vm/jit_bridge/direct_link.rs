@@ -20,11 +20,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_direct_link(
     // No allocation in the managed heap, JS dispatch or code eviction between
     // resolution and the jump. The unchanged cache owns the outgoing body
     // until execution has left its stub. The new segment pins the destination.
-    let Some(Ok(JitDispatchOutcome::Continue { pc, .. })) =
-        vm.finish_segment::<true>(result, packed)
-    else {
-        unreachable!("invalid linked frame boundary");
-    };
+    let pc = vm.finish_linked_segment(result, packed);
     assert_eq!(pc.addr(), next.segment.base + next.entry_pc);
     if next.segment.origin == JitEntryOrigin::Function {
         vm.jit.backoff_stats.linked_calls += 1;
@@ -78,11 +74,37 @@ fn resolve(vm: &mut VM, result: &mut JitHelperResult, packed: u64) -> Option<Jit
             return None;
         }
         let call_pc = result.instruction_offset?;
-        let Some((code, retry, generation, target, hit)) =
-            vm.jit
+        let call_key = (result.code_id, u64::from(call_pc), base, result.code_epoch);
+        let cached = vm
+            .jit
+            .link_call_cache
+            .as_ref()
+            .filter(|entry| entry.key == call_key)
+            .map(|entry| {
+                (
+                    entry.code.clone(),
+                    entry.retry,
+                    entry.generation,
+                    entry.target,
+                    true,
+                )
+            });
+        let Some((code, retry, generation, target, hit)) = cached.or_else(|| {
+            let resolved = vm
+                .jit
                 .code
-                .link_function_cached(result.code_id, call_pc, base, result.code_epoch)
-        else {
+                .link_function_cached(result.code_id, call_pc, base, result.code_epoch);
+            if let Some((code, retry, generation, target, _)) = &resolved {
+                vm.jit.link_call_cache = Some(super::super::jit_state::LinkTransition {
+                    key: call_key,
+                    code: code.clone(),
+                    target: *target,
+                    retry: *retry,
+                    generation: *generation,
+                });
+            }
+            resolved
+        }) else {
             // Only a fully validated Call can nominate a short function.
             // The dispatcher does any compilation after unwinding this stub.
             if vm.jit.auto_link
@@ -141,7 +163,31 @@ fn resolve(vm: &mut VM, result: &mut JitHelperResult, packed: u64) -> Option<Jit
         // Inspect the saved PC before popping. Cache eviction or moving GC
         // invalidates the entire chain via code_epoch. Also check the live
         // owner, code ID, approved return site and its independent cooldown.
-        let (code, target) = vm.jit.code.link_return(caller_base, return_pc)?;
+        let return_key = (
+            caller_base as u64,
+            return_pc as u64,
+            current.base,
+            result.code_epoch,
+        );
+        let (code, target) = match vm
+            .jit
+            .link_return_cache
+            .as_ref()
+            .filter(|entry| entry.key == return_key)
+        {
+            Some(entry) => (entry.code.clone(), entry.target),
+            None => {
+                let (code, target) = vm.jit.code.link_return(caller_base, return_pc)?;
+                vm.jit.link_return_cache = Some(super::super::jit_state::LinkTransition {
+                    key: return_key,
+                    code: code.clone(),
+                    target,
+                    retry: false,
+                    generation: 0,
+                });
+                (code, target)
+            }
+        };
         Some(
             NativeSegment {
                 code,
