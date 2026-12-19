@@ -147,6 +147,16 @@ pub(super) struct InlineSite {
     pub(super) mature: bool,
 }
 
+/// Callback fusion site state, keyed like InlineSite. `plan: None`
+/// records a rejected callback so analysis is not repeated.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(super) struct FusionSite {
+    pub(super) callback: usize,
+    pub(super) count: u32,
+    pub(super) plan: Option<std::rc::Rc<super::super::jit::FusionPlan>>,
+    pub(super) mature: bool,
+}
+
 /// One dynamic string-key property cache entry: own data property
 /// location for (receiver shape, key string content). The key is
 /// usually a fresh concat string, so identity cannot key the cache;
@@ -249,6 +259,8 @@ pub(super) struct JitState {
     pub(super) link_recorded_return: Option<(u64, usize, u64)>,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) inline_sites: rustc_hash::FxHashMap<(usize, usize), InlineSite>,
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) fusion_sites: rustc_hash::FxHashMap<(usize, usize), FusionSite>,
     /// Whole-cache invalidations performed to install matured
     /// inline plans; capped so plan churn cannot thrash the cache.
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -329,6 +341,8 @@ impl JitState {
             link_recorded_return: None,
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             inline_sites: rustc_hash::FxHashMap::default(),
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+            fusion_sites: rustc_hash::FxHashMap::default(),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             inline_invalidations: 0,
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -474,6 +488,7 @@ impl JitState {
         self.link_recorded_return = None;
         self.string_units.fill(None);
         self.inline_sites.clear();
+        self.fusion_sites.clear();
         self.strkey_table.fill(StrKeyEntry::default());
         self.code_epoch = self.code_epoch.wrapping_add(1);
         self.admission_epoch = self.admission_epoch.wrapping_add(1);

@@ -1041,6 +1041,102 @@ fn speculative_small_callee_inlining() {
 }
 
 #[test]
+fn callback_fusion_map() {
+    // Phase 1 map fusion: dense SMI/double, holes (resume),
+    // length mutation, thisArg, species subclass and override,
+    // callback exception, polymorphic callback site, non-array
+    // receiver. Stats mode disables fusion, so run without it.
+    with_test_context(OptionsBuilder::new().jit(true).jit_stats(false), |mut cx| {
+        eval_checked(
+            cx,
+            r#"
+            function check(name, got, want) {
+                if (got !== want) throw Error(name + " got " + got + " want " + want);
+            }
+            function runMap(a, f, thisArg) {
+                let s = 0;
+                for (let r = 0; r < 200; r++) {
+                    const b = thisArg === undefined ? a.map(f) : a.map(f, thisArg);
+                    s += b.length + (b[0] || 0);
+                }
+                return s;
+            }
+            const doubles = [];
+            for (let i = 0; i < 500; i++) doubles.push(i * 1.5);
+            check("double map", runMap(doubles, x => x * 2 + 1), 200 * 501);
+            const smis = [1, 2, 3, 4];
+            check("smi map", runMap(smis, x => x * x), 200 * 5);
+            const holes = [1, , 3];
+            let holeResult;
+            for (let r = 0; r < 200; r++) holeResult = holes.map(x => x * 2);
+            check("holes length", holeResult.length, 3);
+            check("holes absent", 1 in holeResult, false);
+            check("holes value", holeResult[2], 6);
+            // Length snapshot: pushes during callback are not visited.
+            const grow = [1, 2, 3];
+            let visited = 0;
+            for (let r = 0; r < 200; r++) {
+                visited = 0;
+                grow.length = 3;
+                grow.map(x => { visited++; grow.push(9); return x; });
+            }
+            check("length snapshot", visited, 3);
+            // Shrink during callback: later indices become holes.
+            const shrink = [1, 2, 3, 4];
+            let shrunk;
+            for (let r = 0; r < 200; r++) {
+                shrink.length = 4;
+                shrunk = shrink.map((x, i) => { if (i === 0) shrink.length = 2; return x * 10; });
+            }
+            check("shrink length", shrunk.length, 4);
+            check("shrink hole", 3 in shrunk, false);
+            check("thisArg", runMap([1, 2], function(x) { return x + this.v; }, { v: 10 }), 200 * 13);
+            class MyArr extends Array {}
+            let speciesOk = false;
+            for (let r = 0; r < 200; r++) {
+                speciesOk = new MyArr(1, 2).map(x => x + 1) instanceof MyArr;
+            }
+            check("species subclass", speciesOk, true);
+            class NoSpecies extends Array {
+                static get [Symbol.species]() { return Array; }
+            }
+            let noSpeciesOk = false;
+            for (let r = 0; r < 200; r++) {
+                const out = new NoSpecies(1, 2).map(x => x + 1);
+                noSpeciesOk = out instanceof Array && !(out instanceof NoSpecies);
+            }
+            check("species override", noSpeciesOk, true);
+            // Callback exception mid-loop (resume path).
+            let threw = 0;
+            for (let r = 0; r < 200; r++) {
+                try {
+                    [1, 2, 3].map(x => { if (x === 2) throw Error("boom"); return x; });
+                } catch (e) { threw++; }
+            }
+            check("exception", threw, 200);
+            // Polymorphic callback site.
+            let poly = 0;
+            const cbs = [x => x + 1, x => x + 2];
+            for (let r = 0; r < 400; r++) poly += [10].map(cbs[r & 1])[0];
+            check("poly callback", poly, 200 * 11 + 200 * 12);
+            // Non-array receiver misses to generic.
+            let arrayLike = 0;
+            for (let r = 0; r < 200; r++) {
+                arrayLike += Array.prototype.map.call({ 0: 5, 1: 6, length: 2 }, x => x * 2)[1];
+            }
+            check("array-like", arrayLike, 200 * 12);
+            // Index/array arguments.
+            let idx = 0;
+            for (let r = 0; r < 200; r++) {
+                idx += [7, 8].map((x, i, a) => x + i + a.length)[1];
+            }
+            check("index arg", idx, 200 * 11);
+            "#,
+        );
+    });
+}
+
+#[test]
 fn delayed_double_canonicalization() {
     // Loop-carried doubles keep integral results in double encoding
     // until an escape point. -0 sign, NaN propagation, and integral

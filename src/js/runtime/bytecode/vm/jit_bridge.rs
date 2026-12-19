@@ -25,6 +25,11 @@ pub(in crate::runtime::bytecode) fn ic_table_offset() -> i32 {
 
 /// Byte offset of the string-unit cache array from the VM pointer.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) fn helper_remaining_offset() -> i32 {
+    std::mem::offset_of!(JitHelperResult, helper_remaining) as i32
+}
+
 pub(in crate::runtime::bytecode) fn string_units_offset() -> i32 {
     (std::mem::offset_of!(VM, jit)
         + std::mem::offset_of!(super::jit_state::JitState, string_units)) as i32
@@ -2130,6 +2135,25 @@ unsafe fn jit_execute_effectful<W: Width>(
 /// with the body expanded. On later guard misses, patch the
 /// receiver shape/disp guard for `this`-property plans.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn fusion_plan_for(
+    method_function: usize,
+    callback: HeapPtr<ClosureObject>,
+) -> Option<std::rc::Rc<super::super::jit::FusionPlan>> {
+    let plan = super::super::jit::analyze_inline(callback, 3, true)?;
+    // Scope-store callbacks could alias driver state through the
+    // captured scope; this-prop plans need a patched shape guard
+    // the fusion driver does not maintain yet. Both stay generic.
+    if plan.has_scope_store || plan.this_prop_name_bits.is_some() {
+        return None;
+    }
+    Some(std::rc::Rc::new(super::super::jit::FusionPlan {
+        method: super::super::jit::FusionMethod::Map,
+        method_function,
+        callback: std::rc::Rc::new(plan),
+    }))
+}
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
     use super::super::instruction::InstructionIterator;
     if vm.jit.stats_enabled
@@ -2163,6 +2187,63 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
     };
     let closure_addr = closure.function_ptr().as_ptr().addr();
     let key = (base, offset as usize);
+    // Callback fusion recording (Phase 1: Array.prototype.map).
+    // The callee is the builtin; the callback is argv[0].
+    if with_receiver && (1..=2).contains(&argc) {
+        use crate::runtime::intrinsics::rust_runtime::{RuntimeFunction, is_builtin_function};
+        if is_builtin_function(
+            callee,
+            RuntimeFunction::ArrayPrototype_map,
+            Some(vm.closure().realm_ptr()),
+        ) {
+            let argv_signed = instr.get_raw_operand_signed(3);
+            let callback = unsafe {
+                *(fp.offset((argv_signed * 8) as isize) as *const Value)
+            };
+            if let Some(callback_closure) = callback.as_opt::<ClosureObject>() {
+                let callback_addr = callback_closure.function_ptr().as_ptr().addr();
+                let mut just_matured = false;
+                match vm.jit.fusion_sites.get_mut(&key) {
+                    Some(site) if site.callback == callback_addr => {
+                        site.count = site.count.saturating_add(1);
+                        if !site.mature
+                            && site.plan.is_some()
+                            && site.count >= 8
+                            && vm.jit.inline_invalidations < 32
+                        {
+                            site.mature = true;
+                            just_matured = true;
+                        }
+                    }
+                    Some(site) => {
+                        if !site.mature {
+                            site.callback = callback_addr;
+                            site.count = 1;
+                            site.plan = fusion_plan_for(closure_addr, callback_closure);
+                        }
+                    }
+                    None => {
+                        if vm.jit.fusion_sites.len() < 128 {
+                            let plan = fusion_plan_for(closure_addr, callback_closure);
+                            vm.jit.fusion_sites.insert(
+                                key,
+                                super::jit_state::FusionSite {
+                                    callback: callback_addr,
+                                    count: 1,
+                                    plan,
+                                    mature: false,
+                                },
+                            );
+                        }
+                    }
+                }
+                if just_matured {
+                    vm.jit.invalidate_code_keep_inline_plans();
+                }
+                return;
+            }
+        }
+    }
     let mut just_matured = false;
     match vm.jit.inline_sites.get_mut(&key) {
         Some(site) if site.closure == closure_addr => {
@@ -2242,6 +2323,244 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
     vm.jit
         .code
         .patch_guard(code_id, offset as usize, shape.as_ptr().addr(), i32::from(byte_offset));
+}
+
+
+/// JIT-side reproduction of the default ArraySpeciesCreate check
+/// (the original is private in array_object.rs). Re-checked on
+/// every fusion entry in prepare, so no cached validity guard is
+/// needed: once the result array exists, later species mutation
+/// cannot affect this map call. Any doubt returns false and the
+/// generic builtin runs, including its species side effects.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn fusion_default_species(cx: Context, object: HeapPtr<ObjectValue>) -> bool {
+    use crate::runtime::intrinsics::rust_runtime::{RuntimeFunction, is_builtin_function};
+    let array_prototype = cx.get_intrinsic_ptr(Intrinsic::ArrayPrototype);
+    if !object
+        .prototype()
+        .is_some_and(|proto| proto.ptr_eq(&array_prototype))
+    {
+        return false;
+    }
+    let shape = object.shape_ptr();
+    if (shape.is_map_mode() || shape.num_properties() != 0)
+        && object.has_named_property(cx.names.constructor())
+    {
+        return false;
+    }
+    // Array.prototype's own constructor must be the realm Array.
+    let Some(constructor) = array_prototype.get_property(cx, cx.names.constructor()) else {
+        return false;
+    };
+    let array_constructor = cx.get_intrinsic_ptr(Intrinsic::ArrayConstructor);
+    let value = constructor.value();
+    if !value.is_pointer() || !value.as_pointer().ptr_eq(&array_constructor.as_any()) {
+        return false;
+    }
+    // Array[Symbol.species] must be the default ReturnThis getter.
+    let Some(accessor) = array_constructor.get_named_accessor(cx.symbols.species()) else {
+        return false;
+    };
+    accessor
+        .get
+        .is_some_and(|getter| is_builtin_function(getter.as_value(), RuntimeFunction::ReturnThis, None))
+}
+
+/// Decode a CallWithReceiver site's register operands.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn fusion_site_operands(
+    vm: &VM,
+    offset: u32,
+) -> Option<(isize, isize, isize, usize, usize)> {
+    use super::super::instruction::InstructionIterator;
+    let function = vm.stack_frame().closure().function_ptr();
+    let bytes = function.bytecode();
+    let (instr, _) = InstructionIterator::new(&bytes[offset as usize..]).next()?;
+    if instr.opcode() != OpCode::CallWithReceiver {
+        return None;
+    }
+    let argc = instr.get_raw_operand_unsigned(4);
+    // after_pc: next instruction boundary after this call.
+    let mut iter = InstructionIterator::new(&bytes[offset as usize..]);
+    let _ = iter.next()?;
+    let after = iter.next().map_or(bytes.len(), |(_, pc)| offset as usize + pc);
+    Some((
+        instr.get_raw_operand_signed(0),
+        instr.get_raw_operand_signed(2),
+        instr.get_raw_operand_signed(3),
+        argc,
+        after,
+    ))
+}
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn fusion_read_reg(vm: &VM, signed: isize) -> Value {
+    let fp = vm.fp().cast::<u8>();
+    unsafe { *(fp.offset((signed * 8) as isize) as *const Value) }
+}
+
+/// Fusion prepare: validate receiver/callback/species, allocate
+/// the result array, initialize driver state
+/// [result, length, index, expected_callback_fn, ..., flags].
+/// Returns 1 on success, 0 on miss (no observable side effect;
+/// the generic builtin then runs the whole map).
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_prepare_map(
+    vm: *mut VM,
+    offset: u32,
+    result: *mut JitHelperResult,
+    state: *mut u64,
+) -> u32 {
+    let vm = unsafe { &mut *vm };
+    unsafe { &mut *result }.account_helper(vm);
+    let Some((_dest, receiver_reg, argv_reg, argc, _after)) =
+        fusion_site_operands(vm, offset)
+    else {
+        return 0;
+    };
+    if !(1..=2).contains(&argc) {
+        return 0;
+    }
+    let receiver = fusion_read_reg(vm, receiver_reg);
+    let callback = fusion_read_reg(vm, argv_reg);
+    let this_arg = if argc >= 2 {
+        fusion_read_reg(vm, argv_reg - 1)
+    } else {
+        Value::undefined()
+    };
+    let expected = unsafe { *state.add(3) } as usize;
+    let flags = unsafe { *state.add(8) };
+    let uses_this = flags & 1 != 0;
+    let is_strict = flags & 2 != 0;
+    if uses_this && !is_strict && !this_arg.is_object() {
+        return 0;
+    }
+    let Some(callback_closure) = callback.as_opt::<ClosureObject>() else {
+        return 0;
+    };
+    if callback_closure.function_ptr().as_ptr().addr() != expected {
+        return 0;
+    }
+    if !receiver.is_object() {
+        return 0;
+    }
+    let object = receiver.as_object();
+    if !crate::runtime::array_object::is_fast_dense_array(object) {
+        return 0;
+    }
+    let cx = vm.cx();
+    if !fusion_default_species(cx, object) {
+        return 0;
+    }
+    let length = object.array_properties_length();
+    // Allocation may GC; receiver/callback/thisArg are rooted in
+    // caller frame slots, the result handle roots itself.
+    let Ok(result_array) = array_create(cx, u64::from(length), None) else {
+        return 0;
+    };
+    unsafe {
+        *state = result_array.as_object().as_value().as_raw_bits();
+        *state.add(1) = u64::from(length);
+        *state.add(2) = 0;
+    }
+    1
+}
+
+/// Fusion resume: continue map from the materialized state in
+/// Rust with full spec semantics (has/get/call/create-data),
+/// starting at state index. Used for holes, source mutation,
+/// callback plan misses, and budget exhaustion.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_resume_map(
+    vm: *mut VM,
+    offset: u32,
+    result: *mut JitHelperResult,
+    state: *mut u64,
+) -> u32 {
+    use super::super::jit::JitNamedStoreResume;
+    let (dest_reg, receiver_reg, argv_reg, argc, after, activation, budget_exhausted) = {
+        let vm = unsafe { &mut *vm };
+        unsafe { &mut *result }.account_helper(vm);
+        let Some(site) = fusion_site_operands(vm, offset) else {
+            return super::super::jit::JitExitKind::PreflightMiss as u32;
+        };
+        let function = vm.stack_frame().closure().function_ptr();
+        let activation = JitEffectActivation::capture(vm, function.bytecode().as_ptr());
+        let budget_exhausted = unsafe { &*result }.helper_remaining == 0;
+        (site.0, site.1, site.2, site.3, site.4, activation, budget_exhausted)
+    };
+    let completion = (|| -> EvalResult<usize> {
+        let vm = unsafe { &mut *vm };
+        let cx = vm.cx();
+        let function = vm.stack_frame().closure().function_ptr();
+        let bytes = function.bytecode();
+        vm.publish_pc(unsafe { bytes.as_ptr().add(after) });
+        let after_pc = unsafe { bytes.as_ptr().add(after) }.addr();
+        // Root everything before any allocation or JS entry. The
+        // result array lives only in driver stack state until now.
+        let src = fusion_read_reg(vm, receiver_reg).to_handle(cx);
+        let callback = fusion_read_reg(vm, argv_reg).to_handle(cx);
+        let this_arg = if argc >= 2 {
+            fusion_read_reg(vm, argv_reg - 1).to_handle(cx)
+        } else {
+            cx.undefined()
+        };
+        let (result_bits, length, index) = unsafe {
+            (*state, *state.add(1), *state.add(2))
+        };
+        let result_array = Value::from_raw_bits(result_bits).to_handle(cx);
+        if !src.is_object() || !callback.is_object() || !result_array.is_object() {
+            return Ok(after_pc);
+        }
+        let src = src.as_object();
+        let callback = callback.as_object();
+        let result_array = result_array.as_object();
+        vm.jit.effectful_depth += 1;
+        let outcome = (|| -> EvalResult<()> {
+            let mut index_key = PropertyKey::uninit().to_handle(cx);
+            for i in index..length {
+                index_key.replace(PropertyKey::from_u64(cx, i)?);
+                if has_property(cx, src, index_key)? {
+                    let value = crate::runtime::abstract_operations::get(cx, src, index_key)?;
+                    let index_value = cx.number(i);
+                    let mapped = call_object(
+                        cx,
+                        callback,
+                        this_arg,
+                        &[value, index_value, src.into()],
+                    )?;
+                    create_data_property_or_throw(cx, result_array, index_key, mapped)?;
+                }
+            }
+            Ok(())
+        })();
+        vm.jit.effectful_depth -= 1;
+        outcome?;
+        // Write the result into the dest slot (fresh fp: GC may
+        // have moved the frame).
+        let fp = vm.fp().cast::<u8>();
+        unsafe {
+            *(fp.offset((dest_reg * 8) as isize) as *mut Value) = *result_array.as_value();
+        }
+        Ok(after_pc)
+    })();
+    let vm = unsafe { &mut *vm };
+    let result = unsafe { &mut *result };
+    let resume = if budget_exhausted {
+        JitNamedStoreResume::BudgetExhausted
+    } else {
+        JitNamedStoreResume::Eligible
+    };
+    let outcome = jit_finish_effect(
+        vm,
+        result,
+        offset,
+        JitEffectOrigin::Bytecode,
+        resume,
+        activation,
+        Some(completion),
+    );
+    outcome.status()
 }
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -3258,6 +3577,15 @@ impl VM {
                         &self
                             .jit
                             .inline_sites
+                            .iter()
+                            .filter(|((site_base, _), site)| *site_base == base && site.mature)
+                            .filter_map(|((_, site_pc), site)| {
+                                site.plan.clone().map(|plan| (*site_pc, plan))
+                            })
+                            .collect::<Vec<_>>(),
+                        &self
+                            .jit
+                            .fusion_sites
                             .iter()
                             .filter(|((site_base, _), site)| *site_base == base && site.mature)
                             .filter_map(|((_, site_pc), site)| {

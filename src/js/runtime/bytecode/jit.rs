@@ -2297,7 +2297,7 @@ mod x64 {
     // all; trivial plans (A) are the Mov/Const/GetThis subset.
     // Plans and the code containing them are cleared on GC, so the
     // embedded closure address can never outlive the closure.
-    #[derive(Clone, Copy, PartialEq, Debug)]
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
     pub enum InlineLoc {
         Spill(u32),
         Arg(u32),
@@ -2359,6 +2359,37 @@ mod x64 {
         pub this_prop_name_bits: Option<u64>,
         pub uses_scope: bool,
         pub partial: bool,
+        /// Callback fusion restrictions / this handling.
+        pub has_scope_store: bool,
+        pub uses_this: bool,
+        pub is_strict: bool,
+    }
+
+    /// Callback fusion (Phase 1: Array.prototype.map). A mature
+    /// fusion site expands a generated loop driver at the call
+    /// site: identity guards, prepare/resume helpers, and the
+    /// callback InlinePlan per element. The descriptor is the
+    /// per-method difference table; Phase 2 adds rows.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    pub enum FusionMethod {
+        Map,
+    }
+
+    pub struct FusionPlan {
+        pub method: FusionMethod,
+        /// BytecodeFunction address of the builtin method closure
+        /// seen at recording time (identity guard).
+        pub method_function: usize,
+        pub callback: std::rc::Rc<InlinePlan>,
+    }
+
+    /// Where an inline plan's dest / receiver / argv live: caller
+    /// frame slots for ordinary inlining, driver stack slots
+    /// (offset from RSP after the plan spill) for fusion.
+    #[derive(Clone, Copy)]
+    pub enum InlineAddr {
+        Frame(i32),
+        Stack(i32),
     }
 
     /// Analyze a callee for inlining at a call site with `argc`
@@ -2422,6 +2453,8 @@ mod x64 {
         let mut instrs: Vec<InlineInstr> = Vec::new();
         let mut this_prop_name_bits: Option<u64> = None;
         let mut uses_scope = false;
+        let mut has_scope_store = false;
+        let mut uses_this = false;
         let mut partial = false;
         let mut seen_side_effect = false;
         let mut seen_conditional = false;
@@ -2642,6 +2675,7 @@ mod x64 {
                 }
                 OpCode::StoreToScope => {
                     uses_scope = true;
+                    has_scope_store = true;
                     seen_side_effect = true;
                     let scope_index = u32::try_from(instr.get_raw_operand_unsigned(1)).ok()?;
                     let depth = u32::try_from(instr.get_raw_operand_unsigned(2)).ok()?;
@@ -2700,6 +2734,24 @@ mod x64 {
         if !seen_ret || (partial && seen_side_effect) {
             return None;
         }
+        let uses_this = uses_this
+            || instrs.iter().any(|instr| match instr {
+                InlineInstr::GetThis { .. } | InlineInstr::SetThis { .. } => true,
+                InlineInstr::Mov { src, .. } => *src == InlineLoc::This,
+                InlineInstr::Bin { l, r, .. } | InlineInstr::Rel { l, r, .. } => {
+                    *l == InlineLoc::This || *r == InlineLoc::This
+                }
+                InlineInstr::BinImm { l, .. } => *l == InlineLoc::This,
+                InlineInstr::Neg { src, .. } | InlineInstr::BitNot { src, .. } => {
+                    *src == InlineLoc::This
+                }
+                InlineInstr::JumpCond { src, .. } | InlineInstr::CheckTdz { src } => {
+                    *src == InlineLoc::This
+                }
+                InlineInstr::Ret { src } => *src == InlineLoc::This,
+                InlineInstr::StoreScope { src, .. } => *src == InlineLoc::This,
+                _ => false,
+            });
         Some(InlinePlan {
             function: closure.function_ptr().as_ptr().addr(),
             instrs,
@@ -2707,6 +2759,9 @@ mod x64 {
             this_prop_name_bits,
             uses_scope,
             partial,
+            has_scope_store,
+            uses_this,
+            is_strict: function.is_strict(),
         })
     }
 
@@ -2721,10 +2776,10 @@ mod x64 {
         ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>,
         plan: &InlinePlan,
         pc: usize,
-        dest_off: i32,
+        dest_off: InlineAddr,
         function_off: i32,
-        receiver_off: Option<i32>,
-        argv_off: i32,
+        receiver_off: Option<InlineAddr>,
+        argv_off: InlineAddr,
         successor: dynasmrt::DynamicLabel,
         patch_sites: &mut Vec<(usize, u32, u32, u32, u32, u32)>,
     ) {
@@ -2752,8 +2807,11 @@ mod x64 {
         }
         if plan.this_prop_name_bits.is_some() {
             let receiver_off = receiver_off.expect("this-prop plan needs receiver");
+            match receiver_off {
+                InlineAddr::Frame(off) => dynasm!(ops ; mov rax, QWORD [rcx+off]),
+                InlineAddr::Stack(off) => dynasm!(ops ; mov rax, QWORD [rsp+off]),
+            }
             dynasm!(ops
-                ; mov rax, QWORD [rcx+receiver_off]
                 ; mov r9, rax ; shr r9, BYTE 48 ; test r9d, r9d ; jnz =>miss
                 ; mov r9, QWORD [rax]
                 ; mov r10, QWORD 0);
@@ -2770,13 +2828,25 @@ mod x64 {
                         let off = (slot * 8) as i32;
                         dynasm!(ops ; mov $reg, QWORD [rsp+off]);
                     }
-                    InlineLoc::Arg(index) => {
-                        let off = argv_off - (index * 8) as i32;
-                        dynasm!(ops ; mov $reg, QWORD [rcx+off]);
-                    }
+                    InlineLoc::Arg(index) => match argv_off {
+                        InlineAddr::Frame(base) => {
+                            let off = base - (index * 8) as i32;
+                            dynasm!(ops ; mov $reg, QWORD [rcx+off]);
+                        }
+                        InlineAddr::Stack(base) => {
+                            let off = base + (index * 8) as i32;
+                            dynasm!(ops ; mov $reg, QWORD [rsp+off]);
+                        }
+                    },
                     InlineLoc::This => {
-                        let off = receiver_off.expect("this loc needs receiver");
-                        dynasm!(ops ; mov $reg, QWORD [rcx+off]);
+                        match receiver_off.expect("this loc needs receiver") {
+                            InlineAddr::Frame(off) => {
+                                dynasm!(ops ; mov $reg, QWORD [rcx+off])
+                            }
+                            InlineAddr::Stack(off) => {
+                                dynasm!(ops ; mov $reg, QWORD [rsp+off])
+                            }
+                        }
                     }
                     InlineLoc::Func => {
                         dynasm!(ops ; mov $reg, QWORD [rcx+function_off]);
@@ -2794,10 +2864,16 @@ mod x64 {
                         let off = (slot * 8) as i32;
                         dynasm!(ops ; mov QWORD [rsp+off], $reg);
                     }
-                    InlineLoc::Arg(index) => {
-                        let off = argv_off - (index * 8) as i32;
-                        dynasm!(ops ; mov QWORD [rcx+off], $reg);
-                    }
+                    InlineLoc::Arg(index) => match argv_off {
+                        InlineAddr::Frame(base) => {
+                            let off = base - (index * 8) as i32;
+                            dynasm!(ops ; mov QWORD [rcx+off], $reg);
+                        }
+                        InlineAddr::Stack(base) => {
+                            let off = base + (index * 8) as i32;
+                            dynasm!(ops ; mov QWORD [rsp+off], $reg);
+                        }
+                    },
                     _ => unreachable!("inline dest must be spill or arg"),
                 }
             };
@@ -2874,6 +2950,29 @@ mod x64 {
                 store_loc!($dest, rax);
             }};
         }
+        // Store XMM0 delayed (non-canonical integral double ok);
+        // only for spill/arg locs tracked as known-double, and
+        // canonicalized at Ret / heap-store escape points.
+        macro_rules! store_delayed {
+            ($dest:expr) => {{
+                let nan_store = ops.new_dynamic_label();
+                let done = ops.new_dynamic_label();
+                let nan_bits = Value::number(f64::NAN).as_raw_bits() as i64;
+                dynasm!(ops
+                    ; ucomisd xmm0, xmm0 ; jp =>nan_store
+                    ; movq rax, xmm0 ; not rax ; jmp =>done
+                    ; =>nan_store ; mov rax, QWORD nan_bits
+                    ; =>done);
+                store_loc!($dest, rax);
+            }};
+        }
+        macro_rules! load_known_double {
+            ($loc:expr, $xmm:ident) => {{
+                load_loc!($loc, rax);
+                dynasm!(ops ; movq $xmm, rax
+                    ; pcmpeqd xmm2, xmm2 ; xorpd $xmm, xmm2);
+            }};
+        }
         // XMM0 = XMM0 % XMM1 with JS (fmod) semantics via x87
         // fprem, which is exact. NaN/zero-divisor/inf-dividend
         // cases produce NaN through fprem itself; the result
@@ -2893,17 +2992,86 @@ mod x64 {
                     ; add rsp, 16);
             }};
         }
+        // Locs proven to hold a (possibly non-canonical) double
+        // by a preceding numeric op in this straight-line stretch.
+        let mut known_double: std::collections::HashSet<InlineLoc> = Default::default();
+        let jump_targets: std::collections::HashSet<usize> = plan
+            .instrs
+            .iter()
+            .filter_map(|instr| match instr {
+                InlineInstr::Jump { target } | InlineInstr::JumpCond { target, .. } => {
+                    Some(*target)
+                }
+                _ => None,
+            })
+            .collect();
         for (index, instr) in plan.instrs.iter().enumerate() {
+            if jump_targets.contains(&index) {
+                known_double.clear();
+            }
+            // Any write clears the fact unless the arm re-proves it
+            // (delayed numeric result) or propagates it (Mov).
+            match *instr {
+                InlineInstr::Bin { dest, .. }
+                | InlineInstr::BinImm { dest, .. }
+                | InlineInstr::Rel { dest, .. }
+                | InlineInstr::Neg { dest, .. }
+                | InlineInstr::BitNot { dest, .. }
+                | InlineInstr::GetThis { dest }
+                | InlineInstr::LoadScope { dest, .. } => {
+                    // Operand facts are read before this in arms
+                    // that need them via l_known/r_known snapshots;
+                    // dest==operand keeps its fact for that read.
+                    let operand_known = match *instr {
+                        InlineInstr::Bin { l, r, .. } => {
+                            (l == dest && known_double.contains(&l))
+                                || (r == dest && known_double.contains(&r))
+                        }
+                        InlineInstr::BinImm { l, .. } => {
+                            l == dest && known_double.contains(&l)
+                        }
+                        _ => false,
+                    };
+                    if !operand_known {
+                        known_double.remove(&dest);
+                    }
+                }
+                InlineInstr::IncDec { loc, .. } => {
+                    known_double.remove(&loc);
+                }
+                _ => {}
+            }
             dynasm!(ops ; =>labels[index]);
             match *instr {
                 InlineInstr::Mov { dest, src } => {
+                    if known_double.contains(&src) {
+                        known_double.insert(dest);
+                    } else {
+                        known_double.remove(&dest);
+                    }
                     if dest != src {
                         load_loc!(src, rax);
                         store_loc!(dest, rax);
                     }
                 }
                 InlineInstr::Bin { op, dest, l, r } => {
-                    match op {
+                    let l_known = known_double.contains(&l);
+                    let r_known = known_double.contains(&r);
+                    if matches!(op, InlineBinOp::Add | InlineBinOp::Sub | InlineBinOp::Mul | InlineBinOp::Rem)
+                        && (l_known || r_known)
+                    {
+                        if l_known { load_known_double!(l, xmm0); } else { load_num_loc!(l, xmm0); }
+                        if r_known { load_known_double!(r, xmm1); } else { load_num_loc!(r, xmm1); }
+                        match op {
+                            InlineBinOp::Add => dynasm!(ops ; addsd xmm0, xmm1),
+                            InlineBinOp::Sub => dynasm!(ops ; subsd xmm0, xmm1),
+                            InlineBinOp::Mul => dynasm!(ops ; mulsd xmm0, xmm1),
+                            InlineBinOp::Rem => rem_xmm!(),
+                            _ => unreachable!(),
+                        }
+                        store_delayed!(dest);
+                        known_double.insert(dest);
+                    } else { match op {
                         InlineBinOp::And | InlineBinOp::Or | InlineBinOp::Xor => {
                             load_smi_loc!(l, r9);
                             load_smi_loc!(r, r10);
@@ -2915,10 +3083,11 @@ mod x64 {
                             store_smi_result!(dest);
                         }
                         InlineBinOp::Div => {
-                            load_num_loc!(l, xmm0);
-                            load_num_loc!(r, xmm1);
+                            if l_known { load_known_double!(l, xmm0); } else { load_num_loc!(l, xmm0); }
+                            if r_known { load_known_double!(r, xmm1); } else { load_num_loc!(r, xmm1); }
                             dynasm!(ops ; divsd xmm0, xmm1);
-                            store_canonical!(dest);
+                            store_delayed!(dest);
+                            known_double.insert(dest);
                         }
                         _ => {
                             // SMI fast path; overflow / non-SMI falls
@@ -2965,11 +3134,28 @@ mod x64 {
                             }
                             store_canonical!(dest);
                             dynasm!(ops ; =>done);
+                            known_double.remove(&dest);
                         }
-                    }
+                    } }
                 }
                 InlineInstr::BinImm { op, dest, l, imm } => {
-                    match op {
+                    let l_known = known_double.contains(&l);
+                    if matches!(op, InlineBinOp::Add | InlineBinOp::Sub | InlineBinOp::Mul | InlineBinOp::Rem)
+                        && l_known
+                    {
+                        load_known_double!(l, xmm0);
+                        dynasm!(ops ; mov r10d, imm ; movsxd r10, r10d
+                            ; cvtsi2sd xmm1, r10);
+                        match op {
+                            InlineBinOp::Add => dynasm!(ops ; addsd xmm0, xmm1),
+                            InlineBinOp::Sub => dynasm!(ops ; subsd xmm0, xmm1),
+                            InlineBinOp::Mul => dynasm!(ops ; mulsd xmm0, xmm1),
+                            InlineBinOp::Rem => rem_xmm!(),
+                            _ => unreachable!(),
+                        }
+                        store_delayed!(dest);
+                        known_double.insert(dest);
+                    } else { match op {
                         InlineBinOp::And | InlineBinOp::Or | InlineBinOp::Xor => {
                             load_smi_loc!(l, r9);
                             match op {
@@ -2980,10 +3166,11 @@ mod x64 {
                             store_smi_result!(dest);
                         }
                         InlineBinOp::Div => {
-                            load_num_loc!(l, xmm0);
+                            if l_known { load_known_double!(l, xmm0); } else { load_num_loc!(l, xmm0); }
                             dynasm!(ops ; mov r10d, imm ; movsxd r10, r10d
                                 ; cvtsi2sd xmm1, r10 ; divsd xmm0, xmm1);
-                            store_canonical!(dest);
+                            store_delayed!(dest);
+                            known_double.insert(dest);
                         }
                         _ => {
                             let dbl = ops.new_dynamic_label();
@@ -3029,8 +3216,9 @@ mod x64 {
                             }
                             store_canonical!(dest);
                             dynasm!(ops ; =>done);
+                            known_double.remove(&dest);
                         }
-                    }
+                    } }
                 }
                 InlineInstr::Rel { op, dest, l, r } => {
                     let dbl = ops.new_dynamic_label();
@@ -3053,8 +3241,8 @@ mod x64 {
                         ; mov r10, QWORD bool_tag ; or rax, r10);
                     store_loc!(dest, rax);
                     dynasm!(ops ; jmp =>done ; =>dbl);
-                    load_num_loc!(l, xmm0);
-                    load_num_loc!(r, xmm1);
+                    if known_double.contains(&l) { load_known_double!(l, xmm0); } else { load_num_loc!(l, xmm0); }
+                    if known_double.contains(&r) { load_known_double!(r, xmm1); } else { load_num_loc!(r, xmm1); }
                     dynasm!(ops ; ucomisd xmm0, xmm1 ; jp =>false_store);
                     match op {
                         InlineRelOp::Lt => dynasm!(ops ; setb al),
@@ -3123,6 +3311,31 @@ mod x64 {
                 }
                 InlineInstr::SetThis { src } => {
                     load_loc!(src, rax);
+                    if known_double.contains(&src) {
+                        // Escape: canonicalize delayed double in rax.
+                        let nan_store = ops.new_dynamic_label();
+                        let double_store = ops.new_dynamic_label();
+                        let smi_store = ops.new_dynamic_label();
+                        let done = ops.new_dynamic_label();
+                        let nan_bits = Value::number(f64::NAN).as_raw_bits() as i64;
+                        dynasm!(ops
+                            ; movq xmm0, rax
+                            ; pcmpeqd xmm2, xmm2 ; xorpd xmm0, xmm2
+                            ; ucomisd xmm0, xmm0 ; jp =>nan_store
+                            ; cvttsd2si r9, xmm0
+                            ; cmp r9, 2147483647 ; jg =>double_store
+                            ; cmp r9, -2147483648 ; jl =>double_store
+                            ; cvtsi2sd xmm1, r9 ; ucomisd xmm0, xmm1
+                            ; jne =>double_store
+                            ; test r9, r9 ; jnz =>smi_store
+                            ; movq rax, xmm0 ; test rax, rax ; js =>double_store
+                            ; =>smi_store ; mov r9d, r9d
+                            ; mov rax, QWORD tag ; or rax, r9 ; jmp =>done
+                            ; =>nan_store ; mov rax, QWORD nan_bits ; jmp =>done
+                            ; =>double_store ; movq rax, xmm0 ; not rax
+                            ; =>done);
+                    }
+
                     dynasm!(ops ; mov QWORD [r11+r8], rax);
                 }
                 InlineInstr::LoadScope { dest, index, depth } => {
@@ -3140,8 +3353,32 @@ mod x64 {
                     let parent_off = crate::runtime::scope::SCOPE_PARENT_OFFSET as i32;
                     let slot_off = crate::runtime::scope::SCOPE_SLOTS_DATA_OFFSET as i32
                         + (index * 8) as i32;
-                    load_loc!(src, r9);
-                    dynasm!(ops ; mov rax, r11);
+                    load_loc!(src, rax);
+                    if known_double.contains(&src) {
+                        // Escape: canonicalize delayed double in rax.
+                        let nan_store = ops.new_dynamic_label();
+                        let double_store = ops.new_dynamic_label();
+                        let smi_store = ops.new_dynamic_label();
+                        let done = ops.new_dynamic_label();
+                        let nan_bits = Value::number(f64::NAN).as_raw_bits() as i64;
+                        dynasm!(ops
+                            ; movq xmm0, rax
+                            ; pcmpeqd xmm2, xmm2 ; xorpd xmm0, xmm2
+                            ; ucomisd xmm0, xmm0 ; jp =>nan_store
+                            ; cvttsd2si r9, xmm0
+                            ; cmp r9, 2147483647 ; jg =>double_store
+                            ; cmp r9, -2147483648 ; jl =>double_store
+                            ; cvtsi2sd xmm1, r9 ; ucomisd xmm0, xmm1
+                            ; jne =>double_store
+                            ; test r9, r9 ; jnz =>smi_store
+                            ; movq rax, xmm0 ; test rax, rax ; js =>double_store
+                            ; =>smi_store ; mov r9d, r9d
+                            ; mov rax, QWORD tag ; or rax, r9 ; jmp =>done
+                            ; =>nan_store ; mov rax, QWORD nan_bits ; jmp =>done
+                            ; =>double_store ; movq rax, xmm0 ; not rax
+                            ; =>done);
+                    }
+                    dynasm!(ops ; mov r9, rax ; mov rax, r11);
                     for _ in 0..depth {
                         dynasm!(ops ; mov rax, QWORD [rax+parent_off]);
                     }
@@ -3153,8 +3390,40 @@ mod x64 {
                 }
                 InlineInstr::Ret { src } => {
                     load_loc!(src, rax);
-                    dynasm!(ops ; mov QWORD [rcx+dest_off], rax
-                        ; add rsp, spill ; jmp =>successor);
+                    if known_double.contains(&src) {
+                        // Escape: canonicalize delayed double in rax.
+                        let nan_store = ops.new_dynamic_label();
+                        let double_store = ops.new_dynamic_label();
+                        let smi_store = ops.new_dynamic_label();
+                        let done = ops.new_dynamic_label();
+                        let nan_bits = Value::number(f64::NAN).as_raw_bits() as i64;
+                        dynasm!(ops
+                            ; movq xmm0, rax
+                            ; pcmpeqd xmm2, xmm2 ; xorpd xmm0, xmm2
+                            ; ucomisd xmm0, xmm0 ; jp =>nan_store
+                            ; cvttsd2si r9, xmm0
+                            ; cmp r9, 2147483647 ; jg =>double_store
+                            ; cmp r9, -2147483648 ; jl =>double_store
+                            ; cvtsi2sd xmm1, r9 ; ucomisd xmm0, xmm1
+                            ; jne =>double_store
+                            ; test r9, r9 ; jnz =>smi_store
+                            ; movq rax, xmm0 ; test rax, rax ; js =>double_store
+                            ; =>smi_store ; mov r9d, r9d
+                            ; mov rax, QWORD tag ; or rax, r9 ; jmp =>done
+                            ; =>nan_store ; mov rax, QWORD nan_bits ; jmp =>done
+                            ; =>double_store ; movq rax, xmm0 ; not rax
+                            ; =>done);
+                    }
+
+                    match dest_off {
+                        InlineAddr::Frame(off) => {
+                            dynasm!(ops ; mov QWORD [rcx+off], rax)
+                        }
+                        InlineAddr::Stack(off) => {
+                            dynasm!(ops ; mov QWORD [rsp+off], rax)
+                        }
+                    }
+                    dynasm!(ops ; add rsp, spill ; jmp =>successor);
                 }
                 InlineInstr::Bail => {
                     dynasm!(ops ; jmp =>miss);
@@ -3162,6 +3431,176 @@ mod x64 {
             }
         }
         dynasm!(ops ; =>miss ; add rsp, spill);
+    }
+
+    /// Emit the Array.prototype.map fusion driver at a call site.
+    /// Guard/prepare miss falls through to the ordinary call
+    /// emission; mid-loop miss (hole, sparse/shrunk source,
+    /// callback plan miss, budget) goes to the resume helper,
+    /// which continues the map in Rust from the materialized
+    /// state (result/length/index in driver stack slots above
+    /// the Win64 shadow space). The result array is unreachable
+    /// from the callback, and scope-store callbacks are excluded
+    /// at recording time, so state slots cannot be aliased.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_fusion_map(
+        ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>,
+        fusion: &FusionPlan,
+        pc: usize,
+        dest_off: i32,
+        function_off: i32,
+        receiver_off: i32,
+        argv_off: i32,
+        argc: usize,
+        successor: dynasmrt::DynamicLabel,
+        after_pc: i32,
+        patch_sites: &mut Vec<(usize, u32, u32, u32, u32, u32)>,
+    ) {
+        // Driver stack layout (128 bytes; 0..32 is helper shadow):
+        // 32 result, 40 length, 48 index, 56 expected callback fn,
+        // 64 arg0 value, 72 arg1 index, 80 arg2 src, 88 thisArg,
+        // 96 plan dest, 104 saved frame, 112 saved budget.
+        let plan = &fusion.callback;
+        let spill = ((plan.num_spill * 8 + 15) / 16 * 16) as i32;
+        let miss = ops.new_dynamic_label();
+        let loop_head = ops.new_dynamic_label();
+        let store_result = ops.new_dynamic_label();
+        let done = ops.new_dynamic_label();
+        let resume = ops.new_dynamic_label();
+        let array_kind = crate::runtime::HeapItemKind::ArrayObject as i8;
+        let dense_kind = crate::runtime::HeapItemKind::DenseArrayProperties as i8;
+        let empty_tag = (Value::empty().as_raw_bits() >> 48) as i32;
+        let undefined_bits = Value::undefined().as_raw_bits() as i64;
+        let tag = Value::raw_smi(0).as_raw_bits() as i64;
+        let charge = (plan.instrs.len() as i32).max(4);
+        // Method identity guard (builtin closure function ptr).
+        let method_function = fusion.method_function as i64;
+        dynasm!(ops
+            ; mov rax, QWORD [rcx+function_off]
+            ; mov r9, rax ; shr r9, BYTE 48 ; test r9d, r9d ; jnz =>miss
+            ; mov r9, QWORD [rax+32]
+            ; mov r10, QWORD method_function
+            ; cmp r9, r10 ; jne =>miss
+            ; sub rsp, 128
+            ; mov QWORD [rsp+104], rcx
+            ; mov DWORD [rsp+112], edx
+            ; mov QWORD [rsp+48], BYTE 0);
+        let expected = plan.function as i64;
+        let flags = (u64::from(plan.uses_this) | (u64::from(plan.is_strict) << 1)) as i64;
+        dynasm!(ops
+            ; mov rax, QWORD expected ; mov QWORD [rsp+56], rax
+            ; mov rax, QWORD flags ; mov QWORD [rsp+96], rax);
+        // thisArg slot (argv[1] or undefined).
+        if argc >= 2 {
+            let this_off = argv_off - 8;
+            dynasm!(ops ; mov rax, QWORD [rcx+this_off]
+                ; mov QWORD [rsp+88], rax);
+        } else {
+            dynasm!(ops ; mov rax, QWORD undefined_bits
+                ; mov QWORD [rsp+88], rax);
+        }
+        // prepare(vm, pc, result, state) -> eax 1 ok / 0 miss.
+        // Original segment slots are at rsp+128: VM +160,
+        // result ptr +184. helper_remaining = remaining budget.
+        let prepare = jit_bridge::jit_fusion_prepare_map as *const () as i64;
+        dynasm!(ops
+            ; mov rcx, QWORD [rsp+160]
+            ; mov edx, pc as i32
+            ; mov r8, QWORD [rsp+184]
+            ; lea r9, [rsp+32]
+            ; mov eax, DWORD [rsp+112]
+            ; test eax, eax ; jns >prep_budget
+            ; xor eax, eax
+            ; prep_budget:
+            ; mov r10, QWORD [rsp+184]
+            ; mov DWORD [r10+jit_bridge::helper_remaining_offset()], eax
+            ; mov rax, QWORD prepare
+            ; call rax
+            ; mov rcx, QWORD [rsp+104]
+            ; mov edx, DWORD [rsp+112]
+            ; test eax, eax ; jz >miss_restore
+            ; jmp =>loop_head
+            ; miss_restore:
+            ; add rsp, 128
+            ; jmp =>miss);
+        // Loop head: budget, bounds, source validation.
+        dynasm!(ops
+            ; =>loop_head
+            ; mov rax, QWORD [rsp+48]
+            ; cmp rax, QWORD [rsp+40] ; jae =>done
+            ; sub edx, charge ; js =>resume
+            ; cmp rax, 2147483647 ; ja =>resume
+            ; mov r9, QWORD [rcx+receiver_off]
+            ; mov r10, r9 ; shr r10, BYTE 48 ; test r10d, r10d
+            ; jnz =>resume
+            ; mov r10, QWORD [r9]
+            ; cmp BYTE [r10+16], array_kind ; jne =>resume
+            ; mov r10, QWORD [r9+16]
+            ; mov r8, QWORD [r10]
+            ; cmp BYTE [r8+16], dense_kind ; jne =>resume
+            ; cmp eax, DWORD [r10+8] ; jae =>resume
+            ; mov r8, QWORD [r10+rax*8+24]
+            ; mov QWORD [rsp+64], r8
+            ; mov r8, r8 ; shr r8, BYTE 48
+            ; cmp r8d, empty_tag ; je =>resume
+            ; mov rax, QWORD [rsp+48]
+            ; mov r9, QWORD tag ; or rax, r9
+            ; mov QWORD [rsp+72], rax
+            ; mov rax, QWORD [rcx+receiver_off]
+            ; mov QWORD [rsp+80], rax);
+        // Callback body; success -> store_result, miss falls
+        // through to resume (callback not yet observably run:
+        // miss-capable ops precede side effects in the plan).
+        emit_inline_plan(
+            ops,
+            plan,
+            pc,
+            InlineAddr::Stack(96 + spill),
+            argv_off,
+            Some(InlineAddr::Stack(88 + spill)),
+            InlineAddr::Stack(64 + spill),
+            store_result,
+            patch_sites,
+        );
+        dynasm!(ops ; jmp =>resume
+            ; =>store_result
+            ; mov rax, QWORD [rsp+32]
+            ; mov r10, QWORD [rax+16]
+            ; mov r9, QWORD [rsp+48]
+            ; mov rax, QWORD [rsp+96]
+            ; mov QWORD [r10+r9*8+24], rax
+            ; inc QWORD [rsp+48]
+            ; jmp =>loop_head
+            ; =>done
+            ; mov rax, QWORD [rsp+32]
+            ; mov QWORD [rcx+dest_off], rax
+            ; add rsp, 128
+            ; jmp =>successor
+            ; =>resume
+            ; mov QWORD [rsp+168], rcx
+            ; mov QWORD [rsp+104], rcx
+            ; mov DWORD [rsp+112], edx);
+        let resume_helper = jit_bridge::jit_fusion_resume_map as *const () as i64;
+        dynasm!(ops
+            ; mov rcx, QWORD [rsp+160]
+            ; mov edx, pc as i32
+            ; mov r8, QWORD [rsp+184]
+            ; lea r9, [rsp+32]
+            ; mov eax, DWORD [rsp+112]
+            ; test eax, eax ; jns >resume_budget
+            ; xor eax, eax
+            ; resume_budget:
+            ; mov r10, QWORD [rsp+184]
+            ; mov DWORD [r10+jit_bridge::helper_remaining_offset()], eax
+            ; mov rax, QWORD resume_helper
+            ; call rax
+            ; mov edx, DWORD [rsp+112]
+            ; test edx, edx ; jns >resume_edx
+            ; xor edx, edx
+            ; resume_edx:
+            ; add rsp, 128);
+        emit_effect_exit(ops, Some(successor), Some(pc as u32), after_pc, None, None);
+        dynasm!(ops ; =>miss);
     }
 
     pub fn compile(
@@ -3202,6 +3641,7 @@ mod x64 {
         direct_link: bool,
         link_short_functions: bool,
         inline_plans: &[(usize, std::rc::Rc<InlinePlan>)],
+        fusion_plans: &[(usize, std::rc::Rc<FusionPlan>)],
     ) -> Option<Code> {
         // Environment switches are read once; checking them per
         // compile would tax the startup path they measure.
@@ -3440,6 +3880,7 @@ mod x64 {
         // Bodies with inline plans embed closure addresses; they
         // must never round-trip through the persistent cache.
         if inline_plans.is_empty()
+            && fusion_plans.is_empty()
             && let Some(mut cached) = persistent_cache::load(cache_key)
         {
             let mut relocatable = true;
@@ -5141,6 +5582,30 @@ mod x64 {
                     }
                 }
                 Route::Call | Route::GeneralCall | Route::Effectful => {
+                    if instr.opcode() == OpCode::CallWithReceiver
+                        && tier.is_none()
+                        && !collect_stats
+                        && let Some((_, fusion)) =
+                            fusion_plans.iter().find(|(plan_pc, _)| *plan_pc == pc)
+                        && let Some((_, successor_pc, _)) = instructions.get(index + 1)
+                        && let Some(successor) = labels.get(successor_pc)
+                    {
+                        // Callback fusion driver; miss falls through
+                        // to the ordinary call emission below.
+                        emit_fusion_map(
+                            &mut ops,
+                            fusion,
+                            pc,
+                            reg(0)?,
+                            reg(1)?,
+                            reg(2)?,
+                            reg(3)?,
+                            instr.get_raw_operand_unsigned(4),
+                            *successor,
+                            i32::try_from(*successor_pc).ok()?,
+                            &mut patch_sites,
+                        );
+                    }
                     if matches!(instr.opcode(), OpCode::Call | OpCode::CallWithReceiver)
                         && tier.is_none()
                         && !collect_stats
@@ -5157,10 +5622,14 @@ mod x64 {
                             &mut ops,
                             plan,
                             pc,
-                            reg(0)?,
+                            InlineAddr::Frame(reg(0)?),
                             reg(1)?,
-                            if with_receiver { Some(reg(2)?) } else { None },
-                            reg(if with_receiver { 3 } else { 2 })?,
+                            if with_receiver {
+                                Some(InlineAddr::Frame(reg(2)?))
+                            } else {
+                                None
+                            },
+                            InlineAddr::Frame(reg(if with_receiver { 3 } else { 2 })?),
                             *successor,
                             &mut patch_sites,
                         );
@@ -5677,7 +6146,7 @@ mod x64 {
                                 );
                                 call_helper!(mega_helper);
                                 dynasm!(ops
-                                ; test eax, eax ; jz =>miss_restore);
+                                ; test eax, eax ; jz >miss_restore);
                         } else {
                             dynasm!(ops ; jmp =>miss_restore);
                         }
@@ -7330,7 +7799,10 @@ mod x64 {
         }
         // Store for the persistent cache before publishing consumes
         // the code bytes. Unknown helper addresses skip the store.
-        let cache_store = if persistent_cache::enabled() && inline_plans.is_empty() {
+        let cache_store = if persistent_cache::enabled()
+            && inline_plans.is_empty()
+            && fusion_plans.is_empty()
+        {
             let mut mapped: Vec<(u32, u32)> = Vec::with_capacity(relocations.len());
             let mut known = true;
             for &(offset, addr) in &relocations {
@@ -8057,4 +8529,4 @@ mod x64 {
 }
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-pub(super) use x64::{Code, InlinePlan, analyze_inline, compile};
+pub(super) use x64::{Code, FusionMethod, FusionPlan, InlinePlan, analyze_inline, compile};
