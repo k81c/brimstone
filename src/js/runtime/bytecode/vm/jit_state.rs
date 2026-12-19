@@ -134,6 +134,19 @@ pub(super) struct LinkTransition {
     pub(super) generation: u64,
 }
 
+/// Speculative small-callee inline plan state for one call site,
+/// keyed by (caller bytecode base, call pc). `plan: None` records
+/// a rejected callee so analysis is not repeated per call. Plans
+/// embed closure addresses and are cleared on GC along with the
+/// code cache.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(super) struct InlineSite {
+    pub(super) closure: usize,
+    pub(super) count: u32,
+    pub(super) plan: Option<std::rc::Rc<super::super::jit::InlinePlan>>,
+    pub(super) mature: bool,
+}
+
 pub(super) struct JitState {
     /// Snapshot of options.jit_stats at VM creation (the opcode-stats
     /// allocation already depends on it); kept here so entry/exit paths
@@ -206,6 +219,12 @@ pub(super) struct JitState {
     pub(super) link_recorded_entry: Option<(u64, usize, u64)>,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) link_recorded_return: Option<(u64, usize, u64)>,
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) inline_sites: rustc_hash::FxHashMap<(usize, usize), InlineSite>,
+    /// Whole-cache invalidations performed to install matured
+    /// inline plans; capped so plan churn cannot thrash the cache.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) inline_invalidations: u32,
 }
 
 impl JitState {
@@ -278,6 +297,10 @@ impl JitState {
             link_recorded_entry: None,
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             link_recorded_return: None,
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+            inline_sites: rustc_hash::FxHashMap::default(),
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+            inline_invalidations: 0,
         }
     }
 
@@ -384,6 +407,27 @@ impl JitState {
         }
     }
 
+    /// Drop all compiled code (like a GC invalidation) but keep
+    /// inline plans, so the next compilation of a caller expands
+    /// its matured plans. There is no single-body eviction in the
+    /// code cache, and plan installation is capped, so the
+    /// whole-cache cost is bounded and rare.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) fn invalidate_code_keep_inline_plans(&mut self) {
+        self.code.clear(&mut self.stats);
+        self.hot.clear();
+        self.function_hot.clear();
+        for slot in self.admission.iter() { slot.set(AdmissionSlot::default()); }
+        self.ic_table.fill(IcEntry::default());
+        self.link_call_cache = None;
+        self.link_return_cache = None;
+        self.link_recorded_entry = None;
+        self.link_recorded_return = None;
+        self.inline_invalidations += 1;
+        self.code_epoch = self.code_epoch.wrapping_add(1);
+        self.admission_epoch = self.admission_epoch.wrapping_add(1);
+    }
+
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     #[inline(always)]
     pub(super) fn invalidate_for_gc(&mut self) {
@@ -397,6 +441,7 @@ impl JitState {
         self.link_recorded_entry = None;
         self.link_recorded_return = None;
         self.string_units.fill(None);
+        self.inline_sites.clear();
         self.code_epoch = self.code_epoch.wrapping_add(1);
         self.admission_epoch = self.admission_epoch.wrapping_add(1);
     }

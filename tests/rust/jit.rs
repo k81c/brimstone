@@ -983,6 +983,64 @@ fn define_named_property_miss_before_warmup_feedback() {
 }
 
 #[test]
+fn speculative_small_callee_inlining() {
+    // A (trivial this-prop get), B (leaf add, method inc with
+    // this-prop store, closure scope counter), and C (partial fib
+    // base case), plus guard-miss paths: double/overflow/string
+    // arguments, a polymorphic call site, and a receiver shape
+    // change. Stats mode disables inlining, so run without it.
+    with_test_context(OptionsBuilder::new().jit(true).jit_stats(false), |mut cx| {
+        eval_checked(
+            cx,
+            r#"
+            function check(name, got, want) {
+                if (got !== want) throw Error(name + " got " + got + " want " + want);
+            }
+            function add(a, b) { return a + b; }
+            function callLoop(n) {
+                function inner(a, b) { return a + b; }
+                let s = 0;
+                for (let i = 0; i < n; i++) s = inner(s, i & 7);
+                return s;
+            }
+            check("callLoop", callLoop(100000), 350000);
+            check("callLoop again", callLoop(100000), 350000);
+            check("add double", add(1.5, 2), 3.5);
+            check("add overflow", add(2147483647, 1), 2147483648);
+            check("add string", add("a", "b"), "ab");
+            function mul(a, b) { return a * b; }
+            let f = add, t = 0;
+            for (let i = 0; i < 100000; i++) { if (i === 50000) f = mul; t = f(2, 3); }
+            check("poly", t, 6);
+            const o = { v: 1, inc(d) { this.v += d; return this.v; } };
+            let u = 0;
+            for (let i = 0; i < 100000; i++) u += o.inc(1) & 15;
+            check("method", u + o.v, 850001);
+            const p = { v: 10, w: 0, inc: o.inc };
+            check("method shape2", p.inc(5), 15);
+            const q = { v: 7, get() { return this.v; } };
+            let qs = 0;
+            for (let i = 0; i < 100000; i++) qs += q.get();
+            check("trivial", qs, 700000);
+            function make() { let c = 0; return () => { c += 1; return c; }; }
+            const inc = make();
+            let cs = 0;
+            for (let i = 0; i < 100000; i++) cs += inc() & 7;
+            check("closure", cs, 350000);
+            const inc2 = make();
+            check("closure2", inc2() + inc2(), 3);
+            function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
+            check("fib", fib(20), 6765);
+            function id(a, b) { return b; }
+            let ids = 0;
+            for (let i = 0; i < 100000; i++) ids += id(i) === undefined ? 1 : 0;
+            check("missing arg", ids, 100000);
+            "#,
+        );
+    });
+}
+
+#[test]
 fn osr_reuses_function_body_after_a_guard_exit_without_profiling() {
     // A non-Smi input forces the first add back into the VM. The later loop
     // must warm its own OSR site in the already compiled function.

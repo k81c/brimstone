@@ -1677,6 +1677,126 @@ unsafe fn jit_execute_effectful<W: Width>(
 
 /// Execute a call with copied operands. A pushed JS frame transfers control to
 /// the interpreter; same-frame completions may resume the native activation.
+/// Record a call site for speculative small-callee inlining.
+/// After the same closure is seen repeatedly, the plan matures:
+/// compiled code is dropped (plans kept) so the caller recompiles
+/// with the body expanded. On later guard misses, patch the
+/// receiver shape/disp guard for `this`-property plans.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
+    use super::super::instruction::InstructionIterator;
+    if vm.jit.stats_enabled
+        || vm.cx().options.jit_read_tier.is_some()
+        || !matches!(opcode, OpCode::Call | OpCode::CallWithReceiver)
+    {
+        return;
+    }
+    let function = vm.stack_frame().closure().function_ptr();
+    let bytes = function.bytecode();
+    let base = bytes.as_ptr().addr();
+    let Some((instr, _)) = InstructionIterator::new(&bytes[offset as usize..]).next() else {
+        return;
+    };
+    if instr.opcode() != opcode {
+        return;
+    }
+    let with_receiver = opcode == OpCode::CallWithReceiver;
+    let argc = instr.get_raw_operand_unsigned(if with_receiver { 4 } else { 3 });
+    if argc > 8 {
+        return;
+    }
+    let fp = vm.fp().cast::<u8>();
+    let read_reg = |operand: usize| -> Value {
+        let signed = instr.get_raw_operand_signed(operand);
+        unsafe { *(fp.offset((signed * 8) as isize) as *const Value) }
+    };
+    let callee = read_reg(1);
+    let Some(closure) = callee.as_opt::<ClosureObject>() else {
+        return;
+    };
+    let closure_addr = closure.function_ptr().as_ptr().addr();
+    let key = (base, offset as usize);
+    let mut just_matured = false;
+    match vm.jit.inline_sites.get_mut(&key) {
+        Some(site) if site.closure == closure_addr => {
+            site.count = site.count.saturating_add(1);
+            if !site.mature
+                && site.plan.is_some()
+                && site.count >= 8
+                && vm.jit.inline_invalidations < 32
+            {
+                site.mature = true;
+                just_matured = true;
+            }
+        }
+        Some(site) => {
+            if site.mature {
+                // Polymorphic site: keep the existing plan; its
+                // identity guard misses to this helper.
+                return;
+            }
+            site.closure = closure_addr;
+            site.count = 1;
+            site.plan = super::super::jit::analyze_inline(closure, argc, with_receiver)
+                .map(std::rc::Rc::new);
+        }
+        None => {
+            if vm.jit.inline_sites.len() >= 128 {
+                return;
+            }
+            let plan = super::super::jit::analyze_inline(closure, argc, with_receiver)
+                .map(std::rc::Rc::new);
+            vm.jit.inline_sites.insert(
+                key,
+                super::jit_state::InlineSite {
+                    closure: closure_addr,
+                    count: 1,
+                    plan,
+                    mature: false,
+                },
+            );
+        }
+    }
+    if just_matured {
+        vm.jit.invalidate_code_keep_inline_plans();
+        return;
+    }
+    // Patch the receiver shape/disp guard for mature this-prop
+    // plans. Runs only on guard misses (this helper), so the
+    // steady-state inline path never pays for it.
+    let Some(site) = vm.jit.inline_sites.get(&key) else { return };
+    if !site.mature {
+        return;
+    }
+    let Some(plan) = &site.plan else { return };
+    let Some(name_bits) = plan.this_prop_name_bits else { return };
+    if !with_receiver {
+        return;
+    }
+    let receiver = read_reg(2);
+    if !receiver.is_object() {
+        return;
+    }
+    let receiver = receiver.as_object();
+    let shape = receiver.shape_ptr();
+    if shape.is_map_mode() || shape.is_prototype_object() {
+        return;
+    }
+    let key_prop = PropertyKey::from_raw_value(Value::from_raw_bits(name_bits));
+    let Some(def) = shape.lookup_own_property(key_prop) else { return };
+    if def.attributes.is_accessor() || !def.attributes.is_writable() {
+        return;
+    }
+    let CachedPropertyLocation::Inline { byte_offset } =
+        ObjectValue::cached_location(def.location)
+    else {
+        return;
+    };
+    vm.jit
+        .code
+        .patch_guard(code_id, offset as usize, shape.as_ptr().addr(), i32::from(byte_offset));
+}
+
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_call_bytecode(
     vm: *mut VM,
@@ -1701,6 +1821,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_call_bytecode(
     unsafe { &mut *result }.account_helper(vm_ref);
     vm_ref.jit.effectful_depth += 1;
     let code_id = unsafe { &*result }.code_id;
+    record_inline_site(vm_ref, offset, decoded.opcode, code_id);
     let completion = unsafe {
         match decoded.width {
             WidthEnum::Narrow => {
@@ -2687,6 +2808,15 @@ impl VM {
                         self.jit.next_code_id,
                         self.jit.direct_link && self.jit.link_eligible,
                         self.jit.link_short_functions || auto_short,
+                        &self
+                            .jit
+                            .inline_sites
+                            .iter()
+                            .filter(|((site_base, _), site)| *site_base == base && site.mature)
+                            .filter_map(|((_, site_pc), site)| {
+                                site.plan.clone().map(|plan| (*site_pc, plan))
+                            })
+                            .collect::<Vec<_>>(),
                     ) else {
                         // Retry once if a later compiled caller demonstrates a
                         // repeated opportunity for a short function entry.

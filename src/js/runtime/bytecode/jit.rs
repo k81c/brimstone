@@ -2088,6 +2088,647 @@ mod x64 {
         }
     }
 
+    // ---- Speculative small-callee inlining (call boundary A+B+C) ----
+    //
+    // A plan is built by the bridge after the same closure is seen
+    // repeatedly at one call site. The caller is then recompiled with
+    // the callee body expanded behind a closure-identity guard; any
+    // guard miss (identity, receiver shape, SMI checks, TDZ) jumps to
+    // the ordinary call helper, so no deopt machinery is needed.
+    // Analysis guarantees every miss-capable operation precedes the
+    // first side effect (property/scope store), so a miss can safely
+    // re-execute the whole call through the helper. Partial plans
+    // (C) contain a Bail on the complex path and no side effects at
+    // all; trivial plans (A) are the Mov/Const/GetThis subset.
+    // Plans and the code containing them are cleared on GC, so the
+    // embedded closure address can never outlive the closure.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    pub enum InlineLoc {
+        Spill(u32),
+        Arg(u32),
+        This,
+        Func,
+        Const(i64),
+    }
+
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    pub enum InlineBinOp {
+        Add,
+        Sub,
+        Mul,
+        And,
+        Or,
+        Xor,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    pub enum InlineRelOp {
+        Lt,
+        Le,
+        Gt,
+        Ge,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub enum InlineInstr {
+        Mov { dest: InlineLoc, src: InlineLoc },
+        Bin { op: InlineBinOp, dest: InlineLoc, l: InlineLoc, r: InlineLoc },
+        BinImm { op: InlineBinOp, dest: InlineLoc, l: InlineLoc, imm: i32 },
+        Rel { op: InlineRelOp, dest: InlineLoc, l: InlineLoc, r: InlineLoc },
+        IncDec { loc: InlineLoc, delta: i32 },
+        Neg { dest: InlineLoc, src: InlineLoc },
+        BitNot { dest: InlineLoc, src: InlineLoc },
+        Jump { target: usize },
+        JumpCond { src: InlineLoc, target: usize, if_true: bool },
+        GetThis { dest: InlineLoc },
+        SetThis { src: InlineLoc },
+        LoadScope { dest: InlineLoc, index: u32, depth: u32 },
+        StoreScope { src: InlineLoc, index: u32, depth: u32 },
+        CheckTdz { src: InlineLoc },
+        Ret { src: InlineLoc },
+        Bail,
+    }
+
+    pub struct InlinePlan {
+        /// BytecodeFunction address guard: distinct closures of the
+    /// same function (e.g. recreated per outer call) all inline;
+    /// scope is loaded from the actual closure at runtime.
+    pub function: usize,
+        pub instrs: Vec<InlineInstr>,
+        pub num_spill: u32,
+        /// Property-name constant bits when the body accesses one
+        /// own property of `this`; the bridge patches the receiver
+        /// shape/disp guard on miss.
+        pub this_prop_name_bits: Option<u64>,
+        pub uses_scope: bool,
+        pub partial: bool,
+    }
+
+    /// Analyze a callee for inlining at a call site with `argc`
+    /// arguments. `with_receiver` is true for CallWithReceiver.
+    /// Returns None when the body is outside the safe subset.
+    pub fn analyze_inline(
+        closure: HeapPtr<super::super::function::ClosureObject>,
+        argc: usize,
+        with_receiver: bool,
+    ) -> Option<InlinePlan> {
+        let function = closure.function_ptr();
+        // Ordinary functions are constructors too; only class
+        // constructors cannot be called as plain functions.
+        if function.is_class_constructor()
+            || function.is_async()
+            || function.is_generator()
+            || function.runtime_function_id().is_some()
+            || function.new_target_index().is_some()
+            || function.exception_handlers_ptr().is_some()
+            || function.num_parameters() > 8
+            || function.num_registers() > 8
+            || argc > 8
+        {
+            return None;
+        }
+        let bytes = function.bytecode();
+        if bytes.len() > 512 {
+            return None;
+        }
+        let raw: Vec<_> = InstructionIterator::new(bytes).collect();
+        if raw.is_empty() || raw.len() > 24 {
+            return None;
+        }
+        let pc_to_index: HashMap<usize, usize> =
+            raw.iter().enumerate().map(|(i, (_, pc))| (*pc, i)).collect();
+        let num_locals = function.num_registers();
+        let loc = |signed: isize, write: bool| -> Option<InlineLoc> {
+            if signed < 0 {
+                let index = (-1 - signed) as u32;
+                (index < num_locals).then_some(InlineLoc::Spill(index))
+            } else if signed >= 9 {
+                let index = (signed - 9) as u32;
+                if (index as usize) < argc {
+                    Some(InlineLoc::Arg(index))
+                } else if write {
+                    // Writing a missing argument: spill it.
+                    Some(InlineLoc::Spill(num_locals + index))
+                } else {
+                    Some(InlineLoc::Const(Value::undefined().as_raw_bits() as i64))
+                }
+            } else if signed == 8 {
+                // `this` is only meaningful with an explicit receiver;
+                // plain calls would need sloppy-mode boxing.
+                with_receiver.then_some(InlineLoc::This)
+            } else if signed == 6 && !write {
+                Some(InlineLoc::Func)
+            } else {
+                None
+            }
+        };
+        let mut instrs: Vec<InlineInstr> = Vec::new();
+        let mut this_prop_name_bits: Option<u64> = None;
+        let mut uses_scope = false;
+        let mut partial = false;
+        let mut seen_side_effect = false;
+        let mut seen_conditional = false;
+        let mut seen_ret = false;
+        // Scope slots stored earlier in the body: a later TDZ check
+        // on a value loaded from one cannot fail.
+        let mut stored_scope: Vec<(u32, u32)> = Vec::new();
+        let mut last_scope_load: HashMap<(u8, u32), (u32, u32)> = HashMap::new();
+        // Destinations known to hold booleans (relational results),
+        // the only values JumpCond accepts.
+        let mut bool_locs: Vec<InlineLoc> = Vec::new();
+        for (index, (instr, pc)) in raw.iter().enumerate() {
+            let op = instr.opcode();
+            let reg = |n: usize, write: bool| loc(instr.get_raw_operand_signed(n), write);
+            // Miss-capable operations must precede any side effect,
+            // so the helper can re-execute the whole call.
+            let miss_capable = matches!(
+                op,
+                OpCode::Add
+                    | OpCode::Sub
+                    | OpCode::Mul
+                    | OpCode::BitAnd
+                    | OpCode::BitOr
+                    | OpCode::BitXor
+                    | OpCode::AddImm
+                    | OpCode::SubImm
+                    | OpCode::MulImm
+                    | OpCode::BitAndImm
+                    | OpCode::BitOrImm
+                    | OpCode::BitXorImm
+                    | OpCode::LessThan
+                    | OpCode::LessThanOrEqual
+                    | OpCode::GreaterThan
+                    | OpCode::GreaterThanOrEqual
+                    | OpCode::Inc
+                    | OpCode::Dec
+                    | OpCode::Neg
+                    | OpCode::BitNot
+            );
+            if miss_capable && seen_side_effect {
+                return None;
+            }
+            match op {
+                OpCode::Mov => instrs.push(InlineInstr::Mov {
+                    dest: reg(0, true)?,
+                    src: reg(1, false)?,
+                }),
+                OpCode::LoadImmediate => instrs.push(InlineInstr::Mov {
+                    dest: reg(0, true)?,
+                    src: InlineLoc::Const(
+                        Value::raw_smi(instr.get_raw_operand_signed(1) as i32).as_raw_bits()
+                            as i64,
+                    ),
+                }),
+                OpCode::LoadUndefined | OpCode::LoadNull | OpCode::LoadTrue
+                | OpCode::LoadFalse => {
+                    let value = match op {
+                        OpCode::LoadUndefined => Value::undefined(),
+                        OpCode::LoadNull => Value::null(),
+                        OpCode::LoadTrue => Value::bool(true),
+                        _ => Value::bool(false),
+                    };
+                    let dest = reg(0, true)?;
+                    if matches!(op, OpCode::LoadTrue | OpCode::LoadFalse) {
+                        bool_locs.push(dest);
+                    }
+                    instrs.push(InlineInstr::Mov {
+                        dest,
+                        src: InlineLoc::Const(value.as_raw_bits() as i64),
+                    });
+                }
+                OpCode::LoadConstant => {
+                    let table = function.constant_table_ptr()?;
+                    let value = table.get_constant(instr.get_raw_operand_unsigned(1));
+                    if value.is_pointer() {
+                        return None;
+                    }
+                    instrs.push(InlineInstr::Mov {
+                        dest: reg(0, true)?,
+                        src: InlineLoc::Const(value.as_raw_bits() as i64),
+                    });
+                }
+                OpCode::Add | OpCode::Sub | OpCode::Mul | OpCode::BitAnd | OpCode::BitOr
+                | OpCode::BitXor => {
+                    let bin = match op {
+                        OpCode::Add => InlineBinOp::Add,
+                        OpCode::Sub => InlineBinOp::Sub,
+                        OpCode::Mul => InlineBinOp::Mul,
+                        OpCode::BitAnd => InlineBinOp::And,
+                        OpCode::BitOr => InlineBinOp::Or,
+                        _ => InlineBinOp::Xor,
+                    };
+                    instrs.push(InlineInstr::Bin {
+                        op: bin,
+                        dest: reg(0, true)?,
+                        l: reg(1, false)?,
+                        r: reg(2, false)?,
+                    });
+                }
+                OpCode::AddImm | OpCode::SubImm | OpCode::MulImm | OpCode::BitAndImm
+                | OpCode::BitOrImm | OpCode::BitXorImm => {
+                    let bin = match op {
+                        OpCode::AddImm => InlineBinOp::Add,
+                        OpCode::SubImm => InlineBinOp::Sub,
+                        OpCode::MulImm => InlineBinOp::Mul,
+                        OpCode::BitAndImm => InlineBinOp::And,
+                        OpCode::BitOrImm => InlineBinOp::Or,
+                        _ => InlineBinOp::Xor,
+                    };
+                    instrs.push(InlineInstr::BinImm {
+                        op: bin,
+                        dest: reg(0, true)?,
+                        l: reg(1, false)?,
+                        imm: instr.get_raw_operand_signed(2) as i32,
+                    });
+                }
+                OpCode::LessThan | OpCode::LessThanOrEqual | OpCode::GreaterThan
+                | OpCode::GreaterThanOrEqual => {
+                    let rel = match op {
+                        OpCode::LessThan => InlineRelOp::Lt,
+                        OpCode::LessThanOrEqual => InlineRelOp::Le,
+                        OpCode::GreaterThan => InlineRelOp::Gt,
+                        _ => InlineRelOp::Ge,
+                    };
+                    let dest = reg(0, true)?;
+                    bool_locs.push(dest);
+                    instrs.push(InlineInstr::Rel {
+                        op: rel,
+                        dest,
+                        l: reg(1, false)?,
+                        r: reg(2, false)?,
+                    });
+                }
+                OpCode::Inc | OpCode::Dec => instrs.push(InlineInstr::IncDec {
+                    loc: reg(0, true)?,
+                    delta: if op == OpCode::Inc { 1 } else { -1 },
+                }),
+                OpCode::Neg => instrs.push(InlineInstr::Neg {
+                    dest: reg(0, true)?,
+                    src: reg(1, false)?,
+                }),
+                OpCode::BitNot => instrs.push(InlineInstr::BitNot {
+                    dest: reg(0, true)?,
+                    src: reg(1, false)?,
+                }),
+                OpCode::Jump | OpCode::JumpTrue | OpCode::JumpFalse => {
+                    let delta = get_jump_offset(function, *instr)?;
+                    let target_pc = pc.checked_add_signed(delta)?;
+                    let target = *pc_to_index.get(&target_pc)?;
+                    if target <= index {
+                        // No backward jumps: execution stays bounded
+                        // and budget accounting stays trivial.
+                        return None;
+                    }
+                    if op == OpCode::Jump {
+                        instrs.push(InlineInstr::Jump { target });
+                    } else {
+                        seen_conditional = true;
+                        let src = reg(0, false)?;
+                        if !bool_locs.contains(&src) {
+                            return None;
+                        }
+                        instrs.push(InlineInstr::JumpCond {
+                            src,
+                            target,
+                            if_true: op == OpCode::JumpTrue,
+                        });
+                    }
+                }
+                OpCode::GetNamedProperty | OpCode::SetNamedProperty => {
+                    if !with_receiver {
+                        return None;
+                    }
+                    let object = if op == OpCode::GetNamedProperty { 1 } else { 0 };
+                    if instr.get_raw_operand_signed(object) != 8 {
+                        return None;
+                    }
+                    let table = function.constant_table_ptr()?;
+                    let name = table.get_constant(instr.get_raw_operand_unsigned(
+                        if op == OpCode::GetNamedProperty { 2 } else { 1 },
+                    ));
+                    if !name.is_string() {
+                        return None;
+                    }
+                    let bits = name.as_raw_bits();
+                    match this_prop_name_bits {
+                        Some(existing) if existing != bits => return None,
+                        _ => this_prop_name_bits = Some(bits),
+                    }
+                    if op == OpCode::GetNamedProperty {
+                        instrs.push(InlineInstr::GetThis { dest: reg(0, true)? });
+                    } else {
+                        seen_side_effect = true;
+                        instrs.push(InlineInstr::SetThis { src: reg(2, false)? });
+                    }
+                }
+                OpCode::LoadFromScope => {
+                    uses_scope = true;
+                    let dest = reg(0, true)?;
+                    let scope_index = u32::try_from(instr.get_raw_operand_unsigned(1)).ok()?;
+                    let depth = u32::try_from(instr.get_raw_operand_unsigned(2)).ok()?;
+                    if depth > 4 || scope_index > 256 {
+                        return None;
+                    }
+                    if let InlineLoc::Spill(slot) = dest {
+                        last_scope_load.insert((0, slot), (scope_index, depth));
+                    }
+                    instrs.push(InlineInstr::LoadScope { dest, index: scope_index, depth });
+                }
+                OpCode::StoreToScope => {
+                    uses_scope = true;
+                    seen_side_effect = true;
+                    let scope_index = u32::try_from(instr.get_raw_operand_unsigned(1)).ok()?;
+                    let depth = u32::try_from(instr.get_raw_operand_unsigned(2)).ok()?;
+                    if depth > 4 || scope_index > 256 {
+                        return None;
+                    }
+                    stored_scope.push((scope_index, depth));
+                    instrs.push(InlineInstr::StoreScope {
+                        src: reg(0, false)?,
+                        index: scope_index,
+                        depth,
+                    });
+                }
+                OpCode::CheckTdz => {
+                    let src = reg(0, false)?;
+                    let proven = match src {
+                        InlineLoc::Spill(slot) => last_scope_load
+                            .get(&(0, slot))
+                            .is_some_and(|slot_ref| stored_scope.contains(slot_ref)),
+                        _ => false,
+                    };
+                    if !proven {
+                        if seen_side_effect {
+                            return None;
+                        }
+                        instrs.push(InlineInstr::CheckTdz { src });
+                    } else {
+                        // Keep instruction indices aligned with jump
+                        // targets by emitting a no-op move to itself
+                        // through a spill slot.
+                        instrs.push(InlineInstr::Mov { dest: src, src });
+                    }
+                }
+                OpCode::Ret => {
+                    seen_ret = true;
+                    instrs.push(InlineInstr::Ret { src: reg(0, false)? });
+                }
+                OpCode::WidePrefix | OpCode::ExtraWidePrefix => {
+                    instrs.push(InlineInstr::Mov {
+                        dest: InlineLoc::Spill(0),
+                        src: InlineLoc::Spill(0),
+                    });
+                }
+                _ => {
+                    // Partial inlining: the complex path bails to the
+                    // helper. Only sound with no side effects anywhere
+                    // and a conditional guarding the bail (fib shape).
+                    if seen_side_effect || !seen_conditional {
+                        return None;
+                    }
+                    partial = true;
+                    instrs.push(InlineInstr::Bail);
+                }
+            }
+        }
+        if !seen_ret || (partial && seen_side_effect) {
+            return None;
+        }
+        Some(InlinePlan {
+            function: closure.function_ptr().as_ptr().addr(),
+            instrs,
+            num_spill: num_locals + 8,
+            this_prop_name_bits,
+            uses_scope,
+            partial,
+        })
+    }
+
+    /// Emit an inline plan at a call site. Falls through to the
+    /// ordinary call emission on any guard miss (the miss label is
+    /// at the end, with the spill frame already released); on
+    /// success jumps to `successor`. R11 holds the receiver or
+    /// scope base, R8 the patched property displacement; body
+    /// scratch is RAX/R9/R10 only.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_inline_plan(
+        ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>,
+        plan: &InlinePlan,
+        pc: usize,
+        dest_off: i32,
+        function_off: i32,
+        receiver_off: Option<i32>,
+        argv_off: i32,
+        successor: dynasmrt::DynamicLabel,
+        patch_sites: &mut Vec<(usize, u32, u32, u32, u32, u32)>,
+    ) {
+        let tag = Value::raw_smi(0).as_raw_bits() as i64;
+        let smi_tag = (Value::raw_smi(0).as_raw_bits() >> 48) as i32;
+        let bool_tag = Value::bool(false).as_raw_bits() as i64;
+        let empty_tag = (Value::empty().as_raw_bits() >> 48) as i32;
+        let spill = ((plan.num_spill * 8 + 15) / 16 * 16) as i32;
+        let miss = ops.new_dynamic_label();
+        let labels: Vec<_> = plan.instrs.iter().map(|_| ops.new_dynamic_label()).collect();
+        dynasm!(ops ; sub rsp, spill ; cmp edx, BYTE 16 ; jl =>miss);
+        // Function identity guard. ClosureObject layout:
+        // shape/named/array/hash (32), function (32), scope (40).
+        // The function slot must hold a pointer; a non-pointer
+        // would fault on the load, so tag-check first.
+        let function = plan.function as i64;
+        dynasm!(ops
+            ; mov rax, QWORD [rcx+function_off]
+            ; mov r9, rax ; shr r9, BYTE 48 ; test r9d, r9d ; jnz =>miss
+            ; mov r9, QWORD [rax+32]
+            ; mov r10, QWORD function
+            ; cmp r9, r10 ; jne =>miss);
+        if plan.uses_scope {
+            dynasm!(ops ; mov r11, QWORD [rax+40]);
+        }
+        if plan.this_prop_name_bits.is_some() {
+            let receiver_off = receiver_off.expect("this-prop plan needs receiver");
+            dynasm!(ops
+                ; mov rax, QWORD [rcx+receiver_off]
+                ; mov r9, rax ; shr r9, BYTE 48 ; test r9d, r9d ; jnz =>miss
+                ; mov r9, QWORD [rax]
+                ; mov r10, QWORD 0);
+            let shape_off = (ops.offset().0 - 8) as u32;
+            dynasm!(ops ; cmp r9, r10 ; jne =>miss ; mov r11, rax
+                ; mov r8d, DWORD 0x7fffffff);
+            let disp_off = (ops.offset().0 - 4) as u32;
+            patch_sites.push((pc, shape_off, disp_off, 0, 0, 0));
+        }
+        macro_rules! load_loc {
+            ($loc:expr, $reg:ident) => {
+                match $loc {
+                    InlineLoc::Spill(slot) => {
+                        let off = (slot * 8) as i32;
+                        dynasm!(ops ; mov $reg, QWORD [rsp+off]);
+                    }
+                    InlineLoc::Arg(index) => {
+                        let off = argv_off - (index * 8) as i32;
+                        dynasm!(ops ; mov $reg, QWORD [rcx+off]);
+                    }
+                    InlineLoc::This => {
+                        let off = receiver_off.expect("this loc needs receiver");
+                        dynasm!(ops ; mov $reg, QWORD [rcx+off]);
+                    }
+                    InlineLoc::Func => {
+                        dynasm!(ops ; mov $reg, QWORD [rcx+function_off]);
+                    }
+                    InlineLoc::Const(bits) => {
+                        dynasm!(ops ; mov $reg, QWORD bits);
+                    }
+                }
+            };
+        }
+        macro_rules! store_loc {
+            ($loc:expr, $reg:ident) => {
+                match $loc {
+                    InlineLoc::Spill(slot) => {
+                        let off = (slot * 8) as i32;
+                        dynasm!(ops ; mov QWORD [rsp+off], $reg);
+                    }
+                    InlineLoc::Arg(index) => {
+                        let off = argv_off - (index * 8) as i32;
+                        dynasm!(ops ; mov QWORD [rcx+off], $reg);
+                    }
+                    _ => unreachable!("inline dest must be spill or arg"),
+                }
+            };
+        }
+        macro_rules! load_smi_loc {
+            ($loc:expr, $reg:ident) => {{
+                load_loc!($loc, $reg);
+                dynasm!(ops ; mov rax, $reg ; shr rax, BYTE 48
+                    ; cmp eax, smi_tag ; jne =>miss);
+            }};
+        }
+        macro_rules! store_smi_result {
+            ($dest:expr) => {{
+                dynasm!(ops ; mov r9d, r9d ; mov rax, QWORD tag ; or rax, r9);
+                store_loc!($dest, rax);
+            }};
+        }
+        for (index, instr) in plan.instrs.iter().enumerate() {
+            dynasm!(ops ; =>labels[index]);
+            match *instr {
+                InlineInstr::Mov { dest, src } => {
+                    if dest != src {
+                        load_loc!(src, rax);
+                        store_loc!(dest, rax);
+                    }
+                }
+                InlineInstr::Bin { op, dest, l, r } => {
+                    load_smi_loc!(l, r9);
+                    load_smi_loc!(r, r10);
+                    match op {
+                        InlineBinOp::Add => dynasm!(ops ; add r9d, r10d ; jo =>miss),
+                        InlineBinOp::Sub => dynasm!(ops ; sub r9d, r10d ; jo =>miss),
+                        InlineBinOp::Mul => dynasm!(ops ; imul r9d, r10d ; jo =>miss),
+                        InlineBinOp::And => dynasm!(ops ; and r9d, r10d),
+                        InlineBinOp::Or => dynasm!(ops ; or r9d, r10d),
+                        InlineBinOp::Xor => dynasm!(ops ; xor r9d, r10d),
+                    }
+                    store_smi_result!(dest);
+                }
+                InlineInstr::BinImm { op, dest, l, imm } => {
+                    load_smi_loc!(l, r9);
+                    match op {
+                        InlineBinOp::Add => dynasm!(ops ; add r9d, imm ; jo =>miss),
+                        InlineBinOp::Sub => dynasm!(ops ; sub r9d, imm ; jo =>miss),
+                        InlineBinOp::Mul => dynasm!(ops ; imul r9d, r9d, imm ; jo =>miss),
+                        InlineBinOp::And => dynasm!(ops ; and r9d, imm),
+                        InlineBinOp::Or => dynasm!(ops ; or r9d, imm),
+                        InlineBinOp::Xor => dynasm!(ops ; xor r9d, imm),
+                    }
+                    store_smi_result!(dest);
+                }
+                InlineInstr::Rel { op, dest, l, r } => {
+                    load_smi_loc!(l, r9);
+                    load_smi_loc!(r, r10);
+                    dynasm!(ops ; cmp r9d, r10d);
+                    match op {
+                        InlineRelOp::Lt => dynasm!(ops ; setl al),
+                        InlineRelOp::Le => dynasm!(ops ; setle al),
+                        InlineRelOp::Gt => dynasm!(ops ; setg al),
+                        InlineRelOp::Ge => dynasm!(ops ; setge al),
+                    }
+                    dynasm!(ops ; movzx eax, al ; mov r10, QWORD bool_tag ; or rax, r10);
+                    store_loc!(dest, rax);
+                }
+                InlineInstr::IncDec { loc, delta } => {
+                    load_smi_loc!(loc, r9);
+                    dynasm!(ops ; add r9d, delta ; jo =>miss);
+                    store_smi_result!(loc);
+                }
+                InlineInstr::Neg { dest, src } => {
+                    load_smi_loc!(src, r9);
+                    dynasm!(ops ; neg r9d ; jo =>miss);
+                    store_smi_result!(dest);
+                }
+                InlineInstr::BitNot { dest, src } => {
+                    load_smi_loc!(src, r9);
+                    dynasm!(ops ; not r9d);
+                    store_smi_result!(dest);
+                }
+                InlineInstr::Jump { target } => {
+                    dynasm!(ops ; jmp =>labels[target]);
+                }
+                InlineInstr::JumpCond { src, target, if_true } => {
+                    load_loc!(src, rax);
+                    if if_true {
+                        dynasm!(ops ; test eax, eax ; jnz =>labels[target]);
+                    } else {
+                        dynasm!(ops ; test eax, eax ; jz =>labels[target]);
+                    }
+                }
+                InlineInstr::GetThis { dest } => {
+                    dynasm!(ops ; mov rax, QWORD [r11+r8]);
+                    store_loc!(dest, rax);
+                }
+                InlineInstr::SetThis { src } => {
+                    load_loc!(src, rax);
+                    dynasm!(ops ; mov QWORD [r11+r8], rax);
+                }
+                InlineInstr::LoadScope { dest, index, depth } => {
+                    let parent_off = crate::runtime::scope::SCOPE_PARENT_OFFSET as i32;
+                    let slot_off = crate::runtime::scope::SCOPE_SLOTS_DATA_OFFSET as i32
+                        + (index * 8) as i32;
+                    dynasm!(ops ; mov rax, r11);
+                    for _ in 0..depth {
+                        dynasm!(ops ; mov rax, QWORD [rax+parent_off]);
+                    }
+                    dynasm!(ops ; mov rax, QWORD [rax+slot_off]);
+                    store_loc!(dest, rax);
+                }
+                InlineInstr::StoreScope { src, index, depth } => {
+                    let parent_off = crate::runtime::scope::SCOPE_PARENT_OFFSET as i32;
+                    let slot_off = crate::runtime::scope::SCOPE_SLOTS_DATA_OFFSET as i32
+                        + (index * 8) as i32;
+                    load_loc!(src, r9);
+                    dynasm!(ops ; mov rax, r11);
+                    for _ in 0..depth {
+                        dynasm!(ops ; mov rax, QWORD [rax+parent_off]);
+                    }
+                    dynasm!(ops ; mov QWORD [rax+slot_off], r9);
+                }
+                InlineInstr::CheckTdz { src } => {
+                    load_loc!(src, rax);
+                    dynasm!(ops ; shr rax, BYTE 48 ; cmp eax, empty_tag ; je =>miss);
+                }
+                InlineInstr::Ret { src } => {
+                    load_loc!(src, rax);
+                    dynasm!(ops ; mov QWORD [rcx+dest_off], rax
+                        ; add rsp, spill ; jmp =>successor);
+                }
+                InlineInstr::Bail => {
+                    dynasm!(ops ; jmp =>miss);
+                }
+            }
+        }
+        dynasm!(ops ; =>miss ; add rsp, spill);
+    }
+
     pub fn compile(
         function: HeapPtr<BytecodeFunction>,
         entry: usize,
@@ -2125,6 +2766,7 @@ mod x64 {
         id: u64,
         direct_link: bool,
         link_short_functions: bool,
+        inline_plans: &[(usize, std::rc::Rc<InlinePlan>)],
     ) -> Option<Code> {
         // Environment switches are read once; checking them per
         // compile would tax the startup path they measure.
@@ -2359,7 +3001,11 @@ mod x64 {
                 &flag_bytes,
             ])
         };
-        if let Some(mut cached) = persistent_cache::load(cache_key) {
+        // Bodies with inline plans embed closure addresses; they
+        // must never round-trip through the persistent cache.
+        if inline_plans.is_empty()
+            && let Some(mut cached) = persistent_cache::load(cache_key)
+        {
             let mut relocatable = true;
             for &(offset, identity) in &cached.relocations {
                 match helper_identities.get(identity as usize) {
@@ -3613,6 +4259,30 @@ mod x64 {
                     }
                 }
                 Route::Call | Route::GeneralCall | Route::Effectful => {
+                    if matches!(instr.opcode(), OpCode::Call | OpCode::CallWithReceiver)
+                        && tier.is_none()
+                        && !collect_stats
+                        && let Some((_, plan)) =
+                            inline_plans.iter().find(|(plan_pc, _)| *plan_pc == pc)
+                        && let Some((_, successor_pc, _)) = instructions.get(index + 1)
+                        && let Some(successor) = labels.get(successor_pc)
+                    {
+                        // Speculative small-callee inlining: expanded
+                        // body behind identity/shape/SMI guards, miss
+                        // falls through to the ordinary call below.
+                        let with_receiver = instr.opcode() == OpCode::CallWithReceiver;
+                        emit_inline_plan(
+                            &mut ops,
+                            plan,
+                            pc,
+                            reg(0)?,
+                            reg(1)?,
+                            if with_receiver { Some(reg(2)?) } else { None },
+                            reg(if with_receiver { 3 } else { 2 })?,
+                            *successor,
+                            &mut patch_sites,
+                        );
+                    }
                     if instr.opcode() == OpCode::IteratorNext
                         && tier.is_none()
                         && !collect_stats
@@ -5482,7 +6152,7 @@ mod x64 {
         }
         // Store for the persistent cache before publishing consumes
         // the code bytes. Unknown helper addresses skip the store.
-        let cache_store = if persistent_cache::enabled() {
+        let cache_store = if persistent_cache::enabled() && inline_plans.is_empty() {
             let mut mapped: Vec<(u32, u32)> = Vec::with_capacity(relocations.len());
             let mut known = true;
             for &(offset, addr) in &relocations {
@@ -6209,4 +6879,4 @@ mod x64 {
 }
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-pub(super) use x64::{Code, compile};
+pub(super) use x64::{Code, InlinePlan, analyze_inline, compile};
