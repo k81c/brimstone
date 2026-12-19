@@ -2311,6 +2311,8 @@ mod x64 {
         Add,
         Sub,
         Mul,
+        Div,
+        Rem,
         And,
         Or,
         Xor,
@@ -2441,12 +2443,16 @@ mod x64 {
                 OpCode::Add
                     | OpCode::Sub
                     | OpCode::Mul
+                    | OpCode::Div
+                    | OpCode::Rem
                     | OpCode::BitAnd
                     | OpCode::BitOr
                     | OpCode::BitXor
                     | OpCode::AddImm
                     | OpCode::SubImm
                     | OpCode::MulImm
+                    | OpCode::DivImm
+                    | OpCode::RemImm
                     | OpCode::BitAndImm
                     | OpCode::BitOrImm
                     | OpCode::BitXorImm
@@ -2502,12 +2508,14 @@ mod x64 {
                         src: InlineLoc::Const(value.as_raw_bits() as i64),
                     });
                 }
-                OpCode::Add | OpCode::Sub | OpCode::Mul | OpCode::BitAnd | OpCode::BitOr
-                | OpCode::BitXor => {
+                OpCode::Add | OpCode::Sub | OpCode::Mul | OpCode::Div | OpCode::Rem
+                | OpCode::BitAnd | OpCode::BitOr | OpCode::BitXor => {
                     let bin = match op {
                         OpCode::Add => InlineBinOp::Add,
                         OpCode::Sub => InlineBinOp::Sub,
                         OpCode::Mul => InlineBinOp::Mul,
+                        OpCode::Div => InlineBinOp::Div,
+                        OpCode::Rem => InlineBinOp::Rem,
                         OpCode::BitAnd => InlineBinOp::And,
                         OpCode::BitOr => InlineBinOp::Or,
                         _ => InlineBinOp::Xor,
@@ -2519,12 +2527,15 @@ mod x64 {
                         r: reg(2, false)?,
                     });
                 }
-                OpCode::AddImm | OpCode::SubImm | OpCode::MulImm | OpCode::BitAndImm
-                | OpCode::BitOrImm | OpCode::BitXorImm => {
+                OpCode::AddImm | OpCode::SubImm | OpCode::MulImm | OpCode::DivImm
+                | OpCode::RemImm | OpCode::BitAndImm | OpCode::BitOrImm
+                | OpCode::BitXorImm => {
                     let bin = match op {
                         OpCode::AddImm => InlineBinOp::Add,
                         OpCode::SubImm => InlineBinOp::Sub,
                         OpCode::MulImm => InlineBinOp::Mul,
+                        OpCode::DivImm => InlineBinOp::Div,
+                        OpCode::RemImm => InlineBinOp::Rem,
                         OpCode::BitAndImm => InlineBinOp::And,
                         OpCode::BitOrImm => InlineBinOp::Or,
                         _ => InlineBinOp::Xor,
@@ -2804,6 +2815,84 @@ mod x64 {
                 store_loc!($dest, rax);
             }};
         }
+
+        // Phase 0: double-capable plan arithmetic. Load a loc as a
+        // number into an XMM register, mirroring emit_numeric_inline
+        // classification (SMI / canonical NaN / negated double);
+        // non-numbers miss to the helper. Scratch RAX/R8/XMM2; R11
+        // (scope/this base) and RCX/EDX are preserved.
+        macro_rules! load_num_loc {
+            ($loc:expr, $xmm:ident) => {{
+                let smi = ops.new_dynamic_label();
+                let nan = ops.new_dynamic_label();
+                let dbl = ops.new_dynamic_label();
+                let done = ops.new_dynamic_label();
+                load_loc!($loc, rax);
+                dynasm!(ops
+                    ; mov r8, rax ; shr r8, BYTE 48
+                    ; cmp r8d, 0x8001 ; je =>smi
+                    ; cmp r8d, 0x8007 ; je =>nan
+                    ; test r8d, r8d ; jz =>miss
+                    ; cmp r8d, 0x8002 ; jb =>dbl
+                    ; cmp r8d, 0x8006 ; jbe =>miss
+                    ; =>dbl ; movq $xmm, rax
+                    ; pcmpeqd xmm2, xmm2 ; xorpd $xmm, xmm2
+                    ; jmp =>done
+                    ; =>nan ; mov rax, QWORD f64::NAN.to_bits() as i64
+                    ; movq $xmm, rax ; jmp =>done
+                    ; =>smi ; movsxd rax, eax ; cvtsi2sd $xmm, rax
+                    ; =>done);
+            }};
+        }
+        // Store XMM0 to a loc canonicalized like Value::number:
+        // integral in-range -> SMI (except -0), NaN -> canonical.
+        // Plan results escape to caller slots/heap, so no delayed
+        // (non-canonical) representation may leak from here.
+        macro_rules! store_canonical {
+            ($dest:expr) => {{
+                let nan_store = ops.new_dynamic_label();
+                let double_store = ops.new_dynamic_label();
+                let smi_store = ops.new_dynamic_label();
+                let done = ops.new_dynamic_label();
+                let nan_bits = Value::number(f64::NAN).as_raw_bits() as i64;
+                dynasm!(ops
+                    ; ucomisd xmm0, xmm0 ; jp =>nan_store
+                    ; cvttsd2si r9, xmm0
+                    ; cmp r9, 2147483647 ; jg =>double_store
+                    ; cmp r9, -2147483648 ; jl =>double_store
+                    ; cvtsi2sd xmm1, r9 ; ucomisd xmm0, xmm1
+                    ; jne =>double_store
+                    ; test r9, r9 ; jnz =>smi_store
+                    ; movq rax, xmm0 ; test rax, rax ; js =>double_store
+                    ; =>smi_store ; mov r9d, r9d
+                    ; mov rax, QWORD tag ; or rax, r9
+                    ; jmp =>done
+                    ; =>nan_store ; mov rax, QWORD nan_bits
+                    ; jmp =>done
+                    ; =>double_store ; movq rax, xmm0 ; not rax
+                    ; =>done);
+                store_loc!($dest, rax);
+            }};
+        }
+        // XMM0 = XMM0 % XMM1 with JS (fmod) semantics via x87
+        // fprem, which is exact. NaN/zero-divisor/inf-dividend
+        // cases produce NaN through fprem itself; the result
+        // sign follows the dividend, as JS requires.
+        macro_rules! rem_xmm {
+            () => {{
+                dynasm!(ops
+                    ; sub rsp, 16
+                    ; movq QWORD [rsp], xmm0
+                    ; movq QWORD [rsp+8], xmm1
+                    ; fld QWORD [rsp+8]
+                    ; fld QWORD [rsp]
+                    ; fprem
+                    ; fstp QWORD [rsp]
+                    ; fstp QWORD [rsp+8]
+                    ; movq xmm0, QWORD [rsp]
+                    ; add rsp, 16);
+            }};
+        }
         for (index, instr) in plan.instrs.iter().enumerate() {
             dynasm!(ops ; =>labels[index]);
             match *instr {
@@ -2814,52 +2903,203 @@ mod x64 {
                     }
                 }
                 InlineInstr::Bin { op, dest, l, r } => {
-                    load_smi_loc!(l, r9);
-                    load_smi_loc!(r, r10);
                     match op {
-                        InlineBinOp::Add => dynasm!(ops ; add r9d, r10d ; jo =>miss),
-                        InlineBinOp::Sub => dynasm!(ops ; sub r9d, r10d ; jo =>miss),
-                        InlineBinOp::Mul => dynasm!(ops ; imul r9d, r10d ; jo =>miss),
-                        InlineBinOp::And => dynasm!(ops ; and r9d, r10d),
-                        InlineBinOp::Or => dynasm!(ops ; or r9d, r10d),
-                        InlineBinOp::Xor => dynasm!(ops ; xor r9d, r10d),
+                        InlineBinOp::And | InlineBinOp::Or | InlineBinOp::Xor => {
+                            load_smi_loc!(l, r9);
+                            load_smi_loc!(r, r10);
+                            match op {
+                                InlineBinOp::And => dynasm!(ops ; and r9d, r10d),
+                                InlineBinOp::Or => dynasm!(ops ; or r9d, r10d),
+                                _ => dynasm!(ops ; xor r9d, r10d),
+                            }
+                            store_smi_result!(dest);
+                        }
+                        InlineBinOp::Div => {
+                            load_num_loc!(l, xmm0);
+                            load_num_loc!(r, xmm1);
+                            dynasm!(ops ; divsd xmm0, xmm1);
+                            store_canonical!(dest);
+                        }
+                        _ => {
+                            // SMI fast path; overflow / non-SMI falls
+                            // into the double path, which re-reads the
+                            // operands (dest not yet stored).
+                            let dbl = ops.new_dynamic_label();
+                            let done = ops.new_dynamic_label();
+                            load_loc!(l, r9);
+                            dynasm!(ops ; mov rax, r9 ; shr rax, BYTE 48
+                                ; cmp eax, smi_tag ; jne =>dbl);
+                            load_loc!(r, r10);
+                            dynasm!(ops ; mov rax, r10 ; shr rax, BYTE 48
+                                ; cmp eax, smi_tag ; jne =>dbl);
+                            match op {
+                                InlineBinOp::Add => {
+                                    dynasm!(ops ; add r9d, r10d ; jo =>dbl)
+                                }
+                                InlineBinOp::Sub => {
+                                    dynasm!(ops ; sub r9d, r10d ; jo =>dbl)
+                                }
+                                InlineBinOp::Mul => {
+                                    dynasm!(ops ; imul r9d, r10d ; jo =>dbl)
+                                }
+                                InlineBinOp::Rem => {
+                                    dynasm!(ops ; test r10d, r10d ; jz =>dbl
+                                        ; cmp r10d, -1 ; jne >rem_ok
+                                        ; cmp r9d, -2147483648 ; je =>dbl
+                                        ; rem_ok:
+                                        ; mov eax, r9d ; cdq ; idiv r10d
+                                        ; mov r9d, edx);
+                                }
+                                _ => unreachable!(),
+                            }
+                            store_smi_result!(dest);
+                            dynasm!(ops ; jmp =>done ; =>dbl);
+                            load_num_loc!(l, xmm0);
+                            load_num_loc!(r, xmm1);
+                            match op {
+                                InlineBinOp::Add => dynasm!(ops ; addsd xmm0, xmm1),
+                                InlineBinOp::Sub => dynasm!(ops ; subsd xmm0, xmm1),
+                                InlineBinOp::Mul => dynasm!(ops ; mulsd xmm0, xmm1),
+                                InlineBinOp::Rem => rem_xmm!(),
+                                _ => unreachable!(),
+                            }
+                            store_canonical!(dest);
+                            dynasm!(ops ; =>done);
+                        }
                     }
-                    store_smi_result!(dest);
                 }
                 InlineInstr::BinImm { op, dest, l, imm } => {
-                    load_smi_loc!(l, r9);
                     match op {
-                        InlineBinOp::Add => dynasm!(ops ; add r9d, imm ; jo =>miss),
-                        InlineBinOp::Sub => dynasm!(ops ; sub r9d, imm ; jo =>miss),
-                        InlineBinOp::Mul => dynasm!(ops ; imul r9d, r9d, imm ; jo =>miss),
-                        InlineBinOp::And => dynasm!(ops ; and r9d, imm),
-                        InlineBinOp::Or => dynasm!(ops ; or r9d, imm),
-                        InlineBinOp::Xor => dynasm!(ops ; xor r9d, imm),
+                        InlineBinOp::And | InlineBinOp::Or | InlineBinOp::Xor => {
+                            load_smi_loc!(l, r9);
+                            match op {
+                                InlineBinOp::And => dynasm!(ops ; and r9d, imm),
+                                InlineBinOp::Or => dynasm!(ops ; or r9d, imm),
+                                _ => dynasm!(ops ; xor r9d, imm),
+                            }
+                            store_smi_result!(dest);
+                        }
+                        InlineBinOp::Div => {
+                            load_num_loc!(l, xmm0);
+                            dynasm!(ops ; mov r10d, imm ; movsxd r10, r10d
+                                ; cvtsi2sd xmm1, r10 ; divsd xmm0, xmm1);
+                            store_canonical!(dest);
+                        }
+                        _ => {
+                            let dbl = ops.new_dynamic_label();
+                            let done = ops.new_dynamic_label();
+                            load_loc!(l, r9);
+                            dynasm!(ops ; mov rax, r9 ; shr rax, BYTE 48
+                                ; cmp eax, smi_tag ; jne =>dbl);
+                            match op {
+                                InlineBinOp::Add => {
+                                    dynasm!(ops ; add r9d, imm ; jo =>dbl)
+                                }
+                                InlineBinOp::Sub => {
+                                    dynasm!(ops ; sub r9d, imm ; jo =>dbl)
+                                }
+                                InlineBinOp::Mul => {
+                                    dynasm!(ops ; imul r9d, r9d, imm ; jo =>dbl)
+                                }
+                                InlineBinOp::Rem => {
+                                    if imm == 0 {
+                                        dynasm!(ops ; jmp =>dbl);
+                                    } else {
+                                        dynasm!(ops ; mov r10d, imm
+                                            ; cmp r10d, -1 ; jne >rem_ok
+                                            ; cmp r9d, -2147483648 ; je =>dbl
+                                            ; rem_ok:
+                                            ; mov eax, r9d ; cdq ; idiv r10d
+                                            ; mov r9d, edx);
+                                    }
+                                }
+                                _ => unreachable!(),
+                            }
+                            store_smi_result!(dest);
+                            dynasm!(ops ; jmp =>done ; =>dbl);
+                            load_num_loc!(l, xmm0);
+                            dynasm!(ops ; mov r10d, imm ; movsxd r10, r10d
+                                ; cvtsi2sd xmm1, r10);
+                            match op {
+                                InlineBinOp::Add => dynasm!(ops ; addsd xmm0, xmm1),
+                                InlineBinOp::Sub => dynasm!(ops ; subsd xmm0, xmm1),
+                                InlineBinOp::Mul => dynasm!(ops ; mulsd xmm0, xmm1),
+                                InlineBinOp::Rem => rem_xmm!(),
+                                _ => unreachable!(),
+                            }
+                            store_canonical!(dest);
+                            dynasm!(ops ; =>done);
+                        }
                     }
-                    store_smi_result!(dest);
                 }
                 InlineInstr::Rel { op, dest, l, r } => {
-                    load_smi_loc!(l, r9);
-                    load_smi_loc!(r, r10);
-                    dynasm!(ops ; cmp r9d, r10d);
+                    let dbl = ops.new_dynamic_label();
+                    let done = ops.new_dynamic_label();
+                    let false_store = ops.new_dynamic_label();
+                    load_loc!(l, r9);
+                    dynasm!(ops ; mov rax, r9 ; shr rax, BYTE 48
+                        ; cmp eax, smi_tag ; jne =>dbl);
+                    load_loc!(r, r10);
+                    dynasm!(ops ; mov rax, r10 ; shr rax, BYTE 48
+                        ; cmp eax, smi_tag ; jne =>dbl
+                        ; cmp r9d, r10d);
                     match op {
                         InlineRelOp::Lt => dynasm!(ops ; setl al),
                         InlineRelOp::Le => dynasm!(ops ; setle al),
                         InlineRelOp::Gt => dynasm!(ops ; setg al),
                         InlineRelOp::Ge => dynasm!(ops ; setge al),
                     }
-                    dynasm!(ops ; movzx eax, al ; mov r10, QWORD bool_tag ; or rax, r10);
+                    dynasm!(ops ; movzx eax, al
+                        ; mov r10, QWORD bool_tag ; or rax, r10);
                     store_loc!(dest, rax);
+                    dynasm!(ops ; jmp =>done ; =>dbl);
+                    load_num_loc!(l, xmm0);
+                    load_num_loc!(r, xmm1);
+                    dynasm!(ops ; ucomisd xmm0, xmm1 ; jp =>false_store);
+                    match op {
+                        InlineRelOp::Lt => dynasm!(ops ; setb al),
+                        InlineRelOp::Le => dynasm!(ops ; setbe al),
+                        InlineRelOp::Gt => dynasm!(ops ; seta al),
+                        InlineRelOp::Ge => dynasm!(ops ; setae al),
+                    }
+                    dynasm!(ops ; movzx eax, al
+                        ; mov r10, QWORD bool_tag ; or rax, r10);
+                    store_loc!(dest, rax);
+                    dynasm!(ops ; jmp =>done ; =>false_store
+                        ; mov rax, QWORD bool_tag);
+                    store_loc!(dest, rax);
+                    dynasm!(ops ; =>done);
                 }
                 InlineInstr::IncDec { loc, delta } => {
-                    load_smi_loc!(loc, r9);
-                    dynasm!(ops ; add r9d, delta ; jo =>miss);
+                    let dbl = ops.new_dynamic_label();
+                    let done = ops.new_dynamic_label();
+                    load_loc!(loc, r9);
+                    dynasm!(ops ; mov rax, r9 ; shr rax, BYTE 48
+                        ; cmp eax, smi_tag ; jne =>dbl
+                        ; add r9d, delta ; jo =>dbl);
                     store_smi_result!(loc);
+                    dynasm!(ops ; jmp =>done ; =>dbl);
+                    load_num_loc!(loc, xmm0);
+                    dynasm!(ops ; mov r10d, delta ; movsxd r10, r10d
+                        ; cvtsi2sd xmm1, r10 ; addsd xmm0, xmm1);
+                    store_canonical!(loc);
+                    dynasm!(ops ; =>done);
                 }
                 InlineInstr::Neg { dest, src } => {
-                    load_smi_loc!(src, r9);
-                    dynasm!(ops ; neg r9d ; jo =>miss);
+                    let dbl = ops.new_dynamic_label();
+                    let done = ops.new_dynamic_label();
+                    load_loc!(src, r9);
+                    dynasm!(ops ; mov rax, r9 ; shr rax, BYTE 48
+                        ; cmp eax, smi_tag ; jne =>dbl
+                        ; test r9d, r9d ; jz =>dbl
+                        ; neg r9d ; jo =>dbl);
                     store_smi_result!(dest);
+                    dynasm!(ops ; jmp =>done ; =>dbl);
+                    load_num_loc!(src, xmm0);
+                    dynasm!(ops ; mov rax, QWORD i64::MIN
+                        ; movq xmm1, rax ; xorpd xmm0, xmm1);
+                    store_canonical!(dest);
+                    dynasm!(ops ; =>done);
                 }
                 InlineInstr::BitNot { dest, src } => {
                     load_smi_loc!(src, r9);
