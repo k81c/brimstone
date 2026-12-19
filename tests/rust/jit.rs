@@ -1041,6 +1041,118 @@ fn speculative_small_callee_inlining() {
 }
 
 #[test]
+fn delayed_double_canonicalization() {
+    // Loop-carried doubles keep integral results in double encoding
+    // until an escape point. -0 sign, NaN propagation, and integral
+    // doubles escaping to Map/Set keys, properties, array indices
+    // and string conversion must all observe canonical values.
+    // Stats mode disables the delay, so run without it.
+    with_test_context(OptionsBuilder::new().jit(true).jit_stats(false), |mut cx| {
+        eval_checked(
+            cx,
+            r#"
+            function check(cond, msg) { if (!cond) throw Error(msg); }
+            function integralEscape(n) {
+                let x = 0.5, s = 0;
+                for (let i = 0; i < n; i++) { x = x + 0.5; s += x; }
+                return [x, s];
+            }
+            let r = integralEscape(100000);
+            check(r[0] === 50000.5, "x " + r[0]);
+            check(Number.isInteger(r[1]), "s integer");
+            function negZero(n) {
+                let x = -0.5;
+                for (let i = 0; i < n; i++) { x = x * 2 + 1; if (x > 0) x = -0.5; }
+                return [x + 0.5, 1 / (x * 0), Object.is(x * 0, -0)];
+            }
+            r = negZero(100000);
+            check(Object.is(r[0], 0) && !Object.is(r[0], -0), "y +0");
+            check(r[1] === -Infinity && r[2] === true, "-0 sign");
+            function nanLoop(n) {
+                let x = 1.5, s = 0;
+                for (let i = 0; i < n; i++) { x = x * 2 + 0.5; s += x; if (x > 1e308) x = 1.5; }
+                let y = (1 / 0) - (1 / 0) + 1.5;
+                for (let i = 0; i < 1000; i++) y = y * 2 + 1;
+                return [s > 0, y, Number.isNaN(y)];
+            }
+            r = nanLoop(100000);
+            check(r[0] && Number.isNaN(r[1]) && r[2], "nan");
+            function nanCompare(n) {
+                let x = 0 / 0, c = 0;
+                for (let i = 0; i < n; i++) {
+                    x = x + 1.5;
+                    if (x > 0) c++;
+                    if (x < 0) c += 10;
+                    if (x >= 0) c += 100;
+                }
+                return c;
+            }
+            check(nanCompare(100000) === 0, "nanCompare");
+            function escapeKeys(n) {
+                let x = 0.5;
+                for (let i = 0; i < n; i++) x = x + 0.5;
+                const m = new Map();
+                m.set(x, "hit");
+                const set = new Set();
+                set.add(x);
+                const o = {};
+                o[x] = 7;
+                const a = [];
+                a[x % 100] = 9;
+                return [x, m.get(50000), set.has(50000), o["50000"], a[0], String(x)];
+            }
+            r = escapeKeys(99999);
+            check(r[0] === 50000 && r[1] === "hit" && r[2] && r[3] === 7
+                && r[4] === 9 && r[5] === "50000", "escapeKeys " + r);
+            function storeInLoop(n) {
+                const o = { v: 0 };
+                let x = 0.5;
+                for (let i = 0; i < n; i++) { x = x + 0.5; o.v = x; }
+                return o.v;
+            }
+            check(storeInLoop(100000) === 50000.5, "storeInLoop");
+            function callInLoop(n) {
+                let x = 0.5, s = 0;
+                const f = (v) => v + 1;
+                for (let i = 0; i < n; i++) { x = x + 0.5; s += f(x); }
+                return s;
+            }
+            check(callInLoop(1000) === 251750, "callInLoop");
+            function stringAcc(n) {
+                let x = "a";
+                for (let i = 0; i < n; i++) x = x + "b";
+                return x.length;
+            }
+            check(stringAcc(1000) === 1001, "stringAcc");
+            function divLoop(n) {
+                let x = 100000.5;
+                for (let i = 0; i < n; i++) x = x / 2 + 0.25;
+                return x;
+            }
+            check(Math.abs(divLoop(100000) - 0.5) < 1e-9, "divLoop");
+            function incDouble(n) {
+                let x = 0.5;
+                for (let i = 0; i < n; i++) { x++; x--; x += 0.5; }
+                return x;
+            }
+            check(incDouble(100000) === 50000.5, "incDouble");
+            function doubleMath(n) {
+                let x = 1.5, s = 0;
+                for (let i = 0; i < n; i++) {
+                    x = x * 1.0000001 + 0.5;
+                    if (x > 1000) x -= 999;
+                    s += x;
+                }
+                return s;
+            }
+            check(Math.abs(doubleMath(300000) - 150022539.15989292) < 0.01,
+                "doubleMath " + doubleMath(300000));
+            "#,
+        );
+    });
+}
+
+#[test]
 fn osr_reuses_function_body_after_a_guard_exit_without_profiling() {
     // A non-Smi input forces the first add back into the VM. The later loop
     // must warm its own OSR site in the already compiled function.

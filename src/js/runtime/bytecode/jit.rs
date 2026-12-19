@@ -1693,6 +1693,201 @@ mod x64 {
         }
     }
 
+    /// Canonicalize frame slots that may hold a non-canonical double
+    /// (integral value in double encoding, from delayed
+    /// canonicalization). Safe on any slot contents: pointers, SMI,
+    /// bool/null/empty/undefined, canonical NaN, -0, non-integral and
+    /// out-of-i32-range doubles are left untouched; an integral
+    /// in-range double becomes SMI, exactly Value::number. Raw NaN
+    /// encodings are never stored (their tag would collide with
+    /// SMI/bool tags), so NaN here is always canonical. Preserves
+    /// RCX (frame) and EDX (budget); scratch RAX/R8/R9/XMM0/XMM1.
+    fn emit_canonicalize_slots(
+        ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>,
+        slots: &[i32],
+    ) {
+        let tag = Value::raw_smi(0).as_raw_bits() as i64;
+        for &slot in slots {
+            let done = ops.new_dynamic_label();
+            let smi_store = ops.new_dynamic_label();
+            dynasm!(ops
+                ; mov rax, QWORD [rcx+slot]
+                ; mov r8, rax ; shr r8, BYTE 48
+                ; test r8d, r8d ; jz =>done
+                ; cmp r8d, 0x8001 ; jb >is_double
+                ; cmp r8d, 0x8007 ; jbe =>done
+                ; is_double:
+                ; movq xmm0, rax ; pcmpeqd xmm1, xmm1 ; xorpd xmm0, xmm1
+                ; cvttsd2si r9, xmm0
+                ; cmp r9, 2147483647 ; jg =>done
+                ; cmp r9, -2147483648 ; jl =>done
+                ; cvtsi2sd xmm1, r9 ; ucomisd xmm0, xmm1 ; jne =>done
+                ; test r9, r9 ; jnz =>smi_store
+                ; movq rax, xmm0 ; test rax, rax ; js =>done
+                ; =>smi_store ; mov r9d, r9d ; mov rax, QWORD tag ; or rax, r9
+                ; mov QWORD [rcx+slot], rax
+                ; =>done);
+        }
+    }
+
+    /// Load a proven-double slot into an XMM register. The slot holds
+    /// either a double encoding or canonical NaN; bitwise negation
+    /// decodes both (canonical NaN negates to the canonical NaN f64).
+    macro_rules! load_double {
+        ($ops:expr, $slot:expr, $xmm:ident) => {{
+            let slot = $slot;
+            dynasm!($ops ; mov rax, QWORD [rcx+slot] ; movq $xmm, rax
+                ; pcmpeqd xmm2, xmm2 ; xorpd $xmm, xmm2);
+        }};
+    }
+
+    /// Store XMM0 to a slot as a (possibly non-canonical) double:
+    /// canonicalization is delayed until an escape point, except NaN
+    /// which is stored canonical immediately because a raw NaN
+    /// encoding's tag collides with SMI/bool tags. -0 keeps its sign
+    /// in the double encoding, as Value::number requires.
+    fn emit_store_double_delayed(
+        ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>,
+        dest: i32,
+    ) {
+        let nan_store = ops.new_dynamic_label();
+        let done = ops.new_dynamic_label();
+        let nan_bits = Value::number(f64::NAN).as_raw_bits() as i64;
+        dynasm!(ops
+            ; ucomisd xmm0, xmm0 ; jp =>nan_store
+            ; movq rax, xmm0 ; not rax
+            ; mov QWORD [rcx+dest], rax ; jmp =>done
+            ; =>nan_store ; mov rax, QWORD nan_bits
+            ; mov QWORD [rcx+dest], rax
+            ; =>done);
+    }
+
+    #[derive(Clone, Copy)]
+    enum DoubleOperand {
+        /// Slot proven to hold a double encoding or canonical NaN.
+        Proven(i32),
+        /// Slot of unknown type: classify, non-number falls back.
+        Unknown(i32),
+        /// Immediate integer value.
+        Imm(i32),
+        /// Known double constant bits (LoadConstant producer).
+        ConstDouble(i64),
+    }
+
+    /// Double arithmetic/comparison with at least one proven-double
+    /// operand. Result canonicalization is delayed (see
+    /// emit_store_double_delayed); relational results are canonical
+    /// bools. Op codes match emit_numeric_inline: 0 div, 3 add,
+    /// 4 sub, 5 mul, 6..9 relational.
+    fn emit_double_binary(
+        ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>,
+        dest: i32,
+        lhs: DoubleOperand,
+        rhs: DoubleOperand,
+        op: i32,
+        fallback: dynasmrt::DynamicLabel,
+        fused: Option<(
+            dynasmrt::DynamicLabel,
+            dynasmrt::DynamicLabel,
+            bool,
+        )>,
+    ) {
+        for (operand, is_lhs) in [(lhs, true), (rhs, false)] {
+            match operand {
+                DoubleOperand::Proven(slot) => {
+                    if is_lhs {
+                        load_double!(ops, slot, xmm0);
+                    } else {
+                        load_double!(ops, slot, xmm1);
+                    }
+                }
+                DoubleOperand::Imm(value) => {
+                    let bits = f64::from(value).to_bits() as i64;
+                    if is_lhs {
+                        dynasm!(ops ; mov rax, QWORD bits ; movq xmm0, rax);
+                    } else {
+                        dynasm!(ops ; mov rax, QWORD bits ; movq xmm1, rax);
+                    }
+                }
+                DoubleOperand::ConstDouble(bits) => {
+                    if is_lhs {
+                        dynasm!(ops ; mov rax, QWORD bits ; movq xmm0, rax);
+                    } else {
+                        dynasm!(ops ; mov rax, QWORD bits ; movq xmm1, rax);
+                    }
+                }
+                DoubleOperand::Unknown(slot) => {
+                    let smi = ops.new_dynamic_label();
+                    let done = ops.new_dynamic_label();
+                    dynasm!(ops
+                        ; mov rax, QWORD [rcx+slot]
+                        ; mov r8, rax ; shr r8, BYTE 48
+                        ; cmp r8d, 0x8001 ; je =>smi
+                        ; test r8d, r8d ; jz =>fallback
+                        ; cmp r8d, 0x8002 ; jb >is_double
+                        ; cmp r8d, 0x8006 ; jbe =>fallback
+                        ; is_double:);
+                    if is_lhs {
+                        dynasm!(ops ; movq xmm0, rax ; pcmpeqd xmm2, xmm2
+                            ; xorpd xmm0, xmm2 ; jmp =>done);
+                    } else {
+                        dynasm!(ops ; movq xmm1, rax ; pcmpeqd xmm2, xmm2
+                            ; xorpd xmm1, xmm2 ; jmp =>done);
+                    }
+                    dynasm!(ops ; =>smi ; movsxd rax, eax);
+                    if is_lhs {
+                        dynasm!(ops ; cvtsi2sd xmm0, rax);
+                    } else {
+                        dynasm!(ops ; cvtsi2sd xmm1, rax);
+                    }
+                    dynasm!(ops ; =>done);
+                }
+            }
+        }
+        if op >= 6 {
+            let false_store = ops.new_dynamic_label();
+            let done = ops.new_dynamic_label();
+            let false_bits = Value::bool(false).as_raw_bits() as i64;
+            dynasm!(ops ; ucomisd xmm0, xmm1 ; jp =>false_store);
+            match op {
+                6 => dynasm!(ops ; setb r9b),
+                7 => dynasm!(ops ; setbe r9b),
+                8 => dynasm!(ops ; seta r9b),
+                _ => dynasm!(ops ; setae r9b),
+            }
+            // lea/mov preserve the ucomisd flags for the fused jump.
+            dynasm!(ops ; movzx r9d, r9b ; mov rax, QWORD false_bits
+                ; lea rax, [rax+r9] ; mov QWORD [rcx+dest], rax);
+            if let Some((target, next, jump_on_true)) = fused {
+                let (taken, other) =
+                    if jump_on_true { (target, next) } else { (next, target) };
+                match op {
+                    6 => dynasm!(ops ; jb =>taken),
+                    7 => dynasm!(ops ; jbe =>taken),
+                    8 => dynasm!(ops ; ja =>taken),
+                    _ => dynasm!(ops ; jae =>taken),
+                }
+                dynasm!(ops ; jmp =>other
+                    ; =>false_store ; mov rax, QWORD false_bits
+                    ; mov QWORD [rcx+dest], rax ; jmp =>other);
+            } else {
+                dynasm!(ops ; jmp =>done
+                    ; =>false_store ; mov rax, QWORD false_bits
+                    ; mov QWORD [rcx+dest], rax
+                    ; =>done);
+            }
+            return;
+        }
+        match op {
+            0 => dynasm!(ops ; divsd xmm0, xmm1),
+            3 => dynasm!(ops ; addsd xmm0, xmm1),
+            4 => dynasm!(ops ; subsd xmm0, xmm1),
+            5 => dynasm!(ops ; mulsd xmm0, xmm1),
+            _ => unreachable!("double binary op"),
+        }
+        emit_store_double_delayed(ops, dest);
+    }
+
     // The helper returns its status in EAX. Its caller has restored EDX from
     // the saved budget. Only a preflight miss can replay the bytecode.
     fn emit_effect_exit(
@@ -3475,7 +3670,283 @@ mod x64 {
                 }
             }
         }
+        // Delayed double canonicalization: slots proven double keep
+        // integral results in double encoding inside the proven
+        // region, canonicalizing at escape points (helper calls,
+        // heap stores, return, segment exits, equality/key ops).
+        // A helper-free loop whose carried slots are only written
+        // by numeric ops gets an entry guard converting SMI to
+        // double encoding, so the fact survives the backedge.
+        let double_delay = tier.is_none() && !collect_stats;
+        let slot_of = |instr: &dyn Instruction, op: usize| -> Option<i32> {
+            if op >= instr.num_operands() {
+                return None;
+            }
+            i32::try_from(instr.get_raw_operand_signed(op).checked_mul(8)?).ok()
+        };
+        let is_double_constant = |instr: &dyn Instruction| -> bool {
+            instr.opcode() == OpCode::LoadConstant
+                && function
+                    .constant_table_ptr()
+                    .is_some_and(|table| {
+                        table
+                            .get_constant(instr.get_raw_operand_unsigned(1))
+                            .is_double()
+                    })
+        };
+        // (head index, backedge index, head pc, candidate slots)
+        let mut double_loop: Option<(usize, usize, usize, Vec<i32>)> = None;
+        if double_delay {
+            'double_outer: for backedge in 0..instructions.len() {
+                let (jump_instr, jump_pc, jump_route) = instructions[backedge];
+                if jump_route != Route::Jump {
+                    continue;
+                }
+                let Some(head_pc) = get_jump_offset(function, jump_instr)
+                    .and_then(|delta| jump_pc.checked_add_signed(delta))
+                else {
+                    continue;
+                };
+                if head_pc >= jump_pc {
+                    continue;
+                }
+                let Ok(head) =
+                    instructions.binary_search_by_key(&head_pc, |(_, p, _)| *p)
+                else {
+                    continue;
+                };
+                let body = &instructions[head..=backedge];
+                if body.len() > 64
+                    || body.iter().any(|(instr, _, route)| {
+                        !matches!(
+                            route,
+                            Route::Mov
+                                | Route::Immediate
+                                | Route::Literal
+                                | Route::Bitwise
+                                | Route::BitNot
+                                | Route::IncDec
+                                | Route::AddSub
+                                | Route::Mul
+                                | Route::Relational
+                                | Route::Branch
+                                | Route::Jump
+                                | Route::CheckEmpty
+                        ) && !(matches!(route, Route::NumberBinary)
+                            && matches!(instr.opcode(), OpCode::Div | OpCode::DivImm))
+                            && !(matches!(route, Route::SlotAccess)
+                                && instr.opcode() == OpCode::LoadConstant)
+                    })
+                {
+                    continue;
+                }
+                // No entry into the body except the head guard:
+                // no OSR inside, no jump into the body from
+                // outside, no second edge to the head.
+                if osr_entries
+                    .iter()
+                    .any(|pc| *pc > head_pc && *pc <= jump_pc)
+                {
+                    continue;
+                }
+                for (index, (instr, pc, _)) in instructions.iter().enumerate() {
+                    let Some(target) = get_jump_offset(function, *instr)
+                        .and_then(|delta| pc.checked_add_signed(delta))
+                    else {
+                        continue;
+                    };
+                    if index == backedge {
+                        continue;
+                    }
+                    if target == head_pc
+                        || (target > head_pc
+                            && target <= jump_pc
+                            && !(head..=backedge).contains(&index))
+                    {
+                        continue 'double_outer;
+                    }
+                }
+                // Candidate carried slots: read before written in
+                // the body, written only by numeric ops (or a Mov
+                // from a numeric/double-constant slot, or a double
+                // constant load), read by a numeric/relational op.
+                let mut numeric_dests: std::collections::HashSet<i32> =
+                    Default::default();
+                let mut const_dests: std::collections::HashSet<i32> =
+                    Default::default();
+                for (instr, _, route) in body {
+                    if matches!(route, Route::AddSub | Route::Mul)
+                        || (matches!(route, Route::NumberBinary)
+                            && matches!(instr.opcode(), OpCode::Div | OpCode::DivImm))
+                    {
+                        if let Some(dest) = slot_of(*instr, 0) {
+                            numeric_dests.insert(dest);
+                        }
+                    }
+                    if is_double_constant(*instr)
+                        && let Some(dest) = slot_of(*instr, 0)
+                    {
+                        const_dests.insert(dest);
+                    }
+                }
+                let mut candidates: Vec<i32> = Vec::new();
+                for &slot in &numeric_dests {
+                    if loop_contract.is_some_and(|(_, _, induction, _)| induction == slot)
+                    {
+                        continue;
+                    }
+                    let mut first_is_read = false;
+                    let mut seen = false;
+                    let mut numeric_read = false;
+                    let mut numeric_write = false;
+                    let mut writes_ok = true;
+                    for (instr, _, route) in body {
+                        let dest = slot_of(*instr, 0);
+                        let is_write = dest == Some(slot)
+                            && !matches!(
+                                route,
+                                Route::Branch
+                                    | Route::Jump
+                                    | Route::Relational
+                                    | Route::CheckEmpty
+                            );
+                        if !seen {
+                            // First occurrence decides carried vs temp.
+                            let read_ops: &[usize] = match route {
+                                Route::AddSub | Route::Mul | Route::Relational
+                                | Route::NumberBinary => &[1, 2],
+                                Route::Mov => &[1],
+                                _ => &[],
+                            };
+                            if read_ops
+                                .iter()
+                                .any(|&op| slot_of(*instr, op) == Some(slot))
+                            {
+                                first_is_read = true;
+                                seen = true;
+                            } else if is_write {
+                                seen = true;
+                            }
+                        }
+                        if matches!(
+                            route,
+                            Route::AddSub | Route::Mul | Route::Relational
+                        ) && [1, 2]
+                            .iter()
+                            .any(|&op| slot_of(*instr, op) == Some(slot))
+                        {
+                            numeric_read = true;
+                        }
+                        if is_write {
+                            match route {
+                                Route::AddSub | Route::Mul => numeric_write = true,
+                                Route::NumberBinary
+                                    if matches!(
+                                        instr.opcode(),
+                                        OpCode::Div | OpCode::DivImm
+                                    ) =>
+                                {
+                                    numeric_write = true;
+                                }
+                                Route::Mov => {
+                                    let source = slot_of(*instr, 1);
+                                    if !source.is_some_and(|source| {
+                                        numeric_dests.contains(&source)
+                                            || const_dests.contains(&source)
+                                            || source == slot
+                                    }) {
+                                        writes_ok = false;
+                                    }
+                                }
+                                Route::SlotAccess if is_double_constant(*instr) => {}
+                                _ => writes_ok = false,
+                            }
+                        }
+                    }
+                    if first_is_read && numeric_read && numeric_write && writes_ok {
+                        candidates.push(slot);
+                    }
+                }
+                candidates.sort_unstable();
+                if candidates.is_empty() || candidates.len() > 4 {
+                    continue;
+                }
+                double_loop = Some((head, backedge, head_pc, candidates));
+                break;
+            }
+        }
+        // Slots that may hold a non-canonical double anywhere in
+        // this function (fixpoint over producers, control flow
+        // ignored). Cold exits canonicalize all of them; the
+        // routine is safe on any slot contents.
+        let mut noncanonical_global: Vec<i32> = Vec::new();
+        if double_delay {
+            let mut may_double: std::collections::HashSet<i32> = Default::default();
+            if let Some((_, _, _, candidates)) = &double_loop {
+                may_double.extend(candidates.iter().copied());
+            }
+            loop {
+                let mut changed = false;
+                for (instr, _, route) in &instructions {
+                    let dest = slot_of(*instr, 0);
+                    let Some(dest) = dest else { continue };
+                    let produces = is_double_constant(*instr)
+                        || (matches!(route, Route::Mov)
+                            && slot_of(*instr, 1)
+                                .is_some_and(|source| may_double.contains(&source)))
+                        || (matches!(route, Route::AddSub | Route::Mul)
+                            && [1, 2].iter().any(|&op| {
+                                slot_of(*instr, op)
+                                    .is_some_and(|s| may_double.contains(&s))
+                            }))
+                        || (matches!(route, Route::NumberBinary)
+                            && matches!(instr.opcode(), OpCode::Div | OpCode::DivImm)
+                            && slot_of(*instr, 1)
+                                .is_some_and(|s| may_double.contains(&s)))
+                        || (matches!(route, Route::IncDec)
+                            && may_double.contains(&dest));
+                    if produces && may_double.insert(dest) {
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            let mut set: std::collections::HashSet<i32> = Default::default();
+            if let Some((_, _, _, candidates)) = &double_loop {
+                set.extend(candidates.iter().copied());
+            }
+            for (instr, _, route) in &instructions {
+                let Some(dest) = slot_of(*instr, 0) else {
+                    continue;
+                };
+                let delayed = (matches!(route, Route::AddSub | Route::Mul)
+                    && [1, 2].iter().any(|&op| {
+                        slot_of(*instr, op).is_some_and(|s| may_double.contains(&s))
+                    }))
+                    || (matches!(route, Route::NumberBinary)
+                        && matches!(instr.opcode(), OpCode::Div | OpCode::DivImm)
+                        && slot_of(*instr, 1)
+                            .is_some_and(|s| may_double.contains(&s)))
+                    || (matches!(route, Route::Mov)
+                        && slot_of(*instr, 1)
+                            .is_some_and(|s| may_double.contains(&s)))
+                    || (matches!(route, Route::IncDec) && may_double.contains(&dest));
+                if delayed {
+                    set.insert(dest);
+                }
+            }
+            noncanonical_global = set.into_iter().collect();
+            noncanonical_global.sort_unstable();
+        }
+        let has_backward_jump = instructions.iter().any(|(instr, pc, _)| {
+            get_jump_offset(function, *instr)
+                .and_then(|delta| pc.checked_add_signed(delta))
+                .is_some_and(|target| target < *pc)
+        });
         let mut contract_body_label: Option<dynasmrt::DynamicLabel> = None;
+        let mut double_body_label: Option<dynasmrt::DynamicLabel> = None;
         // Block-local known-type facts (lightweight LBBV): slots
         // proven SMI/bool by the immediately preceding straight-line
         // code skip their tag check. Facts are discarded at every
@@ -3497,6 +3968,15 @@ mod x64 {
         // (getter) could mutate other properties; any helper,
         // store, or call clears it.
         let mut cse_reads: std::collections::HashMap<(i32, usize), i32> = Default::default();
+        // Slots proven to hold a double encoding (or canonical
+        // NaN), possibly non-canonical; and slots currently holding
+        // a delayed-canonicalization result in emission order.
+        let mut double_known: std::collections::HashSet<i32> = Default::default();
+        // Slots holding a known double constant (bits), so numeric
+        // consumers load the constant into XMM directly.
+        let mut const_double_known: std::collections::HashMap<i32, i64> =
+            Default::default();
+        let mut noncanonical: std::collections::HashSet<i32> = Default::default();
         for (index, &(instr, pc, route)) in instructions.iter().enumerate() {
             let label = labels[&pc];
             if index == 0
@@ -3507,6 +3987,18 @@ mod x64 {
                 bool_known.clear();
                 imm_known.clear();
                 cse_reads.clear();
+                const_double_known.clear();
+                // Inside a double loop the carried slots stay
+                // double at every merge (entry guard + writes are
+                // numeric-only by construction).
+                double_known = match &double_loop {
+                    Some((head, backedge, _, candidates))
+                        if (*head..=*backedge).contains(&index) =>
+                    {
+                        candidates.iter().copied().collect()
+                    }
+                    _ => Default::default(),
+                };
             }
             if osr_entries.binary_search(&pc).is_ok() {
                 entries.push(EntrySite::new(pc, false, ops.offset().0));
@@ -3557,6 +4049,33 @@ mod x64 {
                     ; shr rax, BYTE 48 ; cmp eax, smi_tag ; jne =>fallback
                     ; =>body_label);
             }
+            if let Some((head, _, _, candidates)) = &double_loop
+                && index == *head
+            {
+                // Entry guard: carried slots must be numbers; SMI
+                // converts to double encoding in place (the cold
+                // exit canonicalizes back if a later slot fails).
+                // Backedges jump to the body label, skipping this.
+                let body_label = ops.new_dynamic_label();
+                double_body_label = Some(body_label);
+                for &slot in candidates {
+                    let convert = ops.new_dynamic_label();
+                    let next = ops.new_dynamic_label();
+                    dynasm!(ops
+                        ; mov rax, QWORD [rcx+slot]
+                        ; mov r8, rax ; shr r8, BYTE 48
+                        ; cmp r8d, 0x8001 ; je =>convert
+                        ; test r8d, r8d ; jz =>fallback
+                        ; cmp r8d, 0x8002 ; jb =>next
+                        ; cmp r8d, 0x8006 ; jbe =>fallback
+                        ; jmp =>next
+                        ; =>convert ; movsxd rax, eax ; cvtsi2sd xmm0, rax
+                        ; movq rax, xmm0 ; not rax
+                        ; mov QWORD [rcx+slot], rax
+                        ; =>next);
+                }
+                dynasm!(ops ; =>body_label);
+            }
             let tag = Value::raw_smi(0).as_raw_bits() as i64;
             let smi_tag = (Value::raw_smi(0).as_raw_bits() >> 48) as i32;
             // Load a SMI into $reg (payload in its low 32 bits), branching
@@ -3582,6 +4101,57 @@ mod x64 {
             } else {
                 fallback
             };
+            // Delayed-canonicalization escape points: anything that
+            // can run a helper/JS, store to the heap, compare for
+            // equality, or leave the segment sees canonical slots.
+            // With a backward jump, a slot made non-canonical later
+            // in emission order can reach an earlier escape on the
+            // next iteration, so canonicalize the global set.
+            if double_delay && !noncanonical_global.is_empty() {
+                let escape = match route {
+                    Route::Call
+                    | Route::GeneralCall
+                    | Route::Effectful
+                    | Route::Store
+                    | Route::DenseStore
+                    | Route::Compare
+                    | Route::StrictCompare
+                    | Route::LogNot
+                    | Route::Numeric
+                    | Route::Return
+                    | Route::Raise
+                    | Route::Suspend
+                    | Route::Vm => true,
+                    Route::SlotAccess => !matches!(
+                        instr.opcode(),
+                        OpCode::LoadConstant | OpCode::LoadFromScope
+                    ),
+                    Route::ScopeOp => instr.opcode() != OpCode::PopScope,
+                    Route::NumberBinary => {
+                        !matches!(instr.opcode(), OpCode::Div | OpCode::DivImm)
+                    }
+                    _ => false,
+                };
+                if escape {
+                    if has_backward_jump {
+                        emit_canonicalize_slots(&mut ops, &noncanonical_global);
+                    } else {
+                        let mut slots: Vec<i32> =
+                            noncanonical.iter().copied().collect();
+                        slots.sort_unstable();
+                        emit_canonicalize_slots(&mut ops, &slots);
+                    }
+                    noncanonical.clear();
+                } else if matches!(route, Route::Branch | Route::TruthinessBranch)
+                    && let Some(condition) = reg(0)
+                    && noncanonical_global.contains(&condition)
+                {
+                    // Truthiness of NaN/+-0 needs the canonical form.
+                    emit_canonicalize_slots(&mut ops, &[condition]);
+                    noncanonical.remove(&condition);
+                    double_known.remove(&condition);
+                }
+            }
             match route {
                 Route::CheckEmpty => {
                     let slot = reg(0)?;
@@ -4928,7 +5498,36 @@ mod x64 {
                         OpCode::Exp => 2,
                         _ => unreachable!(),
                     };
-                    if op == 0 {
+                    if op == 0
+                        && double_delay
+                        && (double_known.contains(&l)
+                            || (!immediate && double_known.contains(&reg(2)?)))
+                    {
+                        let lhs = if let Some(&bits) = const_double_known.get(&l) {
+                            DoubleOperand::ConstDouble(bits)
+                        } else if double_known.contains(&l) {
+                            DoubleOperand::Proven(l)
+                        } else if let Some(&imm) = imm_known.get(&l) {
+                            DoubleOperand::Imm(imm)
+                        } else {
+                            DoubleOperand::Unknown(l)
+                        };
+                        let rhs = if immediate {
+                            DoubleOperand::Imm(instr.get_raw_operand_signed(2) as i32)
+                        } else {
+                            let r = reg(2)?;
+                            if let Some(&bits) = const_double_known.get(&r) {
+                                DoubleOperand::ConstDouble(bits)
+                            } else if double_known.contains(&r) {
+                                DoubleOperand::Proven(r)
+                            } else if let Some(&imm) = imm_known.get(&r) {
+                                DoubleOperand::Imm(imm)
+                            } else {
+                                DoubleOperand::Unknown(r)
+                            }
+                        };
+                        emit_double_binary(&mut ops, d, lhs, rhs, 0, fallback, None);
+                    } else if op == 0 {
                         // Division inlines like the numeric slow path;
                         // non-numbers take the guard exit.
                         let rhs = if immediate {
@@ -5104,7 +5703,17 @@ mod x64 {
                 }
                 Route::IncDec => {
                     let d = reg(0)?;
-                    if contract_slot == Some(d) && instr.opcode() == OpCode::Inc {
+                    if double_delay && double_known.contains(&d) {
+                        load_double!(ops, d, xmm0);
+                        let one = 1.0f64.to_bits() as i64;
+                        dynasm!(ops ; mov rax, QWORD one ; movq xmm1, rax);
+                        if instr.opcode() == OpCode::Inc {
+                            dynasm!(ops ; addsd xmm0, xmm1);
+                        } else {
+                            dynasm!(ops ; subsd xmm0, xmm1);
+                        }
+                        emit_store_double_delayed(&mut ops, d);
+                    } else if contract_slot == Some(d) && instr.opcode() == OpCode::Inc {
                         dynasm!(ops ; inc r11d ; jo =>fallback
                             ; mov rax, QWORD tag ; or rax, r11
                             ; mov QWORD [rcx+d], rax);
@@ -5128,7 +5737,43 @@ mod x64 {
                 Route::AddSub => {
                     let d = reg(0)?;
                     let l = reg(1)?;
-                    if contract_slot.is_some()
+                    let double_path = double_delay
+                        && contract_slot != Some(d)
+                        && (double_known.contains(&l)
+                            || (matches!(instr.opcode(), OpCode::Add | OpCode::Sub)
+                                && double_known.contains(&reg(2)?)));
+                    if double_path {
+                        let lhs = if let Some(&bits) = const_double_known.get(&l) {
+                            DoubleOperand::ConstDouble(bits)
+                        } else if double_known.contains(&l) {
+                            DoubleOperand::Proven(l)
+                        } else if let Some(&imm) = imm_known.get(&l) {
+                            DoubleOperand::Imm(imm)
+                        } else {
+                            DoubleOperand::Unknown(l)
+                        };
+                        let rhs = if matches!(instr.opcode(), OpCode::AddImm | OpCode::SubImm)
+                        {
+                            DoubleOperand::Imm(instr.get_raw_operand_signed(2) as i32)
+                        } else {
+                            let r = reg(2)?;
+                            if let Some(&bits) = const_double_known.get(&r) {
+                                DoubleOperand::ConstDouble(bits)
+                            } else if double_known.contains(&r) {
+                                DoubleOperand::Proven(r)
+                            } else if let Some(&imm) = imm_known.get(&r) {
+                                DoubleOperand::Imm(imm)
+                            } else {
+                                DoubleOperand::Unknown(r)
+                            }
+                        };
+                        let op = if matches!(instr.opcode(), OpCode::Add | OpCode::AddImm) {
+                            3
+                        } else {
+                            4
+                        };
+                        emit_double_binary(&mut ops, d, lhs, rhs, op, fallback, None);
+                    } else if contract_slot.is_some()
                         && matches!(instr.opcode(), OpCode::Add | OpCode::Sub)
                         && (contract_slot == Some(l) || contract_slot == Some(reg(2)?))
                     {
@@ -5234,7 +5879,37 @@ mod x64 {
                 Route::Mul => {
                     let d = reg(0)?;
                     let l = reg(1)?;
-                    if codegen == Codegen::C {
+                    let double_path = double_delay
+                        && contract_slot != Some(d)
+                        && (double_known.contains(&l)
+                            || (instr.opcode() == OpCode::Mul
+                                && double_known.contains(&reg(2)?)));
+                    if double_path {
+                        let lhs = if let Some(&bits) = const_double_known.get(&l) {
+                            DoubleOperand::ConstDouble(bits)
+                        } else if double_known.contains(&l) {
+                            DoubleOperand::Proven(l)
+                        } else if let Some(&imm) = imm_known.get(&l) {
+                            DoubleOperand::Imm(imm)
+                        } else {
+                            DoubleOperand::Unknown(l)
+                        };
+                        let rhs = if instr.opcode() == OpCode::MulImm {
+                            DoubleOperand::Imm(instr.get_raw_operand_signed(2) as i32)
+                        } else {
+                            let r = reg(2)?;
+                            if let Some(&bits) = const_double_known.get(&r) {
+                                DoubleOperand::ConstDouble(bits)
+                            } else if double_known.contains(&r) {
+                                DoubleOperand::Proven(r)
+                            } else if let Some(&imm) = imm_known.get(&r) {
+                                DoubleOperand::Imm(imm)
+                            } else {
+                                DoubleOperand::Unknown(r)
+                            }
+                        };
+                        emit_double_binary(&mut ops, d, lhs, rhs, 5, fallback, None);
+                    } else if codegen == Codegen::C {
                         stencil_count += 1;
                         if instr.opcode() == OpCode::Mul
                             && imm_known.contains_key(&reg(2)?)
@@ -5319,7 +5994,51 @@ mod x64 {
                     let d = reg(0)?;
                     let l = reg(1)?;
                     let r = reg(2)?;
-                    if let Some(&imm) = imm_known.get(&r) {
+                    // Double compare: bool materializes and a fused
+                    // branch simply falls through to the branch
+                    // instruction (budget charge already moved).
+                    let double_path = double_delay
+                        && (double_known.contains(&l) || double_known.contains(&r));
+                    if double_path {
+                        let lhs = if let Some(&bits) = const_double_known.get(&l) {
+                            DoubleOperand::ConstDouble(bits)
+                        } else if double_known.contains(&l) {
+                            DoubleOperand::Proven(l)
+                        } else if let Some(&imm) = imm_known.get(&l) {
+                            DoubleOperand::Imm(imm)
+                        } else {
+                            DoubleOperand::Unknown(l)
+                        };
+                        let rhs = if let Some(&bits) = const_double_known.get(&r) {
+                            DoubleOperand::ConstDouble(bits)
+                        } else if double_known.contains(&r) {
+                            DoubleOperand::Proven(r)
+                        } else if let Some(&imm) = imm_known.get(&r) {
+                            DoubleOperand::Imm(imm)
+                        } else {
+                            DoubleOperand::Unknown(r)
+                        };
+                        let op = match instr.opcode() {
+                            OpCode::LessThan => 6,
+                            OpCode::LessThanOrEqual => 7,
+                            OpCode::GreaterThan => 8,
+                            _ => 9,
+                        };
+                        let fused = fused_branch.get(&index).map(
+                            |&(target_pc, jump_on_true)| {
+                                let target = match (loop_contract, contract_body_label) {
+                                    (Some((_, _, _, head_pc)), Some(body_label))
+                                        if head_pc == target_pc =>
+                                    {
+                                        body_label
+                                    }
+                                    _ => labels[&target_pc],
+                                };
+                                (target, labels[&instructions[index + 2].1], jump_on_true)
+                            },
+                        );
+                        emit_double_binary(&mut ops, d, lhs, rhs, op, fallback, fused);
+                    } else if let Some(&imm) = imm_known.get(&r) {
                         if contract_slot == Some(l) {
                             dynasm!(ops ; cmp r11d, imm);
                         } else {
@@ -5380,7 +6099,7 @@ mod x64 {
                         dynasm!(ops ; jne =>numeric_slow);
                         stencil(&mut ops, right, &[]);
                     }
-                    if !imm_known.contains_key(&r) {
+                    if !double_path && !imm_known.contains_key(&r) {
                         dynasm!(ops ; cmp r9d, r10d);
                         match instr.opcode() {
                             OpCode::LessThan => dynasm!(ops ; setl r9b),
@@ -5392,7 +6111,8 @@ mod x64 {
                         let false_bits = Value::bool(false).as_raw_bits() as i64;
                         dynasm!(ops ; movzx r9d, r9b ; mov rax, QWORD false_bits ; lea rax, [rax+r9] ; mov QWORD [rcx+d], rax);
                     }
-                    if !imm_known.contains_key(&r)
+                    if !double_path
+                        && !imm_known.contains_key(&r)
                         && let Some(&(target_pc, jump_on_true)) = fused_branch.get(&index)
                     {
                         let target = match (loop_contract, contract_body_label) {
@@ -5493,11 +6213,24 @@ mod x64 {
                                 ; jne =>branch_label
                                 ; test eax, eax ; je =>on_false ; jmp =>on_true);
                         }
-                    } else if let Some((head, backedge, _, head_pc)) = loop_contract
-                        && index == backedge
-                        && target == head_pc
-                        && let Some(body_label) = contract_body_label
+                    } else if let Some((head, backedge, head_pc, body_label)) =
+                        match (&double_loop, double_body_label) {
+                            (Some((head, backedge, head_pc, _)), Some(body_label))
+                                if index == *backedge && target == *head_pc =>
+                            {
+                                Some((*head, *backedge, *head_pc, body_label))
+                            }
+                            _ => match (loop_contract, contract_body_label) {
+                                (Some((head, backedge, _, head_pc)), Some(body_label))
+                                    if index == backedge && target == head_pc =>
+                                {
+                                    Some((head, backedge, head_pc, body_label))
+                                }
+                                _ => None,
+                            },
+                        }
                     {
+                        let _ = backedge;
                         let (head_charge, _) = budget_plan[head];
                         let budget_label = ops.new_dynamic_label();
                         cold.push(ColdBlock::Budget {
@@ -5777,11 +6510,17 @@ mod x64 {
                     smi_known.clear();
                     bool_known.clear();
                     imm_known.clear();
+                    double_known.clear();
+                    const_double_known.clear();
+                    noncanonical.clear();
                 } else if dead_writes.contains(&index) {
                     if let Some(dest) = dest {
                         smi_known.remove(&dest);
                         bool_known.remove(&dest);
                         imm_known.remove(&dest);
+                        double_known.remove(&dest);
+                        const_double_known.remove(&dest);
+                        noncanonical.remove(&dest);
                     }
                 } else if let Some(dest) = dest {
                     // Constant-folding facts: both operands known
@@ -5798,9 +6537,36 @@ mod x64 {
                         None
                     };
                     let dest_imm = imm_known.get(&dest).copied();
+                    let lhs_double = double_delay
+                        && instr.num_operands() > 1
+                        && reg(1).is_some_and(|slot| double_known.contains(&slot));
+                    let rhs_double = double_delay
+                        && matches!(
+                            instr.opcode(),
+                            OpCode::Add | OpCode::Sub | OpCode::Mul | OpCode::Div
+                        )
+                        && reg(2).is_some_and(|slot| double_known.contains(&slot));
+                    let dest_double = double_delay && double_known.contains(&dest);
+                    let source_double = double_delay
+                        && matches!(route, Route::Mov)
+                        && instr.num_operands() > 1
+                        && reg(1).is_some_and(|slot| double_known.contains(&slot));
+                    let source_noncanonical = matches!(route, Route::Mov)
+                        && instr.num_operands() > 1
+                        && reg(1).is_some_and(|slot| noncanonical.contains(&slot));
                     smi_known.remove(&dest);
                     bool_known.remove(&dest);
                     imm_known.remove(&dest);
+                    let source_const_double = if matches!(route, Route::Mov)
+                        && instr.num_operands() > 1
+                    {
+                        reg(1).and_then(|slot| const_double_known.get(&slot).copied())
+                    } else {
+                        None
+                    };
+                    double_known.remove(&dest);
+                    const_double_known.remove(&dest);
+                    noncanonical.remove(&dest);
                     match route {
                         Route::Immediate => {
                             smi_known.insert(dest);
@@ -5835,6 +6601,27 @@ mod x64 {
                                     imm_known.insert(dest, value);
                                 }
                             }
+                            if source_double {
+                                double_known.insert(dest);
+                            }
+                            if source_noncanonical {
+                                noncanonical.insert(dest);
+                            }
+                            if let Some(bits) = source_const_double {
+                                const_double_known.insert(dest, bits);
+                            }
+                        }
+                        Route::SlotAccess if is_double_constant(instr) => {
+                            if double_delay {
+                                double_known.insert(dest);
+                                if let Some(table) = function.constant_table_ptr() {
+                                    let value = table.get_constant(
+                                        instr.get_raw_operand_unsigned(1),
+                                    );
+                                    const_double_known
+                                        .insert(dest, value.as_number().to_bits() as i64);
+                                }
+                            }
                         }
                         Route::Literal
                             if matches!(
@@ -5849,7 +6636,12 @@ mod x64 {
                             bool_known.insert(dest);
                         }
                         Route::IncDec => {
-                            smi_known.insert(dest);
+                            if dest_double {
+                                double_known.insert(dest);
+                                noncanonical.insert(dest);
+                            } else {
+                                smi_known.insert(dest);
+                            }
                             if let Some(value) = dest_imm {
                                 let folded = if instr.opcode() == OpCode::Inc {
                                     value.checked_add(1)
@@ -5862,7 +6654,12 @@ mod x64 {
                             }
                         }
                         Route::AddSub | Route::Mul | Route::Bitwise => {
-                            if let (Some(lhs), Some(rhs)) = (lhs_imm, rhs_imm) {
+                            if (lhs_double || rhs_double)
+                                && matches!(route, Route::AddSub | Route::Mul)
+                            {
+                                double_known.insert(dest);
+                                noncanonical.insert(dest);
+                            } else if let (Some(lhs), Some(rhs)) = (lhs_imm, rhs_imm) {
                                 let folded = match instr.opcode() {
                                     OpCode::Add => lhs.checked_add(rhs),
                                     OpCode::Sub => lhs.checked_sub(rhs),
@@ -5883,6 +6680,13 @@ mod x64 {
                                     imm_known.insert(dest, folded);
                                 }
                             }
+                        }
+                        Route::NumberBinary
+                            if matches!(instr.opcode(), OpCode::Div | OpCode::DivImm)
+                                && (lhs_double || rhs_double) =>
+                        {
+                            double_known.insert(dest);
+                            noncanonical.insert(dest);
                         }
                         _ => {}
                     }
@@ -5913,6 +6717,8 @@ mod x64 {
                         .entry(kind)
                         .or_insert_with(|| ops.new_dynamic_label());
                     dynasm!(ops ; =>label);
+                    // Segment exit: delayed canonicalization ends.
+                    emit_canonicalize_slots(&mut ops, &noncanonical_global);
                     if refund > 0 {
                         dynasm!(ops ; add edx, refund);
                     }
@@ -5921,7 +6727,9 @@ mod x64 {
                 ColdBlock::Budget { label, pc, refund } => {
                     if direct_gc {
                         let helper = gc_helper as *const () as i64;
-                        dynasm!(ops ; =>label ; mov rcx, QWORD [rsp+32] ; mov edx, pc as i32
+                        dynasm!(ops ; =>label);
+                        emit_canonicalize_slots(&mut ops, &noncanonical_global);
+                        dynasm!(ops ; mov rcx, QWORD [rsp+32] ; mov edx, pc as i32
                             );
                             call_helper!(helper);
                             dynasm!(ops
@@ -5936,6 +6744,7 @@ mod x64 {
                             .entry(2)
                             .or_insert_with(|| ops.new_dynamic_label());
                         dynasm!(ops ; =>label);
+                        emit_canonicalize_slots(&mut ops, &noncanonical_global);
                         if refund > 0 {
                             dynasm!(ops ; add edx, refund);
                         } else {
