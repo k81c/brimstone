@@ -3129,7 +3129,7 @@ mod x64 {
         let nonleaf = direct_gc || has_helper || collect_stats || direct_link;
         // Persistent cache: helper identity is the position in this
         // list, constructed identically on store and load.
-        let helper_identities: [i64; 21] = [
+        let helper_identities: [i64; 22] = [
             read_helper as *const () as i64,
             index_helper as *const () as i64,
             scope_helper as *const () as i64,
@@ -3151,6 +3151,7 @@ mod x64 {
             jit_number_binary as *const () as i64,
             jit_bridge::jit_direct_link as *const () as i64,
             jit_bridge::jit_effectful_bytecode as *const () as i64,
+            jit_bridge::jit_set_string_property as *const () as i64,
         ];
         let cache_key = {
             static EXE: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
@@ -4729,7 +4730,36 @@ mod x64 {
                             ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
                             ; test eax, eax ; jz =>read_miss
                             ; =>done);
-                        cold.push(ColdBlock::Packed { label: read_miss, kind: 4, pc, refund: 0 });
+                        // Helper miss (getter, proto accessor, coercion,
+                        // ...): execute the single bytecode via the
+                        // effectful helper and resume, instead of
+                        // exiting the segment every iteration. Same
+                        // exclusions as numeric miss resume.
+                        if !loop_contract
+                            .is_some_and(|(head, backedge, _, _)| (head..=backedge).contains(&index))
+                            && !double_loop.as_ref().is_some_and(|(head, backedge, _, _)| {
+                                (*head..=*backedge).contains(&index)
+                            })
+                            && instructions.get(index + 1).is_some_and(|(instr, pc, route)| {
+                                can_resume_at(*instr, *pc, *route)
+                            })
+                        {
+                            let successor_pc = instructions[index + 1].1;
+                            cold.push(ColdBlock::NumericMiss {
+                                label: read_miss,
+                                pc,
+                                refund,
+                                successor: labels[&successor_pc],
+                                after_pc: i32::try_from(successor_pc).ok()?,
+                            });
+                        } else {
+                            cold.push(ColdBlock::Packed {
+                                label: read_miss,
+                                kind: 4,
+                                pc,
+                                refund: 0,
+                            });
+                        }
                     } else {
                         let (object, key, helper) = match instr.opcode() {
                             OpCode::GetProperty => {
@@ -5222,8 +5252,22 @@ mod x64 {
                     }
                     dynasm!(ops
                         ; =>miss_save
-                        ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
-                        ; jmp =>miss);
+                        ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx);
+                    if !is_append && !collect_stats {
+                        // String-key own-existing store fast path
+                        // before the generic effectful helper.
+                        let set_helper =
+                            jit_bridge::jit_set_string_property as *const () as i64;
+                        dynasm!(ops
+                            ; mov rcx, QWORD [rsp+32] ; mov edx, object
+                            ; mov r8d, key ; mov r9d, value
+                            );
+                            call_helper!(set_helper);
+                            dynasm!(ops
+                            ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
+                            ; test eax, eax ; jnz =>labels[&successor_pc]);
+                    }
+                    dynasm!(ops ; jmp =>miss);
                     cold.push(ColdBlock::StoreMiss {
                         label: miss,
                         combined: false,

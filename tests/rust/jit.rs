@@ -1257,6 +1257,87 @@ fn numeric_miss_resumes_after_non_numeric_operands() {
 }
 
 #[test]
+fn dynamic_string_key_get_set() {
+    // Dynamic string-key Get/SetProperty: content-keyed own-property
+    // cache in the helpers plus effectful-resume on get miss.
+    // Getter/setter, proto, symbol/numeric keys, coercion and its
+    // exceptions, frozen/read-only, and shape changes must all
+    // match interpreter semantics.
+    with_test_context(OptionsBuilder::new().jit(true).jit_stats(false), |mut cx| {
+        eval_checked(
+            cx,
+            r#"
+            function check(cond, msg) { if (!cond) throw Error(msg); }
+            function loop(n) {
+                const o = {};
+                let s = 0;
+                for (let k = 0; k < n; k++) {
+                    o["ev" + (k % 20)] = k;
+                    s += o["ev" + (k % 20)];
+                }
+                o.extra = 7;
+                check(o["extra"] === 7, "shape change");
+                return s;
+            }
+            check(loop(50000) === 1249975000, "loop " + loop(50000));
+            const proto = {};
+            Object.defineProperty(proto, "g", { get() { return 42; } });
+            const c = Object.create(proto);
+            c.a = 1;
+            let backing = 0;
+            const d = {};
+            Object.defineProperty(d, "p", {
+                get() { return backing; },
+                set(v) { backing = v; },
+            });
+            const p2 = { x: 1 };
+            const c2 = Object.create(p2);
+            for (let k = 0; k < 10000; k++) {
+                check(c["g"] === 42, "proto getter");
+                check(c["a"] === 1, "own");
+                d["p"] = k;
+                check(d["p"] === k, "accessor");
+                check(c2["x"] === (k === 0 ? 1 : 2), "proto data/shadow");
+                if (k === 0) c2["x"] = 2;
+            }
+            check(backing === 9999 && p2.x === 1, "setter/proto");
+            const sym = Symbol("s");
+            const e = {};
+            e[sym] = 5;
+            e[3] = "three";
+            let calls = 0;
+            const keyObj = { toString() { calls++; return "a"; } };
+            const f = { a: 9 };
+            const bad = { toString() { throw Error("boom"); } };
+            let threw = 0;
+            for (let k = 0; k < 10000; k++) {
+                check(e[sym] === 5, "symbol");
+                check(e[3] === "three" && e["3"] === "three", "numeric");
+                check(f[keyObj] === 9, "coerce");
+                try { f[bad]; } catch (err) { threw++; }
+            }
+            check(calls === 10000 && threw === 10000, "coerce counts");
+            const g = {};
+            Object.defineProperty(g, "ro", { value: 1, writable: false });
+            const h = Object.freeze({ y: 3 });
+            const arr = [10, 20, 30];
+            for (let k = 0; k < 10000; k++) {
+                g["ro"] = 2;
+                check(g["ro"] === 1, "readonly");
+                h["y"] = 4;
+                h["z"] = 5;
+                check(h["y"] === 3 && h["z"] === undefined, "frozen");
+                check(arr["1"] === 20 && arr["length"] === 3, "array");
+                check(f["nope" + (k % 3)] === undefined, "absent");
+            }
+            arr["1"] = 99;
+            check(arr[1] === 99, "array str set");
+            "#,
+        );
+    });
+}
+
+#[test]
 fn osr_reuses_function_body_after_a_guard_exit_without_profiling() {
     // A non-Smi input forces the first add back into the VM. The later loop
     // must warm its own OSR site in the already compiled function.

@@ -147,6 +147,25 @@ pub(super) struct InlineSite {
     pub(super) mature: bool,
 }
 
+/// One dynamic string-key property cache entry: own data property
+/// location for (receiver shape, key string content). The key is
+/// usually a fresh concat string, so identity cannot key the cache;
+/// instead the entry stores the interned name address and hits are
+/// validated by comparing the key's code units against the name's.
+/// `location` uses the IC encoding (byte offset, bit 16 external).
+/// Raw shape/name addresses: cleared on every GC.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+#[derive(Clone, Copy, Default)]
+pub(super) struct StrKeyEntry {
+    pub(super) shape: usize,
+    pub(super) name: usize,
+    pub(super) location: u32,
+    pub(super) writable: bool,
+}
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(super) const STRKEY_SLOTS: usize = 1024;
+
 pub(super) struct JitState {
     /// Snapshot of options.jit_stats at VM creation (the opcode-stats
     /// allocation already depends on it); kept here so entry/exit paths
@@ -225,6 +244,8 @@ pub(super) struct JitState {
     /// inline plans; capped so plan churn cannot thrash the cache.
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) inline_invalidations: u32,
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) strkey_table: Box<[StrKeyEntry; STRKEY_SLOTS]>,
 }
 
 impl JitState {
@@ -301,6 +322,8 @@ impl JitState {
             inline_sites: rustc_hash::FxHashMap::default(),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             inline_invalidations: 0,
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+            strkey_table: Box::new([StrKeyEntry::default(); STRKEY_SLOTS]),
         }
     }
 
@@ -442,6 +465,7 @@ impl JitState {
         self.link_recorded_return = None;
         self.string_units.fill(None);
         self.inline_sites.clear();
+        self.strkey_table.fill(StrKeyEntry::default());
         self.code_epoch = self.code_epoch.wrapping_add(1);
         self.admission_epoch = self.admission_epoch.wrapping_add(1);
     }

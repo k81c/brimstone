@@ -939,6 +939,159 @@ unsafe extern "win64" fn jit_get_index_or_string<const STATS: bool, const STRING
     }
 }
 
+/// Dynamic string-key cache: the key is usually a fresh concat
+/// string, so entries are keyed by (shape, content hash) and hits
+/// validate the key's code units against the interned name. This
+/// skips the interned-strings hash lookup and the shape property
+/// scan on every access. Own data properties only; anything else
+/// falls through to the chain walk / generic machinery.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn strkey_slot(
+    shape: usize,
+    flat: HeapPtr<crate::runtime::string_value::FlatString>,
+) -> usize {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ (shape as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    for i in 0..flat.len() {
+        hash ^= u64::from(flat.code_unit_at(i));
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (hash ^ (hash >> 29)) as usize & (super::jit_state::STRKEY_SLOTS - 1)
+}
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn strkey_lookup(
+    state: &VM,
+    shape: usize,
+    flat: HeapPtr<crate::runtime::string_value::FlatString>,
+) -> Option<super::jit_state::StrKeyEntry> {
+    let entry = state.jit.strkey_table[strkey_slot(shape, flat)];
+    if entry.shape != shape || entry.name == 0 {
+        return None;
+    }
+    // The name address is only dereferenced while no GC has run
+    // since the entry was filled (the table is cleared on GC).
+    let name = unsafe {
+        HeapPtr::from_ptr(entry.name as *mut crate::runtime::string_value::FlatString)
+    };
+    if name.len() != flat.len() {
+        return None;
+    }
+    for i in 0..flat.len() {
+        if name.code_unit_at(i) != flat.code_unit_at(i) {
+            return None;
+        }
+    }
+    Some(entry)
+}
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn strkey_fill(
+    state: &mut VM,
+    shape: usize,
+    name: HeapPtr<crate::runtime::string_value::FlatString>,
+    location: u32,
+    writable: bool,
+) {
+    let slot = strkey_slot(shape, name);
+    state.jit.strkey_table[slot] = super::jit_state::StrKeyEntry {
+        shape,
+        name: name.as_ptr().addr(),
+        location,
+        writable,
+    };
+}
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn strkey_location_bits(location: CachedPropertyLocation) -> u32 {
+    match location {
+        CachedPropertyLocation::Inline { byte_offset } => u32::from(byte_offset),
+        CachedPropertyLocation::External { byte_offset } => u32::from(byte_offset) | (1 << 16),
+    }
+}
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn strkey_cached_location(bits: u32) -> CachedPropertyLocation {
+    if bits & (1 << 16) != 0 {
+        CachedPropertyLocation::External {
+            byte_offset: (bits & 0xffff) as u16,
+        }
+    } else {
+        CachedPropertyLocation::Inline {
+            byte_offset: bits as u16,
+        }
+    }
+}
+
+/// Own-existing string-key store fast path, called from the
+/// DenseStore miss trampoline before the generic effectful helper.
+/// Cache hit stores directly; miss derives the location from the
+/// shape (own writable data only) and fills. Transitions, setters,
+/// proto properties, map mode and coercion all return 0 and take
+/// the generic path, which also handles strict-mode errors.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_set_string_property(
+    vm: *mut VM,
+    object: i32,
+    key: i32,
+    value: i32,
+) -> u32 {
+    let state = unsafe { &mut *vm };
+    let fp = state.fp() as *mut u8;
+    let receiver = unsafe { *(fp.offset(object as isize) as *const Value) };
+    let key_value = unsafe { *(fp.offset(key as isize) as *const Value) };
+    if !receiver.is_object() || !key_value.is_string() {
+        return 0;
+    }
+    let string = key_value.as_string();
+    if !string.is_flat() {
+        return 0;
+    }
+    let flat = string.as_flat();
+    if flat.len() != 0 && (b'0' as u16..=b'9' as u16).contains(&flat.code_unit_at(0)) {
+        return 0;
+    }
+    let mut receiver = receiver.as_object();
+    let shape = receiver.shape_ptr();
+    if shape.kind() != HeapItemKind::OrdinaryObject || shape.is_map_mode() {
+        return 0;
+    }
+    let value = unsafe { *(fp.offset(value as isize) as *const Value) };
+    if let Some(entry) = strkey_lookup(state, shape.as_ptr().addr(), flat) {
+        if !entry.writable {
+            return 0;
+        }
+        receiver.set_cached_location_unchecked(strkey_cached_location(entry.location), value);
+        return 1;
+    }
+    let name = if flat.is_interned() {
+        Some(flat)
+    } else {
+        crate::runtime::interned_strings::InternedStrings::strings(state.cx())
+            .get(&flat)
+            .copied()
+    };
+    let Some(name) = name else {
+        return 0;
+    };
+    let key = PropertyKey::from_raw_value(name.as_string().into());
+    let Some(def) = shape.lookup_own_property(key) else {
+        return 0;
+    };
+    if def.attributes.is_accessor() || !def.attributes.is_writable() {
+        return 0;
+    }
+    let location = ObjectValue::cached_location(def.location);
+    receiver.set_cached_location_unchecked(location, value);
+    strkey_fill(
+        state,
+        shape.as_ptr().addr(),
+        name,
+        strkey_location_bits(location),
+        true,
+    );
+    1
+}
+
 // Walk only ordinary objects, without allocating or calling JS. Digit-leading
 // strings fall back because canonical array indices use separate storage.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -972,6 +1125,15 @@ fn try_get_string_property_chain<const STATS: bool>(
     let flat = string.as_flat();
     if flat.len() != 0 && (b'0' as u16..=b'9' as u16).contains(&flat.code_unit_at(0)) {
         return None;
+    }
+    if !first_shape.is_map_mode()
+        && let Some(entry) = strkey_lookup(state, first_shape.as_ptr().addr(), flat)
+    {
+        return Some(
+            receiver
+                .as_object()
+                .lookup_cached_location_unchecked(strkey_cached_location(entry.location)),
+        );
     }
     let name = if flat.is_interned() {
         Some(flat)
@@ -1018,6 +1180,16 @@ fn try_get_string_property_chain<const STATS: bool>(
                     state.jit.backoff_stats.native_string_key_accessor_misses += 1;
                 }
                 return None;
+            }
+            if depth == 0 {
+                let location = ObjectValue::cached_location(def.location);
+                strkey_fill(
+                    state,
+                    shape.as_ptr().addr(),
+                    name.unwrap(),
+                    strkey_location_bits(location),
+                    def.attributes.is_writable(),
+                );
             }
             Some(object.lookup_location_unchecked(def.location))
         } else {
@@ -1621,6 +1793,9 @@ unsafe fn jit_execute_effectful<W: Width>(
         OpCode::NewRegExp => execute!(NewRegExpInstruction, execute_new_regexp),
         OpCode::NewClosure => execute!(NewClosureInstruction, execute_new_closure),
         OpCode::NewAsyncClosure => execute!(NewAsyncClosureInstruction, execute_new_async_closure),
+        OpCode::GetProperty => {
+            execute!(GetPropertyInstruction, execute_get_property_fast, execute_get_property_slow)
+        }
         OpCode::SetProperty => {
             execute!(SetPropertyInstruction, execute_set_property_fast, execute_set_property_slow)
         }
