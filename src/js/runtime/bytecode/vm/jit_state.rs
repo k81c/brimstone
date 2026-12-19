@@ -161,6 +161,15 @@ pub(super) struct StrKeyEntry {
     pub(super) name: usize,
     pub(super) location: u32,
     pub(super) writable: bool,
+    /// Transition entries: adding the property moves the receiver
+    /// from `shape` to `new_shape`, storing at `location` (external
+    /// form holds the array index). `guard` is the prototype-chain
+    /// validity guard's boxed flag address, or 0 for no prototype.
+    /// Get paths must ignore transition entries (the property is
+    /// absent on `shape`).
+    pub(super) new_shape: usize,
+    pub(super) guard: usize,
+    pub(super) transition: bool,
 }
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]

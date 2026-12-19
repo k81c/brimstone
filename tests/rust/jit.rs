@@ -1338,6 +1338,88 @@ fn dynamic_string_key_get_set() {
 }
 
 #[test]
+fn dynamic_string_key_transition_store() {
+    // Transition store via the content-key cache: fresh objects
+    // repeatedly gaining the same dynamic properties (inline and
+    // external locations), proto setter/accessor and non-writable
+    // proto data must not be shadowed, frozen/sealed receivers
+    // must not gain properties, wide objects crossing into map
+    // mode and divergent shapes must stay correct.
+    with_test_context(OptionsBuilder::new().jit(true).jit_stats(false), |mut cx| {
+        eval_checked(
+            cx,
+            r#"
+            function check(cond, msg) { if (!cond) throw Error(msg); }
+            function build(n, width) {
+                let out = 0;
+                for (let k = 0; k < n; k++) {
+                    const o = {};
+                    for (let i = 0; i < width; i++) o["ev" + i] = i + k;
+                    out += o.ev0 + o["ev" + (width - 1)];
+                    check(Object.keys(o).length === width, "keys " + width);
+                }
+                return out;
+            }
+            check(build(20000, 20) === 20000 * 19 + 20000 * 19999, "build20");
+            check(build(5000, 60) === 5000 * 59 + 5000 * 4999, "build60");
+            // Proto setter: transition must not shadow it.
+            let backing = 0;
+            const proto = {};
+            Object.defineProperty(proto, "s", { set(v) { backing = v; } });
+            Object.defineProperty(proto, "ro", { value: 1, writable: false });
+            proto.w = 10;
+            for (let k = 0; k < 10000; k++) {
+                const c = Object.create(proto);
+                c["s"] = k;
+                c["ro"] = 2;
+                c["w"] = 20;
+                check(!Object.hasOwn(c, "s") && !Object.hasOwn(c, "ro"), "no shadow");
+                check(c.w === 20 && proto.w === 10, "writable proto shadow");
+            }
+            check(backing === 9999, "setter called");
+            // Adding a proto setter after transitions were cached
+            // must invalidate the guard.
+            const proto2 = {};
+            for (let k = 0; k < 1000; k++) {
+                const c = Object.create(proto2);
+                c["dyn"] = 1;
+                check(c.dyn === 1, "pre-setter");
+            }
+            let backing2 = 0;
+            Object.defineProperty(proto2, "dyn", { set(v) { backing2 = v; } });
+            for (let k = 0; k < 1000; k++) {
+                const c = Object.create(proto2);
+                c["dyn"] = k;
+                check(!Object.hasOwn(c, "dyn"), "guard invalidated");
+            }
+            check(backing2 === 999, "late setter");
+            // Frozen / sealed / non-extensible: no new properties.
+            for (let k = 0; k < 10000; k++) {
+                const f = Object.freeze({});
+                f["a" + (k % 5)] = 1;
+                check(Object.keys(f).length === 0, "frozen");
+                const s = Object.seal({ x: 1 });
+                s["b" + (k % 5)] = 2;
+                s.x = 3;
+                check(s.x === 3 && Object.keys(s).length === 1, "sealed");
+                const ne = Object.preventExtensions({});
+                ne["c"] = 4;
+                check(ne.c === undefined, "non-extensible");
+            }
+            // Divergent shapes through the same site.
+            let total = 0;
+            for (let k = 0; k < 20000; k++) {
+                const o = k % 2 === 0 ? {} : { pre: 1 };
+                o["dyn"] = k;
+                total += o.dyn + (o.pre || 0);
+            }
+            check(total === 20000 * 19999 / 2 + 10000, "divergent");
+            "#,
+        );
+    });
+}
+
+#[test]
 fn osr_reuses_function_body_after_a_guard_exit_without_profiling() {
     // A non-Smi input forces the first add back into the VM. The later loop
     // must warm its own OSR site in the already compiled function.

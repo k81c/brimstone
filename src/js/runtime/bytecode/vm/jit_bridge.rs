@@ -998,6 +998,9 @@ fn strkey_fill(
         name: name.as_ptr().addr(),
         location,
         writable,
+        new_shape: 0,
+        guard: 0,
+        transition: false,
     };
 }
 
@@ -1022,12 +1025,15 @@ fn strkey_cached_location(bits: u32) -> CachedPropertyLocation {
     }
 }
 
-/// Own-existing string-key store fast path, called from the
-/// DenseStore miss trampoline before the generic effectful helper.
-/// Cache hit stores directly; miss derives the location from the
-/// shape (own writable data only) and fills. Transitions, setters,
-/// proto properties, map mode and coercion all return 0 and take
-/// the generic path, which also handles strict-mode errors.
+/// String-key store fast path, called from the DenseStore miss
+/// trampoline before the generic effectful helper. Own-existing
+/// cache hits store directly; transition hits install the cached
+/// new shape and store at the cached location after validating the
+/// prototype guard. Misses derive own location or perform the
+/// transition (validating the prototype chain first) and fill.
+/// Setters, non-writable proto properties, map mode, coercion and
+/// anything exotic return 0 before any side effect and take the
+/// generic path, which also handles strict-mode errors.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_set_string_property(
     vm: *mut VM,
@@ -1055,27 +1061,40 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_set_string_propert
     if shape.kind() != HeapItemKind::OrdinaryObject || shape.is_map_mode() {
         return 0;
     }
+    let value_slot = value;
     let value = unsafe { *(fp.offset(value as isize) as *const Value) };
     if let Some(entry) = strkey_lookup(state, shape.as_ptr().addr(), flat) {
+        if entry.transition {
+            return strkey_transition_store(state, receiver, entry, value);
+        }
         if !entry.writable {
             return 0;
         }
         receiver.set_cached_location_unchecked(strkey_cached_location(entry.location), value);
         return 1;
     }
-    let name = if flat.is_interned() {
-        Some(flat)
-    } else {
-        crate::runtime::interned_strings::InternedStrings::strings(state.cx())
-            .get(&flat)
-            .copied()
+    // Intern the key like the generic property-key conversion
+    // does: dynamic keys (fresh concat strings) are otherwise
+    // never interned and the cache could never fill. Interning
+    // may allocate/GC, so re-read receiver and value from frame
+    // slots afterwards (moving GC updates the slots in place).
+    let name = match crate::runtime::interned_strings::InternedStrings::get(state.cx(), flat) {
+        Ok(name) => name,
+        Err(_) => return 0,
     };
-    let Some(name) = name else {
+    let receiver_value = unsafe { *(fp.offset(object as isize) as *const Value) };
+    if !receiver_value.is_object() {
         return 0;
-    };
+    }
+    receiver = receiver_value.as_object();
+    let shape = receiver.shape_ptr();
+    if shape.kind() != HeapItemKind::OrdinaryObject || shape.is_map_mode() {
+        return 0;
+    }
+    let value = unsafe { *(fp.offset(value_slot as isize) as *const Value) };
     let key = PropertyKey::from_raw_value(name.as_string().into());
     let Some(def) = shape.lookup_own_property(key) else {
-        return 0;
+        return strkey_transition_fill(state, receiver, shape, name, key, object, value_slot);
     };
     if def.attributes.is_accessor() || !def.attributes.is_writable() {
         return 0;
@@ -1092,7 +1111,202 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_set_string_propert
     1
 }
 
-// Walk only ordinary objects, without allocating or calling JS. Digit-leading
+/// Perform a cached transition store. No allocation: the external
+/// form only appends when capacity already exists, mirroring the
+/// named transition store. Any doubt returns 0 before side effects.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn strkey_transition_store(
+    _state: &mut VM,
+    mut receiver: HeapPtr<ObjectValue>,
+    entry: super::jit_state::StrKeyEntry,
+    value: Value,
+) -> u32 {
+    if entry.guard != 0 {
+        // BoxedValue validity flag at offset 8; only dereferenced
+        // while no GC has run since fill (table cleared on GC).
+        let flag = unsafe { *((entry.guard + 8) as *const Value) };
+        if !flag.is_true() {
+            return 0;
+        }
+    }
+    let new_shape =
+        HeapPtr::from_ptr(entry.new_shape as *mut crate::runtime::shape::Shape);
+    if entry.location & (1 << 16) != 0 {
+        let index = (entry.location & 0xffff) as usize;
+        if receiver.named_properties_map_opt().is_some() {
+            return 0;
+        }
+        let mut array = receiver.named_properties_array();
+        if array.is_full() || array.len() != index {
+            return 0;
+        }
+        receiver.set_shape(new_shape);
+        array.push_without_growing(value);
+    } else {
+        receiver.set_shape(new_shape);
+        receiver.set_inline_property_unchecked((entry.location & 0xffff) as usize, value);
+    }
+    1
+}
+
+/// Transition fill: property absent on the receiver. Validate the
+/// prototype chain (ordinary kinds only; first found property must
+/// be writable data, i.e. shadow creation), obtain the prototype
+/// validity guard, then define the property on the shape exactly
+/// like the interpreter's array-mode set_named_property, store the
+/// value, and cache the transition. All fallible/allocation steps
+/// happen before the receiver is mutated; on failure return 0 and
+/// the generic path re-executes the store.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn strkey_transition_fill(
+    state: &mut VM,
+    receiver: HeapPtr<ObjectValue>,
+    shape: HeapPtr<crate::runtime::shape::Shape>,
+    name: HeapPtr<crate::runtime::string_value::FlatString>,
+    key: PropertyKey,
+    object_slot: i32,
+    value_slot: i32,
+) -> u32 {
+    use crate::runtime::shape::DefinePropertyLocation;
+
+    if shape.is_prototype_object() || !shape.is_extensible() {
+        return 0;
+    }
+    // Prototype chain validation, mirroring ordinary_set: walk until
+    // the first object holding the property; accessor or
+    // non-writable data there means the generic path decides.
+    let mut next = shape.prototype_ptr();
+    let mut resolved = next.is_none();
+    for _ in 0..16 {
+        let Some(proto) = next else {
+            resolved = true;
+            break;
+        };
+        let proto_shape = proto.shape_ptr();
+        if !matches!(
+            proto_shape.kind(),
+            HeapItemKind::OrdinaryObject | HeapItemKind::ObjectPrototypeObject
+        ) {
+            return 0;
+        }
+        let found = if proto_shape.is_map_mode() {
+            match proto.map_mode_cached_location(key) {
+                MapModeCachedLocation::Found(_, flags) => Some(flags),
+                MapModeCachedLocation::NotFound => None,
+                MapModeCachedLocation::Uncacheable => return 0,
+            }
+        } else {
+            proto_shape.lookup_own_property(key).map(|def| def.attributes)
+        };
+        if let Some(flags) = found {
+            if flags.is_accessor() || !flags.is_writable() {
+                return 0;
+            }
+            resolved = true;
+            break;
+        }
+        next = proto_shape.prototype_ptr();
+        if next.is_none() {
+            resolved = true;
+            break;
+        }
+    }
+    if !resolved {
+        // Chain longer than the walk bound without finding the
+        // property: an exotic or accessor link could hide below.
+        return 0;
+    }
+    // External storage must already have capacity: growing is left
+    // to the generic path so no allocation happens after the shape
+    // transition is installed on the receiver.
+    let num_properties = usize::from(shape.num_properties());
+    let inline_capacity = usize::from(shape.inline_properties_capacity());
+    if num_properties >= inline_capacity {
+        if receiver.named_properties_map_opt().is_some() {
+            return 0;
+        }
+        let array = receiver.named_properties_array();
+        if array.is_full() || array.len() != num_properties - inline_capacity {
+            return 0;
+        }
+    }
+    let cx = state.cx();
+    let mut receiver_handle = receiver.to_handle();
+    let guard = match receiver_handle.request_prototype_validity_guard(cx) {
+        Ok(guard) => guard.map_or(0, |guard| guard.inner_ptr()),
+        Err(_) => return 0,
+    };
+    // Allocation above may have run GC (clearing this cache and the
+    // code cache); frame slots remain the source of truth.
+    let fp = state.fp() as *mut u8;
+    let receiver_value = unsafe { *(fp.offset(object_slot as isize) as *const Value) };
+    if !receiver_value.is_object() {
+        return 0;
+    }
+    let mut receiver = receiver_value.as_object();
+    if !receiver.shape_ptr().ptr_eq(&shape) {
+        return 0;
+    }
+    let mut shape_handle = shape.to_handle();
+    let (new_shape, location) = match shape_handle.define_own_property(
+        cx,
+        key.to_handle(cx),
+        crate::runtime::property::DEFAULT_DATA_PROPERTY_FLAGS,
+    ) {
+        Ok(result) => result,
+        Err(_) => return 0,
+    };
+    let (location_bits, external_index) = match location {
+        DefinePropertyLocation::EnterMapMode => return 0,
+        DefinePropertyLocation::Location(PropertyLocation::Inline { byte_offset }) => {
+            (u32::from(byte_offset), None)
+        }
+        DefinePropertyLocation::Location(PropertyLocation::ExternalArray { index }) => {
+            (u32::from(index) | (1 << 16), Some(usize::from(index)))
+        }
+        DefinePropertyLocation::NewArrayProperty => {
+            let index = num_properties - inline_capacity;
+            ((index as u32) | (1 << 16), Some(index))
+        }
+    };
+    // Re-read receiver/value after possible allocation in define.
+    let receiver_value = unsafe { *(fp.offset(object_slot as isize) as *const Value) };
+    if !receiver_value.is_object() {
+        return 0;
+    }
+    receiver = receiver_value.as_object();
+    if !receiver.shape_ptr().ptr_eq(&shape) {
+        return 0;
+    }
+    let value = unsafe { *(fp.offset(value_slot as isize) as *const Value) };
+    if let Some(index) = external_index {
+        if receiver.named_properties_map_opt().is_some() {
+            return 0;
+        }
+        let mut array = receiver.named_properties_array();
+        if array.is_full() || array.len() != index {
+            return 0;
+        }
+        receiver.set_shape(new_shape);
+        array.push_without_growing(value);
+    } else {
+        receiver.set_shape(new_shape);
+        receiver.set_inline_property_unchecked((location_bits & 0xffff) as usize, value);
+    }
+    let slot = strkey_slot(shape.as_ptr().addr(), name);
+    state.jit.strkey_table[slot] = super::jit_state::StrKeyEntry {
+        shape: shape.as_ptr().addr(),
+        name: name.as_ptr().addr(),
+        location: location_bits,
+        writable: true,
+        new_shape: new_shape.as_ptr().addr(),
+        guard,
+        transition: true,
+    };
+    1
+}
+
+// Walk only ordinary objects, without calling JS (key interning may allocate). Digit-leading
 // strings fall back because canonical array indices use separate storage.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 fn try_get_string_property_chain<const STATS: bool>(
@@ -1128,6 +1342,7 @@ fn try_get_string_property_chain<const STATS: bool>(
     }
     if !first_shape.is_map_mode()
         && let Some(entry) = strkey_lookup(state, first_shape.as_ptr().addr(), flat)
+        && !entry.transition
     {
         return Some(
             receiver
@@ -1135,20 +1350,17 @@ fn try_get_string_property_chain<const STATS: bool>(
                 .lookup_cached_location_unchecked(strkey_cached_location(entry.location)),
         );
     }
-    let name = if flat.is_interned() {
-        Some(flat)
-    } else {
-        crate::runtime::interned_strings::InternedStrings::strings(state.cx())
-            .get(&flat)
-            .copied()
+    // Intern like the generic property-key conversion (dynamic
+    // concat keys are otherwise never interned and the cache
+    // could never fill). May allocate/GC: hold the receiver
+    // behind a handle across it.
+    let receiver_handle = receiver.as_object().to_handle();
+    let name = match crate::runtime::interned_strings::InternedStrings::get(state.cx(), flat) {
+        Ok(name) => name,
+        Err(_) => return None,
     };
-    if STATS && name.is_none() {
-        state
-            .jit
-            .backoff_stats
-            .native_string_key_not_interned_misses += 1;
-    }
-    let key = PropertyKey::from_raw_value(name?.as_string().into());
+    let receiver = Value::from(*receiver_handle);
+    let key = PropertyKey::from_raw_value(name.as_string().into());
     let mut next = Some(receiver.as_object());
     for depth in 0..8 {
         let Some(object) = next else {
@@ -1186,7 +1398,7 @@ fn try_get_string_property_chain<const STATS: bool>(
                 strkey_fill(
                     state,
                     shape.as_ptr().addr(),
-                    name.unwrap(),
+                    name,
                     strkey_location_bits(location),
                     def.attributes.is_writable(),
                 );
