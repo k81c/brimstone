@@ -2292,7 +2292,7 @@ mod x64 {
         let nonleaf = direct_gc || has_helper || collect_stats || direct_link;
         // Persistent cache: helper identity is the position in this
         // list, constructed identically on store and load.
-        let helper_identities: [i64; 20] = [
+        let helper_identities: [i64; 21] = [
             read_helper as *const () as i64,
             index_helper as *const () as i64,
             scope_helper as *const () as i64,
@@ -2313,6 +2313,7 @@ mod x64 {
             jit_truthiness as *const () as i64,
             jit_number_binary as *const () as i64,
             jit_bridge::jit_direct_link as *const () as i64,
+            jit_bridge::jit_effectful_bytecode as *const () as i64,
         ];
         let cache_key = {
             static EXE: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
@@ -3957,7 +3958,15 @@ mod x64 {
                     let value = reg(2)?;
                     let cache = i32::try_from(instr.get_raw_operand_unsigned(3)).ok()?;
                     let helper = property_helper as *const () as i64;
-                    let effectful = effectful_helper as *const () as i64;
+                    // The named-store miss helper asserts SetNamedProperty;
+                    // DefineNamedProperty misses take the generic effectful
+                    // path (reachable when compiling before any warmup
+                    // feedback exists, so no transition IC is seeded).
+                    let effectful = if instr.opcode() == OpCode::SetNamedProperty {
+                        effectful_helper as *const () as i64
+                    } else {
+                        jit_bridge::jit_effectful_bytecode as *const () as i64
+                    };
                     let (successor, successor_pc, successor_route) =
                         *instructions.get(index + 1)?;
                     let combined_named_store = combined_named_store

@@ -949,6 +949,40 @@ fn cached_only_function_warmup_requires_an_osr_body() {
 }
 
 #[test]
+fn define_named_property_miss_before_warmup_feedback() {
+    // Compiling at the first call means no transition IC is seeded, so the
+    // first DefineNamedProperty misses. That miss must take the generic
+    // effectful path, not the SetNamedProperty-only miss helper.
+    const CHILD: &str = "BRIMSTONE_TEST_DEFINE_MISS_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "rust::jit::define_named_property_miss_before_warmup_feedback",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("BRIMSTONE_JIT_FUNCTION_THRESHOLD", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "define-miss subprocess failed: {stdout}\n{stderr}");
+        assert!(stdout.contains("1 passed"), "child test did not run: {stdout}\n{stderr}");
+        return;
+    }
+
+    run(
+        "function f(v) { const o = { x: v, y: v + 1 }; return o.x + o.y; }
+         let t = 0;
+         for (let k = 0; k < 200; k++) t += f(k);
+         if (t !== 40000) throw Error('wrong result ' + t);",
+        false,
+        false,
+    );
+}
+
+#[test]
 fn osr_reuses_function_body_after_a_guard_exit_without_profiling() {
     // A non-Smi input forces the first add back into the VM. The later loop
     // must warm its own OSR site in the already compiled function.
