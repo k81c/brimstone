@@ -1552,7 +1552,67 @@ unsafe fn jit_execute_effectful<W: Width>(
             }
         }};
     }
+    // Comparison fast paths return Option<bool>: None means the
+    // slow path must run (and writes the destination itself).
+    macro_rules! execute_cmp {
+        ($instr:ident, $fast:ident, $slow:ident) => {{
+            let instr = unsafe { operands.cast::<$instr<W>>().read_unaligned() };
+            let after_pc = unsafe { operands.add(std::mem::size_of::<$instr<W>>()) };
+            let vm = unsafe { &mut *vm };
+            vm.publish_pc(after_pc);
+            let after_pc = after_pc.addr();
+            if vm.$fast(&instr).is_some() {
+                Ok(after_pc)
+            } else {
+                vm.$slow(&instr).map(|()| after_pc)
+            }
+        }};
+    }
     match opcode {
+        // Numeric binary ops: reached from the generated numeric
+        // miss path when an operand is non-numeric (string concat,
+        // valueOf coercion, BigInt, ...). Executing the single
+        // bytecode here and resuming natively avoids the guard
+        // exit / segment re-entry cycle.
+        OpCode::Add => execute!(AddInstruction, execute_add_fast, execute_add_slow),
+        OpCode::Sub => execute!(SubInstruction, execute_sub_fast, execute_sub_slow),
+        OpCode::Mul => execute!(MulInstruction, execute_mul_fast, execute_mul_slow),
+        OpCode::Div => execute!(DivInstruction, execute_div_fast, execute_div_slow),
+        OpCode::Rem => execute!(RemInstruction, execute_rem_fast, execute_rem_slow),
+        OpCode::Exp => execute!(ExpInstruction, execute_exp),
+        OpCode::AddImm => {
+            execute!(AddImmInstruction, execute_add_imm_fast, execute_add_imm_slow)
+        }
+        OpCode::SubImm => {
+            execute!(SubImmInstruction, execute_sub_imm_fast, execute_sub_imm_slow)
+        }
+        OpCode::MulImm => {
+            execute!(MulImmInstruction, execute_mul_imm_fast, execute_mul_imm_slow)
+        }
+        OpCode::DivImm => {
+            execute!(DivImmInstruction, execute_div_imm_fast, execute_div_imm_slow)
+        }
+        OpCode::RemImm => {
+            execute!(RemImmInstruction, execute_rem_imm_fast, execute_rem_imm_slow)
+        }
+        OpCode::LessThan => {
+            execute_cmp!(LessThanInstruction, execute_less_than_fast, execute_less_than_slow)
+        }
+        OpCode::LessThanOrEqual => execute_cmp!(
+            LessThanOrEqualInstruction,
+            execute_less_than_or_equal_fast,
+            execute_less_than_or_equal_slow
+        ),
+        OpCode::GreaterThan => execute_cmp!(
+            GreaterThanInstruction,
+            execute_greater_than_fast,
+            execute_greater_than_slow
+        ),
+        OpCode::GreaterThanOrEqual => execute_cmp!(
+            GreaterThanOrEqualInstruction,
+            execute_greater_than_or_equal_fast,
+            execute_greater_than_or_equal_slow
+        ),
         OpCode::ToString => execute!(ToStringInstruction, execute_to_string),
         OpCode::ToPropertyKey => execute!(ToPropertyKeyInstruction, execute_to_property_key),
         OpCode::ToObject => execute!(ToObjectInstruction, execute_to_object),

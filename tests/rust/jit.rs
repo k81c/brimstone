@@ -1153,9 +1153,115 @@ fn delayed_double_canonicalization() {
 }
 
 #[test]
+fn numeric_miss_resumes_after_non_numeric_operands() {
+    // String concat and other non-numeric operands of numeric
+    // binary ops execute via the effectful helper and resume
+    // natively instead of guard-exiting the segment every
+    // iteration. Stats mode keeps the guard exit, so run
+    // without it. Mixed numeric/string results, valueOf/toString
+    // coercion and its exceptions, BigInt, and string relational
+    // compares must all match interpreter semantics.
+    with_test_context(OptionsBuilder::new().jit(true).jit_stats(false), |mut cx| {
+        eval_checked(
+            cx,
+            r#"
+            function check(cond, msg) { if (!cond) throw Error(msg); }
+            function keyLoop(n) {
+                const handlers = {};
+                let out = 0;
+                for (let k = 0; k < n; k++) {
+                    let total = 0;
+                    for (let i = 0; i < 20; i++) {
+                        const factor = i + 1;
+                        handlers["ev" + i] = (x) => { total += x * factor; return total; };
+                    }
+                    for (let i = 0; i < 200; i++) {
+                        out += handlers["ev" + (i % 20)](i % 5) % 89;
+                    }
+                }
+                return out;
+            }
+            check(keyLoop(200) === 1740000, "keyLoop " + keyLoop(200));
+            function mixed(n) {
+                let s = 0, t = "";
+                for (let i = 0; i < n; i++) {
+                    s += i % 7;
+                    t = "v" + (i % 10);
+                    s += t.length;
+                    s = s - "1";
+                    s = s * "2";
+                    s = s / "2";
+                    s = s % 100000;
+                }
+                return s;
+            }
+            check(mixed(100000) > 0, "mixed");
+            function coerce(n) {
+                let calls = 0;
+                const obj = { valueOf() { calls++; return 3; },
+                              toString() { calls += 100; return "4"; } };
+                let s = 0;
+                for (let i = 0; i < n; i++) {
+                    s += obj + 1;
+                    s += obj - 1;
+                    s += obj * 2;
+                }
+                return [s, calls];
+            }
+            let r = coerce(10000);
+            check(r[0] === 120000 && r[1] === 30000, "coerce " + r);
+            function throwing(n) {
+                const obj = { valueOf() { throw Error("boom"); } };
+                let caught = 0, s = 0;
+                for (let i = 0; i < n; i++) {
+                    try { s += obj + 1; } catch (e) {
+                        if (e.message !== "boom") throw e;
+                        caught++;
+                    }
+                    s += 1;
+                }
+                return [s, caught];
+            }
+            r = throwing(10000);
+            check(r[0] === 10000 && r[1] === 10000, "throwing " + r);
+            function bigintLoop(n) {
+                let s = 0n;
+                for (let i = 0; i < n; i++) s = s + 1n;
+                return s;
+            }
+            check(bigintLoop(100000) === 100000n, "bigint");
+            function stringCompare(n) {
+                let c = 0;
+                for (let i = 0; i < n; i++) {
+                    const a = "k" + (i % 10), b = "k5";
+                    if (a < b) c++;
+                    if (a >= b) c += 10;
+                    if (a > "k9") c += 100;
+                    if (a <= "k0") c += 1000;
+                }
+                return c;
+            }
+            check(stringCompare(10000) === 1055000,
+                "stringCompare " + stringCompare(10000));
+            function expRem(n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) {
+                    s += ("3" ** 2) + (10 % "3") + (2 ** "3");
+                }
+                return s;
+            }
+            check(expRem(10000) === 180000, "expRem " + expRem(10000));
+            "#,
+        );
+    });
+}
+
+#[test]
 fn osr_reuses_function_body_after_a_guard_exit_without_profiling() {
     // A non-Smi input forces the first add back into the VM. The later loop
     // must warm its own OSR site in the already compiled function.
+    // Stats mode keeps the numeric guard exit (non-stats mode now
+    // resumes natively after the helper instead).
     let definition = r#"
         function first(x) {
             x += 1; x += 2; x += 3; x += 4;
@@ -1173,7 +1279,7 @@ fn osr_reuses_function_body_after_a_guard_exit_without_profiling() {
             throw Error('wrong fallback or OSR');
     "#;
     run(&format!("{definition}{warm}{loop_call}"), false, false);
-    with_test_context(OptionsBuilder::new().jit(true).jit_stats(false), |mut cx| {
+    with_test_context(OptionsBuilder::new().jit(true).jit_stats(true), |mut cx| {
         eval_checked(cx, definition);
         eval_checked(cx, &warm);
         let first = cx.vm().jit_stats();

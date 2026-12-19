@@ -3349,6 +3349,22 @@ mod x64 {
                 effectful: i64,
                 after: Option<dynasmrt::DynamicLabel>,
             },
+            /// Non-numeric operand of a numeric binary op: execute
+            /// the single bytecode via the effectful helper and
+            /// resume at the successor, instead of guard-exiting
+            /// the segment (string concat in a loop otherwise
+            /// exits and re-enters every iteration). `refund` is
+            /// the strip-mined tail charge: it is added back to
+            /// the remaining budget on any exit, but kept charged
+            /// on native resume because the tail instructions
+            /// execute with zero charge of their own.
+            NumericMiss {
+                label: dynasmrt::DynamicLabel,
+                pc: usize,
+                refund: i32,
+                successor: dynasmrt::DynamicLabel,
+                after_pc: i32,
+            },
         }
         let mut cold: Vec<ColdBlock> = Vec::new();
         let trap = ops.new_dynamic_label();
@@ -4101,6 +4117,32 @@ mod x64 {
             } else {
                 fallback
             };
+            // Numeric miss resume (see ColdBlock::NumericMiss).
+            // Excluded inside the SMI loop contract and the double
+            // loop: the helper can run JS (valueOf) and store a
+            // non-number result, which would break the register /
+            // double facts those contracts carry across the
+            // backedge. Stats mode keeps the guard exit so exit
+            // profiles stay comparable.
+            let numeric_miss = if tier.is_none()
+                && !collect_stats
+                && matches!(
+                    route,
+                    Route::AddSub | Route::Mul | Route::Relational | Route::NumberBinary
+                )
+                && !loop_contract
+                    .is_some_and(|(head, backedge, _, _)| (head..=backedge).contains(&index))
+                && !double_loop
+                    .as_ref()
+                    .is_some_and(|(head, backedge, _, _)| (*head..=*backedge).contains(&index))
+                && instructions.get(index + 1).is_some_and(|(instr, pc, route)| {
+                    can_resume_at(*instr, *pc, *route)
+                }) {
+                Some(ops.new_dynamic_label())
+            } else {
+                None
+            };
+            let miss_target = numeric_miss.unwrap_or(fallback);
             // Delayed-canonicalization escape points: anything that
             // can run a helper/JS, store to the heap, compare for
             // equality, or leave the segment sees canonical slots.
@@ -5526,7 +5568,7 @@ mod x64 {
                                 DoubleOperand::Unknown(r)
                             }
                         };
-                        emit_double_binary(&mut ops, d, lhs, rhs, 0, fallback, None);
+                        emit_double_binary(&mut ops, d, lhs, rhs, 0, miss_target, None);
                     } else if op == 0 {
                         // Division inlines like the numeric slow path;
                         // non-numbers take the guard exit.
@@ -5536,7 +5578,7 @@ mod x64 {
                         } else {
                             Err(reg(2)?)
                         };
-                        emit_numeric_inline(&mut ops, d, l, rhs, op, fallback, None, trap);
+                        emit_numeric_inline(&mut ops, d, l, rhs, op, miss_target, None, trap);
                     } else if op == 1 {
                         // SMI remainder inlines with idiv; zero divisor,
                         // INT_MIN % -1 (idiv traps, JS gives 0), and
@@ -5561,7 +5603,7 @@ mod x64 {
                             ; mov QWORD [rcx+d], rax);
                         cold.push(ColdBlock::NumberHelper {
                             label: slow,
-                            fallback,
+                            fallback: miss_target,
                             dest: d,
                             lhs: l,
                             rhs: if immediate {
@@ -5593,7 +5635,7 @@ mod x64 {
                             call_helper!(helper);
                             dynasm!(ops
                             ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
-                            ; mov r8, QWORD empty ; cmp rax, r8 ; je =>fallback
+                            ; mov r8, QWORD empty ; cmp rax, r8 ; je =>miss_target
                             ; mov QWORD [rcx+d], rax);
                     }
                 }
@@ -5772,7 +5814,7 @@ mod x64 {
                         } else {
                             4
                         };
-                        emit_double_binary(&mut ops, d, lhs, rhs, op, fallback, None);
+                        emit_double_binary(&mut ops, d, lhs, rhs, op, miss_target, None);
                     } else if contract_slot.is_some()
                         && matches!(instr.opcode(), OpCode::Add | OpCode::Sub)
                         && (contract_slot == Some(l) || contract_slot == Some(reg(2)?))
@@ -5908,7 +5950,7 @@ mod x64 {
                                 DoubleOperand::Unknown(r)
                             }
                         };
-                        emit_double_binary(&mut ops, d, lhs, rhs, 5, fallback, None);
+                        emit_double_binary(&mut ops, d, lhs, rhs, 5, miss_target, None);
                     } else if codegen == Codegen::C {
                         stencil_count += 1;
                         if instr.opcode() == OpCode::Mul
@@ -6037,7 +6079,7 @@ mod x64 {
                                 (target, labels[&instructions[index + 2].1], jump_on_true)
                             },
                         );
-                        emit_double_binary(&mut ops, d, lhs, rhs, op, fallback, fused);
+                        emit_double_binary(&mut ops, d, lhs, rhs, op, miss_target, fused);
                     } else if let Some(&imm) = imm_known.get(&r) {
                         if contract_slot == Some(l) {
                             dynasm!(ops ; cmp r11d, imm);
@@ -6409,7 +6451,7 @@ mod x64 {
                 };
                 cold.push(ColdBlock::Numeric {
                     label: numeric_slow,
-                    fallback,
+                    fallback: miss_target,
                     dest: reg(0)?,
                     lhs: reg(1)?,
                     rhs: if immediate {
@@ -6422,6 +6464,16 @@ mod x64 {
                     after: instructions
                         .get(index + 1)
                         .map(|(_, next_pc, _)| labels[next_pc]),
+                });
+            }
+            if let Some(label) = numeric_miss {
+                let successor_pc = instructions[index + 1].1;
+                cold.push(ColdBlock::NumericMiss {
+                    label,
+                    pc,
+                    refund,
+                    successor: labels[&successor_pc],
+                    after_pc: i32::try_from(successor_pc).ok()?,
                 });
             }
             {
@@ -6898,6 +6950,39 @@ mod x64 {
                         Some(after) => dynasm!(ops ; jmp =>after),
                         None => dynasm!(ops ; jmp =>trap),
                     }
+                }
+                ColdBlock::NumericMiss { label, pc, refund, successor, after_pc } => {
+                    let helper = jit_bridge::jit_effectful_bytecode as *const () as i64;
+                    dynasm!(ops ; =>label);
+                    // Escape point: delayed-canonicalization slots
+                    // must be canonical before JS can observe them.
+                    emit_canonicalize_slots(&mut ops, &noncanonical_global);
+                    let eligible = JitNamedStoreResume::Eligible as i32;
+                    let exhausted = JitNamedStoreResume::BudgetExhausted as i32;
+                    dynasm!(ops
+                        ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
+                        ; lea r10d, [edx+refund]
+                        ; mov r9d, eligible ; mov eax, exhausted
+                        ; test r10d, r10d ; cmovz r9d, eax
+                        ; mov rcx, QWORD [rsp+32] ; mov r8, QWORD [rsp+56]
+                        ; mov DWORD [r8+helper_remaining_offset], r10d
+                        ; mov edx, pc as i32
+                        );
+                        call_helper!(helper);
+                        dynasm!(ops
+                        ; mov edx, DWORD [rsp+48]
+                        ; cmp eax, super::JIT_RESUME_NATIVE as i32 ; je >numeric_resume
+                        ; add edx, refund
+                        ; numeric_resume:);
+                    emit_effect_exit(
+                        &mut ops,
+                        Some(successor),
+                        Some(pc as u32),
+                        after_pc,
+                        None,
+                        None,
+                    );
+                    dynasm!(ops ; jmp =>trap);
                 }
             }
         }
