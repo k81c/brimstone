@@ -1792,12 +1792,60 @@ mod x64 {
             }
         }
 
-        pub fn load(key: u64) -> Option<Cached> {
-            let bytes = std::fs::read(path(key)?).ok()?;
-            if bytes.len() > 1 << 20 {
+        // Batched container: one append-only file of records in
+        // the same format as the legacy per-function files. The
+        // index is built by scanning headers once per process;
+        // payloads are hash-checked on load exactly as before.
+        // A torn or invalid tail (concurrent append, crash) ends
+        // the scan and is ignored.
+        struct Container {
+            bytes: Vec<u8>,
+            index: std::collections::HashMap<u64, (usize, usize)>,
+        }
+
+        fn container() -> Option<&'static std::sync::Mutex<Container>> {
+            static CONTAINER: std::sync::OnceLock<Option<std::sync::Mutex<Container>>> =
+                std::sync::OnceLock::new();
+            CONTAINER
+                .get_or_init(|| {
+                    let path = dir()?.join("container.jitcache");
+                    let bytes = std::fs::read(&path).unwrap_or_default();
+                    if bytes.len() > 64 << 20 {
+                        return Some(std::sync::Mutex::new(Container {
+                            bytes: Vec::new(),
+                            index: Default::default(),
+                        }));
+                    }
+                    let mut index = std::collections::HashMap::new();
+                    let mut pos = 0usize;
+                    while pos + 32 <= bytes.len() {
+                        if &bytes[pos..pos + 8] != b"BSJIT001" {
+                            break;
+                        }
+                        let key = u64::from_le_bytes(
+                            bytes[pos + 8..pos + 16].try_into().ok()?,
+                        );
+                        let payload_len = u64::from_le_bytes(
+                            bytes[pos + 16..pos + 24].try_into().ok()?,
+                        ) as usize;
+                        if payload_len > 1 << 20
+                            || pos + 32 + payload_len > bytes.len()
+                        {
+                            break;
+                        }
+                        index.insert(key, (pos, 32 + payload_len));
+                        pos += 32 + payload_len;
+                    }
+                    Some(std::sync::Mutex::new(Container { bytes, index }))
+                })
+                .as_ref()
+        }
+
+        fn parse_record(bytes: &[u8], key: u64) -> Option<Cached> {
+            if bytes.len() > (1 << 20) + 32 {
                 return None;
             }
-            let mut reader = Reader { bytes: &bytes, pos: 0 };
+            let mut reader = Reader { bytes, pos: 0 };
             if reader.take(8)? != b"BSJIT001" || reader.u64()? != key {
                 return None;
             }
@@ -1858,8 +1906,24 @@ mod x64 {
             })
         }
 
+        pub fn load(key: u64) -> Option<Cached> {
+            if let Some(container) = container() {
+                let record = {
+                    let container = container.lock().ok()?;
+                    let &(offset, len) = container.index.get(&key)?;
+                    container.bytes.get(offset..offset + len)?.to_vec()
+                };
+                if let Some(cached) = parse_record(&record, key) {
+                    return Some(cached);
+                }
+            }
+            // Legacy per-function file fallback.
+            let bytes = std::fs::read(path(key)?).ok()?;
+            parse_record(&bytes, key)
+        }
+
         pub fn store(key: u64, cached: &Cached) {
-            let Some(path) = path(key) else { return };
+            let Some(dir) = dir() else { return };
             let mut payload = Writer(Vec::new());
             payload.u32(cached.code.len() as u32);
             payload.0.extend_from_slice(&cached.code);
@@ -1884,29 +1948,41 @@ mod x64 {
             out.u64(payload.0.len() as u64);
             out.u64(hash_parts(&[&payload.0]));
             out.0.extend_from_slice(&payload.0);
-            if let Some(parent) = path.parent() {
-                if std::fs::create_dir_all(parent).is_err() {
-                    return;
-                }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(
-                        parent,
-                        std::fs::Permissions::from_mode(0o700),
-                    );
-                }
+            if std::fs::create_dir_all(&dir).is_err() {
+                return;
             }
-            let tmp = path.with_extension("tmp");
-            if std::fs::write(&tmp, &out.0).is_ok() {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ =
-                        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-                }
-                let _ = std::fs::rename(&tmp, &path);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ =
+                    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
             }
+            let Some(container) = container() else { return };
+            let Ok(mut container) = container.lock() else { return };
+            if container.index.contains_key(&key)
+                || container.bytes.len() + out.0.len() > 64 << 20
+            {
+                return;
+            }
+            use std::io::Write;
+            let path = dir.join("container.jitcache");
+            let mut options = std::fs::OpenOptions::new();
+            options.create(true).append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let Ok(mut file) = options.open(&path) else { return };
+            // Single append write: concurrent processes may
+            // interleave only at record granularity on POSIX
+            // O_APPEND, and a torn tail is ignored on scan.
+            if file.write_all(&out.0).is_err() {
+                return;
+            }
+            let offset = container.bytes.len();
+            container.bytes.extend_from_slice(&out.0);
+            container.index.insert(key, (offset, out.0.len()));
         }
     }
 
