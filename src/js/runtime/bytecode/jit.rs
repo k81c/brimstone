@@ -3055,7 +3055,10 @@ mod x64 {
                         let slow = ops.new_dynamic_label();
                         let l = reg(1)?;
                         let r = reg(2)?;
-                        if codegen == Codegen::C {
+                        if let Some(&imm) = imm_known.get(&r) {
+                            load_smi!(l, r9, slow);
+                            dynasm!(ops ; cmp r9d, imm);
+                        } else if codegen == Codegen::C {
                             stencil_count += 1;
                             c_compare_load(&mut ops, l, r, smi_tag, slow);
                             dynasm!(ops ; cmp r9d, r10d);
@@ -3744,7 +3747,21 @@ mod x64 {
                     );
                     if codegen == Codegen::C {
                         stencil_count += 1;
-                        let emit = match instr.opcode() {
+                        // Known-immediate supernode for bitwise ops.
+                        let (emit, r) = if !immediate && imm_known.contains_key(&r) {
+                            let imm = imm_known[&r];
+                            let emit = match instr.opcode() {
+                                OpCode::BitAnd => c_and_imm,
+                                OpCode::BitOr => c_or_imm,
+                                OpCode::BitXor => c_xor_imm,
+                                OpCode::ShiftLeft => c_shl_imm,
+                                OpCode::ShiftRightArithmetic => c_sar_imm,
+                                OpCode::ShiftRightLogical => c_shr_imm,
+                                _ => unreachable!(),
+                            };
+                            (emit, imm)
+                        } else {
+                            let emit = match instr.opcode() {
                             OpCode::BitAnd => c_and_reg,
                             OpCode::BitAndImm => c_and_imm,
                             OpCode::BitOr => c_or_reg,
@@ -3758,6 +3775,8 @@ mod x64 {
                             OpCode::ShiftRightLogical => c_shr_reg,
                             OpCode::ShiftRightLogicalImm => c_shr_imm,
                             _ => unreachable!(),
+                            };
+                            (emit, r)
                         };
                         emit(&mut ops, d, l, r, smi_tag, tag, fallback, shr_slow);
                     } else {
@@ -4296,6 +4315,20 @@ mod x64 {
                     bool_known.clear();
                     imm_known.clear();
                 } else if let Some(dest) = dest {
+                    // Constant-folding facts: both operands known
+                    // immediates => result immediate known, so a
+                    // later consumer can use the immediate form.
+                    let lhs_imm = if instr.num_operands() > 1 {
+                        reg(1).and_then(|slot| imm_known.get(&slot).copied())
+                    } else {
+                        None
+                    };
+                    let rhs_imm = if instr.num_operands() > 2 {
+                        reg(2).and_then(|slot| imm_known.get(&slot).copied())
+                    } else {
+                        None
+                    };
+                    let dest_imm = imm_known.get(&dest).copied();
                     smi_known.remove(&dest);
                     bool_known.remove(&dest);
                     imm_known.remove(&dest);
@@ -4345,6 +4378,42 @@ mod x64 {
                         Route::Relational | Route::Compare | Route::StrictCompare
                         | Route::LogNot => {
                             bool_known.insert(dest);
+                        }
+                        Route::IncDec => {
+                            smi_known.insert(dest);
+                            if let Some(value) = dest_imm {
+                                let folded = if instr.opcode() == OpCode::Inc {
+                                    value.checked_add(1)
+                                } else {
+                                    value.checked_sub(1)
+                                };
+                                if let Some(folded) = folded {
+                                    imm_known.insert(dest, folded);
+                                }
+                            }
+                        }
+                        Route::AddSub | Route::Mul | Route::Bitwise => {
+                            if let (Some(lhs), Some(rhs)) = (lhs_imm, rhs_imm) {
+                                let folded = match instr.opcode() {
+                                    OpCode::Add => lhs.checked_add(rhs),
+                                    OpCode::Sub => lhs.checked_sub(rhs),
+                                    OpCode::Mul => lhs.checked_mul(rhs),
+                                    OpCode::BitAnd => Some(lhs & rhs),
+                                    OpCode::BitOr => Some(lhs | rhs),
+                                    OpCode::BitXor => Some(lhs ^ rhs),
+                                    OpCode::ShiftLeft => {
+                                        Some(lhs << (rhs & 31))
+                                    }
+                                    OpCode::ShiftRightArithmetic => {
+                                        Some(lhs >> (rhs & 31))
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(folded) = folded {
+                                    smi_known.insert(dest);
+                                    imm_known.insert(dest, folded);
+                                }
+                            }
                         }
                         _ => {}
                     }
