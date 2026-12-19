@@ -1085,9 +1085,11 @@ mod x64 {
                     // Disp first, shape last: a concurrent reader
                     // (none today; single-threaded VM) would see
                     // either the old guard or the new pair.
-                    base.add(disp_off as usize)
-                        .cast::<i32>()
-                        .write_unaligned(disp);
+                    if disp_off != 0 {
+                        base.add(disp_off as usize)
+                            .cast::<i32>()
+                            .write_unaligned(disp);
+                    }
                     base.add(shape_off as usize)
                         .cast::<u64>()
                         .write_unaligned(shape as u64);
@@ -1969,7 +1971,7 @@ mod x64 {
                     let jne2 = reader.u32()?;
                     let ic_entry = reader.u32()?;
                     if shape_off as usize + 8 > code_len
-                        || disp_off as usize + 4 > code_len
+                        || (disp_off != 0 && disp_off as usize + 4 > code_len)
                         || jne1 as usize + 4 > code_len
                         || jne2 as usize + 4 > code_len
                         || ic_entry as usize >= code_len
@@ -3280,6 +3282,31 @@ mod x64 {
                             let valid_off =
                                 crate::runtime::global_object::GLOBAL_PROPERTY_VALID_OFFSET
                                     as i32;
+                            // Global property pointer repatching:
+                            // imm64 starts null (miss), patched to
+                            // the GlobalProperty address on fill.
+                            {
+                                let patched_miss = ops.new_dynamic_label();
+                                dynasm!(ops ; mov rax, QWORD 0);
+                                let shape_off = (ops.offset().0 - 8) as u32;
+                                dynasm!(ops ; test rax, rax);
+                                let jne1 = ops.offset().0 as u32 + 2;
+                                dynasm!(ops
+                                    ; jz =>slow
+                                    ; cmp BYTE [rax+valid_off], BYTE 0);
+                                let jne2 = ops.offset().0 as u32 + 2;
+                                dynasm!(ops
+                                    ; je =>slow
+                                    ; test BYTE [rax+flags_off], BYTE 8
+                                    ; jnz =>patched_miss
+                                    ; mov rax, QWORD [rax+value_off]
+                                    ; mov QWORD [rcx+dest], rax ; jmp =>done
+                                    ; =>patched_miss);
+                                let ic_entry = ops.offset().0 as u32;
+                                patch_sites.push((
+                                    pc, shape_off, 0, jne1, jne2, ic_entry,
+                                ));
+                            }
                             dynasm!(ops
                                 ; mov r9, QWORD [rsp+32] ; mov r9, QWORD [r9+table_off]
                                 ; mov r10, QWORD key

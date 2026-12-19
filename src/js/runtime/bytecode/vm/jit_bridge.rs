@@ -700,6 +700,7 @@ unsafe extern "win64" fn jit_load_global(vm: *mut VM, dest: i32, packed: u64, _:
                     location: 1 << 19,
                     _pad: 0,
                 };
+                vm.jit.code.patch_guard(code_id, pc, property.as_ptr().addr(), 0);
             }
             unsafe {
                 *(vm.fp().cast::<u8>().offset(dest as isize) as *mut Value) = property.value()
