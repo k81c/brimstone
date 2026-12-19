@@ -1653,6 +1653,242 @@ mod x64 {
     // frame (shadow space plus saved arguments) so RSP is 16-byte aligned at
     // calls and described by the registered unwind record. Leaf tiers do not
     // adjust RSP. Emitter branches must preserve this contract across exits.
+
+    /// Persistent code cache (opt-in via BRIMSTONE_JIT_CACHE=1 or
+    /// BRIMSTONE_JIT_CACHE_DIR=<dir>). Generated code depends only on
+    /// the bytecode and compile conditions -- shapes and guards live
+    /// in the IC data table, constants are reached by index through
+    /// the frame -- so it can be cached on disk without interpreter
+    /// changes, unlike feedback-dependent optimizing code. The only
+    /// absolute values in the code are helper addresses, recorded as
+    /// relocations and rewritten for the current process on load.
+    /// The code id is part of the key because IC keys/slots embed
+    /// it; a different compile order simply misses and recompiles.
+    /// Files live in a per-user directory (0700/0600 on Unix), are
+    /// hash-checked and bounds-checked on load, and any failure
+    /// falls back to ordinary compilation. This is a corruption
+    /// check, not a signature: like Wasmtime's cache, write access
+    /// to the directory is code execution, so it stays opt-in.
+    mod persistent_cache {
+        use super::EntrySite;
+
+        pub struct Cached {
+            pub code: Vec<u8>,
+            pub relocations: Vec<(u32, u32)>,
+            pub continuations: Vec<(usize, usize)>,
+            pub direct_continuations: Vec<(usize, usize)>,
+            pub entries: Vec<EntrySite>,
+            pub entry_is_function: bool,
+            pub accepts_links: bool,
+        }
+
+        fn fnv(bytes: &[u8], mut hash: u64) -> u64 {
+            for &byte in bytes {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            hash
+        }
+
+        pub fn hash_parts(parts: &[&[u8]]) -> u64 {
+            let mut hash = 0xcbf2_9ce4_8422_2325u64;
+            for part in parts {
+                hash = fnv(&(part.len() as u64).to_le_bytes(), hash);
+                hash = fnv(part, hash);
+            }
+            hash
+        }
+
+        fn dir() -> Option<std::path::PathBuf> {
+            static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> =
+                std::sync::OnceLock::new();
+            DIR.get_or_init(|| {
+                if let Some(dir) = std::env::var_os("BRIMSTONE_JIT_CACHE_DIR") {
+                    return Some(std::path::PathBuf::from(dir));
+                }
+                if std::env::var_os("BRIMSTONE_JIT_CACHE").is_some_and(|v| v != "0") {
+                    let home = std::env::var_os("HOME")?;
+                    return Some(
+                        std::path::PathBuf::from(home).join(".cache/brimstone-jit"),
+                    );
+                }
+                None
+            })
+            .clone()
+        }
+
+        pub fn enabled() -> bool {
+            dir().is_some()
+        }
+
+        fn path(key: u64) -> Option<std::path::PathBuf> {
+            Some(dir()?.join(format!("{key:016x}.jitcache")))
+        }
+
+        struct Writer(Vec<u8>);
+        impl Writer {
+            fn u32(&mut self, value: u32) {
+                self.0.extend_from_slice(&value.to_le_bytes());
+            }
+            fn u64(&mut self, value: u64) {
+                self.0.extend_from_slice(&value.to_le_bytes());
+            }
+            fn pairs(&mut self, pairs: &[(usize, usize)]) {
+                self.u32(pairs.len() as u32);
+                for &(a, b) in pairs {
+                    self.u64(a as u64);
+                    self.u64(b as u64);
+                }
+            }
+        }
+
+        struct Reader<'a> {
+            bytes: &'a [u8],
+            pos: usize,
+        }
+        impl Reader<'_> {
+            fn take(&mut self, len: usize) -> Option<&[u8]> {
+                let slice = self.bytes.get(self.pos..self.pos + len)?;
+                self.pos += len;
+                Some(slice)
+            }
+            fn u32(&mut self) -> Option<u32> {
+                Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+            }
+            fn u64(&mut self) -> Option<u64> {
+                Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+            }
+            fn pairs(&mut self) -> Option<Vec<(usize, usize)>> {
+                let count = self.u32()? as usize;
+                if count > 8192 {
+                    return None;
+                }
+                let mut pairs = Vec::with_capacity(count);
+                for _ in 0..count {
+                    pairs.push((self.u64()? as usize, self.u64()? as usize));
+                }
+                Some(pairs)
+            }
+        }
+
+        pub fn load(key: u64) -> Option<Cached> {
+            let bytes = std::fs::read(path(key)?).ok()?;
+            if bytes.len() > 1 << 20 {
+                return None;
+            }
+            let mut reader = Reader { bytes: &bytes, pos: 0 };
+            if reader.take(8)? != b"BSJIT001" || reader.u64()? != key {
+                return None;
+            }
+            let payload_len = reader.u64()? as usize;
+            let payload_hash = reader.u64()?;
+            let payload = reader.take(payload_len)?.to_vec();
+            if reader.pos != bytes.len() || hash_parts(&[&payload]) != payload_hash {
+                return None;
+            }
+            let mut reader = Reader { bytes: &payload, pos: 0 };
+            let code_len = reader.u32()? as usize;
+            if code_len == 0 || code_len > 256 * 1024 {
+                return None;
+            }
+            let code = reader.take(code_len)?.to_vec();
+            let relocation_count = reader.u32()? as usize;
+            if relocation_count > 4096 {
+                return None;
+            }
+            let mut relocations = Vec::with_capacity(relocation_count);
+            for _ in 0..relocation_count {
+                let offset = reader.u32()?;
+                let identity = reader.u32()?;
+                if offset as usize + 8 > code_len {
+                    return None;
+                }
+                relocations.push((offset, identity));
+            }
+            let continuations = reader.pairs()?;
+            let direct_continuations = reader.pairs()?;
+            let entry_count = reader.u32()? as usize;
+            if entry_count > 8192 {
+                return None;
+            }
+            let mut entries = Vec::with_capacity(entry_count);
+            for _ in 0..entry_count {
+                let pc = reader.u64()? as usize;
+                let is_function = reader.u32()? != 0;
+                let offset = reader.u64()? as usize;
+                if offset >= code_len {
+                    return None;
+                }
+                entries.push(EntrySite::new(pc, is_function, offset));
+            }
+            let entry_is_function = reader.u32()? != 0;
+            let accepts_links = reader.u32()? != 0;
+            if reader.pos != payload.len() {
+                return None;
+            }
+            Some(Cached {
+                code,
+                relocations,
+                continuations,
+                direct_continuations,
+                entries,
+                entry_is_function,
+                accepts_links,
+            })
+        }
+
+        pub fn store(key: u64, cached: &Cached) {
+            let Some(path) = path(key) else { return };
+            let mut payload = Writer(Vec::new());
+            payload.u32(cached.code.len() as u32);
+            payload.0.extend_from_slice(&cached.code);
+            payload.u32(cached.relocations.len() as u32);
+            for &(offset, identity) in &cached.relocations {
+                payload.u32(offset);
+                payload.u32(identity);
+            }
+            payload.pairs(&cached.continuations);
+            payload.pairs(&cached.direct_continuations);
+            payload.u32(cached.entries.len() as u32);
+            for entry in &cached.entries {
+                payload.u64(entry.pc as u64);
+                payload.u32(u32::from(entry.is_function));
+                payload.u64(entry.offset as u64);
+            }
+            payload.u32(u32::from(cached.entry_is_function));
+            payload.u32(u32::from(cached.accepts_links));
+            let mut out = Writer(Vec::new());
+            out.0.extend_from_slice(b"BSJIT001");
+            out.u64(key);
+            out.u64(payload.0.len() as u64);
+            out.u64(hash_parts(&[&payload.0]));
+            out.0.extend_from_slice(&payload.0);
+            if let Some(parent) = path.parent() {
+                if std::fs::create_dir_all(parent).is_err() {
+                    return;
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(
+                        parent,
+                        std::fs::Permissions::from_mode(0o700),
+                    );
+                }
+            }
+            let tmp = path.with_extension("tmp");
+            if std::fs::write(&tmp, &out.0).is_ok() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ =
+                        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+                }
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
+    }
+
     pub fn compile(
         function: HeapPtr<BytecodeFunction>,
         entry: usize,
@@ -1843,6 +2079,102 @@ mod x64 {
         // resolving into a Vec at base zero before allocating executable memory.
         let has_helper = instructions.iter().any(|(_, _, route)| route.uses_helper());
         let nonleaf = direct_gc || has_helper || collect_stats || direct_link;
+        // Persistent cache: helper identity is the position in this
+        // list, constructed identically on store and load.
+        let helper_identities: [i64; 20] = [
+            read_helper as *const () as i64,
+            index_helper as *const () as i64,
+            scope_helper as *const () as i64,
+            store_scope_helper as *const () as i64,
+            numeric_helper as *const () as i64,
+            constant_helper as *const () as i64,
+            global_helper as *const () as i64,
+            compare_helper as *const () as i64,
+            strict_compare_helper as *const () as i64,
+            gc_helper as *const () as i64,
+            property_helper as *const () as i64,
+            effectful_helper as *const () as i64,
+            combined_helper as *const () as i64,
+            call_helper as *const () as i64,
+            jit_bridge::jit_get_named_property_mega as *const () as i64,
+            jit_bridge::jit_set_named_property_mega as *const () as i64,
+            jit_log_not as *const () as i64,
+            jit_truthiness as *const () as i64,
+            jit_number_binary as *const () as i64,
+            jit_bridge::jit_direct_link as *const () as i64,
+        ];
+        let cache_key = {
+            static EXE: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+            let exe = *EXE.get_or_init(|| {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|path| std::fs::metadata(path).ok())
+                    .map(|meta| {
+                        let modified = meta
+                            .modified()
+                            .ok()
+                            .and_then(|time| {
+                                time.duration_since(std::time::UNIX_EPOCH).ok()
+                            })
+                            .map(|duration| duration.as_secs())
+                            .unwrap_or(0);
+                        (meta.len(), modified)
+                    })
+                    .unwrap_or((0, 0))
+            });
+            let flags = [
+                entry as u64,
+                u64::from(is_function),
+                tier.map_or(0, |tier| tier as u64 + 1),
+                u64::from(collect_stats),
+                u64::from(direct_gc),
+                u64::from(resume_named_store),
+                u64::from(combined_named_store),
+                id,
+                u64::from(direct_link),
+                u64::from(link_short_functions),
+                codegen as u64,
+                exe.0,
+                exe.1,
+            ];
+            let mut flag_bytes = Vec::new();
+            for flag in flags {
+                flag_bytes.extend_from_slice(&flag.to_le_bytes());
+            }
+            persistent_cache::hash_parts(&[
+                env!("CARGO_PKG_VERSION").as_bytes(),
+                bytes,
+                &flag_bytes,
+            ])
+        };
+        if let Some(mut cached) = persistent_cache::load(cache_key) {
+            let mut relocatable = true;
+            for &(offset, identity) in &cached.relocations {
+                match helper_identities.get(identity as usize) {
+                    Some(addr) => {
+                        cached.code[offset as usize..offset as usize + 8]
+                            .copy_from_slice(&addr.to_le_bytes());
+                    }
+                    None => relocatable = false,
+                }
+            }
+            if relocatable {
+                return publish_with_frame(
+                    cached.code,
+                    if nonleaf { Some(72) } else { None },
+                    id,
+                    entry,
+                )
+                .map(|mut code| {
+                    code.continuations = cached.continuations;
+                    code.direct_continuations = cached.direct_continuations;
+                    code.entries = cached.entries;
+                    code.entry_is_function = cached.entry_is_function;
+                    code.accepts_links = cached.accepts_links;
+                    code
+                });
+            }
+        }
         let mut ops = VecAssembler::<dynasmrt::x64::X64Relocation>::new(0);
         // Helper calls go through a constant pool appended after the
         // code: `call QWORD [rip+disp32]` (6 bytes) instead of
@@ -4015,6 +4347,32 @@ mod x64 {
                 code
             );
         }
+        // Store for the persistent cache before publishing consumes
+        // the code bytes. Unknown helper addresses skip the store.
+        let cache_store = if persistent_cache::enabled() {
+            let mut mapped: Vec<(u32, u32)> = Vec::with_capacity(relocations.len());
+            let mut known = true;
+            for &(offset, addr) in &relocations {
+                match helper_identities.iter().position(|&entry| entry == addr) {
+                    Some(identity) => mapped.push((offset, identity as u32)),
+                    None => known = false,
+                }
+            }
+            known.then(|| persistent_cache::Cached {
+                code: code.clone(),
+                relocations: mapped,
+                continuations: continuations.clone(),
+                direct_continuations: direct_continuations.clone(),
+                entries: entries
+                    .iter()
+                    .map(|entry| EntrySite::new(entry.pc, entry.is_function, entry.offset))
+                    .collect(),
+                entry_is_function: is_function,
+                accepts_links: direct_link,
+            })
+        } else {
+            None
+        };
         let generated = timing.map(|start| start.elapsed());
         let published = timing.map(|_| std::time::Instant::now());
         let result = publish_with_frame(code, if nonleaf { Some(72) } else { None }, id, entry)
@@ -4027,6 +4385,11 @@ mod x64 {
                 code.relocations = relocations;
                 code
             });
+        if result.is_some()
+            && let Some(cached) = &cache_store
+        {
+            persistent_cache::store(cache_key, cached);
+        }
         if let (Some(generated), Some(published)) = (generated, published) {
             eprintln!(
                 "jit-timing id={id} generation_ns={} publication_ns={} stencils={stencil_count}",
