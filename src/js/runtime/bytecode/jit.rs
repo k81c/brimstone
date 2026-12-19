@@ -2430,6 +2430,84 @@ mod x64 {
                 budget_plan[index + 1].0 = 0;
             }
         }
+        // Dead pure-write elimination (garuby comp-1/opt-6
+        // analogue): an Immediate/Literal/Mov whose destination
+        // is overwritten before any read, with no merge point,
+        // helper, call, store, or branch in between, emits
+        // nothing. Frame slots are observable on any exit, so
+        // anything less strict would be wrong. Operand values
+        // that merely coincide with the register number count
+        // as reads (conservative).
+        let mut dead_writes: std::collections::HashSet<usize> = Default::default();
+        if !collect_stats {
+            for index in 0..instructions.len() {
+                let (instr, _, route) = instructions[index];
+                if !matches!(route, Route::Immediate | Route::Literal | Route::Mov)
+                    || instr.num_operands() == 0
+                {
+                    continue;
+                }
+                let dest = instr.get_raw_operand_signed(0);
+                let mut dead = false;
+                for (next, next_pc, next_route) in &instructions[index + 1..] {
+                    if jump_targets.contains(next_pc)
+                        || osr_entries.binary_search(next_pc).is_ok()
+                        || next_route.uses_helper()
+                        || matches!(
+                            next_route,
+                            Route::Call
+                                | Route::GeneralCall
+                                | Route::Effectful
+                                | Route::Store
+                                | Route::DenseStore
+                                | Route::Branch
+                                | Route::TruthinessBranch
+                                | Route::Jump
+                                | Route::Return
+                                | Route::Raise
+                                | Route::Suspend
+                                | Route::Vm
+                        )
+                    {
+                        break;
+                    }
+                    let reads_dest = (1..next.num_operands())
+                        .any(|op| next.get_raw_operand_signed(op) == dest);
+                    if reads_dest {
+                        break;
+                    }
+                    // Only routes whose operand 0 is write-only
+                    // count as overwriting (Inc/Dec and CheckEmpty
+                    // read operand 0).
+                    if next.num_operands() > 0
+                        && next.get_raw_operand_signed(0) == dest
+                        && matches!(
+                            next_route,
+                            Route::Immediate
+                                | Route::Literal
+                                | Route::Mov
+                                | Route::Bitwise
+                                | Route::BitNot
+                                | Route::AddSub
+                                | Route::Mul
+                                | Route::Relational
+                        )
+                    {
+                        dead = true;
+                        break;
+                    }
+                    if matches!(next_route, Route::IncDec | Route::CheckEmpty)
+                        && next.num_operands() > 0
+                        && next.get_raw_operand_signed(0) == dest
+                    {
+                        break;
+                    }
+                }
+                if dead {
+                    dead_writes.insert(index);
+                }
+            }
+        }
         // Block-local known-type facts (lightweight LBBV): slots
         // proven SMI/bool by the immediately preceding straight-line
         // code skip their tag check. Facts are discarded at every
@@ -3649,17 +3727,22 @@ mod x64 {
                     });
                 }
                 Route::Mov => {
-                    let d = reg(0)?;
-                    let s = reg(1)?;
-                    dynasm!(ops ; mov rax, QWORD [rcx+s] ; mov QWORD [rcx+d], rax);
+                    if !dead_writes.contains(&index) {
+                        let d = reg(0)?;
+                        let s = reg(1)?;
+                        dynasm!(ops ; mov rax, QWORD [rcx+s] ; mov QWORD [rcx+d], rax);
+                    }
                 }
                 Route::Immediate => {
-                    let d = reg(0)?;
-                    let v =
-                        Value::raw_smi(instr.get_raw_operand_signed(1) as i32).as_raw_bits() as i64;
-                    dynasm!(ops ; mov rax, QWORD v ; mov QWORD [rcx+d], rax);
+                    if !dead_writes.contains(&index) {
+                        let d = reg(0)?;
+                        let v = Value::raw_smi(instr.get_raw_operand_signed(1) as i32)
+                            .as_raw_bits() as i64;
+                        dynasm!(ops ; mov rax, QWORD v ; mov QWORD [rcx+d], rax);
+                    }
                 }
                 Route::Literal => {
+                    if !dead_writes.contains(&index) {
                     let d = reg(0)?;
                     let v = match instr.opcode() {
                         OpCode::LoadTrue => Value::bool(true),
@@ -3670,6 +3753,7 @@ mod x64 {
                     }
                     .as_raw_bits() as i64;
                     dynasm!(ops ; mov rax, QWORD v ; mov QWORD [rcx+d], rax);
+                    }
                 }
                 Route::Numeric => {
                     let d = reg(0)?;
@@ -4516,6 +4600,12 @@ mod x64 {
                     smi_known.clear();
                     bool_known.clear();
                     imm_known.clear();
+                } else if dead_writes.contains(&index) {
+                    if let Some(dest) = dest {
+                        smi_known.remove(&dest);
+                        bool_known.remove(&dest);
+                        imm_known.remove(&dest);
+                    }
                 } else if let Some(dest) = dest {
                     // Constant-folding facts: both operands known
                     // immediates => result immediate known, so a
