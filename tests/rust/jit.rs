@@ -1229,6 +1229,60 @@ fn callback_fusion_phase2_methods() {
 }
 
 #[test]
+fn callback_fusion_budget_refill_large_array() {
+    // A single fusion call over a large array crosses many budget
+    // refills (8192 slice, charge >= 4/iter) and must stay native
+    // with exact results; a type change past a refill boundary
+    // misses to the resume helper, and GC stress at refill
+    // safepoints resumes safely with rooted state.
+    let script = r#"
+        function check(name, got, want) {
+            if (got !== want) throw Error(name + " got " + got + " want " + want);
+        }
+        const a = [];
+        for (let i = 0; i < 5000; i++) a.push(i % 1000);
+        function mapRun(n) { let s = 0; for (let r = 0; r < n; r++) s += a.map(x => x * 2 + 1)[4999]; return s; }
+        function filterRun(n) { let s = 0; for (let r = 0; r < n; r++) s += a.filter(x => x % 3 === 0).length; return s; }
+        function reduceRun(n) { let s = 0; for (let r = 0; r < n; r++) s += a.reduce((acc, x) => acc + x, 0) % 100000; return s; }
+        check("map large", mapRun(200), 200 * 1999);
+        check("filter large", filterRun(200), 200 * 1670);
+        check("reduce large", reduceRun(200), 200 * 97500);
+        // Type change well past several refill boundaries: the plan
+        // misses there and resume finishes with full semantics.
+        const mixed = a.slice();
+        mixed[3000] = "7";
+        function mixedRun(n) { let t; for (let r = 0; r < n; r++) t = mixed.map(x => x + 1); return t; }
+        const tail = mixedRun(200);
+        check("mixed before", tail[2999], 1000);
+        check("mixed at", tail[3000], "71");
+        check("mixed after", tail[4999], 1000);
+        // Hole introduced past a refill boundary resumes and the
+        // result keeps the hole.
+        const holed = a.slice();
+        delete holed[4000];
+        function holedRun(n) { let t; for (let r = 0; r < n; r++) t = holed.map(x => x + 1); return t; }
+        const holeResult = holedRun(200);
+        check("hole absent", 4000 in holeResult, false);
+        check("hole after", holeResult[4999], 1000);
+    "#;
+    with_test_context(OptionsBuilder::new().jit(true).jit_stats(false), |mut cx| {
+        eval_checked(cx, script);
+        assert!(
+            cx.vm().jit_stats().fusion_budget_refills > 100,
+            "expected many refills: {:?}",
+            cx.vm().jit_stats()
+        );
+    });
+    // GC stress: refill safepoints collect and resume in Rust.
+    with_test_context(
+        OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(true),
+        |mut cx| {
+            eval_checked(cx, script);
+        },
+    );
+}
+
+#[test]
 fn delayed_double_canonicalization() {
     // Loop-carried doubles keep integral results in double encoding
     // until an escape point. -0 sign, NaN propagation, and integral

@@ -17,6 +17,8 @@ pub struct JitStats {
     pub budget_exits: u64,
     pub gc_safepoints: u64,
     pub direct_gc_calls: u64,
+    /// Callback-fusion loop budget refills (safepoint helper grants).
+    pub fusion_budget_refills: u64,
     pub compilations: u64,
     pub cache_invalidations: u64,
     pub rejected_compilations: u64,
@@ -3526,8 +3528,13 @@ mod x64 {
 
     /// Emit the callback fusion loop driver at a call site.
     /// Guard/prepare miss falls through to the ordinary call
-    /// emission; mid-loop miss (hole, sparse/shrunk source,
-    /// callback plan miss, budget) goes to the resume helper,
+    /// emission; budget exhaustion goes to the refill safepoint
+    /// helper, which polls execution control and grants a fresh
+    /// slice so the native loop continues (falling back to resume
+    /// when a GC-stress collection invalidates the epoch, and
+    /// exiting terminated when the poll stops execution);
+    /// other mid-loop miss (hole, sparse/shrunk source,
+    /// callback plan miss) goes to the resume helper,
     /// which continues the method in Rust from the materialized
     /// state (result/accumulator, length, index, result_index in
     /// driver stack slots above the Win64 shadow space). The
@@ -3568,6 +3575,7 @@ mod x64 {
         let done = ops.new_dynamic_label();
         let finish = ops.new_dynamic_label();
         let resume = ops.new_dynamic_label();
+        let refill = ops.new_dynamic_label();
         let array_kind = crate::runtime::HeapItemKind::ArrayObject as i8;
         let dense_kind = crate::runtime::HeapItemKind::DenseArrayProperties as i8;
         let empty_tag = (Value::empty().as_raw_bits() >> 48) as i32;
@@ -3646,8 +3654,11 @@ mod x64 {
         } else {
             dynasm!(ops ; cmp rax, QWORD [rsp+40] ; jae =>done);
         }
+        // Refill before the callback plan's own budget guard
+        // (edx >= 16) can miss to resume: keep charge + 16 in hand.
         dynasm!(ops
-            ; sub edx, charge ; js =>resume
+            ; cmp edx, charge + 16 ; jl =>refill
+            ; sub edx, charge
             ; cmp rax, 2147483647 ; ja =>resume
             ; mov r9, QWORD [rcx+receiver_off]
             ; mov r10, r9 ; shr r10, BYTE 48 ; test r10d, r10d
@@ -3848,6 +3859,44 @@ mod x64 {
             ; resume_edx:
             ; add rsp, 128);
         emit_effect_exit(ops, Some(successor), Some(pc as u32), after_pc, None, None);
+        // Budget refill safepoint: EDX fell below charge + 16 at
+        // the loop head, so EDX itself is the remaining budget
+        // before this iteration's charge. The helper accounts the
+        // work so far, polls execution control, and returns the
+        // new remaining budget
+        // in EAX (> 0: continue at loop_head, which re-charges;
+        // 0: fall back to resume with the pre-charge remainder;
+        // < 0: terminated, exit with kind -EAX at after_pc).
+        let refill_helper = jit_bridge::jit_fusion_refill as *const () as i64;
+        dynasm!(ops
+            ; =>refill
+            ; mov QWORD [rsp+104], rcx
+            ; mov eax, edx
+            ; test eax, eax ; jns >refill_rem
+            ; xor eax, eax
+            ; refill_rem:
+            ; mov DWORD [rsp+112], eax
+            ; mov rcx, QWORD [rsp+160]
+            ; mov edx, pc as i32
+            ; mov r8, QWORD [rsp+184]
+            ; lea r9, [rsp+32]
+            ; mov r10, QWORD [rsp+184]
+            ; mov DWORD [r10+jit_bridge::helper_remaining_offset()], eax
+            ; mov rax, QWORD refill_helper
+            ; call rax
+            ; test eax, eax ; jg >refill_ok ; jl >refill_exit
+            ; mov rcx, QWORD [rsp+104]
+            ; mov edx, DWORD [rsp+112]
+            ; jmp =>resume
+            ; refill_ok:
+            ; mov rcx, QWORD [rsp+104]
+            ; mov edx, eax
+            ; jmp =>loop_head
+            ; refill_exit:
+            ; neg eax
+            ; mov edx, DWORD [rsp+112]
+            ; add rsp, 128);
+        emit_effect_exit(ops, None, None, after_pc, None, None);
         dynasm!(ops ; =>miss);
     }
 

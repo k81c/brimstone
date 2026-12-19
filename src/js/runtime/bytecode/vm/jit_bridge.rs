@@ -2387,24 +2387,59 @@ fn fusion_site_operands(
     vm: &VM,
     offset: u32,
 ) -> Option<(isize, isize, isize, usize, usize)> {
-    use super::super::instruction::InstructionIterator;
+    use super::super::{
+        instruction::decode_width_and_opcode_at_index, width::WidthEnum,
+    };
     let function = vm.stack_frame().closure().function_ptr();
     let bytes = function.bytecode();
-    let (instr, _) = InstructionIterator::new(&bytes[offset as usize..]).next()?;
-    if instr.opcode() != OpCode::CallWithReceiver {
+    // Decode manually with unaligned reads: an InstructionIterator
+    // over the sliced tail misaligns wide/extra-wide operands,
+    // whose alignment is relative to the bytecode start.
+    let decoded = decode_width_and_opcode_at_index(bytes, offset as usize);
+    if decoded.opcode != OpCode::CallWithReceiver {
         return None;
     }
-    let argc = instr.get_raw_operand_unsigned(4);
-    // after_pc: next instruction boundary after this call.
-    let mut iter = InstructionIterator::new(&bytes[offset as usize..]);
-    let _ = iter.next()?;
-    let after = iter.next().map_or(bytes.len(), |(_, pc)| offset as usize + pc);
+    let width = match decoded.width {
+        WidthEnum::Narrow => 1,
+        WidthEnum::Wide => 2,
+        WidthEnum::ExtraWide => 4,
+    };
+    let operands = decoded.opcode_index + 1;
+    if operands + 5 * width > bytes.len() {
+        return None;
+    }
+    let unsigned = |index: usize| -> usize {
+        let start = operands + index * width;
+        match width {
+            1 => bytes[start] as usize,
+            2 => u16::from_le_bytes([bytes[start], bytes[start + 1]]) as usize,
+            _ => u32::from_le_bytes([
+                bytes[start],
+                bytes[start + 1],
+                bytes[start + 2],
+                bytes[start + 3],
+            ]) as usize,
+        }
+    };
+    let signed = |index: usize| -> isize {
+        let start = operands + index * width;
+        match width {
+            1 => bytes[start] as i8 as isize,
+            2 => i16::from_le_bytes([bytes[start], bytes[start + 1]]) as isize,
+            _ => i32::from_le_bytes([
+                bytes[start],
+                bytes[start + 1],
+                bytes[start + 2],
+                bytes[start + 3],
+            ]) as isize,
+        }
+    };
     Some((
-        instr.get_raw_operand_signed(0),
-        instr.get_raw_operand_signed(2),
-        instr.get_raw_operand_signed(3),
-        argc,
-        after,
+        signed(0),
+        signed(2),
+        signed(3),
+        unsigned(4),
+        operands + 5 * width,
     ))
 }
 
@@ -2721,6 +2756,84 @@ fn fusion_resume(
         Some(completion),
     );
     outcome.status()
+}
+
+/// Fusion budget refill safepoint: the driver loop exhausted its
+/// segment budget charging an iteration. Account the work so far,
+/// poll execution control (stop/deadline/dispatch budget), and
+/// grant a fresh slice by growing the segment budget, so exit
+/// accounting (completed = budget - remaining) stays exact and
+/// the native loop continues instead of resuming in Rust.
+///
+/// Returns the new remaining budget (> 0), 0 to fall back to the
+/// resume helper, or -kind on termination (error stored in the
+/// result). The grant is capped so instructions_since_safepoint
+/// stays below the poll interval when polling is required; the
+/// poll itself consumes the exact instruction count since the
+/// last safepoint. No JS runs and nothing allocates here, so the
+/// driver state (result/accumulator, thisArg copies on the native
+/// stack, not GC roots) stays valid and the code epoch cannot
+/// change -- except under GC stress, where this safepoint runs
+/// the collector like a budget exit would: state is rooted and
+/// written back, then 0 resumes in Rust because the collection
+/// invalidated the code cache and embedded identity guards.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_refill(
+    vm: *mut VM,
+    offset: u32,
+    result: *mut JitHelperResult,
+    state: *mut u64,
+) -> i32 {
+    let vm = unsafe { &mut *vm };
+    let result = unsafe { &mut *result };
+    // Manual accounting: account() assumes a poll-required control
+    // cannot cross the interval inside a segment, but the control
+    // may have been armed after segment entry.
+    let remaining = result.helper_remaining.min(result.segment.budget);
+    let completed = result.segment.budget - remaining;
+    vm.instructions_since_safepoint += u64::from(completed - result.accounted);
+    result.accounted = completed;
+    if vm.control.requires_poll() {
+        let steps = vm.instructions_since_safepoint;
+        if let Err(error) = vm.safepoint(steps) {
+            result.error = Some(error);
+            result.instruction_offset = Some(offset);
+            result.origin = JitEffectOrigin::Bytecode;
+            return -(super::super::jit::JitExitKind::Terminated as i32);
+        }
+        vm.instructions_since_safepoint = 0;
+    } else if vm.instructions_since_safepoint >= DEFAULT_SAFEPOINT_INTERVAL {
+        vm.instructions_since_safepoint %= DEFAULT_SAFEPOINT_INTERVAL;
+    }
+    if vm.jit.gc_stress || vm.jit.direct_gc_stress {
+        // Root the driver-stack state that no frame slot holds:
+        // result/accumulator (state[0]) and the thisArg copy
+        // (state[7]). Receiver/callback/argv are rooted in caller
+        // frame slots and reloaded per iteration.
+        let cx = vm.cx();
+        let result_value = Value::from_raw_bits(unsafe { *state }).to_handle(cx);
+        let this_arg = Value::from_raw_bits(unsafe { *state.add(7) }).to_handle(cx);
+        let function = vm.stack_frame().closure().function_ptr();
+        vm.publish_pc(unsafe { function.bytecode().as_ptr().add(offset as usize) });
+        crate::runtime::gc::Heap::run_gc(cx, crate::runtime::gc::GcType::Normal);
+        vm.jit.stats.gc_safepoints += 1;
+        unsafe {
+            *state = result_value.as_raw_bits();
+            *state.add(7) = this_arg.as_raw_bits();
+        }
+        return 0;
+    }
+    let target = if vm.control.requires_poll() {
+        (DEFAULT_SAFEPOINT_INTERVAL - 1) as u32
+    } else {
+        super::super::jit::BUDGET
+    };
+    if remaining >= target {
+        return 0;
+    }
+    result.segment.budget += target - remaining;
+    vm.jit.stats.fusion_budget_refills += 1;
+    target as i32
 }
 
 macro_rules! fusion_helpers {
