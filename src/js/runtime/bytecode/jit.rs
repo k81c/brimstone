@@ -1213,6 +1213,7 @@ mod x64 {
         Raise,
         Suspend,
         Store,
+        DenseStore,
         Effectful,
         Mov,
         Immediate,
@@ -1266,6 +1267,7 @@ mod x64 {
                 | Self::Raise
                 | Self::Suspend
                 | Self::Branch
+                | Self::DenseStore
                 | Self::Vm => false,
             }
         }
@@ -1341,6 +1343,8 @@ mod x64 {
             Throw | Rethrow | ErrorConst | ThrowNewError => Route::Raise,
             GeneratorStart | Yield | Await => Route::Suspend,
             SetNamedProperty | DefineNamedProperty => Route::Store,
+            SetProperty if tier.is_none() => Route::DenseStore,
+            SetProperty => Route::Effectful,
             ToString
             | ToPropertyKey
             | ToObject
@@ -1349,7 +1353,6 @@ mod x64 {
             | NewRegExp
             | NewClosure
             | NewAsyncClosure
-            | SetProperty
             | DefineProperty
             | SetArrayProperty
             | DeleteProperty
@@ -3384,6 +3387,62 @@ mod x64 {
                         (direct_link && route == Route::GeneralCall).then_some(direct_link_stub),
                     );
                 }
+                Route::DenseStore => {
+                    // Dense array element store, mirroring the
+                    // interpreter's execute_set_property_fast exactly:
+                    // pointer receiver, SMI key >= 0, ArrayObject,
+                    // dense properties, index in bounds, existing
+                    // element not a hole. Misses take the effectful
+                    // helper with native resume, preserving effect
+                    // stats and setter/coercion semantics.
+                    let object = reg(0)?;
+                    let key = reg(1)?;
+                    let value = reg(2)?;
+                    let (successor, successor_pc, successor_route) =
+                        *instructions.get(index + 1)?;
+                    let can_resume = can_resume_at(successor, successor_pc, successor_route);
+                    let miss = ops.new_dynamic_label();
+                    let miss_save = ops.new_dynamic_label();
+                    let array_kind =
+                        crate::runtime::HeapItemKind::ArrayObject as i8;
+                    let dense_kind =
+                        crate::runtime::HeapItemKind::DenseArrayProperties as i8;
+                    let empty_bits = Value::empty().as_raw_bits() as i64;
+                    dynasm!(ops
+                        ; mov rax, QWORD [rcx+object]
+                        ; mov r8, rax ; shr r8, BYTE 48
+                        ; test r8d, r8d ; jnz =>miss_save
+                        ; mov r8, QWORD [rax]
+                        ; cmp BYTE [r8+16], array_kind ; jne =>miss_save
+                        ; mov r9, QWORD [rcx+key]
+                        ; mov r11, r9 ; shr r11, BYTE 48
+                        ; cmp r11d, smi_tag ; jne =>miss_save
+                        ; test r9d, r9d ; js =>miss_save
+                        ; mov r9d, r9d
+                        ; mov r10, QWORD [rax+16]
+                        ; mov r11, QWORD [r10]
+                        ; cmp BYTE [r11+16], dense_kind ; jne =>miss_save
+                        ; cmp r9d, DWORD [r10+8] ; jae =>miss_save
+                        ; mov rax, QWORD [r10+r9*8+24]
+                        ; mov r11, QWORD empty_bits
+                        ; cmp rax, r11 ; je =>miss_save
+                        ; mov rax, QWORD [rcx+value]
+                        ; mov QWORD [r10+r9*8+24], rax
+                        ; jmp =>labels[&successor_pc]
+                        ; =>miss_save
+                        ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
+                        ; jmp =>miss);
+                    cold.push(ColdBlock::StoreMiss {
+                        label: miss,
+                        combined: false,
+                        can_resume,
+                        successor: can_resume.then(|| labels[&successor_pc]),
+                        after_pc: i32::try_from(successor_pc).ok()?,
+                        pc,
+                        effectful: jit_bridge::jit_effectful_bytecode as *const () as i64,
+                        after: Some(labels[&successor_pc]),
+                    });
+                }
                 Route::Store => {
                     let object = reg(0)?;
                     let value = reg(2)?;
@@ -4278,6 +4337,7 @@ mod x64 {
                 // Jump/Return/Raise/Suspend/CheckEmpty write no slot.
                 let dest = match route {
                     Route::Store
+                    | Route::DenseStore
                     | Route::Branch
                     | Route::TruthinessBranch
                     | Route::Jump
@@ -4304,6 +4364,7 @@ mod x64 {
                             | Route::GeneralCall
                             | Route::Effectful
                             | Route::Store
+                            | Route::DenseStore
                     )
                 {
                     // Helper/JS execution can mutate aliased slots
