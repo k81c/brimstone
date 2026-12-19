@@ -937,6 +937,9 @@ mod x64 {
         // Options can change while a VM still owns earlier compilations.
         // Only bodies emitted for the common 72-byte ABI accept a tail jump.
         pub accepts_links: bool,
+        // Absolute helper addresses in the code (pool entries and
+        // stencil immediates), for persistent-cache relocation.
+        relocations: Vec<(u32, i64)>,
     }
     #[cfg(target_os = "windows")]
     impl Drop for Code {
@@ -1739,6 +1742,31 @@ mod x64 {
         let has_helper = instructions.iter().any(|(_, _, route)| route.uses_helper());
         let nonleaf = direct_gc || has_helper || collect_stats || direct_link;
         let mut ops = VecAssembler::<dynasmrt::x64::X64Relocation>::new(0);
+        // Helper calls go through a constant pool appended after the
+        // code: `call QWORD [rip+disp32]` (6 bytes) instead of
+        // `movabs rax, addr; call rax` (12). Pool entries are also
+        // the relocation records for the persistent code cache: each
+        // entry is rewritten with the current process's helper
+        // address when cached code is loaded.
+        let mut pool: Vec<i64> = Vec::new();
+        let mut pool_patches: Vec<(usize, usize)> = Vec::new();
+        // Absolute helper addresses embedded by read stencils
+        // (offset of the imm64, helper address).
+        let mut relocations: Vec<(u32, i64)> = Vec::new();
+        macro_rules! call_helper {
+            ($addr:expr) => {{
+                let addr = $addr;
+                let index = match pool.iter().position(|&entry| entry == addr) {
+                    Some(index) => index,
+                    None => {
+                        pool.push(addr);
+                        pool.len() - 1
+                    }
+                };
+                pool_patches.push((ops.offset().0 + 2, index));
+                ops.extend([0xff, 0x15, 0, 0, 0, 0]);
+            }};
+        }
         let direct_link_stub = ops.new_dynamic_label();
         let labels: HashMap<usize, _> = instructions
             .iter()
@@ -2020,7 +2048,9 @@ mod x64 {
                                 ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
                                 ; mov rcx, QWORD [rsp+32] ; mov edx, dest
                                 ; mov r8d, source ; mov r9, QWORD packed
-                                ; mov rax, QWORD helper ; call rax
+                                );
+                                call_helper!(helper);
+                                dynasm!(ops
                                 ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
                                 ; test eax, eax ; jz =>fallback
                                 ; =>done);
@@ -2028,7 +2058,9 @@ mod x64 {
                             dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
                                 ; mov rcx, QWORD [rsp+32] ; mov edx, dest
                                 ; mov r8d, source ; mov r9, QWORD packed
-                                ; mov rax, QWORD helper ; call rax
+                                );
+                                call_helper!(helper);
+                                dynasm!(ops
                                 ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
                                 ; test eax, eax ; jz =>fallback);
                         }
@@ -2082,11 +2114,14 @@ mod x64 {
                     };
                     if codegen == Codegen::C {
                         stencil_count += 1;
+                        relocations.push((ops.offset().0 as u32 + 33, helper));
                         c_read(&mut ops, a, b, c, helper, fallback);
                     } else {
                         dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
                             ; mov rcx, QWORD [rsp+32] ; mov edx, a ; mov r8d, b ; mov r9d, c
-                            ; mov rax, QWORD helper ; call rax
+                            );
+                            call_helper!(helper);
+                            dynasm!(ops
                             ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
                             ; test eax, eax ; jz =>fallback);
                     }
@@ -2191,14 +2226,18 @@ mod x64 {
                             dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
                                 ; mov rcx, QWORD [rsp+32] ; mov edx, dest ; mov r8d, object
                                 ; mov r9, QWORD packed
-                                ; mov rax, QWORD helper ; call rax
+                                );
+                                call_helper!(helper);
+                                dynasm!(ops
                                 ; test eax, eax ; jnz =>done_restore
                                 ; mov rcx, QWORD [rsp+40]
                                 ; mov rax, QWORD [rcx+32]
                                 ; mov r8, QWORD [rax+name_index*8+data_off]
                                 ; mov rcx, QWORD [rsp+32] ; mov rdx, QWORD site
                                 ; mov r9, QWORD slots
-                                ; mov rax, QWORD mega_helper ; call rax
+                                );
+                                call_helper!(mega_helper);
+                                dynasm!(ops
                                 ; test eax, eax ; jz =>read_miss_restore
                                 ; =>done_restore
                                 ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
@@ -2211,7 +2250,9 @@ mod x64 {
                             dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
                                 ; mov rcx, QWORD [rsp+32] ; mov edx, dest ; mov r8d, object
                                 ; mov r9, QWORD packed
-                                ; mov rax, QWORD helper ; call rax
+                                );
+                                call_helper!(helper);
+                                dynasm!(ops
                                 ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
                                 ; test eax, eax ; jz =>read_miss);
                         }
@@ -2262,7 +2303,9 @@ mod x64 {
                                 ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
                                 ; mov rcx, QWORD [rsp+32] ; mov edx, dest
                                 ; mov r8, QWORD packed ; xor r9d, r9d
-                                ; mov rax, QWORD helper ; call rax
+                                );
+                                call_helper!(helper);
+                                dynasm!(ops
                                 ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
                                 ; test eax, eax ; jz =>read_miss
                                 ; =>done);
@@ -2270,7 +2313,9 @@ mod x64 {
                             dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
                                 ; mov rcx, QWORD [rsp+32] ; mov edx, dest
                                 ; mov r8, QWORD packed ; xor r9d, r9d
-                                ; mov rax, QWORD helper ; call rax
+                                );
+                                call_helper!(helper);
+                                dynasm!(ops
                                 ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
                                 ; test eax, eax ; jz =>read_miss);
                         }
@@ -2400,7 +2445,9 @@ mod x64 {
                             ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
                             ; mov rcx, QWORD [rsp+32] ; mov edx, dest
                             ; mov r8d, object ; mov r9d, key
-                            ; mov rax, QWORD helper ; call rax
+                            );
+                            call_helper!(helper);
+                            dynasm!(ops
                             ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
                             ; test eax, eax ; jz =>read_miss
                             ; =>done);
@@ -2437,11 +2484,14 @@ mod x64 {
                             Codegen::A => {
                                 dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
                                 ; mov rcx, QWORD [rsp+32] ; mov edx, dest ; mov r8d, object ; mov r9d, key
-                                ; mov rax, QWORD helper ; call rax
+                                );
+                                call_helper!(helper);
+                                dynasm!(ops
                                 ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48] ; test eax, eax)
                             }
                             Codegen::B => {
                                 stencil_count += 1;
+                                relocations.push((ops.offset().0 as u32 + 33, helper));
                                 stencil(
                                     &mut ops,
                                     B_READ_CALL,
@@ -2455,6 +2505,7 @@ mod x64 {
                             }
                             Codegen::C => {
                                 stencil_count += 1;
+                                relocations.push((ops.offset().0 as u32 + 33, helper));
                                 c_read(&mut ops, dest, object, key, helper, read_miss);
                             }
                         }
@@ -2516,7 +2567,9 @@ mod x64 {
                     } else {
                         dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
                             ; mov rcx, QWORD [rsp+32] ; mov edx, dest ; mov r8, QWORD operands ; mov r9d, negate
-                            ; mov rax, QWORD helper ; call rax
+                            );
+                            call_helper!(helper);
+                            dynasm!(ops
                             ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
                             ; test eax, eax ; jz =>fallback);
                     }
@@ -2628,7 +2681,9 @@ mod x64 {
                             ; mov rdx, QWORD dest_offsets
                             ; mov r8, QWORD source_offsets
                             ; mov r9, QWORD site
-                            ; mov rax, QWORD helper ; call rax
+                            );
+                            call_helper!(helper);
+                            dynasm!(ops
                             ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
                             ; test eax, eax ; jnz =>labels[&successor_pc]);
                     }
@@ -2792,7 +2847,9 @@ mod x64 {
                     }
                     dynasm!(ops ; mov rcx, QWORD [rsp+32] ; mov r8, QWORD [rsp+56]
                         ; mov DWORD [r8+helper_remaining_offset], edx ; mov edx, pc as i32
-                        ; mov rax, QWORD call ; call rax
+                        );
+                        call_helper!(call);
+                        dynasm!(ops
                         ; mov edx, DWORD [rsp+48]);
                     emit_effect_exit(
                         &mut ops,
@@ -2912,7 +2969,9 @@ mod x64 {
                         dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
                             ; mov rcx, QWORD [rsp+32] ; mov edx, object ; mov r8d, value
                             ; mov r9, QWORD packed
-                            ; mov rax, QWORD helper ; call rax
+                            );
+                            call_helper!(helper);
+                            dynasm!(ops
                             ; test eax, eax ; jnz =>done_restore);
                         if is_set {
                             dynasm!(ops ; mov rcx, QWORD [rsp+40]
@@ -2920,7 +2979,9 @@ mod x64 {
                                 ; mov r8, QWORD [rax+name_index*8+data_off]
                                 ; mov rcx, QWORD [rsp+32] ; mov rdx, QWORD site
                                 ; mov r9, QWORD slots
-                                ; mov rax, QWORD mega_helper ; call rax
+                                );
+                                call_helper!(mega_helper);
+                                dynasm!(ops
                                 ; test eax, eax ; jz =>miss_restore);
                         } else {
                             dynasm!(ops ; jmp =>miss_restore);
@@ -2953,7 +3014,9 @@ mod x64 {
                                 ; cmp DWORD [rsp+48], BYTE 0 ; cmovz rax, r10 ; or r8, rax);
                         }
                         dynasm!(ops ; mov eax, DWORD [rsp+48] ; mov DWORD [r9+helper_remaining_offset], eax
-                            ; mov rax, QWORD combined ; call rax
+                            );
+                            call_helper!(combined);
+                            dynasm!(ops
                             ; mov edx, DWORD [rsp+48]
                             ; test eax, eax ; jnz =>miss
                             ; mov rcx, QWORD [rsp+40]);
@@ -2961,7 +3024,9 @@ mod x64 {
                         dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
                             ; mov rcx, QWORD [rsp+32] ; mov edx, object ; mov r8d, value
                             ; mov r9, QWORD packed
-                            ; mov rax, QWORD helper ; call rax
+                            );
+                            call_helper!(helper);
+                            dynasm!(ops
                             ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
                             ; test eax, eax ; jz =>miss);
                     }
@@ -3120,7 +3185,9 @@ mod x64 {
                             dynasm!(ops ; mov rdx, QWORD [rcx+r]);
                         }
                         let empty = Value::empty().as_raw_bits() as i64;
-                        dynasm!(ops ; mov rcx, rax ; mov r8d, op ; mov rax, QWORD helper ; call rax
+                        dynasm!(ops ; mov rcx, rax ; mov r8d, op );
+                            call_helper!(helper);
+                            dynasm!(ops
                             ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
                             ; mov r8, QWORD empty ; cmp rax, r8 ; je =>fallback
                             ; mov QWORD [rcx+d], rax);
@@ -3624,7 +3691,9 @@ mod x64 {
                     if direct_gc {
                         let helper = gc_helper as *const () as i64;
                         dynasm!(ops ; =>label ; mov rcx, QWORD [rsp+32] ; mov edx, pc as i32
-                            ; mov rax, QWORD helper ; call rax
+                            );
+                            call_helper!(helper);
+                            dynasm!(ops
                             ; mov rax, QWORD ((2u64 << 32) | pc as u64) as i64
                             ; add rsp, BYTE 72 ; ret);
                     } else {
@@ -3655,7 +3724,9 @@ mod x64 {
                         Ok(bits) => dynasm!(ops ; mov rdx, QWORD bits),
                         Err(r) => dynasm!(ops ; mov rdx, QWORD [rcx+r]),
                     }
-                    dynasm!(ops ; mov rcx, rax ; mov r8d, op ; mov rax, QWORD helper ; call rax
+                    dynasm!(ops ; mov rcx, rax ; mov r8d, op );
+                            call_helper!(helper);
+                            dynasm!(ops
                         ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
                         ; mov r8, QWORD empty ; cmp rax, r8 ; je =>fallback
                         ; mov QWORD [rcx+dest], rax);
@@ -3691,7 +3762,9 @@ mod x64 {
                     }
                     dynasm!(ops ; =>helper_path ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
                         ; mov rcx, QWORD [rsp+32] ; mov edx, dest ; mov r8, QWORD operands ; mov r9d, negate
-                        ; mov rax, QWORD helper ; call rax
+                        );
+                        call_helper!(helper);
+                        dynasm!(ops
                         ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
                         ; test eax, eax ; jz =>fallback);
                     match after {
@@ -3702,7 +3775,9 @@ mod x64 {
                 ColdBlock::HelperRead { label, fallback, dest, arg1, arg2, helper, after } => {
                     dynasm!(ops ; =>label ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
                         ; mov rcx, QWORD [rsp+32] ; mov edx, dest ; mov r8d, arg1 ; mov r9d, arg2
-                        ; mov rax, QWORD helper ; call rax
+                        );
+                        call_helper!(helper);
+                        dynasm!(ops
                         ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
                         ; test eax, eax ; jz =>fallback);
                     match after {
@@ -3712,7 +3787,9 @@ mod x64 {
                 }
                 ColdBlock::LogNot { label, dest, source, helper, after } => {
                     dynasm!(ops ; =>label ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
-                        ; mov rcx, QWORD [rcx+source] ; mov rax, QWORD helper ; call rax
+                        ; mov rcx, QWORD [rcx+source] );
+                            call_helper!(helper);
+                            dynasm!(ops
                         ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
                         ; mov QWORD [rcx+dest], rax);
                     match after {
@@ -3737,7 +3814,9 @@ mod x64 {
                         ; cmp r8d, 0x8001 ; je =>smi_path
                         ; and r8d, 0xfffd ; cmp r8d, 0x8004 ; je =>false_value
                         ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
-                        ; mov rcx, rax ; mov rax, QWORD helper ; call rax
+                        ; mov rcx, rax );
+                            call_helper!(helper);
+                            dynasm!(ops
                         ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
                         ; test eax, eax ; jz =>false_value ; jmp =>truthy
                         ; =>smi_path ; test eax, eax ; jz =>false_value ; jmp =>truthy);
@@ -3765,7 +3844,9 @@ mod x64 {
                         dynasm!(ops
                             ; mov rcx, QWORD [rsp+32] ; mov r8, QWORD [rsp+56]
                             ; mov DWORD [r8+helper_remaining_offset], edx ; mov edx, pc as i32
-                            ; mov rax, QWORD effectful ; call rax
+                            );
+                            call_helper!(effectful);
+                            dynasm!(ops
                             ; mov edx, DWORD [rsp+48]);
                     }
                     emit_effect_exit(&mut ops, successor, None, after_pc, None, None);
@@ -3794,13 +3875,30 @@ mod x64 {
                 ; mov QWORD [rsp+64], rax
                 ; test rdx, rdx ; jz >direct_link_exit
                 ; mov r8, rax ; mov rcx, QWORD [rsp+32] ; mov rdx, QWORD [rsp+56]
-                ; mov rax, QWORD helper ; call rax
+                );
+                call_helper!(helper);
+                dynasm!(ops
                 ; test rax, rax ; jz >direct_link_exit
                 ; mov rcx, rax ; mov rdx, QWORD [rsp+64] ; shr rdx, BYTE 40
                 ; mov r9, QWORD [rsp+56] ; jmp QWORD [r9+target]
                 ; direct_link_exit: ; mov rax, QWORD [rsp+64] ; add rsp, BYTE 72 ; ret);
         }
-        let code = ops.finalize().ok()?;
+        let mut code = ops.finalize().ok()?;
+        if !pool.is_empty() {
+            while !code.len().is_multiple_of(8) {
+                code.push(0xcc);
+            }
+            let pool_base = code.len();
+            for (disp_offset, index) in &pool_patches {
+                let disp = (pool_base + index * 8) as i64 - (*disp_offset as i64 + 4);
+                code[*disp_offset..*disp_offset + 4]
+                    .copy_from_slice(&(disp as i32).to_le_bytes());
+            }
+            for (index, addr) in pool.iter().enumerate() {
+                relocations.push(((pool_base + index * 8) as u32, *addr));
+                code.extend_from_slice(&addr.to_le_bytes());
+            }
+        }
         static DUMPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         if *DUMP.get_or_init(|| std::env::var_os("BRIMSTONE_JIT_DUMP").is_some())
             && DUMPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8
@@ -3824,6 +3922,7 @@ mod x64 {
                 code.entries = entries;
                 code.entry_is_function = is_function;
                 code.accepts_links = direct_link;
+                code.relocations = relocations;
                 code
             });
         if let (Some(generated), Some(published)) = (generated, published) {
@@ -3915,6 +4014,7 @@ mod x64 {
             entry,
             entry_is_function: false,
             accepts_links: false,
+            relocations: Vec::new(),
         })
     }
 
