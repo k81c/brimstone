@@ -4150,8 +4150,83 @@ mod x64 {
                     }
                 }
                 Route::Jump => {
-                    let target = pc.checked_add_signed(get_jump_offset(function, instr)?)?;
-                    if let Some(target_label) = labels.get(&target) {
+                    let mut target = pc.checked_add_signed(get_jump_offset(function, instr)?)?;
+                    // Jump threading: follow Jump->Jump chains, and
+                    // when the final target is a JumpTrue/JumpFalse,
+                    // emit a copy of the branch test here instead of
+                    // jumping to it (garuby opt-5 analogue). The
+                    // branch instruction remains for other entries.
+                    let mut threaded_branch = None;
+                    if !collect_stats {
+                        for _ in 0..8 {
+                            let Ok(idx) = instructions
+                                .binary_search_by_key(&target, |(_, p, _)| *p)
+                            else {
+                                break;
+                            };
+                            let (target_instr, target_pc, target_route) = instructions[idx];
+                            if target_route == Route::Jump {
+                                let Some(next) = get_jump_offset(function, target_instr)
+                                    .and_then(|delta| target_pc.checked_add_signed(delta))
+                                else {
+                                    break;
+                                };
+                                if next == target {
+                                    break;
+                                }
+                                target = next;
+                                continue;
+                            }
+                            if target_route == Route::Branch
+                                && matches!(
+                                    target_instr.opcode(),
+                                    OpCode::JumpTrue | OpCode::JumpFalse
+                                )
+                                && instructions.get(idx + 1).is_some()
+                                && let Some(delta) =
+                                    get_jump_offset(function, target_instr)
+                                && let Some(branch_target) =
+                                    target_pc.checked_add_signed(delta)
+                                && labels.contains_key(&branch_target)
+                            {
+                                threaded_branch =
+                                    Some((idx, target_pc, branch_target));
+                            }
+                            break;
+                        }
+                    }
+                    if let Some((branch_idx, branch_pc, branch_target)) = threaded_branch {
+                        let branch_instr = instructions[branch_idx].0;
+                        let c = i32::try_from(
+                            branch_instr.get_raw_operand_signed(0).checked_mul(8)?,
+                        )
+                        .ok()?;
+                        let budget_label = ops.new_dynamic_label();
+                        cold.push(ColdBlock::Budget {
+                            label: budget_label,
+                            pc: branch_pc,
+                            refund: 0,
+                        });
+                        let taken = labels[&branch_target];
+                        let fallthrough = labels[&instructions[branch_idx + 1].1];
+                        let (on_true, on_false) =
+                            if branch_instr.opcode() == OpCode::JumpTrue {
+                                (taken, fallthrough)
+                            } else {
+                                (fallthrough, taken)
+                            };
+                        dynasm!(ops ; dec edx ; js =>budget_label);
+                        if bool_known.contains(&c) {
+                            dynasm!(ops ; mov eax, DWORD [rcx+c] ; test eax, eax
+                                ; je =>on_false ; jmp =>on_true);
+                        } else {
+                            let branch_label = labels[&branch_pc];
+                            dynasm!(ops ; mov rax, QWORD [rcx+c] ; mov r8, rax
+                                ; shr r8, BYTE 48 ; cmp r8d, 0x8003
+                                ; jne =>branch_label
+                                ; test eax, eax ; je =>on_false ; jmp =>on_true);
+                        }
+                    } else if let Some(target_label) = labels.get(&target) {
                         if collect_stats && target < pc {
                             dynasm!(ops ; mov r8, QWORD [rsp+56] ; inc QWORD [r8 + backedges_offset]);
                             let skip = ops.new_dynamic_label();
