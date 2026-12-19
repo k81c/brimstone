@@ -2445,6 +2445,12 @@ mod x64 {
         // compare/operate against the immediate directly, the
         // supernode effect without a fused stencil.
         let mut imm_known: std::collections::HashMap<i32, i32> = Default::default();
+        // Same-block property-read CSE (garuby ivar-2 analogue):
+        // (object slot, cache index) -> slot holding the value.
+        // Only the most recent read is kept, because a miss helper
+        // (getter) could mutate other properties; any helper,
+        // store, or call clears it.
+        let mut cse_reads: std::collections::HashMap<(i32, usize), i32> = Default::default();
         for (index, &(instr, pc, route)) in instructions.iter().enumerate() {
             let label = labels[&pc];
             if index == 0
@@ -2454,6 +2460,7 @@ mod x64 {
                 smi_known.clear();
                 bool_known.clear();
                 imm_known.clear();
+                cse_reads.clear();
             }
             if osr_entries.binary_search(&pc).is_ok() {
                 entries.push(EntrySite::new(pc, false, ops.offset().0));
@@ -2653,7 +2660,24 @@ mod x64 {
                 }
                 Route::SlotAccess => {
                     let dest = reg(0)?;
-                    if instr.opcode() == OpCode::GetNamedProperty {
+                    let cse_source = if instr.opcode() == OpCode::GetNamedProperty
+                        && tier.is_none()
+                        && !collect_stats
+                    {
+                        reg(1).and_then(|object| {
+                            cse_reads
+                                .get(&(object, instr.get_raw_operand_unsigned(3)))
+                                .copied()
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(source) = cse_source {
+                        if source != dest {
+                            dynasm!(ops ; mov rax, QWORD [rcx+source]
+                                ; mov QWORD [rcx+dest], rax);
+                        }
+                    } else if instr.opcode() == OpCode::GetNamedProperty {
                         let object = reg(1)?;
                         let cache_index = instr.get_raw_operand_unsigned(3);
                         let helper = read_helper as *const () as i64;
@@ -4407,6 +4431,48 @@ mod x64 {
                 });
             }
             {
+                // CSE maintenance (see cse_reads declaration).
+                if route == Route::SlotAccess
+                    && instr.opcode() == OpCode::GetNamedProperty
+                {
+                    cse_reads.clear();
+                    if let (Some(dest), Some(object)) = (reg(0), reg(1))
+                        && dest != object
+                    {
+                        cse_reads.insert(
+                            (object, instr.get_raw_operand_unsigned(3)),
+                            dest,
+                        );
+                    }
+                } else if route.uses_helper()
+                    || matches!(
+                        route,
+                        Route::Call
+                            | Route::GeneralCall
+                            | Route::Effectful
+                            | Route::Store
+                            | Route::DenseStore
+                    )
+                {
+                    cse_reads.clear();
+                } else if instr.num_operands() > 0
+                    && let Some(written) = reg(0)
+                    && !matches!(
+                        route,
+                        Route::Branch
+                            | Route::TruthinessBranch
+                            | Route::Jump
+                            | Route::Return
+                            | Route::Raise
+                            | Route::Suspend
+                            | Route::CheckEmpty
+                            | Route::Vm
+                    )
+                {
+                    cse_reads.retain(|(object, _), value| {
+                        *object != written && *value != written
+                    });
+                }
                 // Fact update: unconditional producers set a fact,
                 // any other write to a slot drops it. Store/Branch/
                 // Jump/Return/Raise/Suspend/CheckEmpty write no slot.
