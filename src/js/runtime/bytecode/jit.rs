@@ -1042,6 +1042,10 @@ mod x64 {
         // Absolute helper addresses in the code (pool entries and
         // stencil immediates), for persistent-cache relocation.
         relocations: Vec<(u32, i64)>,
+        /// Named-property sites (pc, cache index, is_store) whose
+        /// JIT inline cache can be seeded from the interpreter's
+        /// cache at compile time (IC-seeded versioning).
+        pub seeds: Vec<(usize, usize, bool)>,
     }
     #[cfg(target_os = "windows")]
     impl Drop for Code {
@@ -1973,6 +1977,18 @@ mod x64 {
         let instructions: Vec<_> = InstructionIterator::new(bytes)
             .map(|(instr, pc)| (instr, pc, route(instr, tier, pc, allowed_call_pc)))
             .collect();
+        let seeds: Vec<(usize, usize, bool)> = instructions
+            .iter()
+            .filter_map(|(instr, pc, _)| match instr.opcode() {
+                OpCode::GetNamedProperty => {
+                    Some((*pc, instr.get_raw_operand_unsigned(3) as usize, false))
+                }
+                OpCode::SetNamedProperty | OpCode::DefineNamedProperty => {
+                    Some((*pc, instr.get_raw_operand_unsigned(3) as usize, true))
+                }
+                _ => None,
+            })
+            .collect();
         if instructions.len() > 4096 {
             return None;
         }
@@ -2171,6 +2187,7 @@ mod x64 {
                     code.entries = cached.entries;
                     code.entry_is_function = cached.entry_is_function;
                     code.accepts_links = cached.accepts_links;
+                    code.seeds = seeds.clone();
                     code
                 });
             }
@@ -4527,6 +4544,7 @@ mod x64 {
                 code.entry_is_function = is_function;
                 code.accepts_links = direct_link;
                 code.relocations = relocations;
+                code.seeds = seeds;
                 code
             });
         if result.is_some()
@@ -4624,6 +4642,7 @@ mod x64 {
             entry_is_function: false,
             accepts_links: false,
             relocations: Vec::new(),
+            seeds: Vec::new(),
         })
     }
 

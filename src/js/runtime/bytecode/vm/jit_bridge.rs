@@ -85,6 +85,124 @@ fn fill_ic(
     vm.jit.ic_table[slot] = entry;
 }
 
+/// IC-seeded versioning: at compile time the interpreter cache
+/// already knows each named-property site's shape(s) from warmup
+/// execution. Seed the JIT inline cache from it so the first
+/// native iterations hit instead of paying helper fills, and a
+/// recompiled body (eviction, GC) starts warm. Entries mirror
+/// exactly what the read/store helpers fill; generated code
+/// revalidates shape and guard per use, and the table is cleared
+/// on GC, so a stale seed can only miss.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn seed_ic_from_caches(
+    vm: &mut VM,
+    function: HeapPtr<BytecodeFunction>,
+    code_id: u64,
+    seeds: &[(usize, usize, bool)],
+) {
+    if code_id >= 0xff_ffff {
+        return;
+    }
+    let Some(caches) = function.caches_ptr() else {
+        return;
+    };
+    fn location_bits(location: CachedPropertyLocation) -> u32 {
+        match location {
+            CachedPropertyLocation::Inline { byte_offset } => u32::from(byte_offset),
+            CachedPropertyLocation::External { byte_offset } => {
+                u32::from(byte_offset) | (1 << 16)
+            }
+        }
+    }
+    for &(pc, cache_index, is_store) in seeds {
+        if cache_index >= caches.len() {
+            continue;
+        }
+        let mut entries = [Cache::Uninitialized; 4];
+        let count = match caches.get(cache_index) {
+            Cache::Polymorphic(poly) => {
+                let slice = poly.as_slice();
+                entries[..slice.len()].copy_from_slice(slice);
+                slice.len()
+            }
+            single => {
+                entries[0] = single;
+                1
+            }
+        };
+        for entry in &entries[..count] {
+            let seeded = if is_store {
+                match entry {
+                    Cache::SetNamedProperty(SetNamedPropertyCache::Own {
+                        shape,
+                        location,
+                        is_accessor: false,
+                    }) => Some((shape.as_ptr().addr(), 0, 0, location_bits(*location))),
+                    Cache::SetNamedProperty(SetNamedPropertyCache::TransitionStore {
+                        shape,
+                        guard,
+                        new_shape,
+                        location,
+                    }) if guard.is_none_or(|guard| guard.is_valid()) => {
+                        let bits = match location {
+                            crate::runtime::transitions::PropertyLocation::Inline {
+                                byte_offset,
+                            } => u32::from(*byte_offset) | (1 << 22),
+                            crate::runtime::transitions::PropertyLocation::ExternalArray {
+                                index,
+                            } => u32::from(*index) | (1 << 16) | (1 << 22),
+                        };
+                        Some((
+                            shape.as_ptr().addr(),
+                            new_shape.as_ptr().addr(),
+                            guard.map_or(0, |guard| guard.inner_ptr()),
+                            bits,
+                        ))
+                    }
+                    _ => None,
+                }
+            } else {
+                match entry {
+                    Cache::GetNamedProperty(GetNamedPropertyCache::Own {
+                        shape,
+                        location,
+                        is_accessor: false,
+                    }) => Some((shape.as_ptr().addr(), 0, 0, location_bits(*location))),
+                    Cache::GetNamedProperty(GetNamedPropertyCache::Proto {
+                        shape,
+                        guard,
+                        proto,
+                        location,
+                        is_accessor: false,
+                    }) => Some((
+                        shape.as_ptr().addr(),
+                        proto.as_ptr().addr(),
+                        guard.inner_ptr(),
+                        location_bits(*location),
+                    )),
+                    _ => None,
+                }
+            };
+            if let Some((shape, proto, guard, location)) = seeded {
+                fill_ic(
+                    vm,
+                    code_id,
+                    pc,
+                    8,
+                    super::jit_state::IcEntry {
+                        key: (code_id << 32) | pc as u64,
+                        shape,
+                        proto,
+                        guard,
+                        location,
+                        _pad: 0,
+                    },
+                );
+            }
+        }
+    }
+}
+
 /// Megamorphic own-property read: the interpreter cache gives up
 /// after four shapes (Cache::Failed), so a site seeing more shapes
 /// would exit to the interpreter forever. This helper derives the
@@ -2578,6 +2696,9 @@ impl VM {
                         }
                     {
                         first_entry_start = Some(std::time::Instant::now());
+                    }
+                    if self.cx().options.jit_read_tier.is_none() && !self.jit.stats_enabled {
+                        seed_ic_from_caches(self, function, code.id, &code.seeds);
                     }
                     if let Some(old) = self.jit.code.insert(base, code, &mut self.jit.stats) {
                         // A discarded entry must warm up again. An active caller
