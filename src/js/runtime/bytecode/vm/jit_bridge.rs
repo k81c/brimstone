@@ -3589,7 +3589,79 @@ fn jit_map_set_op(
     if !receiver.is_object() {
         return None;
     }
+    // Fast path without handles. Handles created here would otherwise
+    // accumulate in the caller's handle scope (one block per 512
+    // handles, all scanned by every GC), which dominated this helper's
+    // cost. The string hash_code is already cached on flat strings, so
+    // the remaining per-call work is the table probe; only an
+    // unflattened concat key (flattening may allocate) or a full table
+    // (insertion may grow) needs the scoped path below. No allocation
+    // happens on the fast path, so raw receiver/key/value stay valid.
+    let key_value = if arg0.is_string() {
+        arg0.as_string()
+            .as_flat_if_available()
+            .map(|flat| Value::from(flat.as_string()))
+    } else {
+        Some(arg0)
+    };
+    // Outer None means "take the scoped path"; Some(None) is a miss
+    // for the generic call (wrong receiver kind).
+    let fast: Option<Option<Value>> = key_value.and_then(|key_value| {
+        // Stack-fixed handle: ValueCollectionKey::from only flattens,
+        // which is a no-op for the already-flat key above.
+        let key = ValueCollectionKey::from(Handle::<Value>::from_fixed_non_heap_ptr(&key_value)).ok()?;
+        let object = receiver.as_object();
+        match op {
+            // Map get / has / delete / set
+            0..=3 if object.shape_ptr().kind() == HeapItemKind::MapObject => {
+                let map = object.cast::<MapObject>();
+                let mut data = map.map_data();
+                match op {
+                    0 => Some(Some(
+                        data.get(&key).copied().unwrap_or_else(Value::undefined),
+                    )),
+                    1 => Some(Some(Value::bool(data.contains_key(&key)))),
+                    2 => Some(Some(Value::bool(data.remove(&key)))),
+                    _ if data.num_entries_used() < data.capacity() => {
+                        data.insert_without_growing(key, arg1);
+                        Some(Some(receiver))
+                    }
+                    _ => match data.get_mut(&key) {
+                        Some(slot) => {
+                            *slot = arg1;
+                            Some(Some(receiver))
+                        }
+                        // Full table, new key: scoped path grows it.
+                        None => None,
+                    },
+                }
+            }
+            // Set has / delete / add
+            4..=6 if object.shape_ptr().kind() == HeapItemKind::SetObject => {
+                let set = object.cast::<SetObject>();
+                let mut data = set.set_data_ptr();
+                match op {
+                    4 => Some(Some(Value::bool(data.contains(&key)))),
+                    5 => Some(Some(Value::bool(data.remove(&key)))),
+                    // Adding an already-present element never writes a
+                    // new entry, so it is safe even when the table is
+                    // full; a genuinely new element takes the scoped
+                    // path, which grows the table if needed.
+                    _ if data.contains(&key) => Some(Some(receiver)),
+                    _ => None,
+                }
+            }
+            _ => Some(None),
+        }
+    });
+    if let Some(result) = fast {
+        return result;
+    }
+    // Scoped path: concat key flattening and/or table growth may
+    // allocate. The guard pops every handle created below; the result
+    // is a raw Value read after any allocation, so it stays valid.
     let cx = vm.cx();
+    handle_scope_guard!(cx);
     let receiver_handle = receiver.to_handle(cx);
     let arg0_handle = arg0.to_handle(cx);
     match op {

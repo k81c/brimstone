@@ -1343,6 +1343,64 @@ fn map_set_builtin_inline_cache() {
 }
 
 #[test]
+fn map_set_string_key_fast_path() {
+    // Fresh flat string keys take the no-handle fast path; a new
+    // entry stores the caller's own key object. Growth past
+    // capacity, delete/reinsert, long and two-byte keys keep
+    // generic semantics.
+    let script = r#"
+        function check(name, cond) { if (!cond) throw Error("FAIL " + name); }
+        const src = [];
+        for (let i = 0; i < 50; i++) src.push("xxk" + i + "yy");
+        let out = 0;
+        for (let k = 0; k < 200; k++) {
+            const m = new Map(), s = new Set();
+            for (let i = 0; i < 200; i++) {
+                const key = src[i % 50].slice(2, 2 + ("k" + (i % 50)).length);
+                m.set(key, (m.get(key) || 0) + i);
+                s.add(src[i % 50].slice(2, 2 + ("k" + (i % 50)).length));
+            }
+            check("size", m.size === 50 && s.size === 50);
+            out += m.get("k7") % 97;
+        }
+        // Stored key identity is the caller's object, even when an
+        // equal string was probed earlier.
+        const m2 = new Map();
+        const warm = "xxidentityyy".slice(2, 10);
+        m2.set(warm, 1);
+        m2.delete("identity");
+        const mine = "xxidentityyy".slice(2, 10);
+        m2.set(mine, 2);
+        check("key identity", [...m2.keys()][0] === mine);
+        const s2 = new Set();
+        s2.add("xxidentityyy".slice(2, 10));
+        s2.delete("identity");
+        s2.add(mine);
+        check("set identity", [...s2][0] === mine);
+        // Growth / rehash and delete-reinsert cycles.
+        const big = new Map(), bigSet = new Set();
+        for (let i = 0; i < 500; i++) { big.set("key" + i, i); bigSet.add("key" + i); }
+        for (let i = 0; i < 500; i += 2) { big.delete("key" + i); bigSet.delete("key" + i); }
+        for (let i = 0; i < 500; i += 2) { big.set("key" + i, i * 10); bigSet.add("key" + i); }
+        check("growth", big.size === 500 && bigSet.size === 500);
+        check("growth values", big.get("key4") === 40 && big.get("key5") === 5);
+        const long = "x".repeat(100) + "tail";
+        big.set(long, 7);
+        check("long key", big.get("x".repeat(100) + "tail") === 7);
+        big.set("\u65e5\u672c\u8a9e", 8);
+        check("two-byte key", big.get("\u65e5\u672c\u8a9e") === 8);
+        if (out <= 0) throw Error("out " + out);
+    "#;
+    run(script, false, false);
+    with_test_context(
+        OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(true),
+        |mut cx| {
+            eval_checked(cx, script);
+        },
+    );
+}
+
+#[test]
 fn callback_fusion_sort_comparator_stub() {
     // Phase 3 sort fusion: dense-array sort with a small pure
     // comparator runs the Rust merge driver with a native
