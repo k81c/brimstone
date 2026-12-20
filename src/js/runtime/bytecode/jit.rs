@@ -5296,7 +5296,7 @@ mod x64 {
         let nonleaf = direct_gc || has_helper || collect_stats || direct_link;
         // Persistent cache: helper identity is the position in this
         // list, constructed identically on store and load.
-        let helper_identities: [i64; 27] = [
+        let helper_identities: [i64; 29] = [
             read_helper as *const () as i64,
             index_helper as *const () as i64,
             scope_helper as *const () as i64,
@@ -5324,6 +5324,8 @@ mod x64 {
             jit_bridge::jit_split_join_call as *const () as i64,
             jit_bridge::jit_regexp_call as *const () as i64,
             jit_bridge::jit_number_call as *const () as i64,
+            jit_bridge::jit_to_string_fast as *const () as i64,
+            jit_bridge::jit_string_add as *const () as i64,
         ];
         let cache_key = {
             static EXE: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
@@ -5464,6 +5466,9 @@ mod x64 {
                 rhs: Result<i64, i32>,
                 op: i32,
                 after: Option<dynasmrt::DynamicLabel>,
+                // Add with a string operand takes the dedicated
+                // concat helper before the numeric slow path.
+                string_add: bool,
             },
             NumberHelper {
                 label: dynasmrt::DynamicLabel,
@@ -7552,6 +7557,43 @@ mod x64 {
                             ; jmp =>labels[&successor_pc]
                             ; =>slow);
                     }
+                    if instr.opcode() == OpCode::ToString
+                        && tier.is_none()
+                        && !collect_stats
+                        && let Some((_, successor_pc, _)) = instructions.get(index + 1)
+                    {
+                        // Template interpolation ToString: a string
+                        // operand copies in generated code, other
+                        // primitives convert in the dedicated
+                        // helper; objects/Symbols fall through to
+                        // the generic effectful path below.
+                        let dest = reg(0)?;
+                        let source = reg(1)?;
+                        let successor_pc = *successor_pc;
+                        let slow = ops.new_dynamic_label();
+                        let helper_path = ops.new_dynamic_label();
+                        let string_kind =
+                            crate::runtime::HeapItemKind::StringValue as i8;
+                        dynasm!(ops
+                            ; mov rax, QWORD [rcx+source]
+                            ; mov r8, rax ; shr r8, BYTE 48
+                            ; test r8d, r8d ; jnz =>helper_path
+                            ; mov r8, QWORD [rax]
+                            ; cmp BYTE [r8+16], string_kind ; jne =>slow
+                            ; mov QWORD [rcx+dest], rax
+                            ; jmp =>labels[&successor_pc]
+                            ; =>helper_path
+                            ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
+                            ; mov rcx, QWORD [rsp+32] ; mov edx, dest
+                            ; mov r8d, source ; xor r9d, r9d
+                            );
+                        let helper = jit_bridge::jit_to_string_fast as *const () as i64;
+                        call_helper!(helper);
+                        dynasm!(ops
+                            ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
+                            ; test eax, eax ; jnz =>labels[&successor_pc]
+                            ; =>slow);
+                    }
                     let successor = instructions.get(index + 1).copied();
                     let can_resume =
                         successor.is_some_and(|(instr, pc, route)| can_resume_at(instr, pc, route));
@@ -8939,6 +8981,7 @@ mod x64 {
                     fallback: miss_target,
                     dest: reg(0)?,
                     lhs: reg(1)?,
+                    string_add: op == 3 && numeric_miss.is_some(),
                     rhs: if immediate {
                         Ok(Value::number(instr.get_raw_operand_signed(2) as i32).as_raw_bits()
                             as i64)
@@ -9290,8 +9333,54 @@ mod x64 {
                         dynasm!(ops ; mov eax, pc as i32 ; jmp =>shared);
                     }
                 }
-                ColdBlock::Numeric { label, fallback, dest, lhs, rhs, op, after } => {
+                ColdBlock::Numeric { label, fallback, dest, lhs, rhs, op, after, string_add } => {
                     dynasm!(ops ; =>label);
+                    if string_add && let Err(rhs_slot) = rhs {
+                        // String concatenation (template chains,
+                        // `s += ...`): the SMI stencil already
+                        // missed, so this check costs numeric code
+                        // nothing. One operand must be a string and
+                        // the other a string or non-pointer
+                        // primitive; the helper revalidates and
+                        // returns 0 before any side effect for
+                        // object/Symbol operands, falling through
+                        // to the numeric slow path and generic miss.
+                        let string_kind =
+                            crate::runtime::HeapItemKind::StringValue as i8;
+                        let concat = ops.new_dynamic_label();
+                        let numeric_path = ops.new_dynamic_label();
+                        let rhs_check = ops.new_dynamic_label();
+                        dynasm!(ops
+                            ; mov rax, QWORD [rcx+lhs]
+                            ; mov r8, rax ; shr r8, BYTE 48
+                            ; test r8d, r8d ; jnz =>rhs_check
+                            ; mov r8, QWORD [rax]
+                            ; cmp BYTE [r8+16], string_kind ; je =>concat
+                            ; =>rhs_check
+                            ; mov rax, QWORD [rcx+rhs_slot]
+                            ; mov r8, rax ; shr r8, BYTE 48
+                            ; test r8d, r8d ; jnz =>numeric_path
+                            ; mov r8, QWORD [rax]
+                            ; cmp BYTE [r8+16], string_kind ; jne =>numeric_path
+                            ; mov rax, QWORD [rcx+lhs]
+                            ; shr rax, BYTE 48
+                            ; test eax, eax ; jz =>numeric_path
+                            ; =>concat
+                            ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
+                            ; mov rcx, QWORD [rsp+32] ; mov edx, dest
+                            ; mov r8d, lhs ; mov r9d, rhs_slot
+                            );
+                        let helper = jit_bridge::jit_string_add as *const () as i64;
+                        call_helper!(helper);
+                        dynasm!(ops
+                            ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
+                            ; test eax, eax ; jz =>numeric_path);
+                        match after {
+                            Some(after) => dynasm!(ops ; jmp =>after),
+                            None => dynasm!(ops ; jmp =>trap),
+                        }
+                        dynasm!(ops ; =>numeric_path);
+                    }
                     emit_numeric_inline(&mut ops, dest, lhs, rhs, op, fallback, after, trap);
                 }
                 ColdBlock::NumberHelper { label, fallback, dest, lhs, rhs, op, after } => {

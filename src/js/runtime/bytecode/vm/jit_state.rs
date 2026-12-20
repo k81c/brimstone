@@ -244,6 +244,10 @@ pub(super) struct JitState {
     pub(super) admission_epoch: u64,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) string_units: [Option<HeapPtr<crate::runtime::string_value::FlatString>>; 256],
+    /// Cached decimal strings for SMI 0..256 (template interpolation
+    /// of indices/ages); weak like string_units, cleared on GC.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) smi_strings: [Option<HeapPtr<crate::runtime::string_value::FlatString>>; 256],
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) code: super::super::code_cache::CodeCache,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -328,6 +332,8 @@ impl JitState {
             admission_epoch: 0,
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             string_units: [None; 256],
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+            smi_strings: [None; 256],
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             code: super::super::code_cache::CodeCache::new(direct_link, link == "auto"),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -511,6 +517,7 @@ impl JitState {
         self.link_recorded_entry = None;
         self.link_recorded_return = None;
         self.string_units.fill(None);
+        self.smi_strings.fill(None);
         self.inline_sites.clear();
         self.fusion_sites.clear();
         self.strkey_table.fill(StrKeyEntry::default());

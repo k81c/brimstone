@@ -781,6 +781,122 @@ unsafe extern "win64" fn jit_numeric(
     1
 }
 
+/// Primitive ToString for the ToString instruction (template
+/// interpolations): strings are handled in generated code, numbers
+/// format directly, bool/null/undefined/BigInt convert without JS.
+/// Objects (ToPrimitive may run user code) and Symbols (TypeError)
+/// return 0 with the destination untouched, so the generic
+/// effectful path executes the instruction with full semantics.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn jit_primitive_to_string_value(vm: &mut VM, value: Value) -> Option<Value> {
+    let mut cx = vm.cx();
+    if value.is_string() {
+        Some(value)
+    } else if value.is_smi() && (0..256).contains(&value.as_smi()) {
+        let index = value.as_smi() as usize;
+        if let Some(cached) = vm.jit.smi_strings[index] {
+            return Some(Value::from(cached.as_string()));
+        }
+        let result = jit_number_to_string_value(cx, value)?;
+        let string = result.as_string();
+        if string.is_flat() {
+            vm.jit.smi_strings[index] = Some(string.as_flat());
+        }
+        Some(result)
+    } else if value.is_number() {
+        jit_number_to_string_value(cx, value)
+    } else if value.is_bool() {
+        let text = if value.as_bool() { "true" } else { "false" };
+        cx.alloc_string(text).ok().map(|s| *s.as_value())
+    } else if value.is_null() {
+        cx.alloc_string("null").ok().map(|s| *s.as_value())
+    } else if value.is_undefined() {
+        cx.alloc_string("undefined").ok().map(|s| *s.as_value())
+    } else if value.is_bigint() {
+        let text = value.as_bigint().bigint().to_string();
+        cx.alloc_string(&text).ok().map(|s| *s.as_value())
+    } else {
+        None
+    }
+}
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_to_string_fast(
+    vm: *mut VM,
+    dest: i32,
+    source: i32,
+    _: i32,
+) -> u32 {
+    let vm = unsafe { &mut *vm };
+    let _scope = JitHelperHandleScope::new(vm.cx(), std::ptr::null_mut());
+    let fp = vm.fp().cast::<u8>();
+    let value = unsafe { *(fp.offset(source as isize) as *const Value) };
+    let Some(result) = jit_primitive_to_string_value(vm, value) else {
+        return 0;
+    };
+    // Allocation may have moved the frame; re-read fp before writing.
+    let fp = vm.fp().cast::<u8>();
+    unsafe { *(fp.offset(dest as isize) as *mut Value) = result };
+    1
+}
+
+/// String concatenation for Add when generated code proved one
+/// operand is a string and the other is a string or a non-pointer
+/// primitive (template literal chains and `s += ...` otherwise pay
+/// the generic effectful helper -- decode, activation capture,
+/// ToPrimitive protocol -- per fragment). The helper revalidates
+/// both operands: an object/Symbol other operand, or a length
+/// overflow, returns 0 before any side effect so the numeric-miss
+/// generic path runs (and throws) with full semantics. An empty
+/// operand returns the other string without allocating; string
+/// identity is unobservable, so this matches concat semantics.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_string_add(
+    vm: *mut VM,
+    dest: i32,
+    lhs: i32,
+    rhs: i32,
+) -> u32 {
+    let vm = unsafe { &mut *vm };
+    let cx = vm.cx();
+    let _scope = JitHelperHandleScope::new(cx, std::ptr::null_mut());
+    let fp = vm.fp().cast::<u8>();
+    let left = unsafe { *(fp.offset(lhs as isize) as *const Value) };
+    let right = unsafe { *(fp.offset(rhs as isize) as *const Value) };
+    if !left.is_string() && !right.is_string() {
+        return 0;
+    }
+    // Root both operands before any conversion allocation can move
+    // them; converted results are rooted before the next allocation.
+    let left_root = left.to_handle(cx);
+    let right_root = right.to_handle(cx);
+    let Some(left_string) = jit_primitive_to_string_value(vm, *left_root) else {
+        return 0;
+    };
+    let left_handle = left_string.to_handle(cx).as_string();
+    let Some(right_string) = jit_primitive_to_string_value(vm, *right_root) else {
+        return 0;
+    };
+    let right_handle = right_string.to_handle(cx).as_string();
+    let result = if left_handle.len() == 0 {
+        *right_handle.as_value()
+    } else if right_handle.len() == 0 {
+        *left_handle.as_value()
+    } else {
+        match crate::runtime::string_value::StringValue::concat(
+            cx,
+            left_handle,
+            right_handle,
+        ) {
+            Ok(concat) => *concat.as_value(),
+            Err(_) => return 0,
+        }
+    };
+    let fp = vm.fp().cast::<u8>();
+    unsafe { *(fp.offset(dest as isize) as *mut Value) = result };
+    1
+}
+
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 unsafe extern "win64" fn jit_load_constant(vm: *mut VM, dest: i32, index: u32, _: u32) -> u32 {
     let vm = unsafe { &mut *vm };

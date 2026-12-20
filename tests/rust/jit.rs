@@ -6937,3 +6937,119 @@ fn number_format_parse_builtin_cache() {
         },
     );
 }
+
+#[test]
+fn template_literal_string_add_fast_path() {
+    // Template interpolation ToString (string identity in generated
+    // code, primitive conversion in jit_to_string_fast) and string
+    // Add (jit_string_add concat helper) avoid the generic
+    // effectful helper per fragment. Object coercion, Symbol
+    // TypeError, and tagged templates stay generic, in order.
+    let script = r##"
+        function check(name, cond) { if (!cond) throw Error("FAIL " + name); }
+        function eq(actual, expected, name) {
+            check(name + " got " + actual, actual === expected);
+        }
+        function kernel(n) {
+            let out = 0;
+            for (let k = 0; k < n; k++) {
+                const user = { name: "user" + k, age: 20 + (k % 50), city: "Tokyo" };
+                let s = "";
+                for (let i = 0; i < 50; i++) {
+                    s += `Hello ${user.name}, age ${user.age + i}, from ${user.city}! #${i}\n`;
+                }
+                out += s.length;
+            }
+            return out;
+        }
+        eq(kernel(500), 966400, "kernel length");
+        function mixed(n) {
+            let out = "";
+            for (let i = 0; i < n; i++) {
+                const o = { toString() { return "obj" + i; } };
+                out += `a${"str"}b${i}c${1.5}d${true}e${null}f${undefined}g${10n}h${o}i${-0}j${NaN}k${Infinity}\n`;
+                out += "x" + i + "y" + (i % 7) + "z";
+                out += `${`nested${i}`}!`;
+            }
+            return out;
+        }
+        check("mixed tail", mixed(200).endsWith("nested199!"));
+        check("mixed content", mixed(3).includes("astrb2c1.5dtrueenullfundefinedg10hobj2i0jNaNkInfinity"));
+        // Coercion order: earlier interpolation converts before a
+        // later getter runs.
+        let order = [];
+        const a = { toString() { order.push("a"); return "A"; } };
+        const holder = { get x() { order.push("x"); return "X"; } };
+        let ordered = "";
+        for (let i = 0; i < 200; i++) { order = []; ordered = `${a}-${holder.x}`; }
+        eq(ordered, "A-X", "order result");
+        eq(order.join(","), "a,x", "coercion order");
+        // Exception identity from object ToString.
+        const sentinel = new Error("boom");
+        let caught = null;
+        function boom(n) {
+            let acc = "start";
+            for (let i = 0; i < n; i++) {
+                acc += `v${i}-${{ toString() { throw sentinel; } }}`;
+            }
+            return acc;
+        }
+        try { boom(200); } catch (e) { caught = e; }
+        check("exception identity", caught === sentinel);
+        // Symbol interpolation and string+Symbol throw TypeError.
+        let symErr = null;
+        function sym(n) {
+            let acc = "";
+            for (let i = 0; i < n; i++) { acc += `v${Symbol("s")}`; }
+            return acc;
+        }
+        try { sym(200); } catch (e) { symErr = e; }
+        check("symbol TypeError", symErr instanceof TypeError);
+        let ssErr = null;
+        function ss(n) {
+            let acc = "";
+            for (let i = 0; i < n; i++) { acc = "x" + Symbol(); }
+            return acc;
+        }
+        try { ss(200); } catch (e) { ssErr = e; }
+        check("str+symbol TypeError", ssErr instanceof TypeError);
+        // Object valueOf on either side of Add stays generic.
+        function ov(n) {
+            let acc = "";
+            for (let i = 0; i < n; i++) { acc = { valueOf() { return i; } } + "!"; }
+            return acc;
+        }
+        eq(ov(200), "199!", "valueOf+str");
+        function so(n) {
+            let acc = "";
+            for (let i = 0; i < n; i++) { acc = "!" + { valueOf() { return i; } }; }
+            return acc;
+        }
+        eq(so(200), "!199", "str+valueOf");
+        // Tagged templates are untouched.
+        function tag(parts, ...vals) { return parts.join("|") + "#" + vals.join(","); }
+        let tg = "";
+        for (let i = 0; i < 200; i++) { tg = tag`a${i}b${"x"}c`; }
+        eq(tg, "a|b|c#199,x", "tagged");
+        // Unicode, empty operands, BigInt on both sides.
+        let u = "";
+        for (let i = 0; i < 200; i++) { u = `é${"😀"}${i}𝄞`; }
+        eq(u, "é😀199𝄞", "unicode");
+        let em = "";
+        for (let i = 0; i < 200; i++) { em = "" + "x" + "" + i + ""; }
+        eq(em, "x199", "empty");
+        let bg = "";
+        for (let i = 0; i < 200; i++) { bg = 10n + "!" + i; }
+        eq(bg, "10!199", "bigint+str");
+        let gb = "";
+        for (let i = 0; i < 200; i++) { gb = "!" + 10n + i; }
+        eq(gb, "!10199", "str+bigint");
+    "##;
+    run(script, false, false);
+    with_test_context(
+        OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(true),
+        |mut cx| {
+            eval_checked(cx, script);
+        },
+    );
+}
