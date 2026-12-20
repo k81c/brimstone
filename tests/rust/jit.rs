@@ -1283,6 +1283,66 @@ fn callback_fusion_budget_refill_large_array() {
 }
 
 #[test]
+fn map_set_builtin_inline_cache() {
+    // Map/Set prototype methods take the builtin identity IC (bit 26)
+    // plus helper path. SameValueZero keys, subclass receivers,
+    // overridden methods, and wrong receivers must keep generic
+    // semantics. Stats mode disables the IC, so run without it.
+    let script = r#"
+        function check(name, cond) { if (!cond) throw Error("FAIL " + name); }
+        let out = 0;
+        for (let k = 0; k < 200; k++) {
+            const m = new Map(), s = new Set();
+            for (let i = 0; i < 100; i++) {
+                const key = "k" + (i % 20);
+                m.set(key, (m.get(key) || 0) + i);
+                s.add(i % 30);
+            }
+            check("map size", m.size === 20);
+            check("set size", s.size === 30);
+            check("has", m.has("k3") && !m.has("nope") && s.has(7));
+            check("delete", m.delete("k3") && !m.delete("k3") && s.delete(7));
+            m.set(NaN, 1);
+            check("nan key", m.get(NaN) === 1);
+            m.set(-0, 2);
+            check("-0 key", m.get(0) === 2 && m.get(-0) === 2);
+            const o = {};
+            m.set(o, 3);
+            check("object key", m.get(o) === 3 && m.get({}) === undefined);
+            s.add(NaN);
+            check("set nan", s.has(NaN));
+            let c = 0;
+            for (const [key, v] of m) {
+                if (c++ === 0) { m.set("new", 9); m.delete("k1"); }
+                out += 1;
+            }
+            check("iter mutation", m.get("new") === 9);
+        }
+        class MyMap extends Map {}
+        const mm = new MyMap();
+        for (let i = 0; i < 100; i++) mm.set(i, i * 2);
+        check("subclass", mm.get(50) === 100);
+        let threw = 0;
+        try { Map.prototype.get.call({}, 1); } catch (e) { threw++; }
+        try { Set.prototype.add.call([], 1); } catch (e) { threw++; }
+        check("wrong receiver", threw === 2);
+        const m2 = new Map();
+        m2.get = function (k) { return 42; };
+        let t = 0;
+        for (let i = 0; i < 100; i++) t += m2.get(i);
+        check("override", t === 4200);
+        if (out !== 4400) throw Error("out " + out);
+    "#;
+    run(script, false, false);
+    with_test_context(
+        OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(true),
+        |mut cx| {
+            eval_checked(cx, script);
+        },
+    );
+}
+
+#[test]
 fn callback_fusion_sort_comparator_stub() {
     // Phase 3 sort fusion: dense-array sort with a small pure
     // comparator runs the Rust merge driver with a native

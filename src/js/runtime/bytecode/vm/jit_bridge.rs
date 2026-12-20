@@ -3448,6 +3448,7 @@ unsafe fn jit_execute_call_bytecode<W: Width>(
             if jit_try_char_code_at(vm, &instr, code_id, pc)
                 || jit_try_array_push(vm, &instr, code_id, pc)
                 || jit_try_math(vm, &instr, code_id, pc)
+                || jit_try_map_set(vm, &instr, code_id, pc)
             {
                 Ok(after)
             } else {
@@ -3565,6 +3566,175 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_try_iterator_next(
     1
 }
 
+
+/// Map/Set prototype operations handled by the builtin inline cache
+/// (bit 26, op in the guard field). The generated code guards method
+/// identity; this helper validates the receiver kind and performs the
+/// operation directly on the collection data, mirroring the builtin
+/// implementations (SameValueZero via ValueCollectionKey). Anything
+/// else returns None and the generic call runs (including the
+/// TypeError for a wrong receiver).
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn jit_map_set_op(
+    vm: &mut VM,
+    receiver: Value,
+    arg0: Value,
+    arg1: Value,
+    op: usize,
+) -> Option<Value> {
+    use crate::runtime::{
+        intrinsics::{map_object::MapObject, set_object::SetObject},
+        value::ValueCollectionKey,
+    };
+    if !receiver.is_object() {
+        return None;
+    }
+    let cx = vm.cx();
+    let receiver_handle = receiver.to_handle(cx);
+    let arg0_handle = arg0.to_handle(cx);
+    match op {
+        // Map get / has / delete / set
+        0..=3 => {
+            let map = receiver_handle.as_opt::<MapObject>()?;
+            let key = ValueCollectionKey::from(arg0_handle).ok()?;
+            match op {
+                0 => Some(
+                    map.map_data()
+                        .get(&key)
+                        .copied()
+                        .unwrap_or_else(Value::undefined),
+                ),
+                1 => Some(Value::bool(map.map_data().contains_key(&key))),
+                2 => Some(Value::bool(map.map_data().remove(&key))),
+                _ => {
+                    let value_handle = arg1.to_handle(cx);
+                    map.insert(cx, arg0_handle, value_handle).ok()?;
+                    Some(*receiver_handle)
+                }
+            }
+        }
+        // Set has / delete / add
+        4..=6 => {
+            let set = receiver_handle.as_opt::<SetObject>()?;
+            match op {
+                4 => {
+                    let key = ValueCollectionKey::from(arg0_handle).ok()?;
+                    Some(Value::bool(set.set_data().contains(&key)))
+                }
+                5 => {
+                    let key = ValueCollectionKey::from(arg0_handle).ok()?;
+                    Some(Value::bool(set.set_data().remove(&key)))
+                }
+                _ => {
+                    set.insert(cx, arg0_handle).ok()?;
+                    Some(*receiver_handle)
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Generated-code entry for the Map/Set builtin inline cache.
+/// offsets1 packs dest|receiver frame byte offsets, offsets2 packs
+/// argv offset and the op. Returns 1 when handled (result written to
+/// dest), 0 to fall through to the generic call.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_map_set_call(
+    vm: *mut VM,
+    offsets1: u64,
+    offsets2: u64,
+) -> u32 {
+    let vm = unsafe { &mut *vm };
+    let fp = vm.fp() as *mut u8;
+    let read = |offset: u64| unsafe {
+        *(fp.offset(offset as u32 as i32 as isize) as *const Value)
+    };
+    let receiver = read(offsets1 >> 32);
+    let argv = offsets2 as u32 as i32;
+    let arg0 = read(offsets2);
+    // Second argument sits one slot below argv (registers grow down).
+    let arg1 = unsafe { *(fp.offset((argv - 8) as isize) as *const Value) };
+    let op = (offsets2 >> 32) as usize;
+    match jit_map_set_op(vm, receiver, arg0, arg1, op) {
+        Some(result) => {
+            unsafe {
+                *(fp.offset(offsets1 as u32 as i32 as isize) as *mut Value) = result;
+            }
+            1
+        }
+        None => 0,
+    }
+}
+
+/// First-call path for Map/Set prototype methods: identify the builtin,
+/// perform the operation, and fill the inline cache (bit 26) so later
+/// calls take the generated identity guard + helper path.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn jit_try_map_set<W: Width>(
+    vm: &mut VM,
+    instr: &CallWithReceiverInstruction<W>,
+    code_id: u64,
+    pc: u32,
+) -> bool {
+    use crate::runtime::intrinsics::rust_runtime::{RuntimeFunction, is_builtin_function};
+    if vm.cx().options.jit_read_tier.is_some() {
+        return false;
+    }
+    let argc = instr.argc().value().to_usize();
+    if argc != 1 && argc != 2 {
+        return false;
+    }
+    let function = vm.read_register(instr.function());
+    let realm = Some(vm.closure().realm_ptr());
+    let (op, want_argc) = if is_builtin_function(function, RuntimeFunction::MapPrototype_get, realm)
+    {
+        (0, 1)
+    } else if is_builtin_function(function, RuntimeFunction::MapPrototype_has, realm) {
+        (1, 1)
+    } else if is_builtin_function(function, RuntimeFunction::MapPrototype_delete, realm) {
+        (2, 1)
+    } else if is_builtin_function(function, RuntimeFunction::MapPrototype_set, realm) {
+        (3, 2)
+    } else if is_builtin_function(function, RuntimeFunction::SetPrototype_has, realm) {
+        (4, 1)
+    } else if is_builtin_function(function, RuntimeFunction::SetPrototype_delete, realm) {
+        (5, 1)
+    } else if is_builtin_function(function, RuntimeFunction::SetPrototype_add, realm) {
+        (6, 1)
+    } else {
+        return false;
+    };
+    if argc != want_argc {
+        return false;
+    }
+    let receiver = vm.read_register(instr.receiver());
+    let arg0 = vm.read_register(instr.argv());
+    let arg1 = if argc == 2 {
+        // Argument registers are consecutive locals: the second sits one
+        // slot below argv in the frame.
+        let argv_offset = instr.argv().value().to_isize() * 8;
+        unsafe { *((vm.fp() as *mut u8).offset(argv_offset - 8) as *const Value) }
+    } else {
+        Value::undefined()
+    };
+    let Some(result) = jit_map_set_op(vm, receiver, arg0, arg1, op) else {
+        return false;
+    };
+    if code_id < 0xff_ffff {
+        let slot = super::jit_state::ic_slot(code_id, pc as usize);
+        vm.jit.ic_table[slot] = super::jit_state::IcEntry {
+            key: (code_id << 32) | u64::from(pc),
+            shape: 0,
+            proto: function.as_raw_bits() as usize,
+            guard: op,
+            location: 1 << 26,
+            _pad: 0,
+        };
+    }
+    vm.write_register(instr.dest(), result);
+    true
+}
 
 /// Fast path for Array.prototype.push with one argument on a dense,
 /// extensible, length-writable array with spare capacity. Fills the
