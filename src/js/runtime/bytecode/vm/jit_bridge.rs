@@ -2184,6 +2184,125 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_effectful_bytecode
     outcome.status()
 }
 
+/// Collect the own enumerable data properties of an ordinary
+/// array-mode object with no indexed properties, in definition
+/// order (which matches own-key order up to the string/symbol
+/// grouping, and copying in this order preserves both groups'
+/// relative order). Private and non-enumerable properties are
+/// skipped; an enumerable accessor returns None because its
+/// getter must run in the generic path. Indexed properties,
+/// map mode, and exotic kinds also return None before any side
+/// effect.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn jit_own_enumerable_data(
+    object: HeapPtr<ObjectValue>,
+) -> Option<Vec<(PropertyKey, PropertyLocation)>> {
+    let shape = object.shape_ptr();
+    if shape.kind() != HeapItemKind::OrdinaryObject
+        || shape.is_map_mode()
+        || object.array_properties_length() != 0
+    {
+        return None;
+    }
+    let mut props = Vec::with_capacity(shape.num_properties() as usize);
+    for def in shape.property_definitions_slice() {
+        if def.attributes.is_private() || !def.attributes.is_enumerable() {
+            continue;
+        }
+        if def.attributes.is_accessor() {
+            return None;
+        }
+        props.push((def.key, def.location));
+    }
+    Some(props)
+}
+
+/// CopyDataProperties fast path (object spread and object rest):
+/// when the source is an ordinary object whose own enumerable
+/// properties are all data properties and the destination is an
+/// ordinary extensible object, copy directly from the shape
+/// definitions instead of paying own_property_keys allocation,
+/// per-key get_own_property/get/create_data_property protocol,
+/// and the excluded-keys hash set. Excluded keys compare by raw
+/// bits, exactly like the generic hash set's equality. A copied
+/// key that already exists on the destination must be a
+/// configurable data property (CreateDataPropertyOrThrow would
+/// otherwise throw); anything else returns false before any
+/// mutation and the generic instruction reproduces the partial
+/// copy and throw exactly. No JS runs on this path (getters
+/// miss), so collecting key/value handles first makes the copy
+/// GC-safe; an allocation failure mid-copy also returns false
+/// and the generic re-copy is idempotent.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn jit_try_copy_data_properties<W: Width>(
+    vm: &mut VM,
+    instr: &CopyDataPropertiesInstruction<W>,
+) -> bool {
+    let cx = vm.cx();
+    handle_scope_guard!(cx);
+    let source = vm.read_register(instr.source());
+    if source.is_nullish() {
+        return true;
+    }
+    if !source.is_object() {
+        return false;
+    }
+    let dest = vm.read_register(instr.dest());
+    if !dest.is_object() {
+        return false;
+    }
+    let dest_object = dest.as_object();
+    let dest_shape = dest_object.shape_ptr();
+    if dest_shape.kind() != HeapItemKind::OrdinaryObject
+        || dest_shape.is_map_mode()
+        || dest_shape.is_prototype_object()
+    {
+        return false;
+    }
+    let Some(props) = jit_own_enumerable_data(source.as_object()) else {
+        return false;
+    };
+    let excluded: Vec<PropertyKey> = vm
+        .get_args_rev_slice(instr.argv(), instr.argc())
+        .iter()
+        .map(|value| PropertyKey::from_raw_value(*value))
+        .collect();
+    let props: Vec<_> = props
+        .into_iter()
+        .filter(|(key, _)| !excluded.contains(key))
+        .collect();
+    if props.is_empty() {
+        return true;
+    }
+    if !dest_shape.is_extensible() {
+        return false;
+    }
+    for (key, _) in &props {
+        if let Some(def) = dest_shape.lookup_own_property(*key)
+            && (def.attributes.is_accessor() || !def.attributes.is_configurable())
+        {
+            return false;
+        }
+    }
+    // Root keys and values before mutating the destination;
+    // shape transitions and external-array growth may GC.
+    let source_handle = source.as_object().to_handle();
+    let mut dest_handle = dest_object.to_handle();
+    let mut entries: Vec<(Handle<PropertyKey>, Handle<Value>)> =
+        Vec::with_capacity(props.len());
+    for (key, location) in props {
+        let value = source_handle.lookup_location_unchecked(location);
+        entries.push((key.to_handle(cx), value.to_handle(cx)));
+    }
+    for (key, value) in entries {
+        let property = crate::runtime::property::Property::default_data(value);
+        if dest_handle.set_property(cx, key, property).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
 /// GetIterator fast path for the intrinsic Array/Map/Set
 /// iterables: when the receiver's prototype is exactly the
 /// intrinsic prototype, it has no own @@iterator, and both
@@ -2444,7 +2563,18 @@ unsafe fn jit_execute_effectful<W: Width>(
         ),
         OpCode::DeleteProperty => execute!(DeletePropertyInstruction, execute_delete_property),
         OpCode::CopyDataProperties => {
-            execute!(CopyDataPropertiesInstruction, execute_copy_data_properties)
+            let instr =
+                unsafe { operands.cast::<CopyDataPropertiesInstruction<W>>().read_unaligned() };
+            let after_pc =
+                unsafe { operands.add(std::mem::size_of::<CopyDataPropertiesInstruction<W>>()) };
+            let vm = unsafe { &mut *vm };
+            vm.publish_pc(after_pc);
+            let after_pc = after_pc.addr();
+            if jit_try_copy_data_properties(vm, &instr) {
+                Ok(after_pc)
+            } else {
+                vm.execute_copy_data_properties(&instr).map(|()| after_pc)
+            }
         }
         OpCode::NewForInIterator => {
             execute!(NewForInIteratorInstruction, execute_new_for_in_iterator)
@@ -7165,6 +7295,58 @@ fn jit_join_op(
     Some(result)
 }
 
+/// Object.values/keys/entries fast path (bit 28 ops 3/4/5):
+/// own enumerable string-keyed data properties of an ordinary
+/// array-mode object with no indexed properties, built directly
+/// into dense storage. Symbol keys are skipped (the builtins
+/// only report string keys); enumerable accessors, indexed
+/// properties, map mode, exotic kinds, and non-object arguments
+/// (ToObject coercion / TypeError) return None before any side
+/// effect so the generic builtin runs.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn jit_object_own_op(vm: &mut VM, arg: Value, op: usize) -> Option<Value> {
+    let cx = vm.cx();
+    handle_scope_guard!(cx);
+    if !arg.is_object() {
+        return None;
+    }
+    let object = arg.as_object();
+    let props = jit_own_enumerable_data(object)?;
+    let props: Vec<_> = props
+        .into_iter()
+        .filter(|(key, _)| key.is_string())
+        .collect();
+    // Root keys and values across the result allocation.
+    let object_handle = object.to_handle();
+    let mut entries: Vec<(Handle<Value>, Handle<Value>)> = Vec::with_capacity(props.len());
+    for (key, location) in props {
+        let value = object_handle.lookup_location_unchecked(location);
+        entries.push((
+            key.to_raw_value().to_handle(cx),
+            value.to_handle(cx),
+        ));
+    }
+    let array = array_create(cx, entries.len() as u64, None).ok()?;
+    for (index, (key, value)) in entries.into_iter().enumerate() {
+        let element = match op {
+            3 => *value,
+            4 => *key,
+            _ => {
+                let pair = array_create(cx, 2, None).ok()?;
+                let mut pair_dense = pair.as_object().array_properties().as_dense_opt()?;
+                pair_dense.set_unchecked(0, *key);
+                pair_dense.set_unchecked(1, *value);
+                *pair.as_object().as_value()
+            }
+        };
+        // Pair allocation may GC; re-fetch dense storage through
+        // the rooted result handle each iteration.
+        let mut dense = array.as_object().array_properties().as_dense_opt()?;
+        dense.set_unchecked(index as u32, element);
+    }
+    Some(*array.as_object().as_value())
+}
+
 /// Generated-code entry for the split/join inline cache (bit 28).
 /// offsets1 packs dest|receiver, offsets2 packs argv and the op.
 /// Returns 1 when handled, 0 for the generic call.
@@ -7185,7 +7367,8 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_split_join_call(
     let result = match op {
         0 => jit_split_op(vm, receiver, arg0, Value::undefined(), false),
         1 => jit_split_op(vm, receiver, arg0, arg1, true),
-        _ => jit_join_op(vm, receiver, arg0, true),
+        2 => jit_join_op(vm, receiver, arg0, true),
+        _ => jit_object_own_op(vm, arg0, op),
     };
     match result {
         Some(result) => {
@@ -7220,7 +7403,21 @@ fn jit_try_split_join<W: Width>(
     let is_split = is_builtin_function(function, RuntimeFunction::StringPrototype_split, realm);
     let is_join = !is_split
         && is_builtin_function(function, RuntimeFunction::ArrayPrototype_join, realm);
-    if !is_split && !is_join {
+    // Object.values/keys/entries share this cache (ops 3/4/5);
+    // the receiver is ignored by those builtins, the object is
+    // the first argument.
+    let object_op = if is_split || is_join {
+        None
+    } else if is_builtin_function(function, RuntimeFunction::ObjectConstructor_values, realm) {
+        Some(3)
+    } else if is_builtin_function(function, RuntimeFunction::ObjectConstructor_keys, realm) {
+        Some(4)
+    } else if is_builtin_function(function, RuntimeFunction::ObjectConstructor_entries, realm) {
+        Some(5)
+    } else {
+        None
+    };
+    if !is_split && !is_join && object_op.is_none() {
         return false;
     }
     let receiver = vm.read_register(instr.receiver());
@@ -7237,8 +7434,14 @@ fn jit_try_split_join<W: Width>(
     };
     let result = if is_split {
         jit_split_op(vm, receiver, arg0, arg1, argc >= 2)
-    } else {
+    } else if is_join {
         jit_join_op(vm, receiver, arg0, argc >= 1)
+    } else if argc >= 1 {
+        jit_object_own_op(vm, arg0, object_op.unwrap())
+    } else {
+        // Object.values() with no argument throws in ToObject;
+        // leave it to the generic call.
+        return false;
     };
     let Some(result) = result else {
         return false;
@@ -7249,6 +7452,8 @@ fn jit_try_split_join<W: Width>(
         Some(1)
     } else if is_join && argc == 1 {
         Some(2)
+    } else if object_op.is_some() && argc == 1 {
+        object_op
     } else {
         None
     };

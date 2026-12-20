@@ -7710,6 +7710,33 @@ mod x64 {
                             ; test eax, eax ; jnz =>labels[&successor_pc]
                             ; =>slow);
                     }
+                    if instr.opcode() == OpCode::ToObject
+                        && tier.is_none()
+                        && !collect_stats
+                        && let Some((_, successor_pc, _)) = instructions.get(index + 1)
+                    {
+                        // Object rest destructuring emits ToObject
+                        // before CopyDataProperties; an object
+                        // operand (kind byte below Shape) copies
+                        // directly, everything else (nullish throw,
+                        // primitive wrappers) takes the generic
+                        // effectful path below.
+                        let dest = reg(0)?;
+                        let source = reg(1)?;
+                        let successor_pc = *successor_pc;
+                        let slow = ops.new_dynamic_label();
+                        let shape_kind =
+                            crate::runtime::HeapItemKind::Shape as i8;
+                        dynasm!(ops
+                            ; mov rax, QWORD [rcx+source]
+                            ; mov r8, rax ; shr r8, BYTE 48
+                            ; test r8d, r8d ; jnz =>slow
+                            ; mov r8, QWORD [rax]
+                            ; cmp BYTE [r8+16], shape_kind ; jae =>slow
+                            ; mov QWORD [rcx+dest], rax
+                            ; jmp =>labels[&successor_pc]
+                            ; =>slow);
+                    }
                     let successor = instructions.get(index + 1).copied();
                     let can_resume =
                         successor.is_some_and(|(instr, pc, route)| can_resume_at(instr, pc, route));

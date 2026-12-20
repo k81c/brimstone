@@ -7315,3 +7315,97 @@ for(let k=0;k<100;k++){
         },
     );
 }
+
+#[test]
+fn copy_data_properties_and_object_own_fast_paths() {
+    // CopyDataProperties fast path (object spread/rest) and
+    // Object.values/keys/entries inline cache: getter
+    // order/count, Symbol keys, non-enumerable skipping,
+    // computed rest exclusion, integer-key order, wide objects,
+    // delete/map-mode sources, proto exclusion, override after
+    // warmup, and exception identity stay generic-correct.
+    let script = r##"
+function eq(a,b,m){if(!Object.is(a,b))throw Error(m+" "+a+" !== "+b);}
+function hot(fn){let r; for(let i=0;i<200;i++)r=fn(i); return r;}
+const sym=Symbol("s");
+eq(hot(()=>{const m={...{a:1,b:2,c:3},c:9,d:4}; return m.a+m.b+m.c+m.d+Object.keys(m).join(",");}),
+   "16a,b,c,d","spread");
+eq(hot(()=>( {...null,...undefined,a:1}).a),1,"spread nullish");
+eq(hot(()=>{const m={..."ab"}; return m[0]+m[1]+Object.keys(m).join(",");}),"ab0,1","spread string");
+let log=[];
+const src={};
+Object.defineProperty(src,"x",{enumerable:true,get(){log.push("x"); return 1;}});
+Object.defineProperty(src,"y",{enumerable:true,get(){log.push("y"); return 2;}});
+Object.defineProperty(src,"z",{enumerable:false,get(){log.push("z"); return 3;}});
+eq(hot(()=>{log=[]; const m={...src}; return m.x+","+m.y+","+("z" in m)+","+log.join(",");}),
+   "1,2,false,x,y","spread getter order");
+eq(hot(()=>{const m={...{[sym]:7,a:1}}; return m[sym]+m.a;}),8,"spread symbol");
+eq(hot(()=>{const {a,...rest}={a:1,[sym]:7,b:2}; return a+rest[sym]+rest.b+Object.keys(rest).join(",");}),
+   "10b","rest symbol");
+let called=0;
+const src2={a:1};
+Object.defineProperty(src2,"h",{enumerable:false,value:9});
+Object.defineProperty(src2,"g",{enumerable:false,get(){called++; return 9;}});
+eq(hot(()=>{const m={...src2}; return m.a+","+("h" in m)+","+("g" in m)+","+called;}),
+   "1,false,false,0","non-enumerable skipped");
+eq(hot(()=>{const k="b"; const {[k]:v,...rest}={a:1,b:2,c:3}; return v+Object.keys(rest).join(",");}),
+   "2a,c","rest computed exclusion");
+let threw="";
+try{hot(()=>{const {...rest}=null; return rest;});}catch(e){threw=e.constructor.name;}
+eq(threw,"TypeError","rest null throws");
+eq(hot(()=>{const {a=5,b=6}={a:undefined,b:2}; return a+b;}),7,"defaults");
+eq(hot(()=>{const m={...Object.freeze({a:1,b:2}),b:3}; return m.a+m.b;}),4,"frozen source");
+eq(hot(()=>Object.keys({...{b:1,2:2,1:3,a:4}}).join(",")),"1,2,b,a","integer keys");
+eq(hot(()=>Object.values({b:2,a:1,[sym]:9}).join(",")),"2,1","values");
+eq(hot(()=>Object.keys({b:2,a:1,[sym]:9}).join(",")),"b,a","keys");
+eq(hot(()=>Object.entries({b:2,a:1}).map(p=>p.join("=")).join(",")),"b=2,a=1","entries");
+eq(hot(()=>Object.values({2:"b",1:"a",c:"d"}).join(",")),"a,b,d","values integer keys");
+let vlog=[];
+const vsrc={};
+Object.defineProperty(vsrc,"x",{enumerable:true,get(){vlog.push("x"); return 1;}});
+eq(hot(()=>{vlog=[]; return Object.values(vsrc).join(",")+":"+vlog.join(",");}),"1:x","values getter");
+threw="";
+try{hot(()=>Object.values(null));}catch(e){threw=e.constructor.name;}
+eq(threw,"TypeError","values null throws");
+eq(hot(()=>Object.values("ab").join(",")),"a,b","values string");
+eq(hot(()=>{const v=Object.values; return v.call(null,{a:1}).join(",");}),"1","values detached");
+const savedValues=Object.values;
+hot(()=>Object.values({a:1}));
+Object.values=()=>["overridden"];
+eq(hot(()=>Object.values({a:1})[0]),"overridden","values override");
+Object.values=savedValues;
+eq(hot(()=>Object.values({a:1})[0]),1,"values restored");
+const sentinel=new Error("boom");
+const esrc={};
+Object.defineProperty(esrc,"x",{enumerable:true,get(){throw sentinel;}});
+let caught=null;
+try{hot(()=>({...esrc}));}catch(e){caught=e;}
+eq(caught,sentinel,"getter exception identity");
+eq(hot(()=>{const o={}; for(let i=0;i<30;i++)o["k"+i]=i;
+  const m={...o,k0:99}; const {k1,...rest}=m;
+  return m.k0+","+m.k29+","+k1+","+rest.k29+","+Object.values(rest).length;}),
+  "99,29,1,29,29","wide object");
+eq(hot(()=>{const o={a:1,b:2,c:3}; delete o.b; const m={...o}; return m.a+","+("b" in m)+","+m.c;}),
+   "1,false,3","after delete");
+eq(hot(()=>{const o=Object.create({p:9}); o.a=1; const m={...o}; return m.a+","+("p" in m);}),
+   "1,false","proto not copied");
+eq(hot(()=>{const base={a:1,b:2,c:3,d:4,e:5};
+  const merged={...base,c:7,f:6}; const {a,c,f,...rest}=merged;
+  const arr=[a,c,f,...Object.values(rest)];
+  const [first,second,...tail]=arr;
+  return first+second+tail.length+tail[0];}),18,"kernel shape");
+    "##;
+    run(script, false, false);
+    with_test_context(
+        OptionsBuilder::new().jit(true).jit_stats(false),
+        |mut cx| {
+            eval_checked(cx, script);
+        },
+    );
+    with_test_context(
+        OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(true),
+        |mut cx| {
+            eval_checked(cx, script);
+        },
+    );
+}
