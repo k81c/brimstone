@@ -2144,13 +2144,26 @@ fn fusion_plan_for(
     // Scope-store callbacks could alias driver state through the
     // captured scope; this-prop plans need a patched shape guard
     // the fusion driver does not maintain yet. Both stay generic.
-    if plan.has_scope_store || plan.this_prop_name_bits.is_some() {
+    // Sort comparators additionally must not use `this`
+    // (undefined receiver; sloppy boxing is not reproduced).
+    if plan.has_scope_store
+        || plan.this_prop_name_bits.is_some()
+        || (method == super::super::jit::FusionMethod::Sort && plan.uses_this)
+    {
         return None;
     }
+    let stub = if method == super::super::jit::FusionMethod::Sort {
+        Some(std::rc::Rc::new(
+            super::super::jit::compile_comparator_stub(&plan)?,
+        ))
+    } else {
+        None
+    };
     Some(std::rc::Rc::new(super::super::jit::FusionPlan {
         method,
         method_function,
         callback: std::rc::Rc::new(plan),
+        stub,
     }))
 }
 
@@ -2204,10 +2217,12 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
             (RuntimeFunction::ArrayPrototype_every, FusionMethod::Every),
             (RuntimeFunction::ArrayPrototype_find, FusionMethod::Find),
             (RuntimeFunction::ArrayPrototype_find_index, FusionMethod::FindIndex),
+            (RuntimeFunction::ArrayPrototype_sort, FusionMethod::Sort),
         ]
         .into_iter()
         .find(|(runtime, _)| is_builtin_function(callee, *runtime, realm))
-        .map(|(_, method)| method);
+        .map(|(_, method)| method)
+        .filter(|method| *method != FusionMethod::Sort || argc == 1);
         if let Some(method) = method {
             let argv_signed = instr.get_raw_operand_signed(3);
             let callback = unsafe {
@@ -2312,6 +2327,44 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
         return;
     }
     let Some(plan) = &site.plan else { return };
+    // Patch arg-prop shape/disp guards from the argument
+    // objects (own data property, inline location only).
+    if !plan.arg_prop_names.is_empty() {
+        let argv_signed = instr.get_raw_operand_signed(if with_receiver { 3 } else { 2 });
+        for (prop, &name_bits) in plan.arg_prop_names.iter().enumerate() {
+            for arg in 0..argc {
+                let operand = unsafe {
+                    *(fp.offset(((argv_signed - arg as isize) * 8) as isize) as *const Value)
+                };
+                if !operand.is_object() {
+                    continue;
+                }
+                let shape = operand.as_object().shape_ptr();
+                if shape.is_map_mode() || shape.is_prototype_object() {
+                    continue;
+                }
+                let key_prop = PropertyKey::from_raw_value(Value::from_raw_bits(name_bits));
+                let Some(def) = shape.lookup_own_property(key_prop) else {
+                    continue;
+                };
+                if def.attributes.is_accessor() {
+                    continue;
+                }
+                let CachedPropertyLocation::Inline { byte_offset } =
+                    ObjectValue::cached_location(def.location)
+                else {
+                    continue;
+                };
+                vm.jit.code.patch_guard_key(
+                    code_id,
+                    offset as usize + ((prop + 1) << 32),
+                    shape.as_ptr().addr(),
+                    i32::from(byte_offset),
+                );
+                break;
+            }
+        }
+    }
     let Some(name_bits) = plan.this_prop_name_bits else { return };
     if !with_receiver {
         return;
@@ -2683,7 +2736,7 @@ fn fusion_resume(
                                 result_index += 1;
                             }
                         }
-                        FusionMethod::ForEach => {
+                        FusionMethod::ForEach | FusionMethod::Sort => {
                             call_object(
                                 cx,
                                 callback,
@@ -2723,7 +2776,7 @@ fn fusion_resume(
             Ok(match method {
                 FusionMethod::Map | FusionMethod::Filter => result_value,
                 FusionMethod::Reduce | FusionMethod::ReduceRight => accumulator,
-                FusionMethod::ForEach | FusionMethod::Find => cx.undefined(),
+                FusionMethod::ForEach | FusionMethod::Find | FusionMethod::Sort => cx.undefined(),
                 FusionMethod::Some => cx.bool(false),
                 FusionMethod::Every => cx.bool(true),
                 FusionMethod::FindIndex => cx.negative_one(),
@@ -2868,6 +2921,351 @@ fusion_helpers!(jit_fusion_prepare_some, jit_fusion_resume_some, super::super::j
 fusion_helpers!(jit_fusion_prepare_every, jit_fusion_resume_every, super::super::jit::FusionMethod::Every);
 fusion_helpers!(jit_fusion_prepare_find, jit_fusion_resume_find, super::super::jit::FusionMethod::Find);
 fusion_helpers!(jit_fusion_prepare_find_index, jit_fusion_resume_find_index, super::super::jit::FusionMethod::FindIndex);
+
+/// Callback fusion Phase 3: Array.prototype.sort with a leaf
+/// comparator. The merge driver lives here in Rust (same split /
+/// merge comparison sequence as the builtin's naive merge sort,
+/// one scratch buffer instead of per-recursion Vecs); each
+/// comparison first tries the compiled comparator stub (pure
+/// InlinePlan expansion, arg-prop shape guards patched on miss)
+/// and falls back to call_object for that comparison on a stub
+/// miss. Values are gathered before sorting and written back
+/// after, exactly like the builtin, so comparator mutation /
+/// exceptions observe the same array state. Returns 0 on miss
+/// before any observable side effect (generic builtin runs),
+/// otherwise an effect-exit status like fusion resume.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_sort(
+    vm: *mut VM,
+    offset: u32,
+    result: *mut JitHelperResult,
+    state: *mut u64,
+) -> u32 {
+    use super::super::jit::{FusionMethod, JitNamedStoreResume};
+    use std::cmp::Ordering;
+    let (dest_reg, receiver_reg, argv_reg, argc, after, activation, budget_exhausted, plan) = {
+        let vm = unsafe { &mut *vm };
+        unsafe { &mut *result }.account_helper(vm);
+        let Some(site) = fusion_site_operands(vm, offset) else {
+            return 0;
+        };
+        if site.3 != 1 {
+            return 0;
+        }
+        let function = vm.stack_frame().closure().function_ptr();
+        let base = function.bytecode().as_ptr().addr();
+        let Some(plan) = vm
+            .jit
+            .fusion_sites
+            .get(&(base, offset as usize))
+            .filter(|site| site.method == FusionMethod::Sort && site.mature)
+            .and_then(|site| site.plan.clone())
+        else {
+            return 0;
+        };
+        if plan.stub.is_none() {
+            return 0;
+        }
+        let activation = JitEffectActivation::capture(vm, function.bytecode().as_ptr());
+        let budget_exhausted = unsafe { &*result }.helper_remaining == 0;
+        (site.0, site.1, site.2, site.3, site.4, activation, budget_exhausted, plan)
+    };
+    let _ = argc;
+    // Validate before any side effect; miss -> generic builtin
+    // (which reproduces TypeError / coercion semantics).
+    let (receiver, callback) = {
+        let vm = unsafe { &mut *vm };
+        let receiver = fusion_read_reg(vm, receiver_reg);
+        let callback = fusion_read_reg(vm, argv_reg);
+        let expected = unsafe { *state.add(3) } as usize;
+        let Some(callback_closure) = callback.as_opt::<ClosureObject>() else {
+            return 0;
+        };
+        if callback_closure.function_ptr().as_ptr().addr() != expected
+            || expected != plan.callback.function
+            || !receiver.is_object()
+            || !crate::runtime::array_object::is_fast_dense_array(receiver.as_object())
+        {
+            return 0;
+        }
+        (receiver, callback)
+    };
+    let completion = (|| -> EvalResult<usize> {
+        let vm = unsafe { &mut *vm };
+        let cx = vm.cx();
+        let function = vm.stack_frame().closure().function_ptr();
+        let bytes = function.bytecode();
+        vm.publish_pc(unsafe { bytes.as_ptr().add(after) });
+        let after_pc = unsafe { bytes.as_ptr().add(after) }.addr();
+        let receiver = receiver.to_handle(cx);
+        let callback = callback.to_handle(cx);
+        let object = receiver.as_object();
+        let length = object.array_properties_length();
+        // Gather non-hole values (undefined kept; compare puts
+        // it last), mirroring SortIndexedProperties.
+        let mut values: Vec<Handle<Value>> = Vec::new();
+        {
+            let Some(dense) = object.array_properties().as_dense_opt() else {
+                return Ok(after_pc);
+            };
+            values.reserve(dense.len() as usize);
+            for index in 0..dense.len() {
+                let value = dense.get_unchecked(index);
+                if !value.is_empty() {
+                    values.push(value.to_handle(cx));
+                }
+            }
+        }
+        let stub = plan.stub.clone().expect("checked above");
+        let stub_fn: unsafe extern "win64" fn(u64, u64, u64, *mut u64) -> u32 =
+            unsafe { std::mem::transmute(stub.stub_entry()) };
+        let epoch = vm.jit.code_epoch;
+        let mut stub_enabled = true;
+        let mut comparisons: u64 = 0;
+        vm.jit.effectful_depth += 1;
+        let outcome = (|| -> EvalResult<()> {
+            // Recursive merge sort with the builtin's split
+            // (len/2) and merge order, one scratch buffer.
+            fn merge_sort(
+                vm: &mut VM,
+                cx: Context,
+                values: &mut [Handle<Value>],
+                scratch: &mut [Handle<Value>],
+                compare: &mut dyn FnMut(
+                    &mut VM,
+                    Context,
+                    Handle<Value>,
+                    Handle<Value>,
+                ) -> EvalResult<Ordering>,
+            ) -> EvalResult<()> {
+                let len = values.len();
+                if len <= 1 {
+                    return Ok(());
+                }
+                let mid = len / 2;
+                let (left, right) = values.split_at_mut(mid);
+                let (scratch_left, scratch_right) = scratch.split_at_mut(mid);
+                merge_sort(vm, cx, left, scratch_left, compare)?;
+                merge_sort(vm, cx, right, scratch_right, compare)?;
+                // Merge values[..] into scratch[..], then copy back.
+                let mut i = 0;
+                let mut j = mid;
+                let mut k = 0;
+                while i < mid && j < len {
+                    let ordering = compare(vm, cx, values[i], values[j])?;
+                    if ordering.is_gt() {
+                        scratch[k] = values[j];
+                        j += 1;
+                    } else {
+                        scratch[k] = values[i];
+                        i += 1;
+                    }
+                    k += 1;
+                }
+                while i < mid {
+                    scratch[k] = values[i];
+                    i += 1;
+                    k += 1;
+                }
+                while j < len {
+                    scratch[k] = values[j];
+                    j += 1;
+                    k += 1;
+                }
+                values.copy_from_slice(&scratch[..len]);
+                Ok(())
+            }
+            let mut scratch: Vec<Handle<Value>> =
+                vec![cx.undefined(); values.len()];
+            let mut compare = |vm: &mut VM,
+                               cx: Context,
+                               a: Handle<Value>,
+                               b: Handle<Value>|
+             -> EvalResult<Ordering> {
+                if a.is_undefined() && b.is_undefined() {
+                    return Ok(Ordering::Equal);
+                } else if a.is_undefined() {
+                    return Ok(Ordering::Greater);
+                } else if b.is_undefined() {
+                    return Ok(Ordering::Less);
+                }
+                comparisons += 1;
+                if comparisons % 4096 == 0 {
+                    vm.instructions_since_safepoint += 4096 * 8;
+                    if vm.control.requires_poll() {
+                        let steps = vm.instructions_since_safepoint;
+                        vm.safepoint(steps)?;
+                        vm.instructions_since_safepoint = 0;
+                    }
+                    if vm.jit.gc_stress || vm.jit.direct_gc_stress {
+                        crate::runtime::gc::Heap::run_gc(
+                            cx,
+                            crate::runtime::gc::GcType::Normal,
+                        );
+                        vm.jit.stats.gc_safepoints += 1;
+                        // Collection invalidated code/plans and
+                        // patched shape guards; finish generically.
+                        stub_enabled = false;
+                    }
+                }
+                let mut result_value: Option<Handle<Value>> = None;
+                if stub_enabled {
+                    let mut out: u64 = 0;
+                    let hit = unsafe {
+                        stub_fn(
+                            callback.as_raw_bits(),
+                            a.as_raw_bits(),
+                            b.as_raw_bits(),
+                            &mut out,
+                        )
+                    };
+                    if hit != 0 {
+                        result_value = Some(Value::from_raw_bits(out).to_handle(cx));
+                    } else if vm.jit.code_epoch == epoch {
+                        // Patch arg-prop shape guards from the
+                        // operands and retry once.
+                        for (prop, &name_bits) in
+                            plan.callback.arg_prop_names.iter().enumerate()
+                        {
+                            for operand in [a, b] {
+                                if !operand.is_object() {
+                                    continue;
+                                }
+                                let operand_object = operand.as_object();
+                                let shape = operand_object.shape_ptr();
+                                if shape.is_map_mode() || shape.is_prototype_object() {
+                                    continue;
+                                }
+                                let key = PropertyKey::from_raw_value(
+                                    Value::from_raw_bits(name_bits),
+                                );
+                                let Some(def) = shape.lookup_own_property(key) else {
+                                    continue;
+                                };
+                                if def.attributes.is_accessor() {
+                                    continue;
+                                }
+                                let CachedPropertyLocation::Inline { byte_offset } =
+                                    ObjectValue::cached_location(def.location)
+                                else {
+                                    continue;
+                                };
+                                stub.patch_guard_key(
+                                    (prop + 1) << 32,
+                                    shape.as_ptr().addr(),
+                                    i32::from(byte_offset),
+                                );
+                                break;
+                            }
+                        }
+                        let hit = unsafe {
+                            stub_fn(
+                                callback.as_raw_bits(),
+                                a.as_raw_bits(),
+                                b.as_raw_bits(),
+                                &mut out,
+                            )
+                        };
+                        if hit != 0 {
+                            result_value =
+                                Some(Value::from_raw_bits(out).to_handle(cx));
+                        }
+                    }
+                }
+                let result_value = match result_value {
+                    Some(value) => value,
+                    None => {
+                        let value = call_object(
+                            cx,
+                            callback.as_object(),
+                            cx.undefined(),
+                            &[a, b],
+                        )?;
+                        if vm.jit.code_epoch != epoch {
+                            stub_enabled = false;
+                        }
+                        value
+                    }
+                };
+                if result_value.is_nan() {
+                    return Ok(Ordering::Equal);
+                }
+                let number = if result_value.is_number() {
+                    result_value.as_number()
+                } else {
+                    let converted = to_number(cx, result_value)?;
+                    if vm.jit.code_epoch != epoch {
+                        stub_enabled = false;
+                    }
+                    converted.as_number()
+                };
+                Ok(if number == 0.0 || number.is_nan() {
+                    Ordering::Equal
+                } else if number < 0.0 {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                })
+            };
+            merge_sort(vm, cx, &mut values, &mut scratch, &mut compare)?;
+            // Write back like the builtin: set sorted values,
+            // delete the hole tail. Fast path only when the
+            // receiver is still the same fast dense array with
+            // the snapshot length; otherwise generic set/delete
+            // reproduces mutation-during-comparator semantics.
+            let object = receiver.as_object();
+            if crate::runtime::array_object::is_fast_dense_array(*object)
+                && object.array_properties_length() == length
+            {
+                if let Some(mut dense) = object.array_properties().as_dense_opt() {
+                    for (index, value) in values.iter().enumerate() {
+                        dense.set_unchecked(index as u32, **value);
+                    }
+                    for index in values.len()..length as usize {
+                        dense.set_unchecked(index as u32, Value::empty());
+                    }
+                    return Ok(());
+                }
+            }
+            let mut index_key = PropertyKey::uninit().to_handle(cx);
+            for (index, value) in values.iter().enumerate() {
+                index_key.replace(PropertyKey::from_u64(cx, index as u64)?);
+                set(cx, object, index_key, *value, true)?;
+            }
+            for index in values.len() as u64..u64::from(length) {
+                index_key.replace(PropertyKey::from_u64(cx, index)?);
+                crate::runtime::abstract_operations::delete_property_or_throw(
+                    cx, object, index_key,
+                )?;
+            }
+            Ok(())
+        })();
+        vm.jit.effectful_depth -= 1;
+        outcome?;
+        let fp = vm.fp().cast::<u8>();
+        unsafe {
+            *(fp.offset((dest_reg * 8) as isize) as *mut Value) = *receiver;
+        }
+        Ok(after_pc)
+    })();
+    let vm = unsafe { &mut *vm };
+    let result = unsafe { &mut *result };
+    let resume = if budget_exhausted {
+        JitNamedStoreResume::BudgetExhausted
+    } else {
+        JitNamedStoreResume::Eligible
+    };
+    jit_finish_effect(
+        vm,
+        result,
+        offset,
+        JitEffectOrigin::Bytecode,
+        resume,
+        activation,
+        Some(completion),
+    )
+    .status()
+}
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_call_bytecode(

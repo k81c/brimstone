@@ -264,6 +264,15 @@ impl CodeCache {
         }
     }
 
+    pub fn patch_guard_key(&self, id: u64, key: usize, shape: usize, disp: i32) {
+        for body in self.entries.values() {
+            if body.code.id == id {
+                body.code.patch_guard_key(key, shape, disp);
+                return;
+            }
+        }
+    }
+
     pub fn flip_guard_to_ic(&self, id: u64, pc: usize) {
         for body in self.entries.values() {
             if body.code.id == id {

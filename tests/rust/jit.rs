@@ -1283,6 +1283,136 @@ fn callback_fusion_budget_refill_large_array() {
 }
 
 #[test]
+fn callback_fusion_sort_comparator_stub() {
+    // Phase 3 sort fusion: dense-array sort with a small pure
+    // comparator runs the Rust merge driver with a native
+    // comparator stub (arg-prop reads via shape guards, logical
+    // tiebreak via general truthiness). Misses fall back per
+    // comparison or to the generic builtin before any mutation.
+    // Stats mode disables fusion, so run without it.
+    let script = r#"
+        function check(name, cond) { if (!cond) throw Error("FAIL " + name); }
+        function run(n) {
+            let out = 0;
+            for (let k = 0; k < n; k++) {
+                const a = [];
+                let seed = 1234567 + k;
+                for (let i = 0; i < 300; i++) {
+                    seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+                    a.push({ v: seed % 10000, i });
+                }
+                a.sort((x, y) => x.v - y.v || x.i - y.i);
+                for (let i = 1; i < 300; i++)
+                    check("sorted", a[i-1].v < a[i].v ||
+                          (a[i-1].v === a[i].v && a[i-1].i < a[i].i));
+                out += a[0].v + a[150].v + a[299].v;
+            }
+            return out;
+        }
+        check("checksum", run(50), run(50));
+        // Stability with equal keys.
+        for (let k = 0; k < 20; k++) {
+            const a = [];
+            for (let i = 0; i < 100; i++) a.push({ v: i % 5, i });
+            a.sort((x, y) => x.v - y.v);
+            for (let i = 1; i < 100; i++)
+                check("stable", a[i-1].v < a[i].v ||
+                      (a[i-1].v === a[i].v && a[i-1].i < a[i].i));
+        }
+        // Holes and undefined sort last; tail indices deleted.
+        for (let k = 0; k < 20; k++) {
+            const a = [3, , 1, undefined, 2, ,];
+            a.sort((x, y) => x - y);
+            check("holes", a.length === 6 && a[0] === 1 && a[1] === 2 &&
+                  a[2] === 3 && a[3] === undefined && !(4 in a) && !(5 in a));
+        }
+        // NaN comparator result is Equal (stable order kept).
+        for (let k = 0; k < 20; k++) {
+            const a = [3, 1, 2];
+            a.sort((x, y) => NaN);
+            check("nan", a.join() === "3,1,2");
+        }
+        // Non-number comparator result coerces via ToNumber.
+        for (let k = 0; k < 20; k++) {
+            const a = [3, 1, 2];
+            a.sort((x, y) => ({ valueOf() { return x - y; } }));
+            check("coerce", a.join() === "1,2,3");
+        }
+        // Exception mid-sort leaves the array unwritten.
+        for (let k = 0; k < 20; k++) {
+            const a = [5, 4, 3, 2, 1];
+            let n = 0;
+            try {
+                a.sort((x, y) => { if (++n > 3) throw Error("boom"); return x - y; });
+                check("throw", false);
+            } catch (e) { check("throw msg", e.message === "boom"); }
+            check("throw unchanged", a.join() === "5,4,3,2,1");
+        }
+        // Mutation during comparator.
+        for (let k = 0; k < 20; k++) {
+            const a = [3, 1, 2];
+            a.sort((x, y) => { a.push(99); return x - y; });
+            check("mutate", a[0] === 1 && a[1] === 2 && a[2] === 3);
+        }
+        // Polymorphic comparator site.
+        const cmps = [(x, y) => x - y, (x, y) => y - x];
+        for (let k = 0; k < 40; k++) {
+            const a = [3, 1, 2];
+            a.sort(cmps[k % 2]);
+            check("poly", k % 2 ? a.join() === "3,2,1" : a.join() === "1,2,3");
+        }
+        // String comparator misses to generic per comparison.
+        for (let k = 0; k < 20; k++) {
+            const a = ["b", "a", "c"];
+            a.sort((x, y) => x < y ? -1 : x > y ? 1 : 0);
+            check("strcmp", a.join() === "a,b,c");
+        }
+        // Getter property comparator never hits the shape guard.
+        for (let k = 0; k < 20; k++) {
+            let calls = 0;
+            const mk = v => ({ get v() { calls++; return v; } });
+            const a = [mk(3), mk(1), mk(2)];
+            a.sort((x, y) => x.v - y.v);
+            check("getter", a[0].v === 1 && calls > 0);
+        }
+        // Frozen array throws; non-function comparator TypeErrors;
+        // default sort excluded; array-like receiver goes generic.
+        for (let k = 0; k < 20; k++) {
+            let threw = false;
+            try { Object.freeze([3, 1, 2]).sort((x, y) => x - y); }
+            catch (e) { threw = true; }
+            check("frozen", threw);
+            const o = { 0: 3, 1: 1, 2: 2, length: 3 };
+            Array.prototype.sort.call(o, (x, y) => x - y);
+            check("arraylike", o[0] === 1 && o[2] === 3);
+        }
+        let typeThrew = false;
+        try { [2, 1].sort(42); } catch (e) { typeThrew = e instanceof TypeError; }
+        check("nonfn", typeThrew);
+        const d = [10, 9, 80];
+        d.sort();
+        check("default", d.join() === "10,80,9");
+        // Double bitwise operands (LCG seed shape).
+        let seed = 1234567, acc = 0;
+        for (let i = 0; i < 100000; i++) {
+            seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+            acc += seed % 1000;
+        }
+        check("lcg", acc > 0 && (NaN | 0) === 0 && (-1.5 | 0) === -1 &&
+              (-1 >>> 0) === 4294967295 && (Infinity | 0) === 0);
+    "#;
+    with_test_context(OptionsBuilder::new().jit(true).jit_stats(false), |mut cx| {
+        eval_checked(cx, script);
+    });
+    with_test_context(
+        OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(true),
+        |mut cx| {
+            eval_checked(cx, script);
+        },
+    );
+}
+
+#[test]
 fn delayed_double_canonicalization() {
     // Loop-carried doubles keep integral results in double encoding
     // until an escape point. -0 sign, NaN propagation, and integral

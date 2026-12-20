@@ -1074,12 +1074,27 @@ mod x64 {
     }
 
     impl Code {
+        /// Entry address of a comparator stub body (offset 0).
+        pub fn stub_entry(&self) -> *const u8 {
+            self.buffer.ptr(dynasmrt::AssemblyOffset(0))
+        }
+
         pub fn patch_guard(&self, pc: usize, shape: usize, disp: i32) {
-            let Some(&(_, shape_off, disp_off, _, _, _)) =
-                self.patch_sites.iter().find(|&&(site_pc, ..)| site_pc == pc)
-            else {
-                return;
-            };
+            self.patch_guard_key(pc, shape, disp);
+        }
+
+        /// Patch every guard site recorded under `key` (arg-prop
+        /// sites encode the property index above the call pc, and
+        /// one name may be read at several plan instructions).
+        pub fn patch_guard_key(&self, key: usize, shape: usize, disp: i32) {
+            for &(_, shape_off, disp_off, _, _, _) in
+                self.patch_sites.iter().filter(|&&(site_pc, ..)| site_pc == key)
+            {
+                self.patch_guard_offsets(shape_off, disp_off, shape, disp);
+            }
+        }
+
+        fn patch_guard_offsets(&self, shape_off: u32, disp_off: u32, shape: usize, disp: i32) {
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             if let CodeBuffer::Arena { chunk, offset, .. } = &self.buffer {
                 unsafe {
@@ -2342,6 +2357,10 @@ mod x64 {
         JumpCond { src: InlineLoc, target: usize, if_true: bool },
         GetThis { dest: InlineLoc },
         SetThis { src: InlineLoc },
+        /// Own data property read on an argument object, guarded
+        /// by a patched shape/disp pair per distinct property
+        /// name (`prop` indexes InlinePlan::arg_prop_names).
+        GetArgProp { dest: InlineLoc, arg: u32, prop: u32 },
         LoadScope { dest: InlineLoc, index: u32, depth: u32 },
         StoreScope { src: InlineLoc, index: u32, depth: u32 },
         CheckTdz { src: InlineLoc },
@@ -2360,6 +2379,9 @@ mod x64 {
         /// own property of `this`; the bridge patches the receiver
         /// shape/disp guard on miss.
         pub this_prop_name_bits: Option<u64>,
+        /// Distinct property-name constant bits read from
+        /// argument objects (GetArgProp), in first-use order.
+        pub arg_prop_names: Vec<u64>,
         pub uses_scope: bool,
         pub partial: bool,
         /// Callback fusion restrictions / this handling.
@@ -2385,6 +2407,9 @@ mod x64 {
         Every,
         Find,
         FindIndex,
+        /// Phase 3: comparator stub + Rust merge driver in the
+        /// helper; no generated loop driver.
+        Sort,
     }
 
     impl FusionMethod {
@@ -2392,6 +2417,7 @@ mod x64 {
         pub fn callback_argc(self) -> usize {
             match self {
                 Self::Reduce | Self::ReduceRight => 4,
+                Self::Sort => 2,
                 _ => 3,
             }
         }
@@ -2425,6 +2451,64 @@ mod x64 {
         /// seen at recording time (identity guard).
         pub method_function: usize,
         pub callback: std::rc::Rc<InlinePlan>,
+        /// Compiled comparator stub (Sort only). Kept alive by
+        /// the fusion site; GC clears sites and code together,
+        /// so patched shape guards cannot outlive their shapes.
+        pub stub: Option<std::rc::Rc<Code>>,
+    }
+
+    /// Compile a comparator InlinePlan as a standalone native
+    /// stub: win64 fn(closure, a, b, out) -> u32 (1 = result in
+    /// *out, 0 = guard miss, comparator not observably run).
+    /// The plan body is pure (scope-store / this-prop excluded
+    /// at recording), so a miss can fall back to call_object for
+    /// that one comparison. A fake frame on the stack supplies
+    /// the plan's closure/argv/receiver/dest slots.
+    pub fn compile_comparator_stub(plan: &InlinePlan) -> Option<Code> {
+        let mut ops = VecAssembler::<dynasmrt::x64::X64Relocation>::new(0);
+        let mut patch_sites: Vec<(usize, u32, u32, u32, u32, u32)> = Vec::new();
+        let success = ops.new_dynamic_label();
+        let undefined_bits = Value::undefined().as_raw_bits() as i64;
+        // Frame layout from RCX: +0 closure, +8 b, +16 a (argv
+        // base; Arg(i) is base - i*8), +24 receiver (undefined),
+        // +32 dest, +40 saved out ptr. 48 bytes, 16-aligned with
+        // the return address for the plan's spill frame.
+        dynasm!(ops
+            ; sub rsp, 56
+            ; mov QWORD [rsp], rcx
+            ; mov QWORD [rsp+16], rdx
+            ; mov QWORD [rsp+8], r8
+            ; mov QWORD [rsp+40], r9
+            ; mov rax, QWORD undefined_bits
+            ; mov QWORD [rsp+24], rax
+            ; mov rcx, rsp
+            ; mov edx, 100);
+        emit_inline_plan(
+            &mut ops,
+            plan,
+            0,
+            InlineAddr::Frame(32),
+            0,
+            Some(InlineAddr::Frame(24)),
+            InlineAddr::Frame(16),
+            success,
+            &mut patch_sites,
+        );
+        dynasm!(ops
+            ; xor eax, eax
+            ; add rsp, 56
+            ; ret
+            ; =>success
+            ; mov rax, QWORD [rsp+32]
+            ; mov r9, QWORD [rsp+40]
+            ; mov QWORD [r9], rax
+            ; mov eax, 1
+            ; add rsp, 56
+            ; ret);
+        let code = ops.finalize().ok()?;
+        let mut code = publish_with_frame(code, Some(56), 0, 0)?;
+        code.patch_sites = patch_sites;
+        Some(code)
     }
 
     /// Where an inline plan's dest / receiver / argv live: caller
@@ -2496,6 +2580,7 @@ mod x64 {
         };
         let mut instrs: Vec<InlineInstr> = Vec::new();
         let mut this_prop_name_bits: Option<u64> = None;
+        let mut arg_prop_names: Vec<u64> = Vec::new();
         let mut uses_scope = false;
         let mut has_scope_store = false;
         let mut uses_this = false;
@@ -2665,7 +2750,11 @@ mod x64 {
                     dest: reg(0, true)?,
                     src: reg(1, false)?,
                 }),
-                OpCode::Jump | OpCode::JumpTrue | OpCode::JumpFalse => {
+                OpCode::Jump
+                | OpCode::JumpTrue
+                | OpCode::JumpFalse
+                | OpCode::JumpToBooleanTrue
+                | OpCode::JumpToBooleanFalse => {
                     let delta = get_jump_offset(function, *instr)?;
                     let target_pc = pc.checked_add_signed(delta)?;
                     let target = *pc_to_index.get(&target_pc)?;
@@ -2679,24 +2768,19 @@ mod x64 {
                     } else {
                         seen_conditional = true;
                         let src = reg(0, false)?;
-                        if !bool_locs.contains(&src) {
-                            return None;
-                        }
                         instrs.push(InlineInstr::JumpCond {
                             src,
                             target,
-                            if_true: op == OpCode::JumpTrue,
+                            if_true: matches!(
+                                op,
+                                OpCode::JumpTrue | OpCode::JumpToBooleanTrue
+                            ),
                         });
                     }
                 }
                 OpCode::GetNamedProperty | OpCode::SetNamedProperty => {
-                    if !with_receiver {
-                        return None;
-                    }
                     let object = if op == OpCode::GetNamedProperty { 1 } else { 0 };
-                    if instr.get_raw_operand_signed(object) != 8 {
-                        return None;
-                    }
+                    let object_signed = instr.get_raw_operand_signed(object);
                     let table = function.constant_table_ptr()?;
                     let name = table.get_constant(instr.get_raw_operand_unsigned(
                         if op == OpCode::GetNamedProperty { 2 } else { 1 },
@@ -2705,15 +2789,48 @@ mod x64 {
                         return None;
                     }
                     let bits = name.as_raw_bits();
-                    match this_prop_name_bits {
-                        Some(existing) if existing != bits => return None,
-                        _ => this_prop_name_bits = Some(bits),
-                    }
-                    if op == OpCode::GetNamedProperty {
-                        instrs.push(InlineInstr::GetThis { dest: reg(0, true)? });
+                    if object_signed == 8 {
+                        if !with_receiver {
+                            return None;
+                        }
+                        match this_prop_name_bits {
+                            Some(existing) if existing != bits => return None,
+                            _ => this_prop_name_bits = Some(bits),
+                        }
+                        if op == OpCode::GetNamedProperty {
+                            instrs.push(InlineInstr::GetThis { dest: reg(0, true)? });
+                        } else {
+                            seen_side_effect = true;
+                            instrs.push(InlineInstr::SetThis { src: reg(2, false)? });
+                        }
+                    } else if op == OpCode::GetNamedProperty && object_signed >= 9 {
+                        // Own-property read on an argument object
+                        // (sort comparator shape: a.v - b.v). The
+                        // shape/disp guard is patched per distinct
+                        // name; any miss re-executes through the
+                        // helper, so getters/proto/accessors stay
+                        // correct by never hitting the guard.
+                        let arg = (object_signed - 9) as u32;
+                        if arg as usize >= argc {
+                            return None;
+                        }
+                        let prop = match arg_prop_names.iter().position(|&n| n == bits) {
+                            Some(position) => position as u32,
+                            None => {
+                                if arg_prop_names.len() >= 4 {
+                                    return None;
+                                }
+                                arg_prop_names.push(bits);
+                                (arg_prop_names.len() - 1) as u32
+                            }
+                        };
+                        instrs.push(InlineInstr::GetArgProp {
+                            dest: reg(0, true)?,
+                            arg,
+                            prop,
+                        });
                     } else {
-                        seen_side_effect = true;
-                        instrs.push(InlineInstr::SetThis { src: reg(2, false)? });
+                        return None;
                     }
                 }
                 OpCode::LoadFromScope => {
@@ -2815,6 +2932,7 @@ mod x64 {
             instrs,
             num_spill: num_locals + 8,
             this_prop_name_bits,
+            arg_prop_names,
             uses_scope,
             partial,
             has_scope_store,
@@ -3077,6 +3195,7 @@ mod x64 {
                 | InlineInstr::Neg { dest, .. }
                 | InlineInstr::BitNot { dest, .. }
                 | InlineInstr::GetThis { dest }
+                | InlineInstr::GetArgProp { dest, .. }
                 | InlineInstr::LoadScope { dest, .. } => {
                     // Operand facts are read before this in arms
                     // that need them via l_known/r_known snapshots;
@@ -3391,15 +3510,69 @@ mod x64 {
                     dynasm!(ops ; jmp =>labels[target]);
                 }
                 InlineInstr::JumpCond { src, target, if_true } => {
+                    // General truthiness for primitive values
+                    // (logical-operator shape: (a-b) || (c-d));
+                    // pointers miss to the helper (empty string
+                    // is falsy, objects truthy, neither decided
+                    // here).
+                    let truthy = ops.new_dynamic_label();
+                    let falsy = ops.new_dynamic_label();
+                    let dbl = ops.new_dynamic_label();
+                    let done = ops.new_dynamic_label();
                     load_loc!(src, rax);
+                    dynasm!(ops
+                        ; mov r9, rax ; shr r9, BYTE 48
+                        ; cmp r9d, 0x8001 ; je >payload
+                        ; cmp r9d, 0x8003 ; je >payload
+                        ; cmp r9d, 0x8004 ; je =>falsy
+                        ; cmp r9d, 0x8006 ; je =>falsy
+                        ; cmp r9d, 0x8007 ; je =>falsy
+                        ; test r9d, r9d ; jz =>miss
+                        ; cmp r9d, 0x8002 ; jb =>dbl
+                        ; cmp r9d, 0x8006 ; jbe =>miss
+                        ; =>dbl
+                        ; movq xmm0, rax
+                        ; pcmpeqd xmm2, xmm2 ; xorpd xmm0, xmm2
+                        ; xorpd xmm1, xmm1
+                        ; ucomisd xmm0, xmm1 ; jp =>falsy ; je =>falsy
+                        ; jmp =>truthy
+                        ; payload:
+                        ; test eax, eax ; jnz =>truthy
+                        ; jmp =>falsy
+                        ; =>truthy);
                     if if_true {
-                        dynasm!(ops ; test eax, eax ; jnz =>labels[target]);
+                        dynasm!(ops ; jmp =>labels[target] ; =>falsy ; =>done);
                     } else {
-                        dynasm!(ops ; test eax, eax ; jz =>labels[target]);
+                        dynasm!(ops ; jmp =>done ; =>falsy
+                            ; jmp =>labels[target] ; =>done);
                     }
                 }
                 InlineInstr::GetThis { dest } => {
                     dynasm!(ops ; mov rax, QWORD [r11+r8]);
+                    store_loc!(dest, rax);
+                }
+                InlineInstr::GetArgProp { dest, arg, prop } => {
+                    // Shape/disp guard patched per distinct name;
+                    // patch-site key encodes the property index
+                    // above the call-site pc.
+                    load_loc!(InlineLoc::Arg(arg), rax);
+                    dynasm!(ops
+                        ; mov r9, rax ; shr r9, BYTE 48
+                        ; test r9d, r9d ; jnz =>miss
+                        ; mov r9, QWORD [rax]
+                        ; mov r10, QWORD 0);
+                    let shape_off = (ops.offset().0 - 8) as u32;
+                    dynasm!(ops ; cmp r9, r10 ; jne =>miss
+                        ; mov rax, QWORD [rax+256]);
+                    let disp_off = (ops.offset().0 - 4) as u32;
+                    patch_sites.push((
+                        pc + ((prop as usize + 1) << 32),
+                        shape_off,
+                        disp_off,
+                        0,
+                        0,
+                        0,
+                    ));
                     store_loc!(dest, rax);
                 }
                 InlineInstr::SetThis { src } => {
@@ -3558,6 +3731,56 @@ mod x64 {
         patch_sites: &mut Vec<(usize, u32, u32, u32, u32, u32)>,
     ) {
         let method = fusion.method;
+        if method == FusionMethod::Sort {
+            // Sort: identity guard, then the Rust merge driver
+            // helper runs the whole sort, invoking the compiled
+            // comparator stub per comparison (miss -> call_object
+            // for that comparison). Helper returns 0 on miss
+            // (nothing observably done; fall through to the
+            // ordinary call), JIT_RESUME_NATIVE on success (dest
+            // written), or an effect-exit status.
+            let miss = ops.new_dynamic_label();
+            let method_function = fusion.method_function as i64;
+            let expected = fusion.callback.function as i64;
+            let helper = jit_bridge::jit_fusion_sort as *const () as i64;
+            dynasm!(ops
+                ; mov rax, QWORD [rcx+function_off]
+                ; mov r9, rax ; shr r9, BYTE 48 ; test r9d, r9d ; jnz =>miss
+                ; mov r9, QWORD [rax+32]
+                ; mov r10, QWORD method_function
+                ; cmp r9, r10 ; jne =>miss
+                ; sub rsp, 128
+                ; mov QWORD [rsp+104], rcx
+                ; mov DWORD [rsp+112], edx
+                ; mov rax, QWORD expected
+                ; mov QWORD [rsp+56], rax
+                ; mov rcx, QWORD [rsp+160]
+                ; mov edx, pc as i32
+                ; mov r8, QWORD [rsp+184]
+                ; lea r9, [rsp+32]
+                ; mov eax, DWORD [rsp+112]
+                ; test eax, eax ; jns >sort_budget
+                ; xor eax, eax
+                ; sort_budget:
+                ; mov r10, QWORD [rsp+184]
+                ; mov DWORD [r10+jit_bridge::helper_remaining_offset()], eax
+                ; mov rax, QWORD helper
+                ; call rax
+                ; mov rcx, QWORD [rsp+104]
+                ; mov QWORD [rsp+168], rcx
+                ; mov edx, DWORD [rsp+112]
+                ; test edx, edx ; jns >sort_edx
+                ; xor edx, edx
+                ; sort_edx:
+                ; test eax, eax ; jz >sort_miss
+                ; add rsp, 128);
+            emit_effect_exit(ops, Some(successor), Some(pc as u32), after_pc, None, None);
+            dynasm!(ops
+                ; sort_miss:
+                ; add rsp, 128
+                ; =>miss);
+            return;
+        }
         // Driver stack layout (128 bytes; 0..32 is helper shadow):
         // 32 result/accumulator, 40 length snapshot, 48 index,
         // 56 expected callback fn (prepare) then arg0, 64 arg1,
@@ -3626,6 +3849,7 @@ mod x64 {
             FusionMethod::Every => jit_bridge::jit_fusion_prepare_every as *const () as i64,
             FusionMethod::Find => jit_bridge::jit_fusion_prepare_find as *const () as i64,
             FusionMethod::FindIndex => jit_bridge::jit_fusion_prepare_find_index as *const () as i64,
+            FusionMethod::Sort => jit_bridge::jit_fusion_sort as *const () as i64,
         };
         dynasm!(ops
             ; mov rcx, QWORD [rsp+160]
@@ -3754,7 +3978,7 @@ mod x64 {
                     ; =>falsy
                     ; jmp =>next);
             }
-            FusionMethod::ForEach => {
+            FusionMethod::ForEach | FusionMethod::Sort => {
                 dynasm!(ops ; jmp =>next);
             }
             FusionMethod::Reduce | FusionMethod::ReduceRight => {
@@ -3805,7 +4029,7 @@ mod x64 {
             FusionMethod::Map | FusionMethod::Filter | FusionMethod::Reduce | FusionMethod::ReduceRight => {
                 dynasm!(ops ; mov rax, QWORD [rsp+32]);
             }
-            FusionMethod::ForEach | FusionMethod::Find => {
+            FusionMethod::ForEach | FusionMethod::Find | FusionMethod::Sort => {
                 dynasm!(ops ; mov rax, QWORD undefined_bits);
             }
             FusionMethod::Some => {
@@ -3839,6 +4063,7 @@ mod x64 {
             FusionMethod::Every => jit_bridge::jit_fusion_resume_every as *const () as i64,
             FusionMethod::Find => jit_bridge::jit_fusion_resume_find as *const () as i64,
             FusionMethod::FindIndex => jit_bridge::jit_fusion_resume_find_index as *const () as i64,
+            FusionMethod::Sort => jit_bridge::jit_fusion_sort as *const () as i64,
         };
         dynasm!(ops
             ; mov rcx, QWORD [rsp+160]
@@ -6717,7 +6942,17 @@ mod x64 {
                         instr.opcode(),
                         OpCode::ShiftRightLogical | OpCode::ShiftRightLogicalImm
                     );
-                    if codegen == Codegen::C {
+                    // Stencils only handle SMI operands; when an
+                    // operand is not proven SMI (LCG shape:
+                    // (seed * 1103515245 + 12345) & 0x7fffffff,
+                    // where the product is a double), the manual
+                    // path below converts doubles via ToInt32
+                    // instead of guard-exiting every iteration.
+                    let operands_proven_smi = smi_known.contains(&l)
+                        && (immediate
+                            || imm_known.contains_key(&r)
+                            || smi_known.contains(&r));
+                    if codegen == Codegen::C && operands_proven_smi {
                         stencil_count += 1;
                         // Known-immediate supernode for bitwise ops.
                         let (emit, r) = if !immediate && imm_known.contains_key(&r) {
@@ -6752,11 +6987,52 @@ mod x64 {
                         };
                         emit(&mut ops, d, l, r, smi_tag, tag, fallback, shr_slow);
                     } else {
-                        load_smi!(l, r9);
+                        // Load ToInt32(operand) into $reg: SMI
+                        // payload directly, double via truncation
+                        // (low 32 bits of the int64 truncation are
+                        // the modulo-2^32 result for |x| < 2^63),
+                        // canonical NaN as 0; anything else guard
+                        // exits (objects/strings/bools need full
+                        // ToNumber coercion, huge doubles need
+                        // the interpreter's modulo path).
+                        macro_rules! load_int32 {
+                            ($offset:expr, $reg:ident) => {{
+                                let done = ops.new_dynamic_label();
+                                let zero = ops.new_dynamic_label();
+                                let dbl = ops.new_dynamic_label();
+                                let limit = (9223372036854775808.0f64).to_bits() as i64;
+                                let abs_mask = 0x7fff_ffff_ffff_ffffi64;
+                                dynasm!(ops
+                                    ; mov $reg, QWORD [rcx + $offset]
+                                    ; mov rax, $reg ; shr rax, BYTE 48
+                                    ; cmp eax, smi_tag ; je =>done
+                                    ; cmp eax, 0x8007 ; je =>zero
+                                    ; test eax, eax ; jz =>fallback
+                                    ; cmp eax, 0x8002 ; jb =>dbl
+                                    ; cmp eax, 0x8006 ; jbe =>fallback
+                                    ; =>dbl
+                                    ; movq xmm0, $reg
+                                    ; pcmpeqd xmm2, xmm2 ; xorpd xmm0, xmm2
+                                    ; mov rax, QWORD abs_mask
+                                    ; movq xmm1, rax ; andpd xmm1, xmm0
+                                    ; mov rax, QWORD limit
+                                    ; movq xmm2, rax
+                                    ; ucomisd xmm1, xmm2 ; jp =>fallback
+                                    ; jae =>fallback
+                                    ; cvttsd2si $reg, xmm0
+                                    ; jmp =>done
+                                    ; =>zero
+                                    ; xor $reg, $reg
+                                    ; =>done);
+                            }};
+                        }
+                        load_int32!(l, r9);
                         if immediate {
                             dynasm!(ops ; mov r10d, r);
+                        } else if let Some(&imm) = imm_known.get(&r) {
+                            dynasm!(ops ; mov r10d, imm);
                         } else {
-                            load_smi!(r, r10);
+                            load_int32!(r, r10);
                         }
                         match instr.opcode() {
                             OpCode::BitAnd | OpCode::BitAndImm => dynasm!(ops ; and r9d, r10d),
@@ -8826,4 +9102,7 @@ mod x64 {
 }
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-pub(super) use x64::{Code, FusionMethod, FusionPlan, InlinePlan, analyze_inline, compile};
+pub(super) use x64::{
+    Code, FusionMethod, FusionPlan, InlinePlan, analyze_inline, compile,
+    compile_comparator_stub,
+};
