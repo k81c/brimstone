@@ -2443,6 +2443,16 @@ mod x64 {
     pub const PLAN_BUILTIN_SEARCH_COMPILED: u32 = 18;
     /// receiver is a CompiledRegExp constant.
     pub const PLAN_BUILTIN_TEST_COMPILED: u32 = 19;
+    pub const PLAN_BUILTIN_MATCH: u32 = 20;
+    pub const PLAN_BUILTIN_EXEC: u32 = 21;
+    /// arg0 is a CompiledRegExp constant.
+    pub const PLAN_BUILTIN_MATCH_COMPILED: u32 = 22;
+    /// receiver is a CompiledRegExp constant.
+    pub const PLAN_BUILTIN_EXEC_COMPILED: u32 = 23;
+    pub const PLAN_BUILTIN_TO_FIXED: u32 = 24;
+    pub const PLAN_BUILTIN_TO_FIXED_NOARG: u32 = 25;
+    pub const PLAN_BUILTIN_TO_STRING: u32 = 26;
+    pub const PLAN_BUILTIN_TO_STRING_NOARG: u32 = 27;
 
     pub struct InlinePlan {
         /// BytecodeFunction address guard: distinct closures of the
@@ -2811,8 +2821,17 @@ mod x64 {
             }
             // A write to a register holding a compiled-regexp
             // constant invalidates that tracking (NewRegExp
-            // re-establishes it in its own arm).
+            // re-establishes it in its own arm). The pending
+            // builtin call itself reads the tracked receiver/arg
+            // register before writing its dest (often the same
+            // register, e.g. /ell/.test(s) with dest == receiver),
+            // so its tracking survives until the call arm has
+            // converted it; the call arm removes it afterwards.
             if op != OpCode::NewRegExp
+                && !(op == OpCode::CallWithReceiver
+                    && pending_builtin
+                        .as_ref()
+                        .is_some_and(|pending| pending.call_index == index))
                 && !matches!(
                     op,
                     OpCode::CheckTdz
@@ -3031,6 +3050,10 @@ mod x64 {
                                         // re-execute the store.
                                         ("push", PLAN_BUILTIN_PUSH),
                                         ("charCodeAt", PLAN_BUILTIN_CHAR_CODE_AT),
+                                        ("match", PLAN_BUILTIN_MATCH),
+                                        ("exec", PLAN_BUILTIN_EXEC),
+                                        ("toFixed", PLAN_BUILTIN_TO_FIXED),
+                                        ("toString", PLAN_BUILTIN_TO_STRING),
                                     ]
                                     .into_iter()
                                     .find(|(method, _)| flat.eq_str(method))
@@ -3100,9 +3123,11 @@ mod x64 {
                                     if receiver_ok
                                         && method_signed != object_signed
                                         && (name_op != PLAN_BUILTIN_PUSH || push_ok)
-                                        && (name_op == PLAN_BUILTIN_TEST
-                                            || !compiled_regs
-                                                .contains_key(&object_signed)) =>
+                                        && (matches!(
+                                            name_op,
+                                            PLAN_BUILTIN_TEST | PLAN_BUILTIN_EXEC
+                                        ) || !compiled_regs
+                                            .contains_key(&object_signed)) =>
                                 {
                                     let mut found = None;
                                     for j in index + 1
@@ -3118,7 +3143,9 @@ mod x64 {
                                             let call_argc =
                                                 next.get_raw_operand_unsigned(4);
                                             let argc_ok = match name_op {
-                                                PLAN_BUILTIN_JOIN => {
+                                                PLAN_BUILTIN_JOIN
+                                                | PLAN_BUILTIN_TO_FIXED
+                                                | PLAN_BUILTIN_TO_STRING => {
                                                     call_argc <= 1
                                                 }
                                                 PLAN_BUILTIN_SPLIT => {
@@ -3514,6 +3541,8 @@ mod x64 {
                     let arg1 = arg_loc(1)?;
                     let mut builtin_op = match (pending.name_op, call_argc) {
                         (PLAN_BUILTIN_JOIN, 0) => PLAN_BUILTIN_JOIN_NOARG,
+                        (PLAN_BUILTIN_TO_FIXED, 0) => PLAN_BUILTIN_TO_FIXED_NOARG,
+                        (PLAN_BUILTIN_TO_STRING, 0) => PLAN_BUILTIN_TO_STRING_NOARG,
                         (PLAN_BUILTIN_SPLIT, 0) => PLAN_BUILTIN_SPLIT_NOARG,
                         (PLAN_BUILTIN_SPLIT, 2) => PLAN_BUILTIN_SPLIT_LIMIT,
                         (name_op, _) => name_op,
@@ -3531,6 +3560,7 @@ mod x64 {
                                 PLAN_BUILTIN_REPLACE_ALL_COMPILED
                             }
                             PLAN_BUILTIN_SEARCH => PLAN_BUILTIN_SEARCH_COMPILED,
+                            PLAN_BUILTIN_MATCH => PLAN_BUILTIN_MATCH_COMPILED,
                             _ => return None,
                         };
                         arg0 = InlineLoc::Const(compiled);
@@ -3538,10 +3568,11 @@ mod x64 {
                     let receiver = if let Some(&compiled) =
                         compiled_regs.get(&pending.receiver_signed)
                     {
-                        if builtin_op != PLAN_BUILTIN_TEST {
-                            return None;
-                        }
-                        builtin_op = PLAN_BUILTIN_TEST_COMPILED;
+                        builtin_op = match builtin_op {
+                            PLAN_BUILTIN_TEST => PLAN_BUILTIN_TEST_COMPILED,
+                            PLAN_BUILTIN_EXEC => PLAN_BUILTIN_EXEC_COMPILED,
+                            _ => return None,
+                        };
                         InlineLoc::Const(compiled)
                     } else {
                         receiver
@@ -3557,6 +3588,7 @@ mod x64 {
                         }
                         _ => {}
                     }
+                    compiled_regs.remove(&instr.get_raw_operand_signed(0));
                     instrs.push(InlineInstr::BuiltinCall {
                         dest,
                         op: builtin_op,
@@ -5264,7 +5296,7 @@ mod x64 {
         let nonleaf = direct_gc || has_helper || collect_stats || direct_link;
         // Persistent cache: helper identity is the position in this
         // list, constructed identically on store and load.
-        let helper_identities: [i64; 25] = [
+        let helper_identities: [i64; 27] = [
             read_helper as *const () as i64,
             index_helper as *const () as i64,
             scope_helper as *const () as i64,
@@ -5290,6 +5322,8 @@ mod x64 {
             jit_bridge::jit_map_set_call as *const () as i64,
             jit_bridge::jit_string_literal_call as *const () as i64,
             jit_bridge::jit_split_join_call as *const () as i64,
+            jit_bridge::jit_regexp_call as *const () as i64,
+            jit_bridge::jit_number_call as *const () as i64,
         ];
         let cache_key = {
             static EXE: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
@@ -6616,6 +6650,50 @@ mod x64 {
                                 ; inc r11d ; cmp r11d, BYTE 8 ; jae =>slow
                                 ; add r9, BYTE 40 ; jmp =>check
                                 ; =>slow);
+                            // Primitive receiver method fetch
+                            // (v.toFixed, b.toString): scan the
+                            // same eight ways for a primitive
+                            // entry (location bit 31, bit 30 =
+                            // bool) whose prototype validity
+                            // guard still holds; the method
+                            // value bits are in the proto field.
+                            {
+                                let prim_check = ops.new_dynamic_label();
+                                let prim_second = ops.new_dynamic_label();
+                                let prim_helper = ops.new_dynamic_label();
+                                let prim_number = ops.new_dynamic_label();
+                                dynasm!(ops
+                                    ; mov rax, QWORD [rcx+object]
+                                    ; mov r8, rax ; shr r8, BYTE 48
+                                    ; cmp r8d, 0x8003 ; je >prim_bool
+                                    ; test r8d, r8d ; jz =>prim_helper
+                                    ; cmp r8d, 0x8003 ; jb =>prim_number
+                                    ; cmp r8d, 0x8006 ; jbe =>prim_helper
+                                    ; =>prim_number ; xor r10d, r10d ; jmp >prim_scan
+                                    ; prim_bool: ; mov r10d, 0x40000000
+                                    ; prim_scan:
+                                    ; mov r9, QWORD [rsp+32]
+                                    ; mov r9, QWORD [r9+table_off]
+                                    ; lea r9, [r9+entry_off]
+                                    ; xor r11d, r11d
+                                    ; =>prim_check
+                                    ; mov rax, QWORD key
+                                    ; cmp QWORD [r9], rax ; jne =>prim_second
+                                    ; mov eax, DWORD [r9+32]
+                                    ; test eax, eax ; jns =>prim_second
+                                    ; xor eax, r10d
+                                    ; test eax, 0x40000000 ; jnz =>prim_second
+                                    ; mov rax, QWORD [r9+24]
+                                    ; test rax, rax ; jz =>prim_helper
+                                    ; mov r8, QWORD true_bits
+                                    ; cmp QWORD [rax+8], r8 ; jne =>prim_helper
+                                    ; mov rax, QWORD [r9+16]
+                                    ; mov QWORD [rcx+dest], rax ; jmp =>done
+                                    ; =>prim_second
+                                    ; inc r11d ; cmp r11d, BYTE 8 ; jae =>prim_helper
+                                    ; add r9, BYTE 40 ; jmp =>prim_check
+                                    ; =>prim_helper);
+                            }
                             dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
                                 ; mov rcx, QWORD [rsp+32] ; mov edx, dest ; mov r8d, object
                                 ; mov r9, QWORD packed
@@ -7192,7 +7270,7 @@ mod x64 {
                             ; test eax, eax ; jnz =>labels[&successor_pc]);
                     }
                     if instr.opcode() == OpCode::CallWithReceiver
-                        && matches!(instr.get_raw_operand_unsigned(4), 1 | 2)
+                        && matches!(instr.get_raw_operand_unsigned(4), 0 | 1 | 2)
                         && tier.is_none()
                         && !collect_stats
                         && id < 0xff_ffff
@@ -7219,6 +7297,8 @@ mod x64 {
                         let mapset_path = ops.new_dynamic_label();
                         let literal_path = ops.new_dynamic_label();
                         let splitjoin_path = ops.new_dynamic_label();
+                        let regexp_path = ops.new_dynamic_label();
+                        let number_path = ops.new_dynamic_label();
                         let slot = jit_bridge::ic_slot(id, pc) as i32;
                         let entry_off = slot * 40;
                         let table_off = jit_bridge::ic_table_offset();
@@ -7245,8 +7325,10 @@ mod x64 {
                             ; cmp QWORD [r9], r10 ; jne =>slow
                             ; test DWORD [r9+32], 0x4000000 ; jnz =>mapset_path
                             ; test DWORD [r9+32], 0x8000000 ; jnz =>literal_path
-                            ; test DWORD [r9+32], 0x10000000 ; jnz =>splitjoin_path);
-                        if instr.get_raw_operand_unsigned(4) == 2 {
+                            ; test DWORD [r9+32], 0x10000000 ; jnz =>splitjoin_path
+                            ; test DWORD [r9+32], 0x20000000 ; jnz =>regexp_path
+                            ; test DWORD [r9+32], 0x40000000 ; jnz =>number_path);
+                        if instr.get_raw_operand_unsigned(4) != 1 {
                             dynasm!(ops ; jmp =>slow);
                         }
                         dynasm!(ops
@@ -7389,6 +7471,81 @@ mod x64 {
                         let splitjoin_helper =
                             jit_bridge::jit_split_join_call as *const () as i64;
                         call_helper!(splitjoin_helper);
+                        dynasm!(ops
+                            ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
+                            ; test eax, eax ; jz =>slow
+                            ; jmp =>labels[&successor_pc]
+                            ; =>regexp_path
+                            ; mov rax, QWORD [rcx+function]
+                            ; cmp QWORD [r9+16], rax ; jne =>slow
+                            ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
+                            ; mov r8, QWORD [r9+24] ; shl r8, BYTE 32
+                            ; mov eax, argv ; or r8, rax
+                            ; mov edx, receiver ; shl rdx, BYTE 32
+                            ; mov eax, dest ; or rdx, rax
+                            ; mov rcx, QWORD [rsp+32]);
+                        let regexp_helper =
+                            jit_bridge::jit_regexp_call as *const () as i64;
+                        call_helper!(regexp_helper);
+                        dynasm!(ops
+                            ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
+                            ; test eax, eax ; jz =>slow
+                            ; jmp =>labels[&successor_pc]
+                            ; =>number_path
+                            ; mov rax, QWORD [rcx+function]
+                            ; cmp QWORD [r9+16], rax ; jne =>slow
+                            ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
+                            ; mov r8, QWORD [r9+24] ; shl r8, BYTE 32
+                            ; mov eax, argv ; or r8, rax
+                            ; mov edx, receiver ; shl rdx, BYTE 32
+                            ; mov eax, dest ; or rdx, rax
+                            ; mov rcx, QWORD [rsp+32]);
+                        let number_helper =
+                            jit_bridge::jit_number_call as *const () as i64;
+                        call_helper!(number_helper);
+                        dynasm!(ops
+                            ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
+                            ; test eax, eax ; jz =>slow
+                            ; jmp =>labels[&successor_pc]
+                            ; =>slow);
+                    }
+                    if instr.opcode() == OpCode::Call
+                        && matches!(instr.get_raw_operand_unsigned(3), 1 | 2)
+                        && tier.is_none()
+                        && !collect_stats
+                        && id < 0xff_ffff
+                        && instructions.get(index + 1).is_some()
+                    {
+                        // Global number functions (bit 30, op in
+                        // guard): parseFloat/parseInt/Number/String
+                        // keyed by function identity. Receiver slot
+                        // is packed as argv (ignored by the helper).
+                        let dest = reg(0)?;
+                        let function = reg(1)?;
+                        let argv = reg(2)?;
+                        let successor_pc = instructions[index + 1].1;
+                        let slow = ops.new_dynamic_label();
+                        let slot = jit_bridge::ic_slot(id, pc) as i32;
+                        let entry_off = slot * 40;
+                        let table_off = jit_bridge::ic_table_offset();
+                        let key = ((id << 32) | pc as u64) as i64;
+                        dynasm!(ops
+                            ; mov r9, QWORD [rsp+32] ; mov r9, QWORD [r9+table_off]
+                            ; lea r9, [r9+entry_off]
+                            ; mov r10, QWORD key
+                            ; cmp QWORD [r9], r10 ; jne =>slow
+                            ; test DWORD [r9+32], 0x40000000 ; jz =>slow
+                            ; mov rax, QWORD [rcx+function]
+                            ; cmp QWORD [r9+16], rax ; jne =>slow
+                            ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
+                            ; mov r8, QWORD [r9+24] ; shl r8, BYTE 32
+                            ; mov eax, argv ; or r8, rax
+                            ; mov edx, argv ; shl rdx, BYTE 32
+                            ; mov eax, dest ; or rdx, rax
+                            ; mov rcx, QWORD [rsp+32]);
+                        let number_helper =
+                            jit_bridge::jit_number_call as *const () as i64;
+                        call_helper!(number_helper);
                         dynasm!(ops
                             ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
                             ; test eax, eax ; jz =>slow
@@ -10112,5 +10269,9 @@ pub(super) use x64::{
     PLAN_BUILTIN_REPLACE_COMPILED, PLAN_BUILTIN_SEARCH, PLAN_BUILTIN_SEARCH_COMPILED,
     PLAN_BUILTIN_SET_ADD, PLAN_BUILTIN_SPLIT, PLAN_BUILTIN_SPLIT_LIMIT,
     PLAN_BUILTIN_SPLIT_NOARG, PLAN_BUILTIN_TEST, PLAN_BUILTIN_TEST_COMPILED,
+    PLAN_BUILTIN_MATCH, PLAN_BUILTIN_EXEC, PLAN_BUILTIN_MATCH_COMPILED,
+    PLAN_BUILTIN_EXEC_COMPILED, PLAN_BUILTIN_TO_FIXED,
+    PLAN_BUILTIN_TO_FIXED_NOARG, PLAN_BUILTIN_TO_STRING,
+    PLAN_BUILTIN_TO_STRING_NOARG,
     analyze_inline, compile, compile_comparator_stub,
 };

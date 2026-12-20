@@ -295,15 +295,69 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_get_named_property
     let dest = slots as u32 as i32;
     let object = (slots >> 32) as u32 as i32;
     let receiver = unsafe { *(fp.offset(object as isize) as *const Value) };
+    let key = PropertyKey::from_raw_value(Value::from_raw_bits(name_bits));
     if !receiver.is_object() {
-        return 0;
+        // Primitive receiver (number/bool): method fetch such as
+        // v.toFixed resolves on the intrinsic prototype. Fill a
+        // primitive entry (location bit 31, bit 30 = bool) with
+        // the method value bits, validated per use by the
+        // prototype's own validity guard; generated code scans
+        // for it at the slow label. Only own data properties of
+        // the intrinsic prototype qualify (chain lookups such as
+        // hasOwnProperty stay generic).
+        let (intrinsic, kind_bit) = if receiver.is_number() {
+            (Intrinsic::NumberPrototype, 0u32)
+        } else if receiver.is_bool() {
+            (Intrinsic::BooleanPrototype, 1u32 << 30)
+        } else {
+            return 0;
+        };
+        let cx = vm.cx();
+        let mut prototype = cx.get_intrinsic(intrinsic);
+        let shape = prototype.shape_ptr();
+        if shape.is_map_mode() {
+            return 0;
+        }
+        let Some(def) = shape.lookup_own_property(key) else {
+            return 0;
+        };
+        if def.attributes.is_accessor() {
+            return 0;
+        }
+        let location = ObjectValue::cached_location(def.location);
+        let value = prototype.lookup_cached_location_unchecked(location);
+        let Ok(guard) = prototype.request_own_validity_guard(cx) else {
+            return 0;
+        };
+        let code_id = site >> 20;
+        let pc = (site & 0xf_ffff) as usize;
+        // One way: the entry lives at the site's exact slot
+        // (still inside the eight-way group generated code
+        // scans), so it cannot thrash with a single-slot
+        // builtin-call entry that happens to share the group
+        // base, as (i*1.25).toString() otherwise does.
+        fill_ic(
+            vm,
+            code_id,
+            pc,
+            1,
+            super::jit_state::IcEntry {
+                key: (code_id << 32) | pc as u64,
+                shape: shape.as_ptr().addr(),
+                proto: value.as_raw_bits() as usize,
+                guard: guard.inner_ptr(),
+                location: (1 << 31) | kind_bit,
+                _pad: 0,
+            },
+        );
+        unsafe { *(fp.offset(dest as isize) as *mut Value) = value };
+        return 1;
     }
     let receiver = receiver.as_object();
     let shape = receiver.shape_ptr();
     if shape.is_map_mode() || shape.is_prototype_object() {
         return 0;
     }
-    let key = PropertyKey::from_raw_value(Value::from_raw_bits(name_bits));
     let Some(def) = shape.lookup_own_property(key) else {
         return 0;
     };
@@ -2934,13 +2988,24 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_builtin_call(
                 None
             } else if op >= PLAN_BUILTIN_REPLACE_COMPILED {
                 jit_string_literal_compiled_op(vm, receiver, arg0_bits, arg1, literal_op)
+                    .or_else(|| {
+                        jit_regexp_compiled_op(
+                            vm,
+                            receiver,
+                            arg0_bits,
+                            arg1,
+                            [2, 3, 4][literal_op],
+                        )
+                    })
             } else if literal_op == 0
                 && regexp_flags(arg0)
                     .is_some_and(|flags| flags.is_sticky() && !flags.is_global())
             {
                 None
             } else {
-                jit_string_literal_op(vm, receiver, arg0, arg1, literal_op)
+                jit_string_literal_op(vm, receiver, arg0, arg1, literal_op).or_else(|| {
+                    jit_regexp_op(vm, receiver, arg0, arg1, [2, 3, 4][literal_op])
+                })
             }
         }
         PLAN_BUILTIN_TEST | PLAN_BUILTIN_TEST_COMPILED => {
@@ -2956,6 +3021,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_builtin_call(
                 // Receiver bits are the CompiledRegExp constant;
                 // arg0 is the text.
                 jit_string_literal_compiled_op(vm, arg0, receiver_bits, arg1, 3)
+                    .or_else(|| jit_regexp_compiled_op(vm, arg0, receiver_bits, arg1, 5))
             } else if !plan_receiver_proto(
                 cx,
                 receiver,
@@ -2967,6 +3033,96 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_builtin_call(
                 None
             } else {
                 jit_string_literal_op(vm, receiver, arg0, arg1, 3)
+                    .or_else(|| jit_regexp_op(vm, receiver, arg0, arg1, 5))
+            }
+        }
+        PLAN_BUILTIN_MATCH | PLAN_BUILTIN_MATCH_COMPILED => {
+            if !receiver.is_string()
+                || !plan_proto_method_intact(
+                    vm,
+                    cx,
+                    Intrinsic::StringPrototype,
+                    cx.names.match_(),
+                    RuntimeFunction::StringPrototype_match_,
+                )
+            {
+                None
+            } else if op == PLAN_BUILTIN_MATCH_COMPILED {
+                jit_regexp_compiled_op(vm, receiver, arg0_bits, arg1, 0)
+            } else if regexp_flags(arg0)
+                .is_some_and(|flags| flags.is_sticky() && !flags.is_global())
+            {
+                // Sticky non-global match advances lastIndex and
+                // is not idempotent under epoch-miss re-execution.
+                None
+            } else {
+                jit_regexp_op(vm, receiver, arg0, arg1, 0)
+            }
+        }
+        PLAN_BUILTIN_EXEC | PLAN_BUILTIN_EXEC_COMPILED => {
+            if !plan_proto_method_intact(
+                vm,
+                cx,
+                Intrinsic::RegExpPrototype,
+                cx.names.exec(),
+                RuntimeFunction::RegExpPrototype_exec,
+            ) {
+                None
+            } else if op == PLAN_BUILTIN_EXEC_COMPILED {
+                jit_regexp_compiled_op(vm, arg0, receiver_bits, arg1, 1)
+            } else if !plan_receiver_proto(
+                cx,
+                receiver,
+                Intrinsic::RegExpPrototype,
+                cx.names.exec(),
+            ) || regexp_flags(receiver)
+                .is_some_and(|flags| flags.is_global() || flags.is_sticky())
+            {
+                // Global/sticky exec advances lastIndex and is
+                // not idempotent under epoch-miss re-execution.
+                None
+            } else {
+                jit_regexp_op(vm, receiver, arg0, arg1, 1)
+            }
+        }
+        PLAN_BUILTIN_TO_FIXED
+        | PLAN_BUILTIN_TO_FIXED_NOARG
+        | PLAN_BUILTIN_TO_STRING
+        | PLAN_BUILTIN_TO_STRING_NOARG => {
+            let (name, runtime, number_op) = match op {
+                PLAN_BUILTIN_TO_FIXED => (
+                    cx.names.to_fixed(),
+                    RuntimeFunction::NumberPrototype_to_fixed,
+                    0,
+                ),
+                PLAN_BUILTIN_TO_FIXED_NOARG => (
+                    cx.names.to_fixed(),
+                    RuntimeFunction::NumberPrototype_to_fixed,
+                    8,
+                ),
+                PLAN_BUILTIN_TO_STRING => (
+                    cx.names.to_string(),
+                    RuntimeFunction::NumberPrototype_to_string,
+                    2,
+                ),
+                _ => (
+                    cx.names.to_string(),
+                    RuntimeFunction::NumberPrototype_to_string,
+                    1,
+                ),
+            };
+            if !receiver.is_number()
+                || !plan_proto_method_intact(
+                    vm,
+                    cx,
+                    Intrinsic::NumberPrototype,
+                    name,
+                    runtime,
+                )
+            {
+                None
+            } else {
+                jit_number_op(vm, receiver, arg0, arg1, number_op)
             }
         }
         PLAN_BUILTIN_CHAR_CODE_AT => {
@@ -4049,7 +4205,17 @@ unsafe fn jit_execute_call_bytecode<W: Width>(
         }};
     }
     match opcode {
-        OpCode::Call => call!(CallInstruction, execute_generic_call, pc),
+        OpCode::Call => {
+            let instr = unsafe { operands.cast::<CallInstruction<W>>().read_unaligned() };
+            let after = unsafe { operands.add(std::mem::size_of::<CallInstruction<W>>()) };
+            let vm = unsafe { &mut *vm };
+            vm.publish_pc(after);
+            if jit_try_number_global(vm, &instr, code_id, pc) {
+                Ok(after)
+            } else {
+                vm.execute_generic_call(&instr)
+            }
+        }
         OpCode::CallWithReceiver => {
             let instr = unsafe {
                 operands
@@ -4066,6 +4232,8 @@ unsafe fn jit_execute_call_bytecode<W: Width>(
                 || jit_try_map_set(vm, &instr, code_id, pc)
                 || jit_try_string_literal(vm, &instr, code_id, pc)
                 || jit_try_split_join(vm, &instr, code_id, pc)
+                || jit_try_regexp(vm, &instr, code_id, pc)
+                || jit_try_number_method(vm, &instr, code_id, pc)
             {
                 Ok(after)
             } else {
@@ -5010,6 +5178,999 @@ fn jit_try_string_literal<W: Width>(
             _pad: 0,
         };
     }
+    vm.write_register(instr.dest(), result);
+    true
+}
+
+/// General (non-literal) RegExp operations handled by the builtin
+/// inline cache (bit 29, op in the guard field) and by InlinePlan
+/// BuiltinCall: String.prototype.match/replace/replaceAll/search
+/// with a RegExp argument and RegExp.prototype.exec/test. The
+/// generic path pays the method frame plus the Symbol protocol
+/// frame plus one exec frame per match; here the matcher runs
+/// directly in the helper and the result is built in place.
+/// Validation mirrors the generic dispatch exactly for the shapes
+/// handled: common-shape RegExp (prototype is RegExp.prototype,
+/// only own property is lastIndex), builtin exec, the named
+/// Symbol method still the realm builtin, and builtin flag
+/// getters where the generic path reads flags through them.
+/// Anything else returns None before any observable effect:
+/// lastIndex is only written once, with its final value, on
+/// success, so a miss re-executes generically from the entry
+/// state. op: 0 match, 1 exec, 2 replace, 3 replaceAll,
+/// 4 search, 5 test.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn jit_regexp_op(
+    vm: &mut VM,
+    receiver: Value,
+    arg0: Value,
+    arg1: Value,
+    op: usize,
+) -> Option<Value> {
+    use crate::runtime::{
+        intrinsics::{
+            regexp_object::RegExpObject,
+            rust_runtime::RuntimeFunction,
+        },
+        regexp::{
+            fast_proto_guard::FastRegExpProtoGuard,
+            matcher::{Match, MatchSearch, run_matcher},
+        },
+    };
+    let cx = vm.cx();
+    handle_scope_guard!(cx);
+    let (text_value, regexp_value) = match op {
+        1 | 5 => (arg0, receiver),
+        _ => (receiver, arg0),
+    };
+    if !text_value.is_string() || !regexp_value.is_object() {
+        return None;
+    }
+    let regexp_object = regexp_value.as_object().to_handle();
+    if !FastRegExpProtoGuard::has_fast_builtin_exec(cx, regexp_object).ok()? {
+        return None;
+    }
+    // Symbol protocol identity for the String.prototype forms.
+    let symbol = match op {
+        0 => Some((cx.symbols.match_(), RuntimeFunction::RegExpPrototype_match_)),
+        2 | 3 => Some((cx.symbols.replace(), RuntimeFunction::RegExpPrototype_replace)),
+        4 => Some((cx.symbols.search(), RuntimeFunction::RegExpPrototype_search)),
+        _ => None,
+    };
+    if let Some((symbol, builtin)) = symbol
+        && !plan_proto_method_intact(vm, cx, Intrinsic::RegExpPrototype, symbol, builtin)
+    {
+        return None;
+    }
+    let regexp = regexp_object.cast::<RegExpObject>();
+    // @@match/@@replace/@@search read flags through the getters;
+    // builtin exec/test read the raw flags.
+    let flags = if symbol.is_some() {
+        FastRegExpProtoGuard::try_get_fast_flags(cx, regexp_object).ok()??
+    } else {
+        regexp.flags()
+    };
+    let is_global = flags.is_global();
+    let is_sticky = flags.is_sticky();
+    let is_unicode = flags.has_any_unicode_flag();
+    if op == 3 && !is_global {
+        // replaceAll with a non-global RegExp throws; generic.
+        return None;
+    }
+    // Replacement: string primitive without $-substitution.
+    let replacement = if op == 2 || op == 3 {
+        if !arg1.is_string() {
+            return None;
+        }
+        let flat = arg1.to_handle(cx).as_string().flatten().ok()?;
+        if (0..flat.len()).any(|i| flat.code_unit_at(i) == b'$' as u16) {
+            return None;
+        }
+        Some(arg1.to_handle(cx).as_string())
+    } else {
+        None
+    };
+    let text = text_value.to_handle(cx).as_string();
+    let text_flat = text.flatten().ok()?;
+    let text_len = text_flat.len();
+    // Entry lastIndex; only integral values are handled (generic
+    // ToLength coercion otherwise). Irrelevant unless global or
+    // sticky, except that global match/replace reset it to 0.
+    let entry_last_index = jit_regexp_last_index(cx, regexp_object);
+    if (is_global || is_sticky) && entry_last_index.is_none() {
+        return None;
+    }
+    let compiled = regexp.compiled_regexp();
+    // One builtin-exec step from `pos`: Ok(None) is no match,
+    // None is a miss (matcher error; generic re-runs and throws).
+    let exec_at = |pos: u32| -> Option<Option<Match>> {
+        if pos > text_len {
+            return Some(None);
+        }
+        let start = if is_unicode && pos > 0 && pos < text_len {
+            let unit = text_flat.code_unit_at(pos);
+            if (0xDC00..0xE000).contains(&unit)
+                && (0xD800..0xDC00).contains(&text_flat.code_unit_at(pos - 1))
+            {
+                pos - 1
+            } else {
+                pos
+            }
+        } else {
+            pos
+        };
+        let search = if is_sticky {
+            MatchSearch::StartOnly
+        } else {
+            MatchSearch::Leftmost
+        };
+        run_matcher(cx, compiled, text, start, search).ok()
+    };
+    let advance = |pos: u32| -> u32 {
+        if is_unicode
+            && pos + 1 < text_len
+            && (0xD800..0xDC00).contains(&text_flat.code_unit_at(pos))
+            && (0xDC00..0xE000).contains(&text_flat.code_unit_at(pos + 1))
+        {
+            pos + 2
+        } else {
+            pos + 1
+        }
+    };
+    let set_last_index = |index: usize| {
+        jit_regexp_set_last_index(cx, regexp_object, index);
+    };
+    match op {
+        // exec / test / search / non-global match: single step.
+        1 | 5 | 4 | 0 if !(op == 0 && is_global) => {
+            let start = if op == 4 {
+                0
+            } else if is_global || is_sticky {
+                entry_last_index? as u32
+            } else {
+                0
+            };
+            let matched = exec_at(start)?;
+            if op != 4 && (is_global || is_sticky) {
+                set_last_index(
+                    matched
+                        .as_ref()
+                        .map_or(0, |match_| match_.full_capture().end as usize),
+                );
+            }
+            match op {
+                5 => Some(Value::bool(matched.is_some())),
+                4 => Some(Value::smi(
+                    matched.map_or(-1, |match_| match_.full_capture().start as i32),
+                )),
+                _ => match matched {
+                    None => Some(Value::null()),
+                    Some(match_) => {
+                        jit_build_match_object(cx, regexp, text, &match_)
+                    }
+                },
+            }
+        }
+        // Global match: collect full-match strings.
+        0 => {
+            let mut pieces: Vec<Handle<Value>> = Vec::new();
+            let mut pos = 0u32;
+            loop {
+                let Some(match_) = exec_at(pos)? else {
+                    break;
+                };
+                let capture = match_.full_capture();
+                let piece = text
+                    .substring(cx, capture.start, capture.end)
+                    .ok()?
+                    .as_string();
+                pieces.push(piece.into());
+                pos = if capture.is_empty() {
+                    advance(capture.end)
+                } else {
+                    capture.end
+                };
+                if pos > text_len {
+                    break;
+                }
+            }
+            set_last_index(0);
+            if pieces.is_empty() {
+                return Some(Value::null());
+            }
+            let array =
+                crate::runtime::array_object::array_create(cx, pieces.len() as u64, None)
+                    .ok()?;
+            for (index, piece) in pieces.iter().enumerate() {
+                let mut dense = array.as_object().array_properties().as_dense_opt()?;
+                dense.set_unchecked(index as u32, **piece);
+            }
+            Some(*array.as_object().as_value())
+        }
+        // replace / replaceAll with a $-free string replacement.
+        _ => {
+            let replacement = replacement?;
+            let mut matches: Vec<(u32, u32)> = Vec::new();
+            if is_global {
+                let mut pos = 0u32;
+                loop {
+                    let Some(match_) = exec_at(pos)? else {
+                        break;
+                    };
+                    let capture = match_.full_capture();
+                    matches.push((capture.start, capture.end));
+                    pos = if capture.is_empty() {
+                        advance(capture.end)
+                    } else {
+                        capture.end
+                    };
+                    if pos > text_len {
+                        break;
+                    }
+                }
+            } else {
+                let start = if is_sticky {
+                    entry_last_index? as u32
+                } else {
+                    0
+                };
+                if let Some(match_) = exec_at(start)? {
+                    let capture = match_.full_capture();
+                    matches.push((capture.start, capture.end));
+                }
+            }
+            if is_global {
+                set_last_index(0);
+            } else if is_sticky {
+                set_last_index(matches.first().map_or(0, |&(_, end)| end as usize));
+            }
+            if matches.is_empty() {
+                return Some(text_value);
+            }
+            let mut parts: Vec<Handle<crate::runtime::string_value::StringValue>> =
+                Vec::with_capacity(matches.len() * 2 + 1);
+            let mut last = 0u32;
+            for &(start, end) in &matches {
+                parts.push(text.substring(cx, last, start).ok()?.as_string());
+                parts.push(replacement);
+                last = end;
+            }
+            parts.push(text.substring(cx, last, text_len).ok()?.as_string());
+            let result =
+                crate::runtime::string_value::StringValue::concat_all(cx, &parts).ok()?;
+            Some(*result.as_value())
+        }
+    }
+}
+
+/// Build a RegExp match result object (index/input/groups plus
+/// capture strings, and indices with the d flag), mirroring
+/// RegExpBuiltinExec's result construction.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn jit_build_match_object(
+    cx: Context,
+    regexp: Handle<crate::runtime::intrinsics::regexp_object::RegExpObject>,
+    text: Handle<crate::runtime::string_value::StringValue>,
+    match_: &crate::runtime::regexp::matcher::Match,
+) -> Option<Value> {
+    use crate::runtime::{
+        abstract_operations::create_data_property_or_throw,
+        array_object::{
+            ArrayCreateShape, array_create, array_create_in_realm, create_array_from_list,
+            create_dense_data_property,
+        },
+        common_shapes::CommonShape,
+        ordinary_object::ordinary_object_create_without_proto,
+    };
+    handle_scope_guard!(cx);
+    let compiled = regexp.compiled_regexp();
+    let capture_groups = &match_.capture_groups;
+    let full_capture = match_.full_capture();
+    let has_indices = regexp.flags().has_indices();
+    let realm = cx.current_realm();
+    let mut result_array = array_create_in_realm(
+        cx,
+        realm,
+        capture_groups.len() as u64,
+        ArrayCreateShape::Common(CommonShape::RegExpMatch),
+    )
+    .ok()?
+    .as_object();
+    let index_value = cx.number(full_capture.start);
+    let named_groups_object = if compiled.has_named_capture_groups {
+        ordinary_object_create_without_proto(cx).ok()?.into()
+    } else {
+        cx.undefined()
+    };
+    result_array.init_inline_properties(&[index_value, text.into(), named_groups_object]);
+    let mut matched_group_names = std::collections::HashSet::new();
+    let indices_result = if has_indices {
+        let indices_array = array_create(cx, capture_groups.len() as u64, None)
+            .ok()?
+            .as_object();
+        let named_groups_object = if compiled.has_named_capture_groups {
+            ordinary_object_create_without_proto(cx).ok()?.into()
+        } else {
+            cx.undefined()
+        };
+        create_data_property_or_throw(cx, indices_array, cx.names.groups(), named_groups_object)
+            .ok()?;
+        Some((indices_array, named_groups_object))
+    } else {
+        None
+    };
+    for (i, capture) in capture_groups.iter().enumerate() {
+        let captured_value: Handle<Value> = if let Some(capture) = capture {
+            text.substring(cx, capture.start, capture.end)
+                .ok()?
+                .as_string()
+                .into()
+        } else {
+            cx.undefined()
+        };
+        create_dense_data_property(cx, result_array, i as u64, captured_value).ok()?;
+        let match_index_pair = if let Some((indices_array, indices_groups)) = indices_result {
+            let match_index_pair: Handle<Value> = if let Some(capture) = capture {
+                let start_index = cx.number(capture.start);
+                let end_index = cx.number(capture.end);
+                create_array_from_list(cx, &[start_index, end_index])
+                    .ok()?
+                    .into()
+            } else {
+                cx.undefined()
+            };
+            create_dense_data_property(cx, indices_array, i as u64, match_index_pair).ok()?;
+            Some((match_index_pair, indices_groups))
+        } else {
+            None
+        };
+        if i != 0
+            && let Some(group_name) = compiled.capture_groups_as_slice()[i - 1]
+        {
+            let group_name = group_name.to_handle();
+            let group_name_key =
+                crate::runtime::PropertyKey::string_handle(cx, group_name.as_string()).ok()?;
+            let groups = named_groups_object.as_object();
+            if !matched_group_names.contains(&group_name) {
+                create_data_property_or_throw(cx, groups, group_name_key, captured_value).ok()?;
+                if let Some((match_index_pair, indices_groups)) = match_index_pair {
+                    let groups = indices_groups.as_object();
+                    create_data_property_or_throw(
+                        cx,
+                        groups,
+                        group_name_key,
+                        match_index_pair,
+                    )
+                    .ok()?;
+                }
+            }
+            if !captured_value.is_undefined() {
+                matched_group_names.insert(group_name);
+            }
+        }
+    }
+    if let Some((indices_array, _)) = indices_result {
+        create_data_property_or_throw(
+            cx,
+            result_array,
+            cx.names.indices(),
+            indices_array.into(),
+        )
+        .ok()?;
+    }
+    Some(*result_array.as_value())
+}
+
+/// General RegExp operation on a compiled-regexp literal: the
+/// fresh RegExp object is materialized in the helper (lastIndex
+/// 0, unobservable) and the general operation runs on it. `text`
+/// is the string operand; op is the jit_regexp_op op code.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn jit_regexp_compiled_op(
+    vm: &mut VM,
+    text: Value,
+    compiled_bits: u64,
+    arg1: Value,
+    op: usize,
+) -> Option<Value> {
+    use crate::runtime::{
+        intrinsics::regexp_object::RegExpObject,
+        regexp::compiled_regexp::CompiledRegExp,
+    };
+    let cx = vm.cx();
+    handle_scope_guard!(cx);
+    if !text.is_string() {
+        return None;
+    }
+    let compiled = Value::from_raw_bits(compiled_bits)
+        .to_handle(cx)
+        .cast::<CompiledRegExp>();
+    let regexp = RegExpObject::new_from_compiled_regexp(cx, compiled).ok()?;
+    let regexp_value = *regexp.as_object().as_value();
+    if op == 1 || op == 5 {
+        jit_regexp_op(vm, regexp_value, text, arg1, op)
+    } else {
+        jit_regexp_op(vm, text, regexp_value, arg1, op)
+    }
+}
+
+/// Generated-code entry for the general RegExp inline cache
+/// (bit 29). offsets1 packs dest|receiver, offsets2 packs argv
+/// and the op. Returns 1 when handled, 0 for the generic call.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_regexp_call(
+    vm: *mut VM,
+    offsets1: u64,
+    offsets2: u64,
+) -> u32 {
+    let _scope =
+        JitHelperHandleScope::new(unsafe { &*vm }.cx(), std::ptr::null_mut());
+    let vm = unsafe { &mut *vm };
+    let fp = vm.fp() as *mut u8;
+    let read = |offset: u64| unsafe { *(fp.offset(offset as u32 as i32 as isize) as *const Value) };
+    let receiver = read(offsets1 >> 32);
+    let argv = offsets2 as u32 as i32;
+    let arg0 = read(offsets2);
+    let arg1 = unsafe { *(fp.offset((argv - 8) as isize) as *const Value) };
+    let op = (offsets2 >> 32) as usize;
+    match jit_regexp_op(vm, receiver, arg0, arg1, op) {
+        Some(result) => {
+            unsafe {
+                *(fp.offset(offsets1 as u32 as i32 as isize) as *mut Value) = result;
+            }
+            1
+        }
+        None => 0,
+    }
+}
+
+/// First-call path for general RegExp methods: identify the
+/// builtin, perform the operation, and fill the inline cache
+/// (bit 29) so later calls take the generated identity guard +
+/// helper path. Runs after the literal path, so literal patterns
+/// keep bit 27; this covers non-literal patterns (and any shape
+/// the literal path declined).
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn jit_try_regexp<W: Width>(
+    vm: &mut VM,
+    instr: &CallWithReceiverInstruction<W>,
+    code_id: u64,
+    pc: u32,
+) -> bool {
+    use crate::runtime::intrinsics::rust_runtime::{RuntimeFunction, is_builtin_function};
+    if vm.cx().options.jit_read_tier.is_some() {
+        return false;
+    }
+    let argc = instr.argc().value().to_usize();
+    let function = vm.read_register(instr.function());
+    let realm = Some(vm.closure().realm_ptr());
+    let (op, want_argc) = if is_builtin_function(function, RuntimeFunction::StringPrototype_match_, realm)
+    {
+        (0, 1)
+    } else if is_builtin_function(function, RuntimeFunction::RegExpPrototype_exec, realm) {
+        (1, 1)
+    } else if is_builtin_function(function, RuntimeFunction::StringPrototype_replace, realm) {
+        (2, 2)
+    } else if is_builtin_function(function, RuntimeFunction::StringPrototype_replace_all, realm) {
+        (3, 2)
+    } else if is_builtin_function(function, RuntimeFunction::StringPrototype_search, realm) {
+        (4, 1)
+    } else if is_builtin_function(function, RuntimeFunction::RegExpPrototype_test, realm) {
+        (5, 1)
+    } else {
+        return false;
+    };
+    if argc != want_argc {
+        return false;
+    }
+    let receiver = vm.read_register(instr.receiver());
+    let arg0 = vm.read_register(instr.argv());
+    let arg1 = if argc == 2 {
+        let argv_offset = instr.argv().value().to_isize() * 8;
+        unsafe { *((vm.fp() as *mut u8).offset(argv_offset - 8) as *const Value) }
+    } else {
+        Value::undefined()
+    };
+    let Some(result) = jit_regexp_op(vm, receiver, arg0, arg1, op) else {
+        return false;
+    };
+    if code_id < 0xff_ffff {
+        let slot = super::jit_state::ic_slot(code_id, pc as usize);
+        vm.jit.ic_table[slot] = super::jit_state::IcEntry {
+            key: (code_id << 32) | u64::from(pc),
+            shape: 0,
+            proto: function.as_raw_bits() as usize,
+            guard: op,
+            location: 1 << 29,
+            _pad: 0,
+        };
+    }
+    vm.write_register(instr.dest(), result);
+    true
+}
+
+/// Number formatting/parsing operations handled by the builtin
+/// inline cache (bit 30, op in the guard field) and by InlinePlan
+/// BuiltinCall for the method forms: Number.prototype.toFixed and
+/// toString (radix 10) on a number primitive, and the global
+/// parseFloat/parseInt/Number/String functions on primitive
+/// arguments. The generic path pays the builtin frame plus
+/// coercion protocol per call; here the same formatting/parsing
+/// runs directly in the helper. Anything needing coercion
+/// (Number objects, valueOf, non-primitive arguments, radix
+/// other than 10, overflow-precise parseInt) returns None before
+/// any side effect, so the generic call runs with full
+/// semantics. op: 0 toFixed(1), 1 toString(0), 2 toString(1),
+/// 3 parseFloat, 4 parseInt(1), 5 parseInt(2), 6 Number,
+/// 7 String, 8 toFixed(0).
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn jit_number_to_string_value(mut cx: Context, value: Value) -> Option<Value> {
+    if value.is_smi() {
+        let text = value.as_smi().to_string();
+        return cx.alloc_string(&text).ok().map(|s| *s.as_value());
+    }
+    let number = value.as_number();
+    if number.is_nan() {
+        return Some(*cx.names.nan().as_string().as_value());
+    }
+    if number == 0.0 {
+        return Some(*cx.names.zero().as_string().as_value());
+    }
+    if number.is_infinite() {
+        return Some(if number > 0.0 {
+            *cx.names.infinity().as_string().as_value()
+        } else {
+            *cx.names.negative_infinity_literal().as_string().as_value()
+        });
+    }
+    let text = crate::runtime::type_utilities::number_to_string(number);
+    cx.alloc_string(&text).ok().map(|s| *s.as_value())
+}
+
+/// Flat one-byte units of a string argument, or None for
+/// two-byte strings (generic path handles unicode whitespace
+/// and digits; ASCII subsets are exact).
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn jit_ascii_string_units(cx: Context, value: Value) -> Option<Vec<u8>> {
+    use crate::common::string::StringWidth;
+    if !value.is_string() {
+        return None;
+    }
+    let flat = value.to_handle(cx).as_string().flatten().ok()?;
+    if flat.width() != StringWidth::OneByte {
+        return None;
+    }
+    let units = flat.as_one_byte_slice().to_vec();
+    if units.iter().any(|&byte| byte >= 0x80) {
+        return None;
+    }
+    Some(units)
+}
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn jit_skip_ascii_whitespace(units: &[u8], mut i: usize) -> usize {
+    while i < units.len()
+        && matches!(units[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+    {
+        i += 1;
+    }
+    i
+}
+
+/// parseFloat subset: leading ASCII whitespace, optional sign,
+/// Infinity or a decimal literal prefix. The maximal valid
+/// prefix is exactly what parseFloat consumes; conversion of
+/// that prefix through Rust's parser is correctly rounded,
+/// matching the generic lexer. No valid prefix is NaN.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn jit_parse_float_units(units: &[u8]) -> Option<f64> {
+    let mut i = jit_skip_ascii_whitespace(units, 0);
+    let start = i;
+    if i < units.len() && (units[i] == b'+' || units[i] == b'-') {
+        i += 1;
+    }
+    if units[i..].starts_with(b"Infinity") {
+        return Some(if units[start] == b'-' {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        });
+    }
+    let mut digits = 0usize;
+    while i < units.len() && units[i].is_ascii_digit() {
+        i += 1;
+        digits += 1;
+    }
+    if i < units.len() && units[i] == b'.' {
+        i += 1;
+        while i < units.len() && units[i].is_ascii_digit() {
+            i += 1;
+            digits += 1;
+        }
+    }
+    if digits == 0 {
+        return Some(f64::NAN);
+    }
+    if i < units.len() && (units[i] == b'e' || units[i] == b'E') {
+        let mut j = i + 1;
+        if j < units.len() && (units[j] == b'+' || units[j] == b'-') {
+            j += 1;
+        }
+        let exp_start = j;
+        while j < units.len() && units[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j > exp_start {
+            i = j;
+        }
+    }
+    std::str::from_utf8(&units[start..i])
+        .ok()?
+        .parse::<f64>()
+        .ok()
+}
+
+/// Number(string) subset: trimmed empty/Infinity/decimal, plus
+/// unsigned 0x/0o/0b integer literals. Full consumption is
+/// required; anything else is NaN in the generic path too, but
+/// only the shapes validated here are answered directly.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn jit_number_from_string_units(units: &[u8]) -> Option<f64> {
+    let start = jit_skip_ascii_whitespace(units, 0);
+    let mut end = units.len();
+    while end > start
+        && matches!(units[end - 1], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+    {
+        end -= 1;
+    }
+    let units = &units[start..end];
+    if units.is_empty() {
+        return Some(0.0);
+    }
+    // Non-decimal integer literals take no sign.
+    if units.len() > 2 && units[0] == b'0' && matches!(units[1], b'x' | b'X' | b'o' | b'O' | b'b' | b'B')
+    {
+        let radix = match units[1] {
+            b'x' | b'X' => 16u64,
+            b'o' | b'O' => 8,
+            _ => 2,
+        };
+        let mut value: u64 = 0;
+        for &byte in &units[2..] {
+            let digit = (byte as char).to_digit(radix as u32)? as u64;
+            value = value.checked_mul(radix)?.checked_add(digit)?;
+        }
+        return Some(value as f64);
+    }
+    let mut i = 0usize;
+    if units[i] == b'+' || units[i] == b'-' {
+        i += 1;
+    }
+    if &units[i..] == b"Infinity" {
+        return Some(if units[0] == b'-' {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        });
+    }
+    let mut digits = 0usize;
+    while i < units.len() && units[i].is_ascii_digit() {
+        i += 1;
+        digits += 1;
+    }
+    if i < units.len() && units[i] == b'.' {
+        i += 1;
+        while i < units.len() && units[i].is_ascii_digit() {
+            i += 1;
+            digits += 1;
+        }
+    }
+    if digits == 0 {
+        return Some(f64::NAN);
+    }
+    if i < units.len() && (units[i] == b'e' || units[i] == b'E') {
+        i += 1;
+        if i < units.len() && (units[i] == b'+' || units[i] == b'-') {
+            i += 1;
+        }
+        let exp_start = i;
+        while i < units.len() && units[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exp_start {
+            return Some(f64::NAN);
+        }
+    }
+    if i != units.len() {
+        return Some(f64::NAN);
+    }
+    std::str::from_utf8(units).ok()?.parse::<f64>().ok()
+}
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn jit_number_op(vm: &mut VM, receiver: Value, arg0: Value, arg1: Value, op: usize) -> Option<Value> {
+    let mut cx = vm.cx();
+    handle_scope_guard!(cx);
+    match op {
+        // toFixed: number primitive, SMI/undefined digits.
+        0 | 8 => {
+            if !receiver.is_number() {
+                return None;
+            }
+            let digits = if op == 8 || arg0.is_undefined() {
+                0u8
+            } else if arg0.is_smi() && (0..=100).contains(&arg0.as_smi()) {
+                arg0.as_smi() as u8
+            } else {
+                return None;
+            };
+            let mut number = receiver.as_number();
+            if !number.is_finite() {
+                return jit_number_to_string_value(cx, receiver);
+            }
+            let is_negative = number < 0.0;
+            if is_negative {
+                number = -number;
+            }
+            let mut text = if number >= 1e21 {
+                crate::runtime::type_utilities::number_to_string(number)
+            } else {
+                if number == 0.0 {
+                    number = 0.0;
+                }
+                let mut buf = ryu_js::Buffer::new();
+                buf.format_to_fixed(number, digits).to_string()
+            };
+            if is_negative {
+                text = format!("-{text}");
+            }
+            cx.alloc_string(&text).ok().map(|s| *s.as_value())
+        }
+        // toString: number primitive, radix undefined/10 only.
+        1 | 2 => {
+            if !receiver.is_number() {
+                return None;
+            }
+            if op == 2 && !arg0.is_undefined() && !(arg0.is_smi() && arg0.as_smi() == 10) {
+                return None;
+            }
+            jit_number_to_string_value(cx, receiver)
+        }
+        3 => {
+            let units = jit_ascii_string_units(cx, arg0)?;
+            jit_parse_float_units(&units).map(Value::number)
+        }
+        4 | 5 => {
+            let units = jit_ascii_string_units(cx, arg0)?;
+            let mut radix = if op == 4 || arg1.is_undefined() {
+                0i32
+            } else if arg1.is_smi() {
+                arg1.as_smi()
+            } else {
+                return None;
+            };
+            let mut i = jit_skip_ascii_whitespace(&units, 0);
+            let mut is_negative = false;
+            if i < units.len() && (units[i] == b'-' || units[i] == b'+') {
+                is_negative = units[i] == b'-';
+                i += 1;
+            }
+            let mut strip_prefix = true;
+            if radix != 0 {
+                if !(2..=36).contains(&radix) {
+                    return Some(Value::number(f64::NAN));
+                }
+                if radix != 16 {
+                    strip_prefix = false;
+                }
+            } else {
+                radix = 10;
+            }
+            if strip_prefix
+                && i + 1 < units.len()
+                && units[i] == b'0'
+                && matches!(units[i + 1], b'x' | b'X')
+            {
+                i += 2;
+                radix = 16;
+            }
+            let mut value: u64 = 0;
+            let mut has_digits = false;
+            while i < units.len() {
+                let Some(digit) = (units[i] as char).to_digit(radix as u32) else {
+                    break;
+                };
+                // Overflow needs the generic precise parser.
+                value = value
+                    .checked_mul(radix as u64)?
+                    .checked_add(u64::from(digit))?;
+                has_digits = true;
+                i += 1;
+            }
+            if !has_digits {
+                return Some(Value::number(f64::NAN));
+            }
+            let value = value as f64;
+            Some(Value::number(if is_negative { -value } else { value }))
+        }
+        6 => {
+            if arg0.is_number() {
+                Some(arg0)
+            } else if arg0.is_string() {
+                let units = jit_ascii_string_units(cx, arg0)?;
+                jit_number_from_string_units(&units).map(Value::number)
+            } else if arg0.is_bool() {
+                Some(Value::smi(i32::from(arg0.as_bool())))
+            } else if arg0.is_null() {
+                Some(Value::smi(0))
+            } else if arg0.is_undefined() {
+                Some(Value::number(f64::NAN))
+            } else {
+                None
+            }
+        }
+        7 => {
+            if arg0.is_string() {
+                Some(arg0)
+            } else if arg0.is_number() {
+                jit_number_to_string_value(cx, arg0)
+            } else if arg0.is_bool() || arg0.is_null() || arg0.is_undefined() {
+                let text = if arg0.is_bool() {
+                    if arg0.as_bool() { "true" } else { "false" }
+                } else if arg0.is_null() {
+                    "null"
+                } else {
+                    "undefined"
+                };
+                cx.alloc_string(text).ok().map(|s| *s.as_value())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Generated-code entry for the number/global inline cache
+/// (bit 30). offsets1 packs dest|receiver, offsets2 packs argv
+/// and the op. Returns 1 when handled, 0 for the generic call.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_number_call(
+    vm: *mut VM,
+    offsets1: u64,
+    offsets2: u64,
+) -> u32 {
+    let _scope =
+        JitHelperHandleScope::new(unsafe { &*vm }.cx(), std::ptr::null_mut());
+    let vm = unsafe { &mut *vm };
+    let fp = vm.fp() as *mut u8;
+    let read = |offset: u64| unsafe { *(fp.offset(offset as u32 as i32 as isize) as *const Value) };
+    let receiver = read(offsets1 >> 32);
+    let argv = offsets2 as u32 as i32;
+    let arg0 = read(offsets2);
+    let arg1 = unsafe { *(fp.offset((argv - 8) as isize) as *const Value) };
+    let op = (offsets2 >> 32) as usize;
+    match jit_number_op(vm, receiver, arg0, arg1, op) {
+        Some(result) => {
+            unsafe {
+                *(fp.offset(offsets1 as u32 as i32 as isize) as *mut Value) = result;
+            }
+            1
+        }
+        None => 0,
+    }
+}
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn jit_fill_number_ic(vm: &mut VM, code_id: u64, pc: u32, function: Value, op: usize) {
+    if code_id < 0xff_ffff {
+        let slot = super::jit_state::ic_slot(code_id, pc as usize);
+        vm.jit.ic_table[slot] = super::jit_state::IcEntry {
+            key: (code_id << 32) | u64::from(pc),
+            shape: 0,
+            proto: function.as_raw_bits() as usize,
+            guard: op,
+            location: 1 << 30,
+            _pad: 0,
+        };
+    }
+}
+
+/// First-call path for Number.prototype.toFixed/toString.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn jit_try_number_method<W: Width>(
+    vm: &mut VM,
+    instr: &CallWithReceiverInstruction<W>,
+    code_id: u64,
+    pc: u32,
+) -> bool {
+    use crate::runtime::intrinsics::rust_runtime::{RuntimeFunction, is_builtin_function};
+    if vm.cx().options.jit_read_tier.is_some() {
+        return false;
+    }
+    let argc = instr.argc().value().to_usize();
+    let function = vm.read_register(instr.function());
+    let realm = Some(vm.closure().realm_ptr());
+    let op = if is_builtin_function(function, RuntimeFunction::NumberPrototype_to_fixed, realm) {
+        match argc {
+            0 => 8,
+            1 => 0,
+            _ => return false,
+        }
+    } else if is_builtin_function(function, RuntimeFunction::NumberPrototype_to_string, realm) {
+        match argc {
+            0 => 1,
+            1 => 2,
+            _ => return false,
+        }
+    } else {
+        return false;
+    };
+    let receiver = vm.read_register(instr.receiver());
+    let arg0 = if argc >= 1 {
+        vm.read_register(instr.argv())
+    } else {
+        Value::undefined()
+    };
+    let Some(result) = jit_number_op(vm, receiver, arg0, Value::undefined(), op) else {
+        return false;
+    };
+    jit_fill_number_ic(vm, code_id, pc, function, op);
+    vm.write_register(instr.dest(), result);
+    true
+}
+
+/// First-call path for the global parseFloat/parseInt/Number/
+/// String functions at a plain Call site.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn jit_try_number_global<W: Width>(
+    vm: &mut VM,
+    instr: &CallInstruction<W>,
+    code_id: u64,
+    pc: u32,
+) -> bool {
+    use crate::runtime::intrinsics::rust_runtime::{RuntimeFunction, is_builtin_function};
+    if vm.cx().options.jit_read_tier.is_some() {
+        return false;
+    }
+    let argc = instr.argc().value().to_usize();
+    let function = vm.read_register(instr.function());
+    let realm = Some(vm.closure().realm_ptr());
+    let op = if is_builtin_function(function, RuntimeFunction::global_object_parse_float, realm) {
+        if argc != 1 {
+            return false;
+        }
+        3
+    } else if is_builtin_function(function, RuntimeFunction::global_object_parse_int, realm) {
+        match argc {
+            1 => 4,
+            2 => 5,
+            _ => return false,
+        }
+    } else if is_builtin_function(function, RuntimeFunction::NumberConstructor_construct, realm) {
+        if argc != 1 {
+            return false;
+        }
+        6
+    } else if is_builtin_function(function, RuntimeFunction::StringConstructor_construct, realm) {
+        if argc != 1 {
+            return false;
+        }
+        7
+    } else {
+        return false;
+    };
+    let arg0 = vm.read_register(instr.argv());
+    let arg1 = if argc >= 2 {
+        let argv_offset = instr.argv().value().to_isize() * 8;
+        unsafe { *((vm.fp() as *mut u8).offset(argv_offset - 8) as *const Value) }
+    } else {
+        Value::undefined()
+    };
+    let Some(result) = jit_number_op(vm, Value::undefined(), arg0, arg1, op) else {
+        return false;
+    };
+    jit_fill_number_ic(vm, code_id, pc, function, op);
     vm.write_register(instr.dest(), result);
     true
 }

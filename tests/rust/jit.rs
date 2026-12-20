@@ -6780,3 +6780,160 @@ fn inline_plan_multi_this_prop_deferred_store() {
         },
     );
 }
+
+#[test]
+fn regexp_general_match_exec_replace() {
+    // General (non-literal) RegExp match/exec/replace/search/test
+    // run in the helper (bit 29 IC + InlinePlan BuiltinCall),
+    // including the compiled-literal wrapper forms. The literal
+    // test wrapper is a regression case: dest == receiver
+    // register used to drop the compiled-regexp tracking before
+    // conversion, leaving the plan reading an uninitialized
+    // spill slot as the receiver.
+    let script = r##"
+        function check(name, cond) { if (!cond) throw Error("FAIL " + name); }
+        function eq(actual, expected, name) {
+            check(name, JSON.stringify(actual) === JSON.stringify(expected));
+        }
+        const text = "user@example.com, admin@test.org, x@y.zz, hello 123-4567";
+        function warm(fn, n) { let r; for (let i = 0; i < (n || 2000); i++) r = fn(); return r; }
+        const reG = /[\w.]+@[\w.]+\.\w+/g;
+        eq(warm(() => text.match(reG)),
+           ["user@example.com", "admin@test.org", "x@y.zz"], "match g");
+        check("match g lastIndex", reG.lastIndex === 0);
+        eq(warm(() => text.match(/[\w.]+@[\w.]+\.\w+/g)).length, 3, "match g literal");
+        eq(warm(() => "a1b2".match(/\d*/g)), ["", "1", "", "2", ""], "match g empty");
+        eq(warm(() => "aaa".match(/b/g)), null, "match g none");
+        const m1 = warm(() => /(\d+)-(\d+)/.exec(text));
+        eq([m1[0], m1[1], m1[2], m1.index, m1.input === text, m1.groups],
+           ["123-4567", "123", "4567", 48, true, undefined], "exec groups");
+        const m2 = warm(() => text.match(/(?<a>\d+)-(?<b>\d+)/));
+        eq([m2.groups.a, m2.groups.b], ["123", "4567"], "match named");
+        const m3 = warm(() => /(?<a>\d+)-(\d+)/d.exec(text));
+        eq([m3.indices[0], m3.indices.groups.a], [[48, 56], [48, 51]], "exec indices");
+        eq(warm(() => /(x)|(y)/.exec("y").slice(1)), [undefined, "y"], "unmatched group");
+        const testLit = s => /ell/.test(s);
+        let testSum = 0;
+        for (let i = 0; i < 20000; i++) testSum += testLit("hello") ? 1 : 0;
+        check("test literal wrapper hot", testSum === 20000);
+        const matchW = s => s.match(/[\w.]+@[\w.]+\.\w+/g);
+        eq(warm(() => matchW(text)).length, 3, "match wrapper");
+        const execW = s => /(\d+)-(\d+)/.exec(s);
+        eq(warm(() => execW(text))[2], "4567", "exec wrapper");
+        // lastIndex: global exec sequence, sticky test, search.
+        const reExec = /\d+/g;
+        const seq = [];
+        for (let i = 0; i < 2000; i++) {
+            reExec.lastIndex = 0; seq.length = 0;
+            let mm;
+            while ((mm = reExec.exec("a1 b22 c333")) !== null)
+                seq.push(mm[0] + "@" + reExec.lastIndex);
+        }
+        eq(seq, ["1@2", "22@6", "333@11"], "exec g sequence");
+        check("exec g reset", reExec.lastIndex === 0);
+        const reSticky = /\d+/y;
+        eq(warm(() => { reSticky.lastIndex = 1; return reSticky.test("a123"); }),
+           true, "test sticky");
+        check("test sticky lastIndex", reSticky.lastIndex === 4);
+        const reSearch = /\d+/g;
+        reSearch.lastIndex = 5;
+        eq(warm(() => text.search(reSearch)), 48, "search g");
+        check("search lastIndex preserved", reSearch.lastIndex === 5);
+        // Replace: $-free fast path, $/function generic.
+        eq(warm(() => text.replace(/\d+/g, "#")),
+           "user@example.com, admin@test.org, x@y.zz, hello #-#", "replace digits");
+        eq(warm(() => "a1b22".replaceAll(/\d+/g, "#")), "a#b#", "replaceAll");
+        eq(warm(() => "abc".replace(/(b)/, "[$1]")), "a[b]c", "replace dollar");
+        eq(warm(() => "abc".replace(/b/, () => "B")), "aBc", "replace function");
+        let threw = false;
+        try { "abc".replaceAll(/b/, "B"); } catch (e) { threw = e instanceof TypeError; }
+        check("replaceAll non-global throws", threw);
+        // Overrides / subclass / own exec after warmup.
+        const origMatch = RegExp.prototype[Symbol.match];
+        RegExp.prototype[Symbol.match] = function () { return ["overridden"]; };
+        eq(text.match(reG), ["overridden"], "Symbol.match override");
+        RegExp.prototype[Symbol.match] = origMatch;
+        eq(warm(() => text.match(reG), 50).length, 3, "Symbol.match restored");
+        class MyRe extends RegExp {}
+        eq(warm(() => text.match(new MyRe("\\d+", "g"))), ["123", "4567"], "subclass");
+        const ownExec = /\d+/;
+        ownExec.exec = () => ["own"];
+        eq(text.match(ownExec), ["own"], "own exec");
+        eq(warm(() => text.match("\\d+")), ["123"], "match string arg generic");
+    "##;
+    run(script, false, false);
+    with_test_context(
+        OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(true),
+        |mut cx| {
+            eval_checked(cx, script);
+        },
+    );
+}
+
+#[test]
+fn number_format_parse_builtin_cache() {
+    // Number.prototype.toFixed/toString and global
+    // parseFloat/parseInt/Number/String run in the helper
+    // (bit 30 IC + InlinePlan BuiltinCall for the methods).
+    // Coercion shapes (Number objects, radix != 10, overflow
+    // parseInt, valueOf) stay generic.
+    let script = r##"
+        function check(name, cond) { if (!cond) throw Error("FAIL " + name); }
+        function eq(actual, expected, name) {
+            check(name + " got " + actual, Object.is(actual, expected) || actual === expected);
+        }
+        function warm(fn, n) { let r; for (let i = 0; i < (n || 2000); i++) r = fn(); return r; }
+        eq(warm(() => (3.14159).toFixed(2)), "3.14", "toFixed pi");
+        eq(warm(() => (1.005).toFixed(2)), "1.00", "toFixed 1.005");
+        eq(warm(() => (2.5).toFixed(0)), "3", "toFixed tie");
+        eq(warm(() => (-2.5).toFixed(0)), "-3", "toFixed negative tie");
+        eq(warm(() => (-0).toFixed(2)), "0.00", "toFixed -0");
+        eq(warm(() => (123.456).toFixed()), "123", "toFixed noarg");
+        eq(warm(() => (1e21).toFixed(2)), "1e+21", "toFixed 1e21");
+        eq(warm(() => (Infinity).toFixed(2)), "Infinity", "toFixed inf");
+        eq(warm(() => (NaN).toFixed(2)), "NaN", "toFixed nan");
+        const fixedW = v => v.toFixed(2);
+        eq(warm(() => fixedW(9.876)), "9.88", "toFixed wrapper");
+        let rangeThrew = false;
+        try { warm(() => (1).toFixed(101), 50); }
+        catch (e) { rangeThrew = e instanceof RangeError; }
+        check("toFixed range throws", rangeThrew);
+        eq(warm(() => new Number(1.25).toFixed(1)), "1.3", "toFixed Number object");
+        eq(warm(() => (62.5).toString()), "62.5", "toString double");
+        eq(warm(() => (-0).toString()), "0", "toString -0");
+        eq(warm(() => (255).toString(16)), "ff", "toString radix16 generic");
+        const strW = v => v.toString();
+        eq(warm(() => strW(1.25)), "1.25", "toString wrapper");
+        eq(warm(() => parseFloat("67.5")), 67.5, "parseFloat");
+        eq(warm(() => parseFloat("  -12.5e2xyz")), -1250, "parseFloat prefix");
+        eq(warm(() => parseFloat("0x10")), 0, "parseFloat hex prefix");
+        eq(warm(() => parseFloat("-Infinityx")), -Infinity, "parseFloat -inf");
+        check("parseFloat nan", Number.isNaN(warm(() => parseFloat("abc"))));
+        eq(warm(() => parseFloat("1e")), 1, "parseFloat 1e");
+        eq(warm(() => parseInt("12345", 10)), 12345, "parseInt");
+        eq(warm(() => parseInt("0x1f")), 31, "parseInt hex auto");
+        eq(warm(() => parseInt("z", 36)), 35, "parseInt z36");
+        check("parseInt radix nan", Number.isNaN(warm(() => parseInt("10", 1))));
+        eq(warm(() => parseInt("123456789012345678901234567890", 10)),
+           1.2345678901234568e29, "parseInt overflow generic");
+        eq(warm(() => Number("67.5")), 67.5, "Number string");
+        eq(warm(() => Number("0x1f")), 31, "Number hex");
+        check("Number -hex nan", Number.isNaN(warm(() => Number("-0x10"))));
+        eq(warm(() => Number("")), 0, "Number empty");
+        eq(warm(() => String(62.5)), "62.5", "String number");
+        eq(warm(() => String(null)), "null", "String null");
+        const origFixed = Number.prototype.toFixed;
+        Number.prototype.toFixed = function () { return "fixed!"; };
+        eq((1.5).toFixed(2), "fixed!", "toFixed override");
+        eq(fixedW(1.5), "fixed!", "toFixed wrapper override");
+        Number.prototype.toFixed = origFixed;
+        eq(warm(() => (1.5).toFixed(2), 50), "1.50", "toFixed restored");
+    "##;
+    run(script, false, false);
+    with_test_context(
+        OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(true),
+        |mut cx| {
+            eval_checked(cx, script);
+        },
+    );
+}
