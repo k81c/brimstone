@@ -6428,3 +6428,110 @@ fn literal_string_regexp_replace_search_test() {
         },
     );
 }
+
+#[test]
+fn split_join_builtin_inline_cache() {
+    // String.prototype.split with a primitive separator and
+    // Array.prototype.join over a fast dense array of primitives
+    // take the builtin identity IC (bit 28) plus helper path:
+    // split scans flat text into pre-sized dense storage, join
+    // builds one allocation. Empty separator, limit coercion,
+    // unicode, holes, object elements, @@split, overrides, and
+    // subclass/array-like receivers must keep generic semantics
+    // via the miss path. Loops are direct so the call sites sit
+    // in OSR segments (short leaf wrappers are not compiled).
+    let script = r##"
+        function check(name, cond) { if (!cond) throw Error("FAIL " + name); }
+        function eq(actual, expected, name) {
+            check(name, JSON.stringify(actual) === JSON.stringify(expected));
+        }
+        function warmSplit(text, sep) {
+            let r; for (let i = 0; i < 200; i++) r = text.split(sep); return r;
+        }
+        function warmSplitLimit(text, sep, limit) {
+            let r; for (let i = 0; i < 200; i++) r = text.split(sep, limit); return r;
+        }
+        function warmJoin(arr, sep) {
+            let r; for (let i = 0; i < 200; i++) r = arr.join(sep); return r;
+        }
+        eq(warmSplit("a b c", " "), ["a", "b", "c"], "basic");
+        eq(warmSplit("a b c", undefined), ["a b c"], "undef sep");
+        eq(warmSplit("abc", ""), ["a", "b", "c"], "empty sep");
+        eq(warmSplit("", ""), [], "empty both");
+        eq(warmSplit("", "x"), [""], "empty text");
+        eq(warmSplit("XXaXX", "XX"), ["", "a", ""], "edges");
+        eq(warmSplit("aaaa", "aa"), ["", "", ""], "overlap");
+        eq(warmSplitLimit("a b c d", " ", 2), ["a", "b"], "limit 2");
+        eq(warmSplitLimit("a b c", " ", 0), [], "limit 0");
+        eq(warmSplitLimit("a b c", " ", 1), ["a"], "limit 1");
+        eq(warmSplitLimit("a b c", " ", -1), ["a", "b", "c"], "limit neg");
+        eq(warmSplitLimit("a b c", " ", 2.9), ["a", "b"], "limit frac");
+        eq(warmSplitLimit("a b c", " ", NaN), [], "limit nan");
+        eq(warmSplitLimit("a b c", " ", "2"), ["a", "b"], "limit string");
+        eq(warmSplit("a1b2c", 1), ["a", "b2c"], "sep number");
+        eq(warmSplit("a,b", /,/), ["a", "b"], "sep regexp");
+        eq(warmSplit("a1b2c", /(\d)/), ["a", "1", "b", "2", "c"], "sep capture");
+        const sym = { [Symbol.split](s, lim) { return ["sym", s, lim]; } };
+        eq(warmSplitLimit("hello", sym, 5), ["sym", "hello", 5], "sep symbol");
+        eq(warmSplit("a\u{1F600}b\u{1F600}c", "\u{1F600}"), ["a", "b", "c"], "surrogate sep");
+        eq(warmSplit("\u{1F600}x", ""),
+           ["\uD83D", "\uDE00", "x"], "surrogate empty sep");
+        eq(warmSplit("\u0100b\u0100c", "\u0100"), ["", "b", "c"], "two-byte");
+        eq(warmSplit("abc", "\u0100"), ["abc"], "two-byte no match");
+        eq(warmSplit("\u0100b\u0100c", "b"), ["\u0100", "\u0100c"], "two-byte text");
+        eq(warmSplit("The quick " + "brown fox", " "),
+           ["The", "quick", "brown", "fox"], "concat text");
+        check("join basic", warmJoin(["a", "b", "c"], "-") === "a-b-c");
+        check("join undef", warmJoin(["a", "b"], undefined) === "a,b");
+        check("join empty", warmJoin([], "-") === "");
+        check("join single", warmJoin(["only"], "-") === "only");
+        check("join nums",
+              warmJoin([1, 2.5, -0, 1e21, NaN, Infinity], ",")
+                  === "1,2.5,0,1e+21,NaN,Infinity");
+        check("join prims",
+              warmJoin([true, false, null, undefined], "|") === "true|false||");
+        check("join hole", warmJoin([1, , 3], "-") === "1--3");
+        check("join obj",
+              warmJoin([{ toString() { return "OBJ"; } }, "x"], "-") === "OBJ-x");
+        check("join bigint", warmJoin([10n, 20n], "-") === "10-20");
+        let threw = false;
+        try { warmJoin([Symbol("s")], "-"); }
+        catch (e) { threw = e instanceof TypeError; }
+        check("join symbol throws", threw);
+        check("join sep number", warmJoin(["a", "b"], 5) === "a5b");
+        check("join two-byte", warmJoin(["a", "b"], "\u0100") === "a\u0100b");
+        class MyArr extends Array {}
+        check("join subclass", warmJoin(MyArr.from(["x", "y"]), "-") === "x-y");
+        check("join frozen", warmJoin(Object.freeze(["f", "g"]), "-") === "f-g");
+        check("join concat elem", warmJoin(["ab" + "cd", "ef"], "-") === "abcd-ef");
+        // Overrides after the IC is filled: identity guard misses.
+        const origSplit = String.prototype.split;
+        String.prototype.split = function () { return ["overridden"]; };
+        eq(warmSplit("a b", " "), ["overridden"], "split override");
+        String.prototype.split = origSplit;
+        eq(warmSplit("a b", " "), ["a", "b"], "split restored");
+        const origJoin = Array.prototype.join;
+        Array.prototype.join = function () { return "joined!"; };
+        check("join override", warmJoin(["a"], "-") === "joined!");
+        Array.prototype.join = origJoin;
+        check("join restored", warmJoin(["a"], "-") === "a");
+        // Polymorphic call sites.
+        function polySplit(s, sep) {
+            let r; for (let i = 0; i < 200; i++) r = s.split(sep); return r;
+        }
+        eq(polySplit("a b", " "), ["a", "b"], "poly split 1");
+        eq(polySplit("a,b,c", ","), ["a", "b", "c"], "poly split 2");
+        function polyJoin(a, sep) {
+            let r; for (let i = 0; i < 200; i++) r = a.join(sep); return r;
+        }
+        check("poly join 1", polyJoin(["a", "b"], "-") === "a-b");
+        check("poly join 2", polyJoin([1, null, 3], ",") === "1,,3");
+    "##;
+    run(script, false, false);
+    with_test_context(
+        OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(true),
+        |mut cx| {
+            eval_checked(cx, script);
+        },
+    );
+}

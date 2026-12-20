@@ -4521,7 +4521,7 @@ mod x64 {
         let nonleaf = direct_gc || has_helper || collect_stats || direct_link;
         // Persistent cache: helper identity is the position in this
         // list, constructed identically on store and load.
-        let helper_identities: [i64; 24] = [
+        let helper_identities: [i64; 25] = [
             read_helper as *const () as i64,
             index_helper as *const () as i64,
             scope_helper as *const () as i64,
@@ -4546,6 +4546,7 @@ mod x64 {
             jit_bridge::jit_set_string_property as *const () as i64,
             jit_bridge::jit_map_set_call as *const () as i64,
             jit_bridge::jit_string_literal_call as *const () as i64,
+            jit_bridge::jit_split_join_call as *const () as i64,
         ];
         let cache_key = {
             static EXE: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
@@ -6458,9 +6459,11 @@ mod x64 {
                         // Array.prototype.push (bit 24), Math (bit 25),
                         // Map/Set methods (bit 26, op in guard) and
                         // literal string/regexp methods (bit 27, op
-                        // in guard), keyed by method identity and
+                        // in guard) and split/join (bit 28, op in
+                        // guard), keyed by method identity and
                         // filled by the helpers. Two-argument sites
-                        // only take the Map/Set and literal paths.
+                        // only take the Map/Set, literal, and
+                        // split paths.
                         let dest = reg(0)?;
                         let function = reg(1)?;
                         let receiver = reg(2)?;
@@ -6472,6 +6475,7 @@ mod x64 {
                         let math_path = ops.new_dynamic_label();
                         let mapset_path = ops.new_dynamic_label();
                         let literal_path = ops.new_dynamic_label();
+                        let splitjoin_path = ops.new_dynamic_label();
                         let slot = jit_bridge::ic_slot(id, pc) as i32;
                         let entry_off = slot * 40;
                         let table_off = jit_bridge::ic_table_offset();
@@ -6497,7 +6501,8 @@ mod x64 {
                             ; mov r10, QWORD key
                             ; cmp QWORD [r9], r10 ; jne =>slow
                             ; test DWORD [r9+32], 0x4000000 ; jnz =>mapset_path
-                            ; test DWORD [r9+32], 0x8000000 ; jnz =>literal_path);
+                            ; test DWORD [r9+32], 0x8000000 ; jnz =>literal_path
+                            ; test DWORD [r9+32], 0x10000000 ; jnz =>splitjoin_path);
                         if instr.get_raw_operand_unsigned(4) == 2 {
                             dynasm!(ops ; jmp =>slow);
                         }
@@ -6625,6 +6630,22 @@ mod x64 {
                         let literal_helper =
                             jit_bridge::jit_string_literal_call as *const () as i64;
                         call_helper!(literal_helper);
+                        dynasm!(ops
+                            ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
+                            ; test eax, eax ; jz =>slow
+                            ; jmp =>labels[&successor_pc]
+                            ; =>splitjoin_path
+                            ; mov rax, QWORD [rcx+function]
+                            ; cmp QWORD [r9+16], rax ; jne =>slow
+                            ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
+                            ; mov r8, QWORD [r9+24] ; shl r8, BYTE 32
+                            ; mov eax, argv ; or r8, rax
+                            ; mov edx, receiver ; shl rdx, BYTE 32
+                            ; mov eax, dest ; or rdx, rax
+                            ; mov rcx, QWORD [rsp+32]);
+                        let splitjoin_helper =
+                            jit_bridge::jit_split_join_call as *const () as i64;
+                        call_helper!(splitjoin_helper);
                         dynasm!(ops
                             ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
                             ; test eax, eax ; jz =>slow
