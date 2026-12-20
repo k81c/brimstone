@@ -2205,7 +2205,7 @@ fn fusion_plan_for(
     if plan.has_scope_store
         || plan.this_prop_name_bits.is_some()
         || (method == super::super::jit::FusionMethod::Sort
-            && (plan.uses_this || plan.string_methods != 0))
+            && (plan.uses_this || plan.string_methods != 0 || plan.has_builtin_call))
     {
         return None;
     }
@@ -2353,7 +2353,6 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
             site.closure = closure_addr;
             site.count = 1;
             site.plan = super::super::jit::analyze_inline(closure, argc, with_receiver)
-                .filter(|plan| plan.string_methods == 0)
                 .map(std::rc::Rc::new);
         }
         None => {
@@ -2361,7 +2360,6 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
                 return;
             }
             let plan = super::super::jit::analyze_inline(closure, argc, with_receiver)
-                .filter(|plan| plan.string_methods == 0)
                 .map(std::rc::Rc::new);
             vm.jit.inline_sites.insert(
                 key,
@@ -2612,6 +2610,12 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_string_method
         return 0;
     }
     let cx = vm.cx();
+    // Ordinary inlining (no fusion driver state) validates the
+    // String.prototype method identity per call; fusion plans
+    // validate once in prepare.
+    if state.is_null() && !fusion_string_methods_intact(cx, 1 << op) {
+        return 0;
+    }
     let epoch = vm.jit.code_epoch;
     let rooted_state = (!state.is_null()).then(|| {
         (
@@ -2633,6 +2637,436 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_string_method
             *state = result_value.as_raw_bits();
             *state.add(7) = this_arg.as_raw_bits();
         }
+    }
+    if vm.jit.code_epoch != epoch {
+        return u64::MAX;
+    }
+    match result {
+        Some(value) => value.as_raw_bits(),
+        None => 0,
+    }
+}
+
+/// Check an intrinsic prototype still carries the realm builtin
+/// for `name` as an own data property (get_property does not
+/// invoke accessors; an accessor value is not the builtin).
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn plan_proto_method_intact(
+    vm: &mut VM,
+    cx: Context,
+    intrinsic: Intrinsic,
+    name: Handle<crate::runtime::PropertyKey>,
+    runtime: crate::runtime::intrinsics::rust_runtime::RuntimeFunction,
+) -> bool {
+    use crate::runtime::{
+        bytecode::cache::CachedPropertyLocation,
+        intrinsics::rust_runtime::is_builtin_function,
+    };
+    let prototype = cx.get_intrinsic_ptr(intrinsic);
+    let shape = prototype.shape_ptr();
+    // Cached location: shape lookup on a prototype is a linear
+    // scan over its properties. The entry revalidates by
+    // prototype/shape address plus current value bits, so an
+    // override at the same location mismatches and a
+    // delete/accessor change changes the shape.
+    let slot = runtime.to_id() as usize % 32;
+    let entry = vm.jit.plan_builtin_cache[slot];
+    if entry.method_bits != 0
+        && entry.runtime_id == u32::from(runtime.to_id())
+        && entry.proto == prototype.as_ptr().addr()
+        && entry.shape == shape.as_ptr().addr()
+    {
+        let location = if entry.location & (1 << 16) != 0 {
+            CachedPropertyLocation::External {
+                byte_offset: (entry.location & 0xffff) as u16,
+            }
+        } else {
+            CachedPropertyLocation::Inline {
+                byte_offset: entry.location as u16,
+            }
+        };
+        return prototype.lookup_cached_location_unchecked(location).as_raw_bits()
+            == entry.method_bits;
+    }
+    if shape.is_map_mode() {
+        let Some(property) = prototype.get_property(cx, name) else {
+            return false;
+        };
+        return is_builtin_function(
+            *property.value(),
+            runtime,
+            Some(cx.current_realm_ptr()),
+        );
+    }
+    let Some(def) = shape.lookup_own_property(*name) else {
+        return false;
+    };
+    if def.attributes.is_accessor() {
+        return false;
+    }
+    let location = ObjectValue::cached_location(def.location);
+    let value = prototype.lookup_cached_location_unchecked(location);
+    if !is_builtin_function(value, runtime, Some(cx.current_realm_ptr())) {
+        return false;
+    }
+    vm.jit.plan_builtin_cache[slot] = super::jit_state::PlanBuiltinCacheEntry {
+        proto: prototype.as_ptr().addr(),
+        shape: shape.as_ptr().addr(),
+        location: match location {
+            CachedPropertyLocation::Inline { byte_offset } => u32::from(byte_offset),
+            CachedPropertyLocation::External { byte_offset } => {
+                u32::from(byte_offset) | (1 << 16)
+            }
+        },
+        method_bits: value.as_raw_bits(),
+        runtime_id: u32::from(runtime.to_id()),
+    };
+    true
+}
+
+/// Receiver's prototype is exactly the intrinsic prototype and
+/// it has no own property shadowing the method, so method
+/// resolution would find the prototype builtin validated by
+/// plan_proto_method_intact.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn plan_receiver_proto(
+    cx: Context,
+    receiver: Value,
+    intrinsic: Intrinsic,
+    name: Handle<crate::runtime::PropertyKey>,
+) -> bool {
+    if !receiver.is_object() {
+        return false;
+    }
+    let object = receiver.as_object();
+    let prototype = cx.get_intrinsic_ptr(intrinsic);
+    object
+        .prototype()
+        .is_some_and(|proto| proto.ptr_eq(&prototype))
+        && (object.shape_ptr().num_properties() == 0
+            || !object.has_named_property(name))
+}
+
+/// BuiltinCall plan helper: validate method identity and
+/// receiver kind, then run the same fast path as the builtin
+/// inline cache for that method. Returns result bits, 0 on
+/// miss (nothing observably done; the whole wrapper
+/// re-executes generically), or u64::MAX when a collection
+/// during allocation invalidated the code epoch (same miss
+/// handling; pure and set/add ops are idempotent under
+/// re-execution, delete/push are restricted to
+/// no-allocation cases so the epoch cannot change).
+/// Fusion driver state result/args/thisArg are rooted across
+/// allocation and written back.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_builtin_call(
+    vm: *mut VM,
+    op: u32,
+    receiver_bits: u64,
+    arg0_bits: u64,
+    arg1_bits: u64,
+    state: *mut u64,
+) -> u64 {
+    use super::super::jit::*;
+    use crate::runtime::intrinsics::rust_runtime::RuntimeFunction;
+    let _scope =
+        JitHelperHandleScope::new(unsafe { &*vm }.cx(), std::ptr::null_mut());
+    let vm = unsafe { &mut *vm };
+    let cx = vm.cx();
+    let receiver = Value::from_raw_bits(receiver_bits);
+    let arg0 = Value::from_raw_bits(arg0_bits);
+    let arg1 = Value::from_raw_bits(arg1_bits);
+    let epoch = vm.jit.code_epoch;
+    let rooted_state: Vec<(usize, Handle<Value>)> = if state.is_null() {
+        Vec::new()
+    } else {
+        [0usize, 3, 4, 5, 6, 7]
+            .into_iter()
+            .map(|i| {
+                (
+                    i,
+                    Value::from_raw_bits(unsafe { *state.add(i) }).to_handle(cx),
+                )
+            })
+            .collect()
+    };
+    // lastIndex-advancing forms are not idempotent under an
+    // epoch-miss re-execution: sticky non-global replace and
+    // global/sticky test on a materialized RegExp miss here.
+    // (Compiled-literal forms use a fresh unobservable RegExp.)
+    let regexp_flags = |value: Value| {
+        if value.is_object()
+            && value.as_object().shape_ptr().kind() == HeapItemKind::RegExpObject
+        {
+            Some(
+                value
+                    .as_object()
+                    .cast::<crate::runtime::intrinsics::regexp_object::RegExpObject>()
+                    .flags(),
+            )
+        } else {
+            None
+        }
+    };
+    let result: Option<Value> = match op {
+        PLAN_BUILTIN_JOIN | PLAN_BUILTIN_JOIN_NOARG => {
+            (plan_receiver_proto(cx, receiver, Intrinsic::ArrayPrototype, cx.names.join())
+                && plan_proto_method_intact(
+                    vm,
+                    cx,
+                    Intrinsic::ArrayPrototype,
+                    cx.names.join(),
+                    RuntimeFunction::ArrayPrototype_join,
+                ))
+            .then(|| {
+                jit_join_op(vm, receiver, arg0, op == PLAN_BUILTIN_JOIN)
+            })
+            .flatten()
+        }
+        PLAN_BUILTIN_PUSH => {
+            use crate::runtime::array_object::ARRAY_LENGTH_WRITABLE_OFFSET;
+            if !plan_receiver_proto(cx, receiver, Intrinsic::ArrayPrototype, cx.names.push())
+                || !plan_proto_method_intact(
+                    vm,
+                    cx,
+                    Intrinsic::ArrayPrototype,
+                    cx.names.push(),
+                    RuntimeFunction::ArrayPrototype_push,
+                )
+            {
+                None
+            } else {
+                let object = receiver.as_object();
+                let writable = unsafe {
+                    *(object.as_ptr() as *const u8).add(ARRAY_LENGTH_WRITABLE_OFFSET)
+                };
+                if object.shape_ptr().kind() != HeapItemKind::ArrayObject
+                    || !object.shape_ptr().is_extensible()
+                    || writable == 0
+                {
+                    None
+                } else if let Some(mut dense) =
+                    object.array_properties().as_dense_opt()
+                {
+                    let len = dense.len();
+                    dense
+                        .try_append(len, arg0)
+                        .then(|| Value::smi(len as i32 + 1))
+                } else {
+                    None
+                }
+            }
+        }
+        PLAN_BUILTIN_SPLIT | PLAN_BUILTIN_SPLIT_LIMIT | PLAN_BUILTIN_SPLIT_NOARG => {
+            (receiver.is_string()
+                && plan_proto_method_intact(
+                    vm,
+                    cx,
+                    Intrinsic::StringPrototype,
+                    cx.names.split(),
+                    RuntimeFunction::StringPrototype_split,
+                ))
+            .then(|| {
+                jit_split_op(
+                    vm,
+                    receiver,
+                    if op == PLAN_BUILTIN_SPLIT_NOARG {
+                        Value::undefined()
+                    } else {
+                        arg0
+                    },
+                    arg1,
+                    op == PLAN_BUILTIN_SPLIT_LIMIT,
+                )
+            })
+            .flatten()
+        }
+        PLAN_BUILTIN_REPLACE
+        | PLAN_BUILTIN_REPLACE_ALL
+        | PLAN_BUILTIN_SEARCH
+        | PLAN_BUILTIN_REPLACE_COMPILED
+        | PLAN_BUILTIN_REPLACE_ALL_COMPILED
+        | PLAN_BUILTIN_SEARCH_COMPILED => {
+            let (name, runtime, literal_op) = match op {
+                PLAN_BUILTIN_REPLACE | PLAN_BUILTIN_REPLACE_COMPILED => (
+                    cx.names.replace(),
+                    RuntimeFunction::StringPrototype_replace,
+                    0,
+                ),
+                PLAN_BUILTIN_REPLACE_ALL | PLAN_BUILTIN_REPLACE_ALL_COMPILED => (
+                    cx.names.replace_all(),
+                    RuntimeFunction::StringPrototype_replace_all,
+                    1,
+                ),
+                _ => (
+                    cx.names.search(),
+                    RuntimeFunction::StringPrototype_search,
+                    2,
+                ),
+            };
+            if !receiver.is_string()
+                || !plan_proto_method_intact(
+                    vm,
+                    cx,
+                    Intrinsic::StringPrototype,
+                    name,
+                    runtime,
+                )
+            {
+                None
+            } else if op >= PLAN_BUILTIN_REPLACE_COMPILED {
+                jit_string_literal_compiled_op(vm, receiver, arg0_bits, arg1, literal_op)
+            } else if literal_op == 0
+                && regexp_flags(arg0)
+                    .is_some_and(|flags| flags.is_sticky() && !flags.is_global())
+            {
+                None
+            } else {
+                jit_string_literal_op(vm, receiver, arg0, arg1, literal_op)
+            }
+        }
+        PLAN_BUILTIN_TEST | PLAN_BUILTIN_TEST_COMPILED => {
+            if !plan_proto_method_intact(
+                vm,
+                cx,
+                Intrinsic::RegExpPrototype,
+                cx.names.test(),
+                RuntimeFunction::RegExpPrototype_test,
+            ) {
+                None
+            } else if op == PLAN_BUILTIN_TEST_COMPILED {
+                // Receiver bits are the CompiledRegExp constant;
+                // arg0 is the text.
+                jit_string_literal_compiled_op(vm, arg0, receiver_bits, arg1, 3)
+            } else if !plan_receiver_proto(
+                cx,
+                receiver,
+                Intrinsic::RegExpPrototype,
+                cx.names.test(),
+            ) || regexp_flags(receiver)
+                .is_some_and(|flags| flags.is_global() || flags.is_sticky())
+            {
+                None
+            } else {
+                jit_string_literal_op(vm, receiver, arg0, arg1, 3)
+            }
+        }
+        PLAN_BUILTIN_CHAR_CODE_AT => {
+            if !receiver.is_string()
+                || !arg0.is_smi()
+                || arg0.as_smi() < 0
+                || !plan_proto_method_intact(
+                    vm,
+                    cx,
+                    Intrinsic::StringPrototype,
+                    cx.names.char_code_at(),
+                    RuntimeFunction::StringPrototype_char_code_at,
+                )
+            {
+                None
+            } else {
+                let index = arg0.as_smi() as u32;
+                let string = receiver.as_string();
+                if index >= string.len() {
+                    None
+                } else {
+                    string
+                        .as_flat_if_available()
+                        .map(|flat| Value::smi(i32::from(flat.code_unit_at(index))))
+                }
+            }
+        }
+        PLAN_BUILTIN_MAP_GET | PLAN_BUILTIN_MAP_SET => {
+            let (name, runtime, map_op) = if op == PLAN_BUILTIN_MAP_GET {
+                (
+                    cx.names.get(),
+                    RuntimeFunction::MapPrototype_get,
+                    0,
+                )
+            } else {
+                (
+                    cx.names.set_(),
+                    RuntimeFunction::MapPrototype_set,
+                    3,
+                )
+            };
+            (plan_receiver_proto(cx, receiver, Intrinsic::MapPrototype, name)
+                && plan_proto_method_intact(vm, cx, Intrinsic::MapPrototype, name, runtime))
+            .then(|| jit_map_set_op(vm, receiver, arg0, arg1, map_op))
+            .flatten()
+        }
+        PLAN_BUILTIN_SET_ADD => {
+            (plan_receiver_proto(cx, receiver, Intrinsic::SetPrototype, cx.names.add())
+                && plan_proto_method_intact(
+                    vm,
+                    cx,
+                    Intrinsic::SetPrototype,
+                    cx.names.add(),
+                    RuntimeFunction::SetPrototype_add,
+                ))
+            .then(|| jit_map_set_op(vm, receiver, arg0, arg1, 6))
+            .flatten()
+        }
+        PLAN_BUILTIN_HAS | PLAN_BUILTIN_DELETE => {
+            // delete is non-idempotent under epoch re-execution,
+            // so its key must not need flattening allocation.
+            if op == PLAN_BUILTIN_DELETE
+                && arg0.is_string()
+                && arg0.as_string().as_flat_if_available().is_none()
+            {
+                None
+            } else if receiver.is_object()
+                && receiver.as_object().shape_ptr().kind() == HeapItemKind::MapObject
+            {
+                let (name, runtime, map_op) = if op == PLAN_BUILTIN_HAS {
+                    (cx.names.has(), RuntimeFunction::MapPrototype_has, 1)
+                } else {
+                    (
+                        cx.names.delete(),
+                        RuntimeFunction::MapPrototype_delete,
+                        2,
+                    )
+                };
+                (plan_receiver_proto(cx, receiver, Intrinsic::MapPrototype, name)
+                    && plan_proto_method_intact(
+                        vm,
+                        cx,
+                        Intrinsic::MapPrototype,
+                        name,
+                        runtime,
+                    ))
+                .then(|| jit_map_set_op(vm, receiver, arg0, arg1, map_op))
+                .flatten()
+            } else if receiver.is_object()
+                && receiver.as_object().shape_ptr().kind() == HeapItemKind::SetObject
+            {
+                let (name, runtime, set_op) = if op == PLAN_BUILTIN_HAS {
+                    (cx.names.has(), RuntimeFunction::SetPrototype_has, 4)
+                } else {
+                    (
+                        cx.names.delete(),
+                        RuntimeFunction::SetPrototype_delete,
+                        5,
+                    )
+                };
+                (plan_receiver_proto(cx, receiver, Intrinsic::SetPrototype, name)
+                    && plan_proto_method_intact(
+                        vm,
+                        cx,
+                        Intrinsic::SetPrototype,
+                        name,
+                        runtime,
+                    ))
+                .then(|| jit_map_set_op(vm, receiver, arg0, arg1, set_op))
+                .flatten()
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    for (i, value) in rooted_state {
+        unsafe { *state.add(i) = value.as_raw_bits() };
     }
     if vm.jit.code_epoch != epoch {
         return u64::MAX;
@@ -4089,12 +4523,17 @@ fn jit_literal_regexp(
         .flatten_to_handle()
         .ok()?;
     let units: Vec<u16> = (0..source.len()).map(|i| source.code_unit_at(i)).collect();
-    // "(?:)" is the escaped source of an empty pattern.
+    Some((flags, jit_literal_pattern_units(units)?, object))
+}
+
+/// Escaped regexp source units to literal pattern units: "(?:)"
+/// is the empty pattern; a source with no metacharacters (and
+/// no backslash escapes) is exactly the literal pattern text.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn jit_literal_pattern_units(units: Vec<u16>) -> Option<Vec<u16>> {
     if units == [b'(' as u16, b'?' as u16, b':' as u16, b')' as u16] {
-        return Some((flags, Vec::new(), object));
+        return Some(Vec::new());
     }
-    // A source with no metacharacters (and no backslash escapes) is
-    // exactly the literal pattern text.
     const METACHARS: &[u16] = &[
         b'^' as u16,
         b'$' as u16,
@@ -4114,7 +4553,7 @@ fn jit_literal_regexp(
     if units.iter().any(|unit| METACHARS.contains(unit)) {
         return None;
     }
-    Some((flags, units, object))
+    Some(units)
 }
 
 /// Read lastIndex for a sticky/global exec: only an integral
@@ -4172,11 +4611,7 @@ fn jit_string_literal_op(
     arg1: Value,
     op: usize,
 ) -> Option<Value> {
-    use crate::common::string::StringWidth;
-    use crate::runtime::{
-        intrinsics::rust_runtime::RuntimeFunction,
-        string_value::FlatString,
-    };
+    use crate::runtime::intrinsics::rust_runtime::RuntimeFunction;
     let cx = vm.cx();
     handle_scope_guard!(cx);
     // Resolve text, pattern, and flags. `regexp` is Some when the
@@ -4228,11 +4663,64 @@ fn jit_string_literal_op(
             return None;
         }
     };
+    jit_string_literal_execute(vm, text_value, pattern, flags, regexp, arg1, op, false)
+}
+
+/// Literal operation with a regexp-literal pattern that is never
+/// materialized: the CompiledRegExp constant supplies pattern
+/// and flags, lastIndex starts at 0 on a fresh unobservable
+/// object, so sticky/global forms are exact and idempotent
+/// under epoch-miss re-execution. Symbol.replace/search and
+/// flag getters are not read by this path; the caller validated
+/// the String.prototype / RegExp.prototype method identity, and
+/// a fresh literal's prototype chain is the realm one. Any
+/// non-literal pattern or non-string replacement misses before
+/// side effects and the generic call materializes the RegExp.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn jit_string_literal_compiled_op(
+    vm: &mut VM,
+    text_value: Value,
+    compiled_bits: u64,
+    arg1: Value,
+    op: usize,
+) -> Option<Value> {
+    use crate::runtime::regexp::compiled_regexp::CompiledRegExp;
+    let cx = vm.cx();
+    handle_scope_guard!(cx);
+    if !text_value.is_string() {
+        return None;
+    }
+    let compiled = Value::from_raw_bits(compiled_bits)
+        .to_handle(cx)
+        .cast::<CompiledRegExp>();
+    let flags = compiled.flags;
+    let source = compiled.escaped_pattern_source().flatten_to_handle().ok()?;
+    let units: Vec<u16> = (0..source.len()).map(|i| source.code_unit_at(i)).collect();
+    let pattern = jit_literal_pattern_units(units)?;
+    jit_string_literal_execute(vm, text_value, pattern, Some(flags), None, arg1, op, true)
+}
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+#[allow(clippy::too_many_arguments)]
+fn jit_string_literal_execute(
+    vm: &mut VM,
+    text_value: Value,
+    pattern: Vec<u16>,
+    flags: Option<crate::parser::regexp::RegExpFlags>,
+    regexp: Option<Handle<ObjectValue>>,
+    arg1: Value,
+    op: usize,
+    fresh_compiled: bool,
+) -> Option<Value> {
+    use crate::common::string::StringWidth;
+    use crate::runtime::string_value::FlatString;
+    let cx = vm.cx();
+    handle_scope_guard!(cx);
     let is_global = flags.is_some_and(|flags| flags.is_global());
     let is_sticky = flags.is_some_and(|flags| flags.is_sticky());
     let ignore_case = flags.is_some_and(|flags| flags.is_case_insensitive());
     let unicode = flags.is_some_and(|flags| flags.has_any_unicode_flag());
-    if op == 1 && regexp.is_some() && !is_global {
+    if op == 1 && (regexp.is_some() || fresh_compiled) && !is_global {
         // replaceAll with a non-global RegExp throws; generic path.
         return None;
     }
@@ -4267,23 +4755,27 @@ fn jit_string_literal_op(
     // Starting position and repetition from op/flags.
     // search resets lastIndex to 0 and restores it, so it is
     // unobservable; sticky search anchors at 0.
-    let (start, repeat) = match op {
-        0 => {
-            if is_global {
-                (0, true)
-            } else if is_sticky {
-                (jit_regexp_last_index(cx, regexp?)?, false)
-            } else {
-                (0, false)
+    let (start, repeat) = if fresh_compiled {
+        (0, op == 1 || (op == 0 && is_global))
+    } else {
+        match op {
+            0 => {
+                if is_global {
+                    (0, true)
+                } else if is_sticky {
+                    (jit_regexp_last_index(cx, regexp?)?, false)
+                } else {
+                    (0, false)
+                }
             }
-        }
-        1 => (0, true),
-        2 => (0, false),
-        _ => {
-            if is_global || is_sticky {
-                (jit_regexp_last_index(cx, regexp?)?, false)
-            } else {
-                (0, false)
+            1 => (0, true),
+            2 => (0, false),
+            _ => {
+                if is_global || is_sticky {
+                    (jit_regexp_last_index(cx, regexp?)?, false)
+                } else {
+                    (0, false)
+                }
             }
         }
     };

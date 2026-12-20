@@ -186,6 +186,25 @@ pub(super) struct StrKeyEntry {
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) const STRKEY_SLOTS: usize = 1024;
 
+/// Cached prototype-method location for InlinePlan BuiltinCall
+/// identity validation: shape lookup on a prototype is a linear
+/// scan, so the helper caches (prototype, shape, location,
+/// method bits) per builtin slot and revalidates by shape
+/// address plus the current value bits at the location (an
+/// override at the same location mismatches the bits; a
+/// delete/accessor change changes the shape). Raw addresses:
+/// cleared on every GC.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+#[derive(Clone, Copy, Default)]
+pub(super) struct PlanBuiltinCacheEntry {
+    pub(super) proto: usize,
+    pub(super) shape: usize,
+    /// IC location encoding: byte offset, bit 16 external.
+    pub(super) location: u32,
+    pub(super) method_bits: u64,
+    pub(super) runtime_id: u32,
+}
+
 pub(super) struct JitState {
     /// Snapshot of options.jit_stats at VM creation (the opcode-stats
     /// allocation already depends on it); kept here so entry/exit paths
@@ -268,6 +287,8 @@ pub(super) struct JitState {
     pub(super) inline_invalidations: u32,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) strkey_table: Box<[StrKeyEntry; STRKEY_SLOTS]>,
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) plan_builtin_cache: [PlanBuiltinCacheEntry; 32],
 }
 
 impl JitState {
@@ -348,6 +369,8 @@ impl JitState {
             inline_invalidations: 0,
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             strkey_table: Box::new([StrKeyEntry::default(); STRKEY_SLOTS]),
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+            plan_builtin_cache: [PlanBuiltinCacheEntry::default(); 32],
         }
     }
 
@@ -491,6 +514,7 @@ impl JitState {
         self.inline_sites.clear();
         self.fusion_sites.clear();
         self.strkey_table.fill(StrKeyEntry::default());
+        self.plan_builtin_cache.fill(PlanBuiltinCacheEntry::default());
         self.code_epoch = self.code_epoch.wrapping_add(1);
         self.admission_epoch = self.admission_epoch.wrapping_add(1);
     }

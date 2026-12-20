@@ -2374,12 +2374,59 @@ mod x64 {
         /// primitive; anything else misses (callback not yet
         /// observably run, resume re-executes it generically).
         StringMethod { dest: InlineLoc, arg: u32, op: u32 },
+        /// `receiver.method(args)` where the method name matches
+        /// a known builtin (join/split/replace/Map/Set/push/
+        /// charCodeAt/test family; op is PLAN_BUILTIN_*). The
+        /// helper revalidates method identity on the receiver's
+        /// prototype (and absence of an own property) plus the
+        /// receiver kind on every execution, then runs the same
+        /// fast path as the builtin inline cache; any doubt
+        /// misses before side effects, so the whole wrapper
+        /// re-executes generically. Pure ops are idempotent
+        /// under the epoch-miss re-execution (lastIndex-affecting
+        /// sticky/global-test forms miss in the helper);
+        /// set/add are idempotent; delete/push are restricted
+        /// to no-allocation cases and no miss-capable op may
+        /// follow them in the plan.
+        BuiltinCall {
+            dest: InlineLoc,
+            op: u32,
+            receiver: InlineLoc,
+            arg0: InlineLoc,
+            arg1: InlineLoc,
+        },
         LoadScope { dest: InlineLoc, index: u32, depth: u32 },
         StoreScope { src: InlineLoc, index: u32, depth: u32 },
         CheckTdz { src: InlineLoc },
         Ret { src: InlineLoc },
         Bail,
     }
+
+    // BuiltinCall op codes, shared with the bridge helper.
+    pub const PLAN_BUILTIN_JOIN: u32 = 0;
+    pub const PLAN_BUILTIN_JOIN_NOARG: u32 = 1;
+    pub const PLAN_BUILTIN_SPLIT: u32 = 2;
+    pub const PLAN_BUILTIN_SPLIT_LIMIT: u32 = 3;
+    pub const PLAN_BUILTIN_SPLIT_NOARG: u32 = 4;
+    pub const PLAN_BUILTIN_REPLACE: u32 = 5;
+    pub const PLAN_BUILTIN_REPLACE_ALL: u32 = 6;
+    pub const PLAN_BUILTIN_SEARCH: u32 = 7;
+    pub const PLAN_BUILTIN_TEST: u32 = 8;
+    pub const PLAN_BUILTIN_MAP_GET: u32 = 9;
+    pub const PLAN_BUILTIN_HAS: u32 = 10;
+    pub const PLAN_BUILTIN_DELETE: u32 = 11;
+    pub const PLAN_BUILTIN_MAP_SET: u32 = 12;
+    pub const PLAN_BUILTIN_SET_ADD: u32 = 13;
+    pub const PLAN_BUILTIN_PUSH: u32 = 14;
+    pub const PLAN_BUILTIN_CHAR_CODE_AT: u32 = 15;
+    /// arg0 is a CompiledRegExp constant (regexp literal not
+    /// materialized; fresh lastIndex 0, object unobservable
+    /// because the fast path requires a string replacement).
+    pub const PLAN_BUILTIN_REPLACE_COMPILED: u32 = 16;
+    pub const PLAN_BUILTIN_REPLACE_ALL_COMPILED: u32 = 17;
+    pub const PLAN_BUILTIN_SEARCH_COMPILED: u32 = 18;
+    /// receiver is a CompiledRegExp constant.
+    pub const PLAN_BUILTIN_TEST_COMPILED: u32 = 19;
 
     pub struct InlinePlan {
         /// BytecodeFunction address guard: distinct closures of the
@@ -2402,6 +2449,9 @@ mod x64 {
         /// Bitmask of StringMethod ops used (bit = op). Nonzero
         /// plans are fusion-only (see StringMethod).
         pub string_methods: u32,
+        /// Plan contains a BuiltinCall (excluded from sort
+        /// comparator stubs, which have no VM pointer).
+        pub has_builtin_call: bool,
         pub uses_this: bool,
         pub is_strict: bool,
     }
@@ -2614,6 +2664,24 @@ mod x64 {
         // the only values JumpCond accepts.
         let mut bool_locs: Vec<InlineLoc> = Vec::new();
         let mut string_methods: u32 = 0;
+        let mut has_builtin_call = false;
+        // A delete/push BuiltinCall already executed in the
+        // plan: a later miss would re-execute it, so no
+        // miss-capable op may follow.
+        let mut seen_nonidempotent = false;
+        // Pending builtin method fetch: GetNamedProperty seen,
+        // matching CallWithReceiver ahead at `call_index`.
+        struct PendingBuiltin {
+            call_index: usize,
+            method_signed: isize,
+            receiver_signed: isize,
+            name_op: u32,
+        }
+        let mut pending_builtin: Option<PendingBuiltin> = None;
+        // Registers holding a CompiledRegExp constant from
+        // NewRegExp, usable only as a replace/search/test
+        // operand (never materialized as a JS value).
+        let mut compiled_regs: HashMap<isize, i64> = HashMap::new();
         // CallWithReceiver indices fused into a preceding
         // StringMethod; emitted as no-ops to keep jump-target
         // indices aligned.
@@ -2674,6 +2742,39 @@ mod x64 {
             if miss_capable && seen_side_effect {
                 return None;
             }
+            if seen_nonidempotent
+                && (miss_capable
+                    || matches!(
+                        op,
+                        OpCode::GetNamedProperty
+                            | OpCode::JumpTrue
+                            | OpCode::JumpFalse
+                            | OpCode::JumpToBooleanTrue
+                            | OpCode::JumpToBooleanFalse
+                            | OpCode::CallWithReceiver
+                    ))
+            {
+                return None;
+            }
+            // A write to a register holding a compiled-regexp
+            // constant invalidates that tracking (NewRegExp
+            // re-establishes it in its own arm).
+            if op != OpCode::NewRegExp
+                && !matches!(
+                    op,
+                    OpCode::CheckTdz
+                        | OpCode::StoreToScope
+                        | OpCode::Jump
+                        | OpCode::JumpTrue
+                        | OpCode::JumpFalse
+                        | OpCode::JumpToBooleanTrue
+                        | OpCode::JumpToBooleanFalse
+                        | OpCode::Ret
+                        | OpCode::SetNamedProperty
+                )
+            {
+                compiled_regs.remove(&instr.get_raw_operand_signed(0));
+            }
             if consumed.contains(&index) {
                 instrs.push(InlineInstr::Mov {
                     dest: InlineLoc::Spill(0),
@@ -2713,7 +2814,11 @@ mod x64 {
                 OpCode::LoadConstant => {
                     let table = function.constant_table_ptr()?;
                     let value = table.get_constant(instr.get_raw_operand_unsigned(1));
-                    if value.is_pointer() {
+                    // String constants embed their bits; plans and
+                    // code are cleared on GC, so the bits cannot
+                    // outlive a moving collection, and an epoch
+                    // miss re-executes through the constant table.
+                    if value.is_pointer() && !value.is_string() {
                         return None;
                     }
                     instrs.push(InlineInstr::Mov {
@@ -2838,7 +2943,201 @@ mod x64 {
                         return None;
                     }
                     let bits = name.as_raw_bits();
-                    if object_signed == 8 {
+                    // Builtin method fetch candidate: name matches
+                    // a known builtin and a matching
+                    // CallWithReceiver follows within a few
+                    // argument-setup instructions that neither
+                    // write the method/receiver registers nor read
+                    // the method register, with no jump target in
+                    // between. The call arm emits the BuiltinCall.
+                    let builtin_candidate: Option<(u32, usize)> =
+                        if op == OpCode::GetNamedProperty && pending_builtin.is_none() {
+                            let name_op = name
+                                .as_string()
+                                .as_flat_if_available()
+                                .and_then(|flat| {
+                                    [
+                                        ("join", PLAN_BUILTIN_JOIN),
+                                        ("split", PLAN_BUILTIN_SPLIT),
+                                        ("replace", PLAN_BUILTIN_REPLACE),
+                                        ("replaceAll", PLAN_BUILTIN_REPLACE_ALL),
+                                        ("search", PLAN_BUILTIN_SEARCH),
+                                        ("test", PLAN_BUILTIN_TEST),
+                                        ("get", PLAN_BUILTIN_MAP_GET),
+                                        ("has", PLAN_BUILTIN_HAS),
+                                        ("delete", PLAN_BUILTIN_DELETE),
+                                        ("set", PLAN_BUILTIN_MAP_SET),
+                                        ("add", PLAN_BUILTIN_SET_ADD),
+                                        // push excluded: measured
+                                        // wrapper regression (helper
+                                        // validation vs generic push
+                                        // on a fresh array literal);
+                                        // direct push keeps its IC.
+                                        ("charCodeAt", PLAN_BUILTIN_CHAR_CODE_AT),
+                                    ]
+                                    .into_iter()
+                                    .find(|(method, _)| flat.eq_str(method))
+                                    .map(|(_, name_op)| name_op)
+                                });
+                            let receiver_ok = (object_signed < 0
+                                && (-1 - object_signed) < num_locals as isize)
+                                || (object_signed >= 9
+                                    && (object_signed - 9) < argc as isize)
+                                || (object_signed == 8 && with_receiver);
+                            let method_signed = instr.get_raw_operand_signed(0);
+                            match name_op {
+                                Some(name_op)
+                                    if receiver_ok
+                                        && method_signed != object_signed
+                                        && (name_op == PLAN_BUILTIN_TEST
+                                            || !compiled_regs
+                                                .contains_key(&object_signed)) =>
+                                {
+                                    let mut found = None;
+                                    for j in index + 1
+                                        ..usize::min(index + 9, raw.len())
+                                    {
+                                        if jump_target_indices.contains(&j) {
+                                            break;
+                                        }
+                                        let (next, _) = &raw[j];
+                                        if next.opcode()
+                                            == OpCode::CallWithReceiver
+                                        {
+                                            let call_argc =
+                                                next.get_raw_operand_unsigned(4);
+                                            let argc_ok = match name_op {
+                                                PLAN_BUILTIN_JOIN => {
+                                                    call_argc <= 1
+                                                }
+                                                PLAN_BUILTIN_SPLIT => {
+                                                    call_argc <= 2
+                                                }
+                                                PLAN_BUILTIN_REPLACE
+                                                | PLAN_BUILTIN_REPLACE_ALL
+                                                | PLAN_BUILTIN_MAP_SET => {
+                                                    call_argc == 2
+                                                }
+                                                _ => call_argc == 1,
+                                            };
+                                            if argc_ok
+                                                && next.get_raw_operand_signed(1)
+                                                    == method_signed
+                                                && next.get_raw_operand_signed(2)
+                                                    == object_signed
+                                            {
+                                                found = Some((name_op, j));
+                                            }
+                                            break;
+                                        }
+                                        // Argument setup only: no side
+                                        // effects, no method/receiver
+                                        // writes, no method reads.
+                                        let allowed = matches!(
+                                            next.opcode(),
+                                            OpCode::Mov
+                                                | OpCode::LoadImmediate
+                                                | OpCode::LoadConstant
+                                                | OpCode::LoadUndefined
+                                                | OpCode::LoadNull
+                                                | OpCode::LoadTrue
+                                                | OpCode::LoadFalse
+                                                | OpCode::LoadFromScope
+                                                | OpCode::CheckTdz
+                                                | OpCode::NewRegExp
+                                                | OpCode::Add
+                                                | OpCode::Sub
+                                                | OpCode::Mul
+                                                | OpCode::Div
+                                                | OpCode::Rem
+                                                | OpCode::BitAnd
+                                                | OpCode::BitOr
+                                                | OpCode::BitXor
+                                                | OpCode::AddImm
+                                                | OpCode::SubImm
+                                                | OpCode::MulImm
+                                                | OpCode::DivImm
+                                                | OpCode::RemImm
+                                                | OpCode::BitAndImm
+                                                | OpCode::BitOrImm
+                                                | OpCode::BitXorImm
+                                                | OpCode::Inc
+                                                | OpCode::Dec
+                                                | OpCode::Neg
+                                                | OpCode::BitNot
+                                        );
+                                        if !allowed {
+                                            break;
+                                        }
+                                        if next.opcode() != OpCode::CheckTdz {
+                                            let dest_signed =
+                                                next.get_raw_operand_signed(0);
+                                            if dest_signed == method_signed
+                                                || dest_signed == object_signed
+                                            {
+                                                break;
+                                            }
+                                        }
+                                        let reads_method = match next.opcode() {
+                                            OpCode::Mov
+                                            | OpCode::AddImm
+                                            | OpCode::SubImm
+                                            | OpCode::MulImm
+                                            | OpCode::DivImm
+                                            | OpCode::RemImm
+                                            | OpCode::BitAndImm
+                                            | OpCode::BitOrImm
+                                            | OpCode::BitXorImm
+                                            | OpCode::Neg
+                                            | OpCode::BitNot
+                                            | OpCode::CheckTdz => {
+                                                next.get_raw_operand_signed(1)
+                                                    == method_signed
+                                                    || (next.opcode()
+                                                        == OpCode::CheckTdz
+                                                        && next
+                                                            .get_raw_operand_signed(0)
+                                                            == method_signed)
+                                            }
+                                            OpCode::Add
+                                            | OpCode::Sub
+                                            | OpCode::Mul
+                                            | OpCode::Div
+                                            | OpCode::Rem
+                                            | OpCode::BitAnd
+                                            | OpCode::BitOr
+                                            | OpCode::BitXor => {
+                                                next.get_raw_operand_signed(1)
+                                                    == method_signed
+                                                    || next
+                                                        .get_raw_operand_signed(2)
+                                                        == method_signed
+                                            }
+                                            _ => false,
+                                        };
+                                        if reads_method {
+                                            break;
+                                        }
+                                    }
+                                    found
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                    if let Some((name_op, call_index)) = builtin_candidate {
+                        pending_builtin = Some(PendingBuiltin {
+                            call_index,
+                            method_signed: instr.get_raw_operand_signed(0),
+                            receiver_signed: object_signed,
+                            name_op,
+                        });
+                        instrs.push(InlineInstr::Mov {
+                            dest: InlineLoc::Spill(0),
+                            src: InlineLoc::Spill(0),
+                        });
+                    } else if object_signed == 8 {
                         if !with_receiver {
                             return None;
                         }
@@ -2994,7 +3293,121 @@ mod x64 {
                         instrs.push(InlineInstr::Mov { dest: src, src });
                     }
                 }
+                OpCode::NewRegExp => {
+                    // Only as a replace/search/test operand of a
+                    // pending builtin call: the compiled constant
+                    // is tracked by register and converted to a
+                    // Const operand at the call, never exposed as
+                    // a JS value in the plan.
+                    let table = function.constant_table_ptr()?;
+                    let value =
+                        table.get_constant(instr.get_raw_operand_unsigned(1));
+                    if !value.is_pointer() {
+                        return None;
+                    }
+                    compiled_regs.insert(
+                        instr.get_raw_operand_signed(0),
+                        value.as_raw_bits() as i64,
+                    );
+                    instrs.push(InlineInstr::Mov {
+                        dest: InlineLoc::Spill(0),
+                        src: InlineLoc::Spill(0),
+                    });
+                }
+                OpCode::CallWithReceiver => {
+                    let Some(pending) = pending_builtin.take() else {
+                        return None;
+                    };
+                    if pending.call_index != index
+                        || instr.get_raw_operand_signed(1) != pending.method_signed
+                        || instr.get_raw_operand_signed(2)
+                            != pending.receiver_signed
+                    {
+                        return None;
+                    }
+                    let call_argc = instr.get_raw_operand_unsigned(4);
+                    let argv_signed = instr.get_raw_operand_signed(3);
+                    let arg_loc = |i: usize| -> Option<InlineLoc> {
+                        if i >= call_argc {
+                            return Some(InlineLoc::Const(
+                                Value::undefined().as_raw_bits() as i64,
+                            ));
+                        }
+                        let signed = argv_signed - i as isize;
+                        if signed < 0 {
+                            ((-1 - signed) < num_locals as isize)
+                                .then_some(InlineLoc::Spill((-1 - signed) as u32))
+                        } else if signed >= 9 {
+                            ((signed - 9) < argc as isize)
+                                .then_some(InlineLoc::Arg((signed - 9) as u32))
+                        } else {
+                            None
+                        }
+                    };
+                    let dest = reg(0, true)?;
+                    if !matches!(dest, InlineLoc::Spill(_) | InlineLoc::Arg(_)) {
+                        return None;
+                    }
+                    let receiver = loc(pending.receiver_signed, false)?;
+                    let mut arg0 = arg_loc(0)?;
+                    let arg1 = arg_loc(1)?;
+                    let mut builtin_op = match (pending.name_op, call_argc) {
+                        (PLAN_BUILTIN_JOIN, 0) => PLAN_BUILTIN_JOIN_NOARG,
+                        (PLAN_BUILTIN_SPLIT, 0) => PLAN_BUILTIN_SPLIT_NOARG,
+                        (PLAN_BUILTIN_SPLIT, 2) => PLAN_BUILTIN_SPLIT_LIMIT,
+                        (name_op, _) => name_op,
+                    };
+                    // Compiled-regexp literal operand conversion.
+                    let arg0_signed = argv_signed;
+                    if call_argc >= 1
+                        && let Some(&compiled) = compiled_regs.get(&arg0_signed)
+                    {
+                        builtin_op = match builtin_op {
+                            PLAN_BUILTIN_REPLACE => {
+                                PLAN_BUILTIN_REPLACE_COMPILED
+                            }
+                            PLAN_BUILTIN_REPLACE_ALL => {
+                                PLAN_BUILTIN_REPLACE_ALL_COMPILED
+                            }
+                            PLAN_BUILTIN_SEARCH => PLAN_BUILTIN_SEARCH_COMPILED,
+                            _ => return None,
+                        };
+                        arg0 = InlineLoc::Const(compiled);
+                    }
+                    let receiver = if let Some(&compiled) =
+                        compiled_regs.get(&pending.receiver_signed)
+                    {
+                        if builtin_op != PLAN_BUILTIN_TEST {
+                            return None;
+                        }
+                        builtin_op = PLAN_BUILTIN_TEST_COMPILED;
+                        InlineLoc::Const(compiled)
+                    } else {
+                        receiver
+                    };
+                    has_builtin_call = true;
+                    match builtin_op {
+                        PLAN_BUILTIN_DELETE | PLAN_BUILTIN_PUSH => {
+                            seen_side_effect = true;
+                            seen_nonidempotent = true;
+                        }
+                        PLAN_BUILTIN_MAP_SET | PLAN_BUILTIN_SET_ADD => {
+                            seen_side_effect = true;
+                        }
+                        _ => {}
+                    }
+                    instrs.push(InlineInstr::BuiltinCall {
+                        dest,
+                        op: builtin_op,
+                        receiver,
+                        arg0,
+                        arg1,
+                    });
+                }
                 OpCode::Ret => {
+                    if pending_builtin.is_some() {
+                        return None;
+                    }
                     seen_ret = true;
                     instrs.push(InlineInstr::Ret { src: reg(0, false)? });
                 }
@@ -3016,7 +3429,7 @@ mod x64 {
                 }
             }
         }
-        if !seen_ret || (partial && seen_side_effect) {
+        if !seen_ret || (partial && seen_side_effect) || pending_builtin.is_some() {
             return None;
         }
         let uses_this = uses_this
@@ -3037,6 +3450,11 @@ mod x64 {
                 }
                 InlineInstr::Ret { src } => *src == InlineLoc::This,
                 InlineInstr::StoreScope { src, .. } => *src == InlineLoc::This,
+                InlineInstr::BuiltinCall { receiver, arg0, arg1, .. } => {
+                    *receiver == InlineLoc::This
+                        || *arg0 == InlineLoc::This
+                        || *arg1 == InlineLoc::This
+                }
                 _ => false,
             });
         Some(InlinePlan {
@@ -3049,6 +3467,7 @@ mod x64 {
             partial,
             has_scope_store,
             string_methods,
+            has_builtin_call,
             uses_this,
             is_strict: function.is_strict(),
         })
@@ -3320,6 +3739,7 @@ mod x64 {
                 | InlineInstr::GetArgProp { dest, .. }
                 | InlineInstr::GetArgLength { dest, .. }
                 | InlineInstr::StringMethod { dest, .. }
+                | InlineInstr::BuiltinCall { dest, .. }
                 | InlineInstr::LoadScope { dest, .. } => {
                     // Operand facts are read before this in arms
                     // that need them via l_known/r_known snapshots;
@@ -3757,6 +4177,88 @@ mod x64 {
                         ; mov edx, DWORD [rsp+40]
                         ; mov r11, QWORD [rsp+48]
                         ; add rsp, 64
+                        ; test rax, rax ; jz =>miss
+                        ; cmp rax, BYTE -1 ; je =>miss);
+                    store_loc!(dest, rax);
+                }
+                InlineInstr::BuiltinCall { dest, op, receiver, arg0, arg1 } => {
+                    let Some(vm_off) = vm_off else {
+                        dynasm!(ops ; jmp =>miss);
+                        continue;
+                    };
+                    let helper =
+                        jit_bridge::jit_plan_builtin_call as *const () as i64;
+                    let vm_slot = vm_off + spill + 80;
+                    let state_slot =
+                        state_off.map(|off| off + spill + 80).unwrap_or(0);
+                    // Operands in R10/R9/RAX before the helper
+                    // frame; EDX still holds the segment budget.
+                    load_loc!(receiver, r10);
+                    load_loc!(arg0, r9);
+                    load_loc!(arg1, rax);
+                    // Delayed-double operands escape to the
+                    // helper (and possibly the heap): canonicalize.
+                    macro_rules! canonicalize_reg {
+                        ($reg:ident) => {{
+                            let nan_store = ops.new_dynamic_label();
+                            let double_store = ops.new_dynamic_label();
+                            let smi_store = ops.new_dynamic_label();
+                            let done = ops.new_dynamic_label();
+                            let nan_bits =
+                                Value::number(f64::NAN).as_raw_bits() as i64;
+                            dynasm!(ops
+                                ; movq xmm0, $reg
+                                ; pcmpeqd xmm2, xmm2 ; xorpd xmm0, xmm2
+                                ; ucomisd xmm0, xmm0 ; jp =>nan_store
+                                ; cvttsd2si r8, xmm0
+                                ; cmp r8, 2147483647 ; jg =>double_store
+                                ; cmp r8, -2147483648 ; jl =>double_store
+                                ; cvtsi2sd xmm1, r8 ; ucomisd xmm0, xmm1
+                                ; jne =>double_store
+                                ; test r8, r8 ; jnz =>smi_store
+                                ; movq $reg, xmm0 ; test $reg, $reg
+                                ; js =>double_store
+                                ; =>smi_store ; mov r8d, r8d
+                                ; mov $reg, QWORD tag ; or $reg, r8
+                                ; jmp =>done
+                                ; =>nan_store ; mov $reg, QWORD nan_bits
+                                ; jmp =>done
+                                ; =>double_store ; movq $reg, xmm0
+                                ; not $reg
+                                ; =>done);
+                        }};
+                    }
+                    if known_double.contains(&receiver) {
+                        canonicalize_reg!(r10);
+                    }
+                    if known_double.contains(&arg0) {
+                        canonicalize_reg!(r9);
+                    }
+                    if known_double.contains(&arg1) {
+                        canonicalize_reg!(rax);
+                    }
+                    dynasm!(ops
+                        ; sub rsp, 80
+                        ; mov QWORD [rsp+32], rax
+                        ; mov QWORD [rsp+48], rcx
+                        ; mov DWORD [rsp+56], edx
+                        ; mov QWORD [rsp+64], r11
+                        ; mov rcx, QWORD [rsp+vm_slot]
+                        ; mov edx, op as i32
+                        ; mov r8, r10);
+                    if state_off.is_some() {
+                        dynasm!(ops ; lea rax, [rsp+state_slot]
+                            ; mov QWORD [rsp+40], rax);
+                    } else {
+                        dynasm!(ops ; mov QWORD [rsp+40], BYTE 0);
+                    }
+                    dynasm!(ops
+                        ; mov rax, QWORD helper
+                        ; call rax
+                        ; mov rcx, QWORD [rsp+48]
+                        ; mov edx, DWORD [rsp+56]
+                        ; mov r11, QWORD [rsp+64]
+                        ; add rsp, 80
                         ; test rax, rax ; jz =>miss
                         ; cmp rax, BYTE -1 ; je =>miss);
                     store_loc!(dest, rax);
@@ -9362,6 +9864,12 @@ mod x64 {
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) use x64::{
-    Code, FusionMethod, FusionPlan, InlinePlan, analyze_inline, compile,
-    compile_comparator_stub,
+    Code, FusionMethod, FusionPlan, InlinePlan, PLAN_BUILTIN_CHAR_CODE_AT,
+    PLAN_BUILTIN_DELETE, PLAN_BUILTIN_HAS, PLAN_BUILTIN_JOIN, PLAN_BUILTIN_JOIN_NOARG,
+    PLAN_BUILTIN_MAP_GET, PLAN_BUILTIN_MAP_SET, PLAN_BUILTIN_PUSH,
+    PLAN_BUILTIN_REPLACE, PLAN_BUILTIN_REPLACE_ALL, PLAN_BUILTIN_REPLACE_ALL_COMPILED,
+    PLAN_BUILTIN_REPLACE_COMPILED, PLAN_BUILTIN_SEARCH, PLAN_BUILTIN_SEARCH_COMPILED,
+    PLAN_BUILTIN_SET_ADD, PLAN_BUILTIN_SPLIT, PLAN_BUILTIN_SPLIT_LIMIT,
+    PLAN_BUILTIN_SPLIT_NOARG, PLAN_BUILTIN_TEST, PLAN_BUILTIN_TEST_COMPILED,
+    analyze_inline, compile, compile_comparator_stub,
 };
