@@ -1400,6 +1400,73 @@ fn map_set_string_key_fast_path() {
     );
 }
 
+
+#[test]
+fn callback_fusion_string_method_and_arg_length() {
+    // StringMethod plan ops (toUpperCase/toLowerCase/trim family)
+    // and GetArgLength in fusion callbacks. Prepare validates
+    // String.prototype identity per fusion call, so overrides are
+    // observed generically; non-string elements miss to resume.
+    let script = r##"
+        function check(name, got, want) {
+            if (got !== want) throw Error(name + " got " + got + " want " + want);
+        }
+        function run(n) {
+            const words = ["AbC", " dEf ", "GHI", "\u00df", "\ufb00", "\u0130", "  x  ", ""];
+            let out = "";
+            for (let k = 0; k < n; k++) {
+                out = words.map(w => w.toUpperCase()).join("|");
+                out += "#" + words.map(w => w.toLowerCase()).join("|");
+                out += "#" + words.map(w => w.trim()).join("|");
+                out += "#" + words.map(w => w.trimStart()).join("|");
+                out += "#" + words.filter(w => w.length > 2).join("|");
+                out += "#" + words.map(w => w.length).join(",");
+            }
+            return out;
+        }
+        const expected = run(1);
+        check("basic", run(2000), expected);
+        const origUpper = String.prototype.toUpperCase;
+        String.prototype.toUpperCase = function() { return "OVERRIDE"; };
+        check("override", run(2000).split("#")[0],
+              Array(8).fill("OVERRIDE").join("|"));
+        String.prototype.toUpperCase = origUpper;
+        check("restored", run(2000), expected);
+        delete String.prototype.trim;
+        let trimThrew = false;
+        try { run(10); } catch (e) { trimThrew = e instanceof TypeError; }
+        check("deleted trim throws", trimThrew, true);
+        // Non-string elements: length misses to generic semantics.
+        function mixed(n) {
+            const a = ["ab", 12, "cd"];
+            let o = "";
+            for (let k = 0; k < n; k++) o = a.map(w => w.length).join(",");
+            return o;
+        }
+        check("mixed length", mixed(2000), "2,,2");
+        function arrLen(n) {
+            const a = [[1, 2], [3], []];
+            let o = "";
+            for (let k = 0; k < n; k++) o = a.map(w => w.length).join(",");
+            return o;
+        }
+        check("array length", arrLen(2000), "2,1,0");
+        let threw = false;
+        try { [1, 2].map(w => w.toUpperCase()); }
+        catch (e) { threw = e instanceof TypeError; }
+        check("number receiver throws", threw, true);
+    "##;
+    with_test_context(OptionsBuilder::new().jit(true).jit_stats(false), |mut cx| {
+        eval_checked(cx, script);
+    });
+    with_test_context(
+        OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(true),
+        |mut cx| {
+            eval_checked(cx, script);
+        },
+    );
+}
+
 #[test]
 fn helper_handle_scope_no_accumulation() {
     // Generated-code helpers (sort driver, fusion prepare/resume,

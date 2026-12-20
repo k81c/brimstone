@@ -2361,6 +2361,19 @@ mod x64 {
         /// by a patched shape/disp pair per distinct property
         /// name (`prop` indexes InlinePlan::arg_prop_names).
         GetArgProp { dest: InlineLoc, arg: u32, prop: u32 },
+        /// `arg.length` for string / dense-array arguments
+        /// (filter predicate shape); anything else misses.
+        GetArgLength { dest: InlineLoc, arg: u32 },
+        /// `arg.toUpperCase()`-family no-arg string method,
+        /// fused from GetNamedProperty + CallWithReceiver.
+        /// Only valid in callback fusion plans: prepare
+        /// validates the String.prototype method identity once
+        /// per fusion call, and no user code runs between
+        /// prepare and the driver loop, so the identity cannot
+        /// change mid-loop. Receiver must be a string
+        /// primitive; anything else misses (callback not yet
+        /// observably run, resume re-executes it generically).
+        StringMethod { dest: InlineLoc, arg: u32, op: u32 },
         LoadScope { dest: InlineLoc, index: u32, depth: u32 },
         StoreScope { src: InlineLoc, index: u32, depth: u32 },
         CheckTdz { src: InlineLoc },
@@ -2386,6 +2399,9 @@ mod x64 {
         pub partial: bool,
         /// Callback fusion restrictions / this handling.
         pub has_scope_store: bool,
+        /// Bitmask of StringMethod ops used (bit = op). Nonzero
+        /// plans are fusion-only (see StringMethod).
+        pub string_methods: u32,
         pub uses_this: bool,
         pub is_strict: bool,
     }
@@ -2493,6 +2509,8 @@ mod x64 {
             InlineAddr::Frame(16),
             success,
             &mut patch_sites,
+            None,
+            None,
         );
         dynasm!(ops
             ; xor eax, eax
@@ -2595,6 +2613,30 @@ mod x64 {
         // Destinations known to hold booleans (relational results),
         // the only values JumpCond accepts.
         let mut bool_locs: Vec<InlineLoc> = Vec::new();
+        let mut string_methods: u32 = 0;
+        // CallWithReceiver indices fused into a preceding
+        // StringMethod; emitted as no-ops to keep jump-target
+        // indices aligned.
+        let mut consumed: std::collections::HashSet<usize> = Default::default();
+        let jump_target_indices: std::collections::HashSet<usize> = raw
+            .iter()
+            .filter_map(|(instr, pc)| {
+                if matches!(
+                    instr.opcode(),
+                    OpCode::Jump
+                        | OpCode::JumpTrue
+                        | OpCode::JumpFalse
+                        | OpCode::JumpToBooleanTrue
+                        | OpCode::JumpToBooleanFalse
+                ) {
+                    let delta = get_jump_offset(function, *instr)?;
+                    let target_pc = pc.checked_add_signed(delta)?;
+                    pc_to_index.get(&target_pc).copied()
+                } else {
+                    None
+                }
+            })
+            .collect();
         for (index, (instr, pc)) in raw.iter().enumerate() {
             let op = instr.opcode();
             let reg = |n: usize, write: bool| loc(instr.get_raw_operand_signed(n), write);
@@ -2631,6 +2673,13 @@ mod x64 {
             );
             if miss_capable && seen_side_effect {
                 return None;
+            }
+            if consumed.contains(&index) {
+                instrs.push(InlineInstr::Mov {
+                    dest: InlineLoc::Spill(0),
+                    src: InlineLoc::Spill(0),
+                });
+                continue;
             }
             match op {
                 OpCode::Mov => instrs.push(InlineInstr::Mov {
@@ -2803,6 +2852,69 @@ mod x64 {
                             seen_side_effect = true;
                             instrs.push(InlineInstr::SetThis { src: reg(2, false)? });
                         }
+                    } else if op == OpCode::GetNamedProperty
+                        && object_signed >= 9
+                        && !seen_side_effect
+                        && name
+                            .as_string()
+                            .as_flat_if_available()
+                            .is_some_and(|flat| flat.eq_str("length"))
+                    {
+                        let arg = (object_signed - 9) as u32;
+                        if arg as usize >= argc {
+                            return None;
+                        }
+                        instrs.push(InlineInstr::GetArgLength {
+                            dest: reg(0, true)?,
+                            arg,
+                        });
+                    } else if op == OpCode::GetNamedProperty
+                        && object_signed >= 9
+                        && !seen_side_effect
+                        && raw.get(index + 1).is_some_and(|(next, _)| {
+                            next.opcode() == OpCode::CallWithReceiver
+                                && next.get_raw_operand_signed(1)
+                                    == instr.get_raw_operand_signed(0)
+                                && next.get_raw_operand_signed(2) == object_signed
+                                && next.get_raw_operand_unsigned(4) == 0
+                        })
+                        && string_methods == 0
+                        && !jump_target_indices.contains(&(index + 1))
+                        && name.as_string().as_flat_if_available().and_then(|flat| {
+                            [
+                                "toUpperCase",
+                                "toLowerCase",
+                                "trim",
+                                "trimStart",
+                                "trimEnd",
+                            ]
+                            .iter()
+                            .position(|method| flat.eq_str(method))
+                        }).is_some()
+                    {
+                        let arg = (object_signed - 9) as u32;
+                        if arg as usize >= argc {
+                            return None;
+                        }
+                        let flat = name.as_string().as_flat_if_available().unwrap();
+                        let method_op = [
+                            "toUpperCase",
+                            "toLowerCase",
+                            "trim",
+                            "trimStart",
+                            "trimEnd",
+                        ]
+                        .iter()
+                        .position(|method| flat.eq_str(method))
+                        .unwrap() as u32;
+                        string_methods |= 1 << method_op;
+                        consumed.insert(index + 1);
+                        let (next, _) = &raw[index + 1];
+                        instrs.push(InlineInstr::StringMethod {
+                            dest: loc(next.get_raw_operand_signed(0), true)?,
+                            arg,
+                            op: method_op,
+                        });
                     } else if op == OpCode::GetNamedProperty && object_signed >= 9 {
                         // Own-property read on an argument object
                         // (sort comparator shape: a.v - b.v). The
@@ -2936,6 +3048,7 @@ mod x64 {
             uses_scope,
             partial,
             has_scope_store,
+            string_methods,
             uses_this,
             is_strict: function.is_strict(),
         })
@@ -2958,6 +3071,15 @@ mod x64 {
         argv_off: InlineAddr,
         successor: dynasmrt::DynamicLabel,
         patch_sites: &mut Vec<(usize, u32, u32, u32, u32, u32)>,
+        // Offset from RSP at plan entry (before the spill
+        // frame) to the VM pointer slot, for StringMethod
+        // helper calls. None in the sort comparator stub,
+        // where string-method plans are rejected at recording.
+        vm_off: Option<i32>,
+        // Offset from RSP at plan entry to the fusion driver
+        // state (result/acc at +0, thisArg at +56), rooted by
+        // the StringMethod helper across its allocation.
+        state_off: Option<i32>,
     ) {
         let tag = Value::raw_smi(0).as_raw_bits() as i64;
         let smi_tag = (Value::raw_smi(0).as_raw_bits() >> 48) as i32;
@@ -3196,6 +3318,8 @@ mod x64 {
                 | InlineInstr::BitNot { dest, .. }
                 | InlineInstr::GetThis { dest }
                 | InlineInstr::GetArgProp { dest, .. }
+                | InlineInstr::GetArgLength { dest, .. }
+                | InlineInstr::StringMethod { dest, .. }
                 | InlineInstr::LoadScope { dest, .. } => {
                     // Operand facts are read before this in arms
                     // that need them via l_known/r_known snapshots;
@@ -3575,6 +3699,68 @@ mod x64 {
                     ));
                     store_loc!(dest, rax);
                 }
+                InlineInstr::GetArgLength { dest, arg } => {
+                    let len_off = crate::runtime::string_value::STRING_LEN_OFFSET as i32;
+                    let string_kind = crate::runtime::HeapItemKind::StringValue as i8;
+                    let array_kind = crate::runtime::HeapItemKind::ArrayObject as i8;
+                    let dense_kind =
+                        crate::runtime::HeapItemKind::DenseArrayProperties as i8;
+                    let array_path = ops.new_dynamic_label();
+                    let done = ops.new_dynamic_label();
+                    load_loc!(InlineLoc::Arg(arg), rax);
+                    dynasm!(ops
+                        ; mov r9, rax ; shr r9, BYTE 48
+                        ; test r9d, r9d ; jnz =>miss
+                        ; mov r9, QWORD [rax]
+                        ; cmp BYTE [r9+16], string_kind ; jne =>array_path
+                        ; mov eax, DWORD [rax+len_off]
+                        ; jmp =>done
+                        ; =>array_path
+                        ; cmp BYTE [r9+16], array_kind ; jne =>miss
+                        ; mov r10, QWORD [rax+16]
+                        ; mov r9, QWORD [r10]
+                        ; cmp BYTE [r9+16], dense_kind ; jne =>miss
+                        ; mov eax, DWORD [r10+8]
+                        ; =>done
+                        ; mov r9d, eax
+                        ; mov rax, QWORD tag ; or rax, r9);
+                    store_loc!(dest, rax);
+                }
+                InlineInstr::StringMethod { dest, arg, op } => {
+                    let Some(vm_off) = vm_off else {
+                        dynasm!(ops ; jmp =>miss);
+                        continue;
+                    };
+                    let helper = jit_bridge::jit_plan_string_method as *const () as i64;
+                    let vm_slot = vm_off + spill + 64;
+                    let state_slot = state_off.map(|off| off + spill + 64).unwrap_or(0);
+                    // Receiver via R10: EDX still holds the
+                    // segment budget until it is saved below.
+                    load_loc!(InlineLoc::Arg(arg), r10);
+                    dynasm!(ops
+                        ; sub rsp, 64
+                        ; mov QWORD [rsp+32], rcx
+                        ; mov DWORD [rsp+40], edx
+                        ; mov QWORD [rsp+48], r11
+                        ; mov rdx, r10
+                        ; mov rcx, QWORD [rsp+vm_slot]
+                        ; mov r8d, op as i32);
+                    if state_off.is_some() {
+                        dynasm!(ops ; lea r9, [rsp+state_slot]);
+                    } else {
+                        dynasm!(ops ; xor r9d, r9d);
+                    }
+                    dynasm!(ops
+                        ; mov rax, QWORD helper
+                        ; call rax
+                        ; mov rcx, QWORD [rsp+32]
+                        ; mov edx, DWORD [rsp+40]
+                        ; mov r11, QWORD [rsp+48]
+                        ; add rsp, 64
+                        ; test rax, rax ; jz =>miss
+                        ; cmp rax, BYTE -1 ; je =>miss);
+                    store_loc!(dest, rax);
+                }
                 InlineInstr::SetThis { src } => {
                     load_loc!(src, rax);
                     if known_double.contains(&src) {
@@ -3821,7 +4007,9 @@ mod x64 {
             ; mov QWORD [rsp+48], BYTE 0
             ; mov QWORD [rsp+120], BYTE 0);
         let expected = plan.function as i64;
-        let flags = (u64::from(plan.uses_this) | (u64::from(plan.is_strict) << 1)) as i64;
+        let flags = (u64::from(plan.uses_this)
+            | (u64::from(plan.is_strict) << 1)
+            | (u64::from(plan.string_methods) << 2)) as i64;
         dynasm!(ops
             ; mov rax, QWORD expected ; mov QWORD [rsp+56], rax
             ; mov rax, QWORD flags ; mov QWORD [rsp+96], rax);
@@ -3935,6 +4123,8 @@ mod x64 {
             InlineAddr::Stack(56 + spill),
             handle,
             patch_sites,
+            Some(160),
+            Some(32),
         );
         dynasm!(ops ; jmp =>resume ; =>handle);
         if method.truthiness_result() {
@@ -6155,6 +6345,8 @@ mod x64 {
                             InlineAddr::Frame(reg(if with_receiver { 3 } else { 2 })?),
                             *successor,
                             &mut patch_sites,
+                            Some(32),
+                            None,
                         );
                     }
                     if instr.opcode() == OpCode::IteratorNext

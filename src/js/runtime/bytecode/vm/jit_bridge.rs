@@ -2204,7 +2204,8 @@ fn fusion_plan_for(
     // (undefined receiver; sloppy boxing is not reproduced).
     if plan.has_scope_store
         || plan.this_prop_name_bits.is_some()
-        || (method == super::super::jit::FusionMethod::Sort && plan.uses_this)
+        || (method == super::super::jit::FusionMethod::Sort
+            && (plan.uses_this || plan.string_methods != 0))
     {
         return None;
     }
@@ -2352,6 +2353,7 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
             site.closure = closure_addr;
             site.count = 1;
             site.plan = super::super::jit::analyze_inline(closure, argc, with_receiver)
+                .filter(|plan| plan.string_methods == 0)
                 .map(std::rc::Rc::new);
         }
         None => {
@@ -2359,6 +2361,7 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
                 return;
             }
             let plan = super::super::jit::analyze_inline(closure, argc, with_receiver)
+                .filter(|plan| plan.string_methods == 0)
                 .map(std::rc::Rc::new);
             vm.jit.inline_sites.insert(
                 key,
@@ -2558,6 +2561,88 @@ fn fusion_read_reg(vm: &VM, signed: isize) -> Value {
     unsafe { *(fp.offset((signed * 8) as isize) as *const Value) }
 }
 
+/// Check that the String.prototype methods named by a
+/// StringMethod plan bitmask are still the realm intrinsics.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn fusion_string_methods_intact(cx: Context, mask: u32) -> bool {
+    use crate::runtime::intrinsics::rust_runtime::{RuntimeFunction, is_builtin_function};
+    let prototype = cx.get_intrinsic_ptr(Intrinsic::StringPrototype);
+    let methods = [
+        (cx.names.to_upper_case(), RuntimeFunction::StringPrototype_to_upper_case),
+        (cx.names.to_lower_case(), RuntimeFunction::StringPrototype_to_lower_case),
+        (cx.names.trim(), RuntimeFunction::StringPrototype_trim),
+        (cx.names.trim_start(), RuntimeFunction::StringPrototype_trim_start),
+        (cx.names.trim_end(), RuntimeFunction::StringPrototype_trim_end),
+    ];
+    for (op, (name, runtime)) in methods.into_iter().enumerate() {
+        if mask & (1 << op) == 0 {
+            continue;
+        }
+        let Some(property) = prototype.get_property(cx, name) else {
+            return false;
+        };
+        if !is_builtin_function(*property.value(), runtime, None) {
+            return false;
+        }
+    }
+    true
+}
+
+/// StringMethod plan helper: transform a string-primitive
+/// receiver. Returns result bits, 0 on miss (non-string
+/// receiver or allocation failure; callback not observably
+/// run, resume re-executes it), or u64::MAX when a collection
+/// during allocation invalidated the code epoch (same miss
+/// handling, but the driver must not continue with patched
+/// guards from before the collection). Driver state
+/// result/acc and thisArg are rooted across the allocation
+/// and written back in case of a moving collection.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_string_method(
+    vm: *mut VM,
+    receiver_bits: u64,
+    op: u32,
+    state: *mut u64,
+) -> u64 {
+    let _scope =
+        JitHelperHandleScope::new(unsafe { &*vm }.cx(), std::ptr::null_mut());
+    let vm = unsafe { &mut *vm };
+    let receiver = Value::from_raw_bits(receiver_bits);
+    if !receiver.is_string() {
+        return 0;
+    }
+    let cx = vm.cx();
+    let epoch = vm.jit.code_epoch;
+    let rooted_state = (!state.is_null()).then(|| {
+        (
+            Value::from_raw_bits(unsafe { *state }).to_handle(cx),
+            Value::from_raw_bits(unsafe { *state.add(7) }).to_handle(cx),
+        )
+    });
+    let string = receiver.to_handle(cx).as_string();
+    let result = match op {
+        0 => string.to_upper_case(cx).ok().map(|flat| flat.as_value()),
+        1 => string.to_lower_case(cx).ok().map(|flat| flat.as_value()),
+        2 => string.trim(cx, true, true).ok().map(|value| value.as_value()),
+        3 => string.trim(cx, true, false).ok().map(|value| value.as_value()),
+        4 => string.trim(cx, false, true).ok().map(|value| value.as_value()),
+        _ => return 0,
+    };
+    if let Some((result_value, this_arg)) = rooted_state {
+        unsafe {
+            *state = result_value.as_raw_bits();
+            *state.add(7) = this_arg.as_raw_bits();
+        }
+    }
+    if vm.jit.code_epoch != epoch {
+        return u64::MAX;
+    }
+    match result {
+        Some(value) => value.as_raw_bits(),
+        None => 0,
+    }
+}
+
 /// Fusion prepare: validate receiver/callback/species, allocate
 /// the result array (map/filter), initialize driver state
 /// [result/acc, length, index, expected_callback_fn, args...,
@@ -2619,6 +2704,16 @@ fn fusion_prepare(
     }
     let cx = vm.cx();
     if method.needs_species() && !fusion_default_species(cx, object) {
+        return 0;
+    }
+    // StringMethod plan ops skip the method property lookup;
+    // validate String.prototype identity here, once per fusion
+    // call. No user code runs between prepare and the driver
+    // loop (the callback plan is pure), so it cannot change
+    // mid-loop. Any override/deletion misses to the generic
+    // builtin, which observes it normally.
+    let string_methods = (flags >> 2) as u32;
+    if string_methods != 0 && !fusion_string_methods_intact(cx, string_methods) {
         return 0;
     }
     let length = object.array_properties_length();
