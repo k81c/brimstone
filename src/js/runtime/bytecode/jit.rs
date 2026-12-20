@@ -432,11 +432,13 @@ impl Backoff {
             if !same {
                 self.delay = 0;
             }
-            self.streak = if same {
-                self.streak.saturating_add(1)
-            } else {
-                1
-            };
+            // Any short exit counts toward the streak, not only
+            // repeats of the same (pc, reason): recursive
+            // activations alternate FrameHandoff/Return keys
+            // (tree build shape) and previously never cooled
+            // down despite every activation being short. The
+            // key is still recorded for adaptive retry matching.
+            self.streak = self.streak.saturating_add(1);
             self.last = Some(key);
             if self.streak >= 8 {
                 self.delay = 512;
@@ -2453,6 +2455,7 @@ mod x64 {
     pub const PLAN_BUILTIN_TO_FIXED_NOARG: u32 = 25;
     pub const PLAN_BUILTIN_TO_STRING: u32 = 26;
     pub const PLAN_BUILTIN_TO_STRING_NOARG: u32 = 27;
+    pub const PLAN_BUILTIN_POP: u32 = 28;
 
     pub struct InlinePlan {
         /// BytecodeFunction address guard: distinct closures of the
@@ -3049,6 +3052,7 @@ mod x64 {
                                         // immediate this-store would
                                         // re-execute the store.
                                         ("push", PLAN_BUILTIN_PUSH),
+                                        ("pop", PLAN_BUILTIN_POP),
                                         ("charCodeAt", PLAN_BUILTIN_CHAR_CODE_AT),
                                         ("match", PLAN_BUILTIN_MATCH),
                                         ("exec", PLAN_BUILTIN_EXEC),
@@ -3155,6 +3159,9 @@ mod x64 {
                                                 | PLAN_BUILTIN_REPLACE_ALL
                                                 | PLAN_BUILTIN_MAP_SET => {
                                                     call_argc == 2
+                                                }
+                                                PLAN_BUILTIN_POP => {
+                                                    call_argc == 0
                                                 }
                                                 _ => call_argc == 1,
                                             };
@@ -3579,7 +3586,7 @@ mod x64 {
                     };
                     has_builtin_call = true;
                     match builtin_op {
-                        PLAN_BUILTIN_DELETE | PLAN_BUILTIN_PUSH => {
+                        PLAN_BUILTIN_DELETE | PLAN_BUILTIN_PUSH | PLAN_BUILTIN_POP => {
                             seen_side_effect = true;
                             seen_nonidempotent = true;
                         }
@@ -7304,6 +7311,8 @@ mod x64 {
                         let splitjoin_path = ops.new_dynamic_label();
                         let regexp_path = ops.new_dynamic_label();
                         let number_path = ops.new_dynamic_label();
+                        let array_path = ops.new_dynamic_label();
+                        let pop_empty = ops.new_dynamic_label();
                         let slot = jit_bridge::ic_slot(id, pc) as i32;
                         let entry_off = slot * 40;
                         let table_off = jit_bridge::ic_table_offset();
@@ -7323,6 +7332,8 @@ mod x64 {
                         let nan_bits = Value::number(f64::NAN).as_raw_bits() as i64;
                         let writable_off =
                             crate::runtime::array_object::ARRAY_LENGTH_WRITABLE_OFFSET as i32;
+                        let empty_bits = Value::empty().as_raw_bits() as i64;
+                        let undefined_bits = Value::undefined().as_raw_bits() as i64;
                         dynasm!(ops
                             ; mov r9, QWORD [rsp+32] ; mov r9, QWORD [r9+table_off]
                             ; lea r9, [r9+entry_off]
@@ -7332,14 +7343,16 @@ mod x64 {
                             ; test DWORD [r9+32], 0x8000000 ; jnz =>literal_path
                             ; test DWORD [r9+32], 0x10000000 ; jnz =>splitjoin_path
                             ; test DWORD [r9+32], 0x20000000 ; jnz =>regexp_path
-                            ; test DWORD [r9+32], 0x40000000 ; jnz =>number_path);
+                            ; test DWORD [r9+32], 0x40000000 ; jnz =>number_path
+                            ; test DWORD [r9+32], 0x1000000 ; jnz =>array_path);
                         if instr.get_raw_operand_unsigned(4) != 1 {
                             dynasm!(ops ; jmp =>slow);
                         }
                         dynasm!(ops
                             ; test DWORD [r9+32], 0x2000000 ; jnz =>math_path
                             ; test DWORD [r9+32], 0x100000 ; jnz =>char_path
-                            ; test DWORD [r9+32], 0x1000000 ; jz =>slow
+                            ; jmp =>slow
+                            ; =>array_path
                             ; mov rax, QWORD [rcx+function]
                             ; cmp QWORD [r9+16], rax ; jne =>slow
                             ; mov rax, QWORD [rcx+receiver]
@@ -7352,7 +7365,10 @@ mod x64 {
                             ; mov r10, QWORD [rax+16]
                             ; mov r8, QWORD [r10]
                             ; cmp BYTE [r8+16], dense_kind ; jne =>slow
-                            ; mov r11d, DWORD [r10+8]
+                            ; mov r11d, DWORD [r10+8]);
+                        if instr.get_raw_operand_unsigned(4) == 1 {
+                            dynasm!(ops
+                            ; cmp QWORD [r9+24], BYTE 0 ; jne =>slow
                             ; cmp r11, QWORD [r10+16] ; jae =>slow
                             ; mov rax, QWORD [rcx+argv]
                             ; mov QWORD [r10+r11*8+24], rax
@@ -7360,7 +7376,27 @@ mod x64 {
                             ; lea r11d, [r11+1]
                             ; mov rax, QWORD tag ; or rax, r11
                             ; mov QWORD [rcx+dest], rax
+                            ; jmp =>labels[&successor_pc]);
+                        } else if instr.get_raw_operand_unsigned(4) == 0 {
+                            dynasm!(ops
+                            ; cmp QWORD [r9+24], BYTE 1 ; jne =>slow
+                            ; test r11d, r11d ; jz =>pop_empty
+                            ; dec r11d
+                            ; mov rax, QWORD [r10+r11*8+24]
+                            ; mov r8, QWORD empty_bits
+                            ; cmp rax, r8 ; je =>slow
+                            ; mov DWORD [r10+8], r11d
+                            ; mov QWORD [r10+r11*8+24], r8
+                            ; mov QWORD [rcx+dest], rax
                             ; jmp =>labels[&successor_pc]
+                            ; =>pop_empty
+                            ; mov rax, QWORD undefined_bits
+                            ; mov QWORD [rcx+dest], rax
+                            ; jmp =>labels[&successor_pc]);
+                        } else {
+                            dynasm!(ops ; jmp =>slow);
+                        }
+                        dynasm!(ops
                             ; =>math_path
                             ; mov rax, QWORD [rcx+function]
                             ; cmp QWORD [r9+16], rax ; jne =>slow
@@ -9998,10 +10034,19 @@ mod x64 {
                 state.exit(10, 3, 9, false, false, state.generation, 8);
                 assert_eq!(state.enter(), (true, false));
             }
-            for i in 0..20 {
+            // Alternating short-exit keys (recursive FrameHandoff /
+            // Return shape) also cool down: every activation is
+            // short even though no single key repeats 8 times.
+            for i in 0..8 {
                 state.exit(10 + i % 2, 4, 0, false, false, state.generation, 8);
-                assert_eq!(state.enter(), (true, false));
+                if i < 7 {
+                    assert_eq!(state.enter(), (true, false));
+                }
             }
+            for _ in 0..512 {
+                assert_eq!(state.enter(), (false, false));
+            }
+            assert_eq!(state.enter(), (true, true));
         }
 
         #[test]

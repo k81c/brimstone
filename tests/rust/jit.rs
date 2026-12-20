@@ -7053,3 +7053,101 @@ fn template_literal_string_add_fast_path() {
         },
     );
 }
+
+#[test]
+fn array_pop_inline_cache_and_plan() {
+    // Array.prototype.pop dense fast path: bit-24 IC (guard 1)
+    // in generated code plus PLAN_BUILTIN_POP for wrappers.
+    // Holes (prototype may supply), frozen/sealed, own override,
+    // subclass and array-like receivers stay generic.
+    let script = r##"
+        function check(name, cond) { if (!cond) throw Error("FAIL " + name); }
+        function eq(actual, expected, name) {
+            check(name + " got " + actual, Object.is(actual, expected));
+        }
+        function drain(a) { let s = 0; while (a.length > 0) s += a.pop(); return s; }
+        const popWrap = a => a.pop();
+        let total = 0;
+        for (let i = 0; i < 20000; i++) {
+            total += drain([1, 2, 3, 4]);
+            total += popWrap([5, 6]);
+        }
+        eq(total, 20000 * 10 + 20000 * 6, "drain");
+        // Stack walk shape (treeTraversal iterative part).
+        function build(d, v) {
+            if (d === 0) return { v, left: null, right: null };
+            return { v, left: build(d - 1, v * 2 + 1), right: build(d - 1, v * 2 + 2) };
+        }
+        function sum(n) {
+            if (n === null) return 0;
+            return n.v + sum(n.left) + sum(n.right);
+        }
+        let acc = 0;
+        for (let k = 0; k < 300; k++) {
+            const root = build(10, k % 7);
+            acc += sum(root) % 100000;
+            const stack = [root];
+            let count = 0;
+            while (stack.length > 0) {
+                const node = stack.pop();
+                count++;
+                if (node.left) stack.push(node.left);
+                if (node.right) stack.push(node.right);
+            }
+            acc += count;
+        }
+        eq(acc, 27134997, "tree");
+        eq([].pop(), undefined, "empty");
+        const holey = [1, , 3];
+        eq(holey.pop(), 3, "holey top");
+        eq(holey.length, 2, "holey len");
+        Array.prototype[1] = 99;
+        const holey2 = [1, , 3];
+        holey2.pop();
+        eq(holey2.pop(), 99, "proto hole");
+        delete Array.prototype[1];
+        const frozen = Object.freeze([1, 2]);
+        let froze = false;
+        try { frozen.pop(); } catch (e) { froze = e instanceof TypeError; }
+        check("frozen throws", froze);
+        eq(frozen.length, 2, "frozen len");
+        const ov = [1, 2, 3];
+        ov.pop = () => 42;
+        eq(ov.pop(), 42, "own override");
+        eq(ov.length, 3, "override len");
+        class MyArr extends Array {}
+        const sub = new MyArr(1, 2, 3);
+        eq(sub.pop(), 3, "subclass");
+        eq(sub.length, 2, "subclass len");
+        eq(Array.prototype.pop.call({ 0: "a", 1: "b", length: 2 }), "b", "array-like");
+        const sparse = [];
+        sparse.length = 100000;
+        sparse[99999] = 7;
+        eq(sparse.pop(), 7, "sparse");
+        eq(sparse.pop(), undefined, "sparse hole");
+        // Deep recursion and exception identity through recursive
+        // short activations (adaptive backoff territory).
+        function deep(n) { return n === 0 ? 0 : deep(n - 1) + 1; }
+        eq(deep(5000), 5000, "deep");
+        const sentinel = new Error("x");
+        function boom(n) { if (n === 0) throw sentinel; return boom(n - 1); }
+        let caught = null;
+        try { boom(500); } catch (e) { caught = e; }
+        check("exception identity", caught === sentinel);
+        // Polymorphic node shapes.
+        const poly = [
+            { v: 1, left: null, right: null },
+            { v: 2, left: { v: 3, left: null, right: null }, right: null },
+        ];
+        let ps = 0;
+        for (let i = 0; i < 20000; i++) ps += sum(poly[i % 2]);
+        eq(ps, 10000 * 1 + 10000 * 5, "poly");
+    "##;
+    run(script, false, false);
+    with_test_context(
+        OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(true),
+        |mut cx| {
+            eval_checked(cx, script);
+        },
+    );
+}

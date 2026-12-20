@@ -3045,6 +3045,52 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_builtin_call(
                 }
             }
         }
+        PLAN_BUILTIN_POP => {
+            use crate::runtime::array_object::ARRAY_LENGTH_WRITABLE_OFFSET;
+            if !plan_receiver_proto(cx, receiver, Intrinsic::ArrayPrototype, cx.names.pop())
+                || !plan_proto_method_intact(
+                    vm,
+                    cx,
+                    Intrinsic::ArrayPrototype,
+                    cx.names.pop(),
+                    RuntimeFunction::ArrayPrototype_pop,
+                )
+            {
+                None
+            } else {
+                let object = receiver.as_object();
+                let writable = unsafe {
+                    *(object.as_ptr() as *const u8).add(ARRAY_LENGTH_WRITABLE_OFFSET)
+                };
+                if object.shape_ptr().kind() != HeapItemKind::ArrayObject
+                    || !object.shape_ptr().is_extensible()
+                    || writable == 0
+                {
+                    None
+                } else if let Some(mut dense) =
+                    object.array_properties().as_dense_opt()
+                {
+                    let len = dense.len();
+                    if len == 0 {
+                        Some(Value::undefined())
+                    } else {
+                        let element = dense.get_unchecked(len - 1);
+                        if element.is_empty() {
+                            None
+                        } else {
+                            dense.set_unchecked(len - 1, Value::empty());
+                            unsafe {
+                                *((dense.as_ptr() as *mut u8).add(8) as *mut u32) =
+                                    len - 1;
+                            }
+                            Some(element)
+                        }
+                    }
+                } else {
+                    None
+                }
+            }
+        }
         PLAN_BUILTIN_SPLIT | PLAN_BUILTIN_SPLIT_LIMIT | PLAN_BUILTIN_SPLIT_NOARG => {
             (receiver.is_string()
                 && plan_proto_method_intact(
@@ -4344,6 +4390,7 @@ unsafe fn jit_execute_call_bytecode<W: Width>(
             vm.publish_pc(after);
             if jit_try_char_code_at(vm, &instr, code_id, pc)
                 || jit_try_array_push(vm, &instr, code_id, pc)
+                || jit_try_array_pop(vm, &instr, code_id, pc)
                 || jit_try_math(vm, &instr, code_id, pc)
                 || jit_try_map_set(vm, &instr, code_id, pc)
                 || jit_try_string_literal(vm, &instr, code_id, pc)
@@ -6764,6 +6811,84 @@ fn jit_try_array_push<W: Width>(
     true
 }
 
+
+/// Fast path for Array.prototype.pop with no arguments on a dense,
+/// extensible, length-writable array. Fills the inline cache
+/// (bit 24, guard 1; push is guard 0) for generated code; holes
+/// (prototype may supply the element), sparse, frozen/sealed and
+/// array-like receivers return false and the generic call runs.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn jit_try_array_pop<W: Width>(
+    vm: &mut VM,
+    instr: &CallWithReceiverInstruction<W>,
+    code_id: u64,
+    pc: u32,
+) -> bool {
+    use crate::runtime::{
+        HeapItemKind,
+        array_object::ARRAY_LENGTH_WRITABLE_OFFSET,
+        intrinsics::rust_runtime::{RuntimeFunction, is_builtin_function},
+    };
+    if vm.cx().options.jit_read_tier.is_some() || instr.argc().value().to_usize() != 0 {
+        return false;
+    }
+    let receiver = vm.read_register(instr.receiver());
+    if !receiver.is_object() {
+        return false;
+    }
+    let receiver = receiver.as_object();
+    if receiver.shape_ptr().kind() != HeapItemKind::ArrayObject
+        || !receiver.shape_ptr().is_extensible()
+    {
+        return false;
+    }
+    let writable = unsafe {
+        *(receiver.as_ptr() as *const u8).add(ARRAY_LENGTH_WRITABLE_OFFSET)
+    };
+    if writable == 0 {
+        return false;
+    }
+    if !is_builtin_function(
+        vm.read_register(instr.function()),
+        RuntimeFunction::ArrayPrototype_pop,
+        Some(vm.closure().realm_ptr()),
+    ) {
+        return false;
+    }
+    let Some(mut dense) = receiver.array_properties().as_dense_opt() else {
+        return false;
+    };
+    let len = dense.len();
+    let result = if len == 0 {
+        Value::undefined()
+    } else {
+        let element = dense.get_unchecked(len - 1);
+        if element.is_empty() {
+            return false;
+        }
+        dense.set_unchecked(len - 1, Value::empty());
+        // DenseArrayProperties length field at +8 (same layout the
+        // generated push/pop code uses); no allocation, capacity
+        // unchanged, so shrinking in place is safe.
+        unsafe {
+            *((dense.as_ptr() as *mut u8).add(8) as *mut u32) = len - 1;
+        }
+        element
+    };
+    if code_id < 0xff_ffff {
+        let slot = super::jit_state::ic_slot(code_id, pc as usize);
+        vm.jit.ic_table[slot] = super::jit_state::IcEntry {
+            key: (code_id << 32) | u64::from(pc),
+            shape: 0,
+            proto: vm.read_register(instr.function()).as_raw_bits() as usize,
+            guard: 1,
+            location: 1 << 24,
+            _pad: 0,
+        };
+    }
+    vm.write_register(instr.dest(), result);
+    true
+}
 
 /// Fast path for Math.floor/ceil/trunc/abs with a numeric argument.
 /// Fills the inline cache (bit 25, op in the guard field) for
