@@ -3612,6 +3612,7 @@ unsafe fn jit_execute_call_bytecode<W: Width>(
                 || jit_try_array_push(vm, &instr, code_id, pc)
                 || jit_try_math(vm, &instr, code_id, pc)
                 || jit_try_map_set(vm, &instr, code_id, pc)
+                || jit_try_string_literal(vm, &instr, code_id, pc)
             {
                 Ok(after)
             } else {
@@ -3964,6 +3965,537 @@ fn jit_try_map_set<W: Width>(
             proto: function.as_raw_bits() as usize,
             guard: op,
             location: 1 << 26,
+            _pad: 0,
+        };
+    }
+    vm.write_register(instr.dest(), result);
+    true
+}
+
+/// Literal-pattern string/regexp operations handled by the builtin
+/// inline cache (bit 27, op in the guard field): String.prototype
+/// replace/replaceAll/search and RegExp.prototype.test where the
+/// pattern is a literal string or a RegExp whose escaped source is
+/// a plain literal (no metacharacters, or "(?:)" for empty). The
+/// result is built in one allocation instead of the generic
+/// @@replace loop of substring/concat allocations. Anything not
+/// provably equivalent returns None before any side effect (the
+/// lastIndex write is deferred until after the result allocation),
+/// so the generic call runs with full coercion/override semantics.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn jit_literal_find<T: Copy + PartialEq>(text: &[T], pat: &[T], from: usize) -> Option<usize> {
+    if pat.is_empty() || from > text.len() || pat.len() > text.len() - from {
+        return None;
+    }
+    let last = text.len() - pat.len();
+    let mut i = from;
+    while i <= last {
+        // Skip to the next candidate first unit.
+        match text[i..=last].iter().position(|&unit| unit == pat[0]) {
+            Some(offset) => i += offset,
+            None => return None,
+        }
+        if &text[i..i + pat.len()] == pat {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn jit_literal_find_ascii_ci(text: &[u8], pat_lower: &[u8], from: usize) -> Option<usize> {
+    if pat_lower.is_empty() || from > text.len() || pat_lower.len() > text.len() - from {
+        return None;
+    }
+    let last = text.len() - pat_lower.len();
+    let mut i = from;
+    while i <= last {
+        match text[i..=last]
+            .iter()
+            .position(|&byte| byte.to_ascii_lowercase() == pat_lower[0])
+        {
+            Some(offset) => i += offset,
+            None => return None,
+        }
+        if text[i..i + pat_lower.len()]
+            .iter()
+            .zip(pat_lower)
+            .all(|(&byte, &pat)| byte.to_ascii_lowercase() == pat)
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Validate a RegExp argument/receiver for the literal fast path:
+/// common shape (only own property is lastIndex, prototype is the
+/// realm RegExp.prototype), builtin exec, and the named Symbol
+/// method still the realm builtin on RegExp.prototype. With
+/// `check_flag_getters`, also require the flag getters to be the
+/// builtins (@@replace reads flags through them). Returns the raw
+/// flags and the literal pattern code units.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn jit_literal_regexp(
+    cx: Context,
+    object: Handle<ObjectValue>,
+    symbol: Option<(
+        Handle<crate::runtime::PropertyKey>,
+        crate::runtime::intrinsics::rust_runtime::RuntimeFunction,
+    )>,
+    check_flag_getters: bool,
+) -> Option<(
+    crate::parser::regexp::RegExpFlags,
+    Vec<u16>,
+    Handle<ObjectValue>,
+)> {
+    use crate::runtime::{
+        intrinsics::{regexp_object::RegExpObject, rust_runtime::is_builtin_function},
+        regexp::fast_proto_guard::FastRegExpProtoGuard,
+    };
+    // Common-shape guarantee first: only then is the object known
+    // to be a RegExpObject whose compiled regexp can be read.
+    if !FastRegExpProtoGuard::has_fast_builtin_exec(cx, object).ok()? {
+        return None;
+    }
+    let flags = if check_flag_getters {
+        FastRegExpProtoGuard::try_get_fast_flags(cx, object).ok()??
+    } else {
+        object.cast::<RegExpObject>().flags()
+    };
+    let prototype = cx.get_intrinsic_ptr(Intrinsic::RegExpPrototype);
+    if !object
+        .prototype()
+        .is_some_and(|proto| proto.ptr_eq(&prototype))
+    {
+        return None;
+    }
+    if let Some((symbol, symbol_builtin)) = symbol {
+        let property = prototype.get_property(cx, symbol)?;
+        if !is_builtin_function(
+            *property.value(),
+            symbol_builtin,
+            Some(cx.current_realm_ptr()),
+        ) {
+            return None;
+        }
+    }
+    let source = object
+        .cast::<RegExpObject>()
+        .escaped_pattern_source()
+        .flatten_to_handle()
+        .ok()?;
+    let units: Vec<u16> = (0..source.len()).map(|i| source.code_unit_at(i)).collect();
+    // "(?:)" is the escaped source of an empty pattern.
+    if units == [b'(' as u16, b'?' as u16, b':' as u16, b')' as u16] {
+        return Some((flags, Vec::new(), object));
+    }
+    // A source with no metacharacters (and no backslash escapes) is
+    // exactly the literal pattern text.
+    const METACHARS: &[u16] = &[
+        b'^' as u16,
+        b'$' as u16,
+        b'\\' as u16,
+        b'.' as u16,
+        b'*' as u16,
+        b'+' as u16,
+        b'?' as u16,
+        b'(' as u16,
+        b')' as u16,
+        b'[' as u16,
+        b']' as u16,
+        b'{' as u16,
+        b'}' as u16,
+        b'|' as u16,
+    ];
+    if units.iter().any(|unit| METACHARS.contains(unit)) {
+        return None;
+    }
+    Some((flags, units, object))
+}
+
+/// Read lastIndex for a sticky/global exec: only an integral
+/// non-negative number (SMI in practice) is handled; anything else
+/// misses so generic ToLength coercion runs.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn jit_regexp_last_index(cx: Context, object: Handle<ObjectValue>) -> Option<usize> {
+    let key = cx.names.last_index();
+    let shape = object.shape_ptr();
+    let def = shape.lookup_own_property(*key)?;
+    if def.attributes.is_accessor() {
+        return None;
+    }
+    let location = ObjectValue::cached_location(def.location);
+    let value = object.lookup_cached_location_unchecked(location);
+    if value.is_smi() {
+        let index = value.as_smi();
+        return (index >= 0).then_some(index as usize);
+    }
+    if value.is_number() {
+        let number = value.as_number();
+        if number >= 0.0 && number.fract() == 0.0 && number <= (1u64 << 53) as f64 {
+            return Some(number as usize);
+        }
+    }
+    None
+}
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn jit_regexp_set_last_index(cx: Context, mut object: Handle<ObjectValue>, index: usize) {
+    let key = cx.names.last_index();
+    let shape = object.shape_ptr();
+    if let Some(def) = shape.lookup_own_property(*key)
+        && !def.attributes.is_accessor()
+        && def.attributes.is_writable()
+    {
+        let location = ObjectValue::cached_location(def.location);
+        let value = if index <= i32::MAX as usize {
+            Value::smi(index as i32)
+        } else {
+            Value::number(index as f64)
+        };
+        object.set_cached_location_unchecked(location, value);
+    }
+}
+
+/// Core literal operation. op: 0 replace, 1 replaceAll, 2 search,
+/// 3 test. For test the receiver is the RegExp and arg0 the string;
+/// otherwise the receiver is the string and arg0 the pattern.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn jit_string_literal_op(
+    vm: &mut VM,
+    receiver: Value,
+    arg0: Value,
+    arg1: Value,
+    op: usize,
+) -> Option<Value> {
+    use crate::common::string::StringWidth;
+    use crate::runtime::{
+        intrinsics::rust_runtime::RuntimeFunction,
+        string_value::FlatString,
+    };
+    let cx = vm.cx();
+    handle_scope_guard!(cx);
+    // Resolve text, pattern, and flags. `regexp` is Some when the
+    // pattern came from a RegExp (lastIndex semantics apply).
+    let (text_value, pattern, flags, regexp) = if op == 3 {
+        if !receiver.is_object() || !arg0.is_string() {
+            return None;
+        }
+        // test() only needs builtin exec (validated inside); no
+        // Symbol method or flag getter is read by the generic path.
+        let (flags, pattern, object) =
+            jit_literal_regexp(cx, receiver.as_object().to_handle(), None, false)?;
+        (arg0, pattern, Some(flags), Some(object))
+    } else {
+        if !receiver.is_string() {
+            return None;
+        }
+        if arg0.is_string() {
+            if op == 2 {
+                // search() converts a string argument to a RegExp;
+                // the pattern is not literal text.
+                return None;
+            }
+            let flat = arg0.to_handle(cx).as_string().flatten().ok()?;
+            let pattern: Vec<u16> = (0..flat.len()).map(|i| flat.code_unit_at(i)).collect();
+            (receiver, pattern, None, None)
+        } else if arg0.is_object() {
+            let (symbol, check_flags) = if op == 2 {
+                (
+                    Some((
+                        cx.symbols.search(),
+                        RuntimeFunction::RegExpPrototype_search,
+                    )),
+                    false,
+                )
+            } else {
+                (
+                    Some((
+                        cx.symbols.replace(),
+                        RuntimeFunction::RegExpPrototype_replace,
+                    )),
+                    true,
+                )
+            };
+            let (flags, pattern, object) =
+                jit_literal_regexp(cx, arg0.as_object().to_handle(), symbol, check_flags)?;
+            (receiver, pattern, Some(flags), Some(object))
+        } else {
+            return None;
+        }
+    };
+    let is_global = flags.is_some_and(|flags| flags.is_global());
+    let is_sticky = flags.is_some_and(|flags| flags.is_sticky());
+    let ignore_case = flags.is_some_and(|flags| flags.is_case_insensitive());
+    let unicode = flags.is_some_and(|flags| flags.has_any_unicode_flag());
+    if op == 1 && regexp.is_some() && !is_global {
+        // replaceAll with a non-global RegExp throws; generic path.
+        return None;
+    }
+    // Replacement: string primitive without $-substitution patterns.
+    let replacement_flat = if op <= 1 {
+        if !arg1.is_string() {
+            return None;
+        }
+        let flat = arg1.to_handle(cx).as_string().flatten().ok()?;
+        if (0..flat.len()).any(|i| flat.code_unit_at(i) == b'$' as u16) {
+            return None;
+        }
+        Some(flat)
+    } else {
+        None
+    };
+    let text_flat = text_value.to_handle(cx).as_string().flatten().ok()?;
+    let text_len = text_flat.len() as usize;
+    // Case-insensitive matching is only handled for an ASCII
+    // pattern over one-byte text, where ASCII folding is exact:
+    // non-unicode Canonicalize maps no Latin1 character to an ASCII
+    // letter, and unicode folding additionally needs all-ASCII text
+    // (e.g. U+212A folds to k, U+017F is two-byte and excluded).
+    if ignore_case {
+        if text_flat.width() != StringWidth::OneByte
+            || pattern.iter().any(|&unit| unit >= 0x80)
+            || (unicode && text_flat.as_one_byte_slice().iter().any(|&byte| byte >= 0x80))
+        {
+            return None;
+        }
+    }
+    // Starting position and repetition from op/flags.
+    // search resets lastIndex to 0 and restores it, so it is
+    // unobservable; sticky search anchors at 0.
+    let (start, repeat) = match op {
+        0 => {
+            if is_global {
+                (0, true)
+            } else if is_sticky {
+                (jit_regexp_last_index(cx, regexp?)?, false)
+            } else {
+                (0, false)
+            }
+        }
+        1 => (0, true),
+        2 => (0, false),
+        _ => {
+            if is_global || is_sticky {
+                (jit_regexp_last_index(cx, regexp?)?, false)
+            } else {
+                (0, false)
+            }
+        }
+    };
+    let anchored = is_sticky;
+    // Find match positions (code-unit indices).
+    let pat_len = pattern.len();
+    let mut positions: Vec<usize> = Vec::new();
+    if pat_len == 0 {
+        // Empty pattern matches at the start position; global /
+        // replaceAll then advance (by code point with unicode).
+        let mut pos = start;
+        loop {
+            if pos > text_len {
+                break;
+            }
+            positions.push(pos);
+            if !repeat || pos == text_len {
+                break;
+            }
+            pos += if unicode
+                && pos + 1 < text_len
+                && (0xD800..0xDC00).contains(&text_flat.code_unit_at(pos as u32))
+                && (0xDC00..0xE000).contains(&text_flat.code_unit_at(pos as u32 + 1))
+            {
+                2
+            } else {
+                1
+            };
+        }
+    } else {
+        let find = |from: usize| -> Option<usize> {
+            if ignore_case {
+                let pat_lower: Vec<u8> =
+                    pattern.iter().map(|&unit| (unit as u8).to_ascii_lowercase()).collect();
+                jit_literal_find_ascii_ci(text_flat.as_one_byte_slice(), &pat_lower, from)
+            } else if text_flat.width() == StringWidth::OneByte {
+                if pattern.iter().any(|&unit| unit > 0xFF) {
+                    return None;
+                }
+                let pat_bytes: Vec<u8> = pattern.iter().map(|&unit| unit as u8).collect();
+                jit_literal_find(text_flat.as_one_byte_slice(), &pat_bytes, from)
+            } else {
+                jit_literal_find(text_flat.as_two_byte_slice(), &pattern, from)
+            }
+        };
+        let mut from = start;
+        loop {
+            let Some(found) = find(from) else { break };
+            if anchored && found != from {
+                break;
+            }
+            positions.push(found);
+            if !repeat {
+                break;
+            }
+            from = found + pat_len;
+            if from > text_len {
+                break;
+            }
+        }
+    }
+    // lastIndex end state for RegExp patterns, applied after any
+    // result allocation succeeds.
+    let last_index_after: Option<usize> = if regexp.is_none() || op == 2 {
+        None
+    } else if is_global {
+        // Global replace/test: the final failing exec resets to 0.
+        // (test is never repeat; global test sets to match end.)
+        if op == 3 {
+            Some(positions.first().map_or(0, |&pos| pos + pat_len))
+        } else {
+            Some(0)
+        }
+    } else if is_sticky {
+        Some(positions.first().map_or(0, |&pos| pos + pat_len))
+    } else {
+        None
+    };
+    let result = match op {
+        2 => {
+            let index = positions.first().map_or(-1, |&pos| pos as i32);
+            Value::smi(index)
+        }
+        3 => Value::bool(!positions.is_empty()),
+        _ => {
+            let replacement_flat = replacement_flat?;
+            if positions.is_empty() {
+                // No match: the target string itself.
+                Value::from(text_flat.as_string())
+            } else if text_flat.width() == StringWidth::OneByte
+                && replacement_flat.width() == StringWidth::OneByte
+            {
+                let text = text_flat.as_one_byte_slice();
+                let replacement = replacement_flat.as_one_byte_slice();
+                let mut buf: Vec<u8> = Vec::with_capacity(
+                    text_len + positions.len() * replacement.len(),
+                );
+                let mut last = 0;
+                for &pos in &positions {
+                    buf.extend_from_slice(&text[last..pos]);
+                    buf.extend_from_slice(replacement);
+                    last = pos + pat_len;
+                }
+                buf.extend_from_slice(&text[last..]);
+                FlatString::from_one_byte_slice(cx, &buf)
+                    .ok()
+                    .map(|flat| Value::from(flat.as_string()))?
+            } else {
+                let replacement: Vec<u16> = (0..replacement_flat.len())
+                    .map(|i| replacement_flat.code_unit_at(i))
+                    .collect();
+                let mut buf: Vec<u16> =
+                    Vec::with_capacity(text_len + positions.len() * replacement.len());
+                let mut last = 0;
+                for &pos in &positions {
+                    buf.extend((last..pos).map(|i| text_flat.code_unit_at(i as u32)));
+                    buf.extend_from_slice(&replacement);
+                    last = pos + pat_len;
+                }
+                buf.extend((last..text_len).map(|i| text_flat.code_unit_at(i as u32)));
+                let code_points: Vec<u32> = buf.iter().map(|&unit| unit as u32).collect();
+                FlatString::from_code_points(cx, &code_points)
+                    .ok()
+                    .map(|flat| *flat.as_value())?
+            }
+        }
+    };
+    if let (Some(object), Some(index)) = (regexp, last_index_after) {
+        jit_regexp_set_last_index(cx, object, index);
+    }
+    Some(result)
+}
+
+/// Generated-code entry for the literal string/regexp inline cache
+/// (bit 27). offsets1 packs dest|receiver, offsets2 packs argv and
+/// the op. Returns 1 when handled, 0 for the generic call.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_string_literal_call(
+    vm: *mut VM,
+    offsets1: u64,
+    offsets2: u64,
+) -> u32 {
+    let vm = unsafe { &mut *vm };
+    let fp = vm.fp() as *mut u8;
+    let read = |offset: u64| unsafe { *(fp.offset(offset as u32 as i32 as isize) as *const Value) };
+    let receiver = read(offsets1 >> 32);
+    let argv = offsets2 as u32 as i32;
+    let arg0 = read(offsets2);
+    let arg1 = unsafe { *(fp.offset((argv - 8) as isize) as *const Value) };
+    let op = (offsets2 >> 32) as usize;
+    match jit_string_literal_op(vm, receiver, arg0, arg1, op) {
+        Some(result) => {
+            unsafe {
+                *(fp.offset(offsets1 as u32 as i32 as isize) as *mut Value) = result;
+            }
+            1
+        }
+        None => 0,
+    }
+}
+
+/// First-call path for literal string/regexp methods: identify the
+/// builtin, perform the operation, and fill the inline cache
+/// (bit 27) so later calls take the generated identity guard +
+/// helper path.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn jit_try_string_literal<W: Width>(
+    vm: &mut VM,
+    instr: &CallWithReceiverInstruction<W>,
+    code_id: u64,
+    pc: u32,
+) -> bool {
+    use crate::runtime::intrinsics::rust_runtime::{RuntimeFunction, is_builtin_function};
+    if vm.cx().options.jit_read_tier.is_some() {
+        return false;
+    }
+    let argc = instr.argc().value().to_usize();
+    let function = vm.read_register(instr.function());
+    let realm = Some(vm.closure().realm_ptr());
+    let (op, want_argc) = if is_builtin_function(function, RuntimeFunction::StringPrototype_replace, realm)
+    {
+        (0, 2)
+    } else if is_builtin_function(function, RuntimeFunction::StringPrototype_replace_all, realm) {
+        (1, 2)
+    } else if is_builtin_function(function, RuntimeFunction::StringPrototype_search, realm) {
+        (2, 1)
+    } else if is_builtin_function(function, RuntimeFunction::RegExpPrototype_test, realm) {
+        (3, 1)
+    } else {
+        return false;
+    };
+    if argc != want_argc {
+        return false;
+    }
+    let receiver = vm.read_register(instr.receiver());
+    let arg0 = vm.read_register(instr.argv());
+    let arg1 = if argc == 2 {
+        let argv_offset = instr.argv().value().to_isize() * 8;
+        unsafe { *((vm.fp() as *mut u8).offset(argv_offset - 8) as *const Value) }
+    } else {
+        Value::undefined()
+    };
+    let Some(result) = jit_string_literal_op(vm, receiver, arg0, arg1, op) else {
+        return false;
+    };
+    if code_id < 0xff_ffff {
+        let slot = super::jit_state::ic_slot(code_id, pc as usize);
+        vm.jit.ic_table[slot] = super::jit_state::IcEntry {
+            key: (code_id << 32) | u64::from(pc),
+            shape: 0,
+            proto: function.as_raw_bits() as usize,
+            guard: op,
+            location: 1 << 27,
             _pad: 0,
         };
     }

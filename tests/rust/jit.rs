@@ -6340,3 +6340,91 @@ fn polymorphic_and_prototype_reads_preserve_cache_guards() {
         );
     }
 }
+
+#[test]
+fn literal_string_regexp_replace_search_test() {
+    // Literal-pattern String.prototype.replace/replaceAll/search and
+    // RegExp.prototype.test take the builtin identity IC (bit 27)
+    // plus helper path, building the result in one allocation.
+    // lastIndex semantics (g/y), empty patterns, ASCII case folding,
+    // $-substitutions, non-literal patterns, overrides, and
+    // coercions must keep generic semantics via the miss path.
+    let script = r##"
+        function check(name, cond) { if (!cond) throw Error("FAIL " + name); }
+        function warm(f) { let r; for (let i = 0; i < 200; i++) r = f(); return r; }
+        check("g", warm(() => "aOoO".replace(/O/g, "0")) === "a0o0");
+        check("nog", warm(() => "aOoO".replace(/O/, "0")) === "a0oO");
+        const re = /O/g; re.lastIndex = 2;
+        check("g reset", warm(() => "aOoO".replace(re, "0")) === "a0o0" && re.lastIndex === 0);
+        const re2 = /O/; re2.lastIndex = 3;
+        check("nog kept", warm(() => "aOoO".replace(re2, "0")) === "a0oO" && re2.lastIndex === 3);
+        const re3 = /O/y;
+        check("sticky hit", warm(() => { re3.lastIndex = 1; return "aOoO".replace(re3, "0"); }) === "a0oO");
+        check("sticky after", re3.lastIndex === 2);
+        check("sticky miss", warm(() => { re3.lastIndex = 0; return "aOoO".replace(re3, "0"); }) === "aOoO");
+        check("sticky miss after", re3.lastIndex === 0);
+        check("gy", warm(() => "aaab".replace(/a/gy, "x")) === "xxxb");
+        check("replaceAll gy", warm(() => "aaba".replaceAll(/a/gy, "x")) === "xxba");
+        check("empty g", warm(() => "abc".replace(/(?:)/g, "-")) === "-a-b-c-");
+        check("empty str all", warm(() => "abc".replaceAll("", "-")) === "-a-b-c-");
+        check("empty u", warm(() => "a\u{1F600}b".replace(/(?:)/gu, "-")) === "-a-\u{1F600}-b-");
+        check("empty nou", warm(() => "a\u{1F600}b".replace(/(?:)/g, "-")) === "-a-\uD83D-\uDE00-b-");
+        check("ci", warm(() => "aOoO".replace(/o/gi, "0")) === "a000");
+        check("ci kelvin u", warm(() => "\u212AkK".replace(/k/giu, "x")) === "xxx");
+        check("ci kelvin nou", warm(() => "\u212AkK".replace(/k/gi, "x")) === "\u212Axx");
+        check("dollar amp", warm(() => "aOa".replace(/O/g, "[$&]")) === "a[O]a");
+        check("dollar dollar", warm(() => "aOa".replace(/O/g, "$$")) === "a$a");
+        check("dollar backtick", warm(() => "aOa".replace(/O/, "$`")) === "aaa");
+        check("nonliteral", warm(() => "a1b22c".replace(/\d+/g, "#")) === "a#b#c");
+        check("escaped dot", warm(() => "a.b".replace(/\./g, "-")) === "a-b");
+        check("two-byte", warm(() => "\u03b1\u03b2\u03b3\u03b1\u03b2".replace(/\u03b2/g, "B")) === "\u03b1B\u03b3\u03b1B");
+        check("surrogate pat", warm(() => "x\u{1F600}y\u{1F600}".replace(/\u{1F600}/gu, "E")) === "xEyE");
+        check("overlap", warm(() => "aaaa".replace(/aa/g, "b")) === "bb");
+        check("str first", warm(() => "aOoO".replace("O", "0")) === "a0oO");
+        check("str all", warm(() => "aOoO".replaceAll("O", "0")) === "a0o0");
+        let threw = false;
+        try { warm(() => "abc".replaceAll(/b/, "x")); } catch (e) { threw = e instanceof TypeError; }
+        check("replaceAll nonglobal throws", threw);
+        check("fn repl", warm(() => "aObO".replace(/O/g, () => "0")) === "a0b0");
+        check("coerce receiver", warm(() => String.prototype.replace.call(12321, /2/g, "x")) === "1x3x1");
+        check("coerce repl", warm(() => "aOa".replace(/O/g, 0)) === "a0a");
+        check("search", warm(() => "abcOdef".search(/O/)) === 3);
+        check("search miss", warm(() => "abc".search(/z/)) === -1);
+        check("search sticky", warm(() => "abc".search(/b/y)) === -1);
+        const re7 = /O/g; re7.lastIndex = 5;
+        check("search lastIndex", warm(() => "abcOdef".search(re7)) === 3 && re7.lastIndex === 5);
+        const re8 = /O/g;
+        check("test g", warm(() => { re8.lastIndex = 0; return re8.test("aOoO"); }) === true);
+        check("test g after", re8.lastIndex === 2);
+        check("test g fail", (() => { re8.lastIndex = 4; return re8.test("aOoO"); })() === false);
+        check("test g fail after", re8.lastIndex === 0);
+        check("test ci", warm(() => /o/i.test("aOa")) === true);
+        const re10 = /O/g; re10[Symbol.replace] = (s, r) => "OVERRIDDEN";
+        check("own symbol replace", warm(() => "aOa".replace(re10, "0")) === "OVERRIDDEN");
+        const origReplace = RegExp.prototype[Symbol.replace];
+        RegExp.prototype[Symbol.replace] = function (s, r) { return "PROTO"; };
+        check("proto symbol replace", warm(() => "aOa".replace(/O/g, "0")) === "PROTO");
+        RegExp.prototype[Symbol.replace] = origReplace;
+        check("proto restored", warm(() => "aOa".replace(/O/g, "0")) === "a0a");
+        const re11 = /O/g; re11.exec = () => null;
+        check("own exec", warm(() => "aOa".replace(re11, "0")) === "aOa");
+        const flagsDesc = Object.getOwnPropertyDescriptor(RegExp.prototype, "flags");
+        Object.defineProperty(RegExp.prototype, "flags", { get() { return ""; }, configurable: true });
+        check("flags override", warm(() => "aOoO".replace(/O/g, "0")) === "a0oO");
+        Object.defineProperty(RegExp.prototype, "flags", flagsDesc);
+        check("flags restored", warm(() => "aOoO".replace(/O/g, "0")) === "a0o0");
+        class MyRe extends RegExp {}
+        check("subclass", warm(() => "aOa".replace(new MyRe("O", "g"), "0")) === "a0a");
+        const re12 = /O/y;
+        check("lastIndex string", warm(() => { re12.lastIndex = "1"; return "aOoO".replace(re12, "0"); }) === "a0oO");
+        check("concat recv", warm(() => ("aO" + "bO").replace(/O/g, "0")) === "a0b0");
+        check("large", warm(() => "ab".repeat(5000).replace(/b/g, "B").length) === 10000);
+    "##;
+    run(script, false, false);
+    with_test_context(
+        OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(true),
+        |mut cx| {
+            eval_checked(cx, script);
+        },
+    );
+}
