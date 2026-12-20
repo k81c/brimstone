@@ -8,6 +8,54 @@ mod direct_link;
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(in crate::runtime::bytecode) use direct_link::jit_direct_link;
 
+/// Handle scope for one generated-code helper invocation.
+///
+/// Helpers run inside the dispatch loop's handle scope, so handles
+/// they create (directly or inside runtime calls: interning, shape
+/// definition, call_object, nested dispatch escaping its result,
+/// ...) would otherwise accumulate there until the whole dispatch
+/// returns -- scanned and retained by every GC in between. The
+/// interpreter guards each instruction the same way. Results a
+/// helper produces are raw values written to frame slots, driver
+/// state, or the heap before it returns, so they stay rooted
+/// without the handles; the one escaping handle is a thrown value
+/// stored in `JitHelperResult::error`, which is re-handled into
+/// the parent scope on drop. Pass a null result for helpers that
+/// cannot throw.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+struct JitHelperHandleScope {
+    scope: Option<crate::runtime::gc::HandleScope>,
+    cx: Context,
+    result: *mut JitHelperResult,
+}
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+impl JitHelperHandleScope {
+    fn new(cx: Context, result: *mut JitHelperResult) -> Self {
+        Self {
+            scope: Some(crate::runtime::gc::HandleScope::enter(cx)),
+            cx,
+            result,
+        }
+    }
+}
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+impl Drop for JitHelperHandleScope {
+    fn drop(&mut self) {
+        use crate::runtime::gc::Escapable;
+        let scope = self.scope.take().expect("scope present until drop");
+        if !self.result.is_null()
+            && let Some(error) = unsafe { &mut *self.result }.error.take()
+        {
+            let error = scope.escape(self.cx, error);
+            unsafe { &mut *self.result }.error = Some(error);
+        } else {
+            scope.exit();
+        }
+    }
+}
+
 /// Slot of a GetNamedProperty site in the JIT inline-cache table.
 /// Generated code embeds the slot; the helper fills the same slot.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -932,7 +980,12 @@ unsafe extern "win64" fn jit_get_index_or_string<const STATS: bool, const STRING
     if !key_value.is_string() {
         return unsafe { jit_get_dense_index::<STATS>(vm, dest, object, key) };
     }
-    let value = try_get_string_property_chain::<STATS>(state, receiver, key_value.as_string());
+    // Interning inside the chain walk allocates and creates handles;
+    // the returned raw value is written to the dest slot immediately.
+    let value = {
+        let _scope = JitHelperHandleScope::new(state.cx(), std::ptr::null_mut());
+        try_get_string_property_chain::<STATS>(state, receiver, key_value.as_string())
+    };
     if let Some(value) = value {
         unsafe { *(fp.offset(dest as isize) as *mut Value) = value };
         1
@@ -1046,6 +1099,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_set_string_propert
     key: i32,
     value: i32,
 ) -> u32 {
+    let _scope = JitHelperHandleScope::new(unsafe { &*vm }.cx(), std::ptr::null_mut());
     let state = unsafe { &mut *vm };
     let fp = state.fp() as *mut u8;
     let receiver = unsafe { *(fp.offset(object as isize) as *const Value) };
@@ -1807,6 +1861,7 @@ unsafe extern "win64" fn jit_set_named_property_miss(
     resume: super::super::jit::JitNamedStoreResume,
 ) -> u32 {
     use super::super::{instruction::decode_width_and_opcode_at_index, width::WidthEnum};
+    let _scope = JitHelperHandleScope::new(unsafe { &*vm }.cx(), result);
 
     let (width, operands, activation) = {
         let vm = unsafe { &mut *vm };
@@ -1874,6 +1929,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_effectful_bytecode
         instruction::decode_width_and_opcode_at_index, jit::JitExitKind, width::WidthEnum,
     };
     let vm_ref = unsafe { &mut *vm };
+    let _scope = JitHelperHandleScope::new(vm_ref.cx(), result);
     if vm_ref.jit.effectful_depth != 0
         || vm_ref.nested_dispatch_depth + 1 >= vm_ref.cx().options.stack.max_dispatch_depth as usize
     {
@@ -2518,6 +2574,10 @@ fn fusion_prepare(
     state: *mut u64,
 ) -> u32 {
     use super::super::jit::FusionMethod;
+    // Species checks / result allocation create handles; the result
+    // array itself is rooted via driver state at refill/resume and
+    // written to the dest slot on completion.
+    let _scope = JitHelperHandleScope::new(unsafe { &*vm }.cx(), result);
     let vm = unsafe { &mut *vm };
     unsafe { &mut *result }.account_helper(vm);
     let Some((_dest, receiver_reg, argv_reg, argc, _after)) =
@@ -2642,6 +2702,7 @@ fn fusion_resume(
     state: *mut u64,
 ) -> u32 {
     use super::super::jit::{FusionMethod, JitNamedStoreResume};
+    let _scope = JitHelperHandleScope::new(unsafe { &*vm }.cx(), result);
     let (dest_reg, receiver_reg, argv_reg, argc, after, activation, budget_exhausted) = {
         let vm = unsafe { &mut *vm };
         unsafe { &mut *result }.account_helper(vm);
@@ -2837,6 +2898,9 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_refill(
     result: *mut JitHelperResult,
     state: *mut u64,
 ) -> i32 {
+    // GC-stress rooting handles and a possible safepoint error: the
+    // state bits are written back before returning, the error escapes.
+    let _scope = JitHelperHandleScope::new(unsafe { &*vm }.cx(), result);
     let vm = unsafe { &mut *vm };
     let result = unsafe { &mut *result };
     // Manual accounting: account() assumes a poll-required control
@@ -2943,6 +3007,9 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_sort(
 ) -> u32 {
     use super::super::jit::{FusionMethod, JitNamedStoreResume};
     use std::cmp::Ordering;
+    // Per-element gather handles plus comparator fallback / writeback
+    // handles: all consumed (written back / dest slot) before return.
+    let _scope = JitHelperHandleScope::new(unsafe { &*vm }.cx(), result);
     let (dest_reg, receiver_reg, argv_reg, argc, after, activation, budget_exhausted, plan) = {
         let vm = unsafe { &mut *vm };
         unsafe { &mut *result }.account_helper(vm);
@@ -3278,6 +3345,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_call_bytecode(
         instruction::decode_width_and_opcode_at_index, jit::JitExitKind, width::WidthEnum,
     };
     let vm_ref = unsafe { &mut *vm };
+    let _scope = JitHelperHandleScope::new(vm_ref.cx(), result);
     if vm_ref.jit.effectful_depth != 0
         || vm_ref.nested_dispatch_depth + 1 >= vm_ref.cx().options.stack.max_dispatch_depth as usize
     {
@@ -4014,6 +4082,7 @@ unsafe extern "win64" fn jit_call_with_receiver<const STATS: bool>(
         instruction::decode_width_and_opcode_at_index, jit::JitExitKind, width::WidthEnum,
     };
     let vm_ref = unsafe { &mut *vm };
+    let _scope = JitHelperHandleScope::new(vm_ref.cx(), result);
     if vm_ref.jit.method_call_depth != 0
         || vm_ref.nested_dispatch_depth + 1 >= vm_ref.cx().options.stack.max_dispatch_depth as usize
     {
@@ -4857,13 +4926,16 @@ impl VM {
                     }
                 };
             }
-            let result = unsafe {
+            // Terminal execution may allocate / create handles; only
+            // the suspend value (raw, rooted by the generator/frame)
+            // and a thrown value escape, via handle_scope escaping.
+            let result = handle_scope!(self.cx(), unsafe {
                 match instruction.width {
                     WidthEnum::Narrow => execute_terminal!(Narrow),
                     WidthEnum::Wide => execute_terminal!(Wide),
                     WidthEnum::ExtraWide => execute_terminal!(ExtraWide),
                 }
-            };
+            });
             // Re-read the function after allocation because GC may have moved it.
             let function = self.stack_frame().closure().function_ptr();
             terminal_after =

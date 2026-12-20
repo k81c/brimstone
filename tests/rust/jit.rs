@@ -1401,6 +1401,96 @@ fn map_set_string_key_fast_path() {
 }
 
 #[test]
+fn helper_handle_scope_no_accumulation() {
+    // Generated-code helpers (sort driver, fusion prepare/resume,
+    // effectful/call bytecode, string-key paths) run inside the
+    // dispatch handle scope; each now pops its own handles on exit,
+    // escaping only a thrown value. Interleaving handle-heavy sort /
+    // fusion work with allocation-heavy tree building must stay
+    // correct, and thrown sentinels must keep identity through the
+    // helper error path, including under GC stress.
+    let script = r#"
+        function check(name, cond) { if (!cond) throw Error("FAIL " + name); }
+        const sentinel = { tag: "sentinel" };
+        function sortObjects(n) {
+            let out = 0;
+            for (let k = 0; k < n; k++) {
+                const a = [];
+                let seed = 1234567 + k;
+                for (let i = 0; i < 300; i++) {
+                    seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+                    a.push({ v: seed % 10000, i });
+                }
+                a.sort((x, y) => x.v - y.v || x.i - y.i);
+                out += a[0].v + a[150].v + a[299].v;
+            }
+            return out;
+        }
+        function treeSum(n) {
+            function build(depth, v) {
+                if (depth === 0) return { v, left: null, right: null };
+                return { v, left: build(depth - 1, v * 2 + 1),
+                         right: build(depth - 1, v * 2 + 2) };
+            }
+            function sum(node) {
+                if (node === null) return 0;
+                return node.v + sum(node.left) + sum(node.right);
+            }
+            let out = 0;
+            for (let k = 0; k < n; k++) out += sum(build(9, k % 7)) % 100000;
+            return out;
+        }
+        let total = 0;
+        for (let round = 0; round < 12; round++) {
+            total += sortObjects(60);
+            total += treeSum(40);
+            const mapped = [1, 2, 3, 4, 5].map(x => x * 2 + 1);
+            check("map", mapped.join() === "3,5,7,9,11");
+            const o = {};
+            for (let i = 0; i < 30; i++) o["k" + i] = i;
+            check("strkey", o["k" + 29] === 29);
+        }
+        check("total", total > 0);
+        // Thrown identity through sort comparator fallback, fusion
+        // resume, and effectful getter paths.
+        let caught = null;
+        try {
+            const a = [];
+            for (let i = 0; i < 100; i++) a.push({ v: 100 - i });
+            a.sort((x, y) => { if (x.v === 50) throw sentinel; return x.v - y.v; });
+        } catch (e) { caught = e; }
+        check("sort throw identity", caught === sentinel);
+        caught = null;
+        try {
+            const a = new Array(50).fill(1);
+            a[25] = undefined;
+            a.map(x => { if (x === undefined) throw sentinel; return x; });
+        } catch (e) { caught = e; }
+        check("fusion throw identity", caught === sentinel);
+        caught = null;
+        const evil = {};
+        Object.defineProperty(evil, "boom", { get() { throw sentinel; } });
+        function readBoom(o, n) {
+            let s = 0;
+            for (let i = 0; i < n; i++) s += o.boom;
+            return s;
+        }
+        try { readBoom(evil, 200); } catch (e) { caught = e; }
+        check("getter throw identity", caught === sentinel);
+    "#;
+    run(script, false, false);
+    with_test_context(OptionsBuilder::new().jit(true).jit_stats(false), |mut cx| {
+        eval_checked(cx, script);
+    });
+    with_test_context(
+        OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(true),
+        |mut cx| {
+            eval_checked(cx, script);
+        },
+    );
+}
+
+#[test]
 fn callback_fusion_sort_comparator_stub() {
     // Phase 3 sort fusion: dense-array sort with a small pure
     // comparator runs the Rust merge driver with a native
