@@ -6670,3 +6670,113 @@ fn inline_plan_builtin_call_wrapper() {
         },
     );
 }
+
+#[test]
+fn inline_plan_multi_this_prop_deferred_store() {
+    // Class methods touching several own properties of `this`
+    // (Counter.inc / Point.move shapes) inline behind one entry
+    // shape guard with a patched displacement per property.
+    // Straight-line plans defer this-stores to Ret (snapshot
+    // spill slots), so arithmetic/builtin misses re-execute the
+    // whole call with the heap untouched; this-derived push
+    // (this.history.push) is a BuiltinCall whose miss likewise
+    // precedes any heap store. Prototype mutation, push
+    // override, subclass, frozen receiver, coercion, and
+    // exception identity keep generic semantics.
+    let script = r##"
+        "use strict";
+        function check(name, cond) { if (!cond) throw Error("FAIL " + name); }
+        class Counter {
+            constructor(start) { this.value = start; this.history = []; }
+            inc(d) { this.value += d; this.history.push(this.value); return this.value; }
+        }
+        class Point {
+            constructor(x, y) { this.x = x; this.y = y; }
+            dist2() { return this.x * this.x + this.y * this.y; }
+            move(dx, dy) { this.x += dx; this.y += dy; return this; }
+        }
+        let s = 0;
+        for (let k = 0; k < 3000; k++) {
+            const c = new Counter(k), p = new Point(3, 4);
+            for (let i = 0; i < 100; i++) { c.inc(i % 7); p.move(1, -1); }
+            s += c.value + p.dist2() + c.history.length;
+        }
+        check("hot checksum", s === 65158500);
+        // Non-numeric arg: miss must not double-apply the store.
+        const c1 = new Counter(10);
+        for (let i = 0; i < 200; i++) c1.inc(1);
+        check("string arg", c1.inc("5") === "2105" && c1.value === "2105");
+        check("history after string arg",
+              c1.history.length === 201 && c1.history[200] === "2105");
+        let calls = 0;
+        const c2 = new Counter(0);
+        for (let i = 0; i < 200; i++) c2.inc(1);
+        check("valueOf once",
+              c2.inc({ valueOf() { calls++; return 5; } }) === 205 && calls === 1);
+        // Push override after the plan matures.
+        const c3 = new Counter(0);
+        for (let i = 0; i < 200; i++) c3.inc(2);
+        let pushed = 0;
+        c3.history.push = function (v) {
+            pushed++; return Array.prototype.push.call(this, v * 10);
+        };
+        check("override push",
+              c3.inc(1) === 401 && pushed === 1
+              && c3.history[c3.history.length - 1] === 4010);
+        delete c3.history.push;
+        check("after delete override", c3.inc(1) === 402);
+        // Prototype method mutation after the plan matures.
+        const p1 = new Point(1, 2);
+        for (let i = 0; i < 200; i++) p1.move(1, 1);
+        const origMove = Point.prototype.move;
+        Point.prototype.move = function (dx, dy) { this.x += dx * 100; return this; };
+        p1.move(1, 1);
+        check("proto mutation", p1.x === 301 && p1.y === 202);
+        Point.prototype.move = origMove;
+        p1.move(1, 1);
+        check("proto restored", p1.x === 302);
+        // Subclass with extra field and super call.
+        class Point3 extends Point {
+            constructor(x, y, z) { super(x, y); this.z = z; }
+            move(dx, dy) { this.z += dx; return super.move(dx, dy); }
+        }
+        const p3 = new Point3(0, 0, 0);
+        for (let i = 0; i < 200; i++) p3.move(1, 2);
+        check("subclass", p3.x === 200 && p3.y === 400 && p3.z === 200);
+        // Frozen receiver: strict store throws, state unchanged.
+        const pf = new Point(1, 1);
+        for (let i = 0; i < 200; i++) pf.move(1, 0);
+        Object.freeze(pf);
+        let threw = false;
+        try { pf.move(1, 1); } catch (e) { threw = e instanceof TypeError; }
+        check("frozen throws", threw && pf.x === 201);
+        // Exception identity; state unchanged after throw.
+        const sentinel = new Error("boom");
+        const c4 = new Counter(0);
+        for (let i = 0; i < 200; i++) c4.inc(1);
+        let caught = null;
+        try { c4.inc({ valueOf() { throw sentinel; } }); }
+        catch (e) { caught = e; }
+        check("exception identity",
+              caught === sentinel && c4.value === 200
+              && c4.history.length === 200);
+        // Polymorphic receivers at one call site.
+        function callMove(p) { return p.move(1, 1); }
+        const pa = new Point(0, 0);
+        const pb = { x: 0, y: 0,
+                     move(dx, dy) { this.x += dx * 3; this.y += dy * 3; return this; } };
+        for (let i = 0; i < 300; i++) { callMove(pa); callMove(pb); }
+        check("polymorphic", pa.x === 300 && pb.x === 900);
+        // Double fields.
+        const pd = new Point(0.5, 1.5);
+        for (let i = 0; i < 200; i++) pd.move(0.25, -0.5);
+        check("double fields", pd.x === 50.5 && pd.y === -98.5);
+    "##;
+    run(script, false, false);
+    with_test_context(
+        OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(true),
+        |mut cx| {
+            eval_checked(cx, script);
+        },
+    );
+}

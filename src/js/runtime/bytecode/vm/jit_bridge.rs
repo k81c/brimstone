@@ -2203,7 +2203,7 @@ fn fusion_plan_for(
     // Sort comparators additionally must not use `this`
     // (undefined receiver; sloppy boxing is not reproduced).
     if plan.has_scope_store
-        || plan.this_prop_name_bits.is_some()
+        || !plan.this_prop_names.is_empty()
         || (method == super::super::jit::FusionMethod::Sort
             && (plan.uses_this || plan.string_methods != 0 || plan.has_builtin_call))
     {
@@ -2422,8 +2422,7 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
             }
         }
     }
-    let Some(name_bits) = plan.this_prop_name_bits else { return };
-    if !with_receiver {
+    if plan.this_prop_names.is_empty() || !with_receiver {
         return;
     }
     let receiver = read_reg(2);
@@ -2435,19 +2434,38 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
     if shape.is_map_mode() || shape.is_prototype_object() {
         return;
     }
-    let key_prop = PropertyKey::from_raw_value(Value::from_raw_bits(name_bits));
-    let Some(def) = shape.lookup_own_property(key_prop) else { return };
-    if def.attributes.is_accessor() || !def.attributes.is_writable() {
-        return;
+    // Every this-property must be own data at an inline
+    // location (writable where stored); patch all
+    // displacements first, then the entry shape guard last,
+    // so a partially valid receiver never enables the plan.
+    let mut disps = [0i32; 4];
+    for (prop, &name_bits) in plan.this_prop_names.iter().enumerate() {
+        let key_prop = PropertyKey::from_raw_value(Value::from_raw_bits(name_bits));
+        let Some(def) = shape.lookup_own_property(key_prop) else { return };
+        if def.attributes.is_accessor()
+            || (plan.this_prop_set_mask & (1 << prop) != 0
+                && !def.attributes.is_writable())
+        {
+            return;
+        }
+        let CachedPropertyLocation::Inline { byte_offset } =
+            ObjectValue::cached_location(def.location)
+        else {
+            return;
+        };
+        disps[prop] = i32::from(byte_offset);
     }
-    let CachedPropertyLocation::Inline { byte_offset } =
-        ObjectValue::cached_location(def.location)
-    else {
-        return;
-    };
+    for (prop, &disp) in disps.iter().enumerate().take(plan.this_prop_names.len()) {
+        vm.jit.code.patch_guard_key(
+            code_id,
+            offset as usize + ((prop + 1) << 40),
+            shape.as_ptr().addr(),
+            disp,
+        );
+    }
     vm.jit
         .code
-        .patch_guard(code_id, offset as usize, shape.as_ptr().addr(), i32::from(byte_offset));
+        .patch_guard(code_id, offset as usize, shape.as_ptr().addr(), 0);
 }
 
 

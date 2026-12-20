@@ -1107,9 +1107,15 @@ mod x64 {
                             .cast::<i32>()
                             .write_unaligned(disp);
                     }
-                    base.add(shape_off as usize)
-                        .cast::<u64>()
-                        .write_unaligned(shape as u64);
+                    // shape_off == 0 marks a disp-only site (the
+                    // shape guard lives at a separate entry site,
+                    // e.g. multi-this-prop plans); disp_off == 0
+                    // marks a shape-only site.
+                    if shape_off != 0 {
+                        base.add(shape_off as usize)
+                            .cast::<u64>()
+                            .write_unaligned(shape as u64);
+                    }
                 }
             }
             let _ = (shape_off, disp_off);
@@ -2355,8 +2361,18 @@ mod x64 {
         BitNot { dest: InlineLoc, src: InlineLoc },
         Jump { target: usize },
         JumpCond { src: InlineLoc, target: usize, if_true: bool },
-        GetThis { dest: InlineLoc },
-        SetThis { src: InlineLoc },
+        /// Own data property read on `this` (`prop` indexes
+        /// InlinePlan::this_prop_names); the entry shape guard
+        /// plus a patched displacement per property.
+        GetThis { dest: InlineLoc, prop: u32 },
+        /// Own data property store on `this`. In straight-line
+        /// plans the store is deferred: the value is snapshotted
+        /// into a spill slot and written to the heap only at
+        /// Ret, so a miss anywhere before Ret (arithmetic,
+        /// builtin validation) re-executes the whole call with
+        /// the heap untouched. Reads of a deferred property are
+        /// rewritten to the snapshot by analysis.
+        SetThis { src: InlineLoc, prop: u32, deferred: bool },
         /// Own data property read on an argument object, guarded
         /// by a patched shape/disp pair per distinct property
         /// name (`prop` indexes InlinePlan::arg_prop_names).
@@ -2435,10 +2451,14 @@ mod x64 {
     pub function: usize,
         pub instrs: Vec<InlineInstr>,
         pub num_spill: u32,
-        /// Property-name constant bits when the body accesses one
-        /// own property of `this`; the bridge patches the receiver
-        /// shape/disp guard on miss.
-        pub this_prop_name_bits: Option<u64>,
+        /// Distinct property-name constant bits accessed on
+        /// `this`, in first-use order (cap 4); the bridge patches
+        /// the entry receiver-shape guard plus one displacement
+        /// per property on miss.
+        pub this_prop_names: Vec<u64>,
+        /// Bitmask of this_prop_names indices stored by the body
+        /// (writability is only required for these).
+        pub this_prop_set_mask: u32,
         /// Distinct property-name constant bits read from
         /// argument objects (GetArgProp), in first-use order.
         pub arg_prop_names: Vec<u64>,
@@ -2647,7 +2667,27 @@ mod x64 {
             }
         };
         let mut instrs: Vec<InlineInstr> = Vec::new();
-        let mut this_prop_name_bits: Option<u64> = None;
+        let mut this_prop_names: Vec<u64> = Vec::new();
+        let mut this_prop_set_mask: u32 = 0;
+        // Straight-line bodies defer this-stores to Ret (see
+        // SetThis); with jumps a store could be skipped on some
+        // path, so those plans keep immediate stores and the
+        // old miss-before-side-effect rule.
+        let defer_this_stores = !raw.iter().any(|(instr, _)| {
+            matches!(
+                instr.opcode(),
+                OpCode::Jump
+                    | OpCode::JumpTrue
+                    | OpCode::JumpFalse
+                    | OpCode::JumpToBooleanTrue
+                    | OpCode::JumpToBooleanFalse
+            )
+        });
+        // This-properties with a deferred snapshot already taken;
+        // later reads rewrite to the snapshot spill slot
+        // (num_locals + 9 + prop; num_locals + 8 holds the
+        // receiver for multi-this-prop plans).
+        let mut deferred_snapshot = [false; 4];
         let mut arg_prop_names: Vec<u64> = Vec::new();
         let mut uses_scope = false;
         let mut has_scope_store = false;
@@ -2742,17 +2782,30 @@ mod x64 {
             if miss_capable && seen_side_effect {
                 return None;
             }
+            // After a non-idempotent builtin (push/delete) only
+            // miss-free operations may follow: this-prop access
+            // is miss-free once the entry shape guard passed
+            // (nothing in the plan can change the receiver
+            // shape; builtin helpers run no JS), so it is
+            // exempt from the GetNamedProperty ban.
+            let this_access = matches!(
+                op,
+                OpCode::GetNamedProperty | OpCode::SetNamedProperty
+            ) && instr.get_raw_operand_signed(
+                if op == OpCode::GetNamedProperty { 1 } else { 0 },
+            ) == 8;
             if seen_nonidempotent
                 && (miss_capable
-                    || matches!(
-                        op,
-                        OpCode::GetNamedProperty
-                            | OpCode::JumpTrue
-                            | OpCode::JumpFalse
-                            | OpCode::JumpToBooleanTrue
-                            | OpCode::JumpToBooleanFalse
-                            | OpCode::CallWithReceiver
-                    ))
+                    || (!this_access
+                        && matches!(
+                            op,
+                            OpCode::GetNamedProperty
+                                | OpCode::JumpTrue
+                                | OpCode::JumpFalse
+                                | OpCode::JumpToBooleanTrue
+                                | OpCode::JumpToBooleanFalse
+                                | OpCode::CallWithReceiver
+                        )))
             {
                 return None;
             }
@@ -2968,11 +3021,15 @@ mod x64 {
                                         ("delete", PLAN_BUILTIN_DELETE),
                                         ("set", PLAN_BUILTIN_MAP_SET),
                                         ("add", PLAN_BUILTIN_SET_ADD),
-                                        // push excluded: measured
-                                        // wrapper regression (helper
-                                        // validation vs generic push
-                                        // on a fresh array literal);
-                                        // direct push keeps its IC.
+                                        // push only for this-derived
+                                        // receivers in deferred-store
+                                        // plans (checked below): the
+                                        // fresh-array wrapper shape
+                                        // measured as a regression,
+                                        // and a push miss after an
+                                        // immediate this-store would
+                                        // re-execute the store.
+                                        ("push", PLAN_BUILTIN_PUSH),
                                         ("charCodeAt", PLAN_BUILTIN_CHAR_CODE_AT),
                                     ]
                                     .into_iter()
@@ -2985,10 +3042,64 @@ mod x64 {
                                     && (object_signed - 9) < argc as isize)
                                 || (object_signed == 8 && with_receiver);
                             let method_signed = instr.get_raw_operand_signed(0);
+                            // Push provenance: receiver is `this` or
+                            // a loc last written by GetThis / a
+                            // deferred snapshot move (the
+                            // this.history.push shape).
+                            let push_ok = defer_this_stores
+                                && (object_signed == 8
+                                    || loc(object_signed, false).is_some_and(
+                                        |receiver_loc| {
+                                            let mut target = receiver_loc;
+                                            for _ in 0..4 {
+                                                let writer =
+                                                    instrs.iter().rev().find(|instr| {
+                                                        match instr {
+                                                            InlineInstr::Mov { dest, .. }
+                                                            | InlineInstr::Bin { dest, .. }
+                                                            | InlineInstr::BinImm { dest, .. }
+                                                            | InlineInstr::Rel { dest, .. }
+                                                            | InlineInstr::StrictEq { dest, .. }
+                                                            | InlineInstr::Neg { dest, .. }
+                                                            | InlineInstr::BitNot { dest, .. }
+                                                            | InlineInstr::GetThis { dest, .. }
+                                                            | InlineInstr::GetArgProp { dest, .. }
+                                                            | InlineInstr::GetArgLength { dest, .. }
+                                                            | InlineInstr::StringMethod { dest, .. }
+                                                            | InlineInstr::BuiltinCall { dest, .. }
+                                                            | InlineInstr::LoadScope { dest, .. } => {
+                                                                *dest == target
+                                                            }
+                                                            InlineInstr::IncDec { loc, .. } => {
+                                                                *loc == target
+                                                            }
+                                                            _ => false,
+                                                        }
+                                                    });
+                                                match writer {
+                                                    Some(InlineInstr::GetThis { .. }) => {
+                                                        return true;
+                                                    }
+                                                    Some(InlineInstr::Mov { src, .. }) => {
+                                                        if let InlineLoc::Spill(slot) = src
+                                                            && *slot >= num_locals + 9
+                                                            && *slot < num_locals + 13
+                                                        {
+                                                            return true;
+                                                        }
+                                                        target = *src;
+                                                    }
+                                                    _ => return false,
+                                                }
+                                            }
+                                            false
+                                        },
+                                    ));
                             match name_op {
                                 Some(name_op)
                                     if receiver_ok
                                         && method_signed != object_signed
+                                        && (name_op != PLAN_BUILTIN_PUSH || push_ok)
                                         && (name_op == PLAN_BUILTIN_TEST
                                             || !compiled_regs
                                                 .contains_key(&object_signed)) =>
@@ -3033,7 +3144,28 @@ mod x64 {
                                         // Argument setup only: no side
                                         // effects, no method/receiver
                                         // writes, no method reads.
-                                        let allowed = matches!(
+                                        // This-prop access is allowed
+                                        // (push argument shape:
+                                        // this.history.push(this.value));
+                                        // a deferred this-store in the
+                                        // setup is snapshot-only, and
+                                        // an immediate one is rejected
+                                        // later by the side-effect rule
+                                        // if the call can miss.
+                                        let this_setup = matches!(
+                                            next.opcode(),
+                                            OpCode::GetNamedProperty
+                                                | OpCode::SetNamedProperty
+                                        ) && next.get_raw_operand_signed(
+                                            if next.opcode()
+                                                == OpCode::GetNamedProperty
+                                            {
+                                                1
+                                            } else {
+                                                0
+                                            },
+                                        ) == 8;
+                                        let allowed = this_setup || matches!(
                                             next.opcode(),
                                             OpCode::Mov
                                                 | OpCode::LoadImmediate
@@ -3113,6 +3245,10 @@ mod x64 {
                                                         .get_raw_operand_signed(2)
                                                         == method_signed
                                             }
+                                            OpCode::SetNamedProperty => {
+                                                next.get_raw_operand_signed(2)
+                                                    == method_signed
+                                            }
                                             _ => false,
                                         };
                                         if reads_method {
@@ -3141,15 +3277,40 @@ mod x64 {
                         if !with_receiver {
                             return None;
                         }
-                        match this_prop_name_bits {
-                            Some(existing) if existing != bits => return None,
-                            _ => this_prop_name_bits = Some(bits),
-                        }
+                        let prop = match this_prop_names.iter().position(|&n| n == bits) {
+                            Some(position) => position as u32,
+                            None => {
+                                if this_prop_names.len() >= 4 {
+                                    return None;
+                                }
+                                this_prop_names.push(bits);
+                                (this_prop_names.len() - 1) as u32
+                            }
+                        };
                         if op == OpCode::GetNamedProperty {
-                            instrs.push(InlineInstr::GetThis { dest: reg(0, true)? });
+                            if deferred_snapshot[prop as usize] {
+                                instrs.push(InlineInstr::Mov {
+                                    dest: reg(0, true)?,
+                                    src: InlineLoc::Spill(num_locals + 9 + prop),
+                                });
+                            } else {
+                                instrs.push(InlineInstr::GetThis {
+                                    dest: reg(0, true)?,
+                                    prop,
+                                });
+                            }
                         } else {
-                            seen_side_effect = true;
-                            instrs.push(InlineInstr::SetThis { src: reg(2, false)? });
+                            this_prop_set_mask |= 1 << prop;
+                            if defer_this_stores {
+                                deferred_snapshot[prop as usize] = true;
+                            } else {
+                                seen_side_effect = true;
+                            }
+                            instrs.push(InlineInstr::SetThis {
+                                src: reg(2, false)?,
+                                prop,
+                                deferred: defer_this_stores,
+                            });
                         }
                     } else if op == OpCode::GetNamedProperty
                         && object_signed >= 9
@@ -3432,6 +3593,20 @@ mod x64 {
         if !seen_ret || (partial && seen_side_effect) || pending_builtin.is_some() {
             return None;
         }
+        // A builtin call on `this` itself could observe a
+        // deferred this-store through a property the helper
+        // reads directly (array length); keep those plans out.
+        if deferred_snapshot.iter().any(|&taken| taken)
+            && instrs.iter().any(|instr| {
+                matches!(
+                    instr,
+                    InlineInstr::BuiltinCall { receiver, .. }
+                        if *receiver == InlineLoc::This
+                )
+            })
+        {
+            return None;
+        }
         let uses_this = uses_this
             || instrs.iter().any(|instr| match instr {
                 InlineInstr::GetThis { .. } | InlineInstr::SetThis { .. } => true,
@@ -3460,8 +3635,12 @@ mod x64 {
         Some(InlinePlan {
             function: closure.function_ptr().as_ptr().addr(),
             instrs,
-            num_spill: num_locals + 8,
-            this_prop_name_bits,
+            // Spill layout: locals, missing-arg writes
+            // (num_locals..+8), receiver (num_locals+8),
+            // deferred this-store snapshots (num_locals+9..+13).
+            num_spill: num_locals + 13,
+            this_prop_names,
+            this_prop_set_mask,
             arg_prop_names,
             uses_scope,
             partial,
@@ -3522,7 +3701,16 @@ mod x64 {
         if plan.uses_scope {
             dynasm!(ops ; mov r11, QWORD [rax+40]);
         }
-        if plan.this_prop_name_bits.is_some() {
+        // Receiver spill slot / deferred snapshot slots (see
+        // analyze_inline spill layout).
+        let receiver_slot = ((plan.num_spill - 5) * 8) as i32;
+        if !plan.this_prop_names.is_empty() {
+            // One entry shape guard covers every this-prop
+            // access: nothing in a plan can change the receiver
+            // shape (no JS runs; builtin helpers validate and
+            // miss before side effects, and a collection epoch
+            // miss exits before Ret). Per-property
+            // displacements are patched at each access site.
             let receiver_off = receiver_off.expect("this-prop plan needs receiver");
             match receiver_off {
                 InlineAddr::Frame(off) => dynasm!(ops ; mov rax, QWORD [rcx+off]),
@@ -3533,10 +3721,9 @@ mod x64 {
                 ; mov r9, QWORD [rax]
                 ; mov r10, QWORD 0);
             let shape_off = (ops.offset().0 - 8) as u32;
-            dynasm!(ops ; cmp r9, r10 ; jne =>miss ; mov r11, rax
-                ; mov r8d, DWORD 0x7fffffff);
-            let disp_off = (ops.offset().0 - 4) as u32;
-            patch_sites.push((pc, shape_off, disp_off, 0, 0, 0));
+            dynasm!(ops ; cmp r9, r10 ; jne =>miss
+                ; mov QWORD [rsp+receiver_slot], rax);
+            patch_sites.push((pc, shape_off, 0, 0, 0, 0));
         }
         macro_rules! load_loc {
             ($loc:expr, $reg:ident) => {
@@ -3712,6 +3899,9 @@ mod x64 {
         // Locs proven to hold a (possibly non-canonical) double
         // by a preceding numeric op in this straight-line stretch.
         let mut known_double: std::collections::HashSet<InlineLoc> = Default::default();
+        // Deferred this-store properties snapshotted so far in
+        // emission order; written back at Ret.
+        let mut deferred_props: Vec<u32> = Vec::new();
         let jump_targets: std::collections::HashSet<usize> = plan
             .instrs
             .iter()
@@ -3735,7 +3925,7 @@ mod x64 {
                 | InlineInstr::StrictEq { dest, .. }
                 | InlineInstr::Neg { dest, .. }
                 | InlineInstr::BitNot { dest, .. }
-                | InlineInstr::GetThis { dest }
+                | InlineInstr::GetThis { dest, .. }
                 | InlineInstr::GetArgProp { dest, .. }
                 | InlineInstr::GetArgLength { dest, .. }
                 | InlineInstr::StringMethod { dest, .. }
@@ -4091,8 +4281,19 @@ mod x64 {
                             ; jmp =>labels[target] ; =>done);
                     }
                 }
-                InlineInstr::GetThis { dest } => {
-                    dynasm!(ops ; mov rax, QWORD [r11+r8]);
+                InlineInstr::GetThis { dest, prop } => {
+                    dynasm!(ops
+                        ; mov rax, QWORD [rsp+receiver_slot]
+                        ; mov rax, QWORD [rax+256]);
+                    let disp_off = (ops.offset().0 - 4) as u32;
+                    patch_sites.push((
+                        pc + ((prop as usize + 1) << 40),
+                        0,
+                        disp_off,
+                        0,
+                        0,
+                        0,
+                    ));
                     store_loc!(dest, rax);
                 }
                 InlineInstr::GetArgProp { dest, arg, prop } => {
@@ -4263,7 +4464,7 @@ mod x64 {
                         ; cmp rax, BYTE -1 ; je =>miss);
                     store_loc!(dest, rax);
                 }
-                InlineInstr::SetThis { src } => {
+                InlineInstr::SetThis { src, prop, deferred } => {
                     load_loc!(src, rax);
                     if known_double.contains(&src) {
                         // Escape: canonicalize delayed double in rax.
@@ -4289,8 +4490,28 @@ mod x64 {
                             ; =>double_store ; movq rax, xmm0 ; not rax
                             ; =>done);
                     }
-
-                    dynasm!(ops ; mov QWORD [r11+r8], rax);
+                    if deferred {
+                        // Snapshot only; the heap store is
+                        // emitted at Ret.
+                        if !deferred_props.contains(&prop) {
+                            deferred_props.push(prop);
+                        }
+                        let snapshot = ((plan.num_spill - 4 + prop) * 8) as i32;
+                        dynasm!(ops ; mov QWORD [rsp+snapshot], rax);
+                    } else {
+                        dynasm!(ops
+                            ; mov r10, QWORD [rsp+receiver_slot]
+                            ; mov QWORD [r10+256], rax);
+                        let disp_off = (ops.offset().0 - 4) as u32;
+                        patch_sites.push((
+                            pc + ((prop as usize + 1) << 40),
+                            0,
+                            disp_off,
+                            0,
+                            0,
+                            0,
+                        ));
+                    }
                 }
                 InlineInstr::LoadScope { dest, index, depth } => {
                     let parent_off = crate::runtime::scope::SCOPE_PARENT_OFFSET as i32;
@@ -4343,6 +4564,26 @@ mod x64 {
                     dynasm!(ops ; shr rax, BYTE 48 ; cmp eax, empty_tag ; je =>miss);
                 }
                 InlineInstr::Ret { src } => {
+                    // Write back deferred this-stores. The entry
+                    // shape guard already passed and nothing in
+                    // the plan can change the shape, so these
+                    // stores cannot miss.
+                    for &prop in &deferred_props.clone() {
+                        let snapshot = ((plan.num_spill - 4 + prop) * 8) as i32;
+                        dynasm!(ops
+                            ; mov r10, QWORD [rsp+receiver_slot]
+                            ; mov rax, QWORD [rsp+snapshot]
+                            ; mov QWORD [r10+256], rax);
+                        let disp_off = (ops.offset().0 - 4) as u32;
+                        patch_sites.push((
+                            pc + ((prop as usize + 1) << 40),
+                            0,
+                            disp_off,
+                            0,
+                            0,
+                            0,
+                        ));
+                    }
                     load_loc!(src, rax);
                     if known_double.contains(&src) {
                         // Escape: canonicalize delayed double in rax.
