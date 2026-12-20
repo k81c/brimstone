@@ -840,6 +840,49 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_to_string_fast(
     1
 }
 
+/// Short one-byte concatenation built directly as a flat string
+/// instead of a concat rope. Rope operands pay flattening (a Vec
+/// allocation, a second heap allocation, and a copy) at the first
+/// content access -- Map/Set keys (`"k" + i`), dynamic property
+/// keys, and hash probes all flatten immediately, so for short
+/// results the rope only adds work. The threshold bounds the copy
+/// cost of accumulation chains (`s += ...` stays a rope once the
+/// result grows past it). String identity/representation is
+/// unobservable, so this matches concat semantics exactly.
+/// Returns None (caller builds a rope) for non-flat, two-byte, or
+/// long operands, and on allocation failure.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn jit_short_flat_concat(cx: Context, left: Value, right: Value) -> Option<Value> {
+    use crate::common::string::StringWidth;
+    const MAX_FLAT_CONCAT_LEN: usize = 32;
+    let left_flat = left.as_string().as_flat_if_available()?;
+    let right_flat = right.as_string().as_flat_if_available()?;
+    if left_flat.width() != StringWidth::OneByte
+        || right_flat.width() != StringWidth::OneByte
+    {
+        return None;
+    }
+    let total = left_flat.len() as usize + right_flat.len() as usize;
+    if total > MAX_FLAT_CONCAT_LEN {
+        return None;
+    }
+    // Copy into a stack buffer before allocating: the allocation
+    // may GC and move both operands.
+    let mut buf = [0u8; MAX_FLAT_CONCAT_LEN];
+    for i in 0..left_flat.len() {
+        buf[i as usize] = left_flat.code_unit_at(i) as u8;
+    }
+    for i in 0..right_flat.len() {
+        buf[left_flat.len() as usize + i as usize] = right_flat.code_unit_at(i) as u8;
+    }
+    let flat = crate::runtime::string_value::FlatString::from_one_byte_slice(
+        cx,
+        &buf[..total],
+    )
+    .ok()?;
+    Some(Value::from(flat.as_string()))
+}
+
 /// String concatenation for Add when generated code proved one
 /// operand is a string and the other is a string or a non-pointer
 /// primitive (template literal chains and `s += ...` otherwise pay
@@ -882,6 +925,8 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_string_add(
         *right_handle.as_value()
     } else if right_handle.len() == 0 {
         *left_handle.as_value()
+    } else if let Some(flat) = jit_short_flat_concat(cx, left_string, right_string) {
+        flat
     } else {
         match crate::runtime::string_value::StringValue::concat(
             cx,
@@ -2139,6 +2184,150 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_effectful_bytecode
     outcome.status()
 }
 
+/// GetIterator fast path for the intrinsic Array/Map/Set
+/// iterables: when the receiver's prototype is exactly the
+/// intrinsic prototype, it has no own @@iterator, and both
+/// @@iterator and the iterator prototype's `next` are still the
+/// realm builtins, create the iterator object directly instead
+/// of paying the generic get_method + call + get(next) protocol
+/// (per entry for destructuring `[k, v]` pairs). Anything else
+/// returns false before any side effect and the generic
+/// instruction runs with full override/coercion semantics.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn jit_try_get_iterator<W: Width>(vm: &mut VM, instr: &GetIteratorInstruction<W>) -> bool {
+    use crate::runtime::intrinsics::{
+        array_iterator_object::{ArrayIteratorKind, ArrayIteratorObject},
+        map_iterator_object::{MapIteratorKind, MapIteratorObject},
+        map_object::MapObject,
+        rust_runtime::RuntimeFunction,
+        set_iterator_object::{SetIteratorKind, SetIteratorObject},
+        set_object::SetObject,
+    };
+    let cx = vm.cx();
+    let iterable = vm.read_register(instr.iterable());
+    if !iterable.is_object() {
+        return false;
+    }
+    let object = iterable.as_object();
+    // Intrinsic is not Copy; rebuild the tuple per use.
+    let intrinsics = |kind: HeapItemKind| match kind {
+            HeapItemKind::ArrayObject => Some((
+                Intrinsic::ArrayPrototype,
+                RuntimeFunction::ArrayPrototype_values,
+                Intrinsic::ArrayIteratorPrototype,
+                RuntimeFunction::ArrayIteratorPrototype_next,
+            )),
+            HeapItemKind::MapObject => Some((
+                Intrinsic::MapPrototype,
+                RuntimeFunction::MapPrototype_entries,
+                Intrinsic::MapIteratorPrototype,
+                RuntimeFunction::MapIteratorPrototype_next,
+            )),
+            HeapItemKind::SetObject => Some((
+                Intrinsic::SetPrototype,
+                RuntimeFunction::SetPrototype_values,
+                Intrinsic::SetIteratorPrototype,
+                RuntimeFunction::SetIteratorPrototype_next,
+            )),
+            _ => None,
+        };
+    let kind = object.shape_ptr().kind();
+    let Some((proto, iterator_runtime, iter_proto, next_runtime)) = intrinsics(kind) else {
+        return false;
+    };
+    if !plan_receiver_proto(cx, iterable, proto, cx.symbols.iterator())
+        || !plan_proto_method_intact(
+            vm,
+            cx,
+            intrinsics(kind).unwrap().0,
+            cx.symbols.iterator(),
+            iterator_runtime,
+        )
+        || !plan_proto_method_intact(vm, cx, iter_proto, cx.names.next(), next_runtime)
+    {
+        return false;
+    }
+    // Fetch `next` before allocating the iterator; root it across
+    // the allocation.
+    let Some(next_method) = cx
+        .get_intrinsic_ptr(intrinsics(kind).unwrap().2)
+        .get_property(cx, cx.names.next())
+        .map(|property| *property.value())
+    else {
+        return false;
+    };
+    let next_handle = next_method.to_handle(cx);
+    let object_handle = object.to_handle();
+    let iterator = match object.shape_ptr().kind() {
+        HeapItemKind::ArrayObject => {
+            ArrayIteratorObject::new(cx, object_handle, ArrayIteratorKind::Value)
+                .map(|iter| *iter.as_value())
+        }
+        HeapItemKind::MapObject => MapIteratorObject::new(
+            cx,
+            object.cast::<MapObject>().to_handle(),
+            MapIteratorKind::KeyAndValue,
+        )
+        .map(|iter| *iter.as_value()),
+        _ => SetIteratorObject::new(
+            cx,
+            object.cast::<SetObject>().to_handle(),
+            SetIteratorKind::Value,
+        )
+        .map(|iter| *iter.as_value()),
+    };
+    let Ok(iterator) = iterator else {
+        return false;
+    };
+    vm.write_register(instr.iterator(), iterator);
+    vm.write_register(instr.next_method(), *next_handle);
+    true
+}
+
+/// IteratorClose fast path: intrinsic Array/Map/Set iterators
+/// have no `return` method anywhere on their prototype chain, so
+/// closing is a no-op once that is revalidated (own `return`,
+/// or one added to the iterator prototype, Iterator.prototype,
+/// or Object.prototype, all miss to the generic instruction,
+/// which also handles accessors and non-callable values).
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn jit_try_iterator_close<W: Width>(vm: &mut VM, instr: &IteratorCloseInstruction<W>) -> bool {
+    let cx = vm.cx();
+    let iterator = vm.read_register(instr.iterator());
+    if !iterator.is_object() {
+        return false;
+    }
+    let object = iterator.as_object();
+    let iter_proto = match object.shape_ptr().kind() {
+        HeapItemKind::ArrayIteratorObject => Intrinsic::ArrayIteratorPrototype,
+        HeapItemKind::MapIteratorObject => Intrinsic::MapIteratorPrototype,
+        HeapItemKind::SetIteratorObject => Intrinsic::SetIteratorPrototype,
+        _ => return false,
+    };
+    let prototype = cx.get_intrinsic_ptr(iter_proto);
+    if !object
+        .prototype()
+        .is_some_and(|proto| proto.ptr_eq(&prototype))
+    {
+        return false;
+    }
+    let return_name = cx.names.return_();
+    if object.has_named_property(return_name) {
+        return false;
+    }
+    let mut next = Some(prototype);
+    for _ in 0..4 {
+        let Some(current) = next else {
+            return true;
+        };
+        if current.has_named_property(return_name) {
+            return false;
+        }
+        next = current.prototype();
+    }
+    false
+}
+
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 unsafe fn jit_execute_effectful<W: Width>(
     vm: *mut VM,
@@ -2261,12 +2450,36 @@ unsafe fn jit_execute_effectful<W: Width>(
             execute!(NewForInIteratorInstruction, execute_new_for_in_iterator)
         }
         OpCode::ForInNext => execute!(ForInNextInstruction, execute_for_in_next),
-        OpCode::GetIterator => execute!(GetIteratorInstruction, execute_get_iterator),
+        OpCode::GetIterator => {
+            let instr = unsafe { operands.cast::<GetIteratorInstruction<W>>().read_unaligned() };
+            let after_pc = unsafe { operands.add(std::mem::size_of::<GetIteratorInstruction<W>>()) };
+            let vm = unsafe { &mut *vm };
+            vm.publish_pc(after_pc);
+            let after_pc = after_pc.addr();
+            if jit_try_get_iterator(vm, &instr) {
+                Ok(after_pc)
+            } else {
+                vm.execute_get_iterator(&instr).map(|()| after_pc)
+            }
+        }
         OpCode::IteratorNext => execute!(IteratorNextInstruction, execute_iterator_next),
         OpCode::IteratorUnpackResult => {
             execute!(IteratorUnpackResultInstruction, execute_iterator_unpack_result)
         }
-        OpCode::IteratorClose => execute!(IteratorCloseInstruction, execute_iterator_close),
+        OpCode::IteratorClose => {
+            let instr =
+                unsafe { operands.cast::<IteratorCloseInstruction<W>>().read_unaligned() };
+            let after_pc =
+                unsafe { operands.add(std::mem::size_of::<IteratorCloseInstruction<W>>()) };
+            let vm = unsafe { &mut *vm };
+            vm.publish_pc(after_pc);
+            let after_pc = after_pc.addr();
+            if jit_try_iterator_close(vm, &instr) {
+                Ok(after_pc)
+            } else {
+                vm.execute_iterator_close(&instr).map(|()| after_pc)
+            }
+        }
         OpCode::StoreGlobal => {
             execute!(StoreGlobalInstruction, execute_store_global_fast, execute_store_global_slow)
         }
@@ -2367,21 +2580,61 @@ fn fusion_plan_for(
     callback: HeapPtr<ClosureObject>,
 ) -> Option<std::rc::Rc<super::super::jit::FusionPlan>> {
     let plan = super::super::jit::analyze_inline(callback, method.callback_argc(), true)?;
-    // Scope-store callbacks could alias driver state through the
-    // captured scope; this-prop plans need a patched shape guard
-    // the fusion driver does not maintain yet. Both stay generic.
+    use super::super::jit::{FusionMethod, InlineInstr};
+    let stub_driver = matches!(method, FusionMethod::MapForEach | FusionMethod::SetForEach);
+    // Scope-store callbacks could alias generated-driver state
+    // through the captured scope, so array fusion excludes them;
+    // the Map/Set forEach stub driver keeps state in Rust
+    // locals/handles and allows them. This-prop plans need a
+    // patched shape guard the fusion drivers do not maintain.
     // Sort comparators additionally must not use `this`
     // (undefined receiver; sloppy boxing is not reproduced).
-    if plan.has_scope_store
+    // Stub plans have no VM pointer, so string-method and
+    // builtin-call ops (helper calls) are excluded there.
+    if (plan.has_scope_store && !stub_driver)
         || !plan.this_prop_names.is_empty()
-        || (method == super::super::jit::FusionMethod::Sort
-            && (plan.uses_this || plan.string_methods != 0 || plan.has_builtin_call))
+        || (method.is_stub_driver()
+            && (plan.string_methods != 0 || plan.has_builtin_call || plan.partial))
+        || (method == FusionMethod::Sort && plan.uses_this)
     {
         return None;
     }
-    let stub = if method == super::super::jit::FusionMethod::Sort {
+    if stub_driver && plan.has_scope_store {
+        // A stub miss re-executes that one callback through
+        // call_object, so no miss-capable op may follow the
+        // first scope store, and no backward jump may loop
+        // back over one. (Analysis already bans miss-capable
+        // arithmetic after a side effect; this covers the
+        // remaining guard ops.)
+        let mut stored = false;
+        for (index, instr) in plan.instrs.iter().enumerate() {
+            match instr {
+                InlineInstr::StoreScope { .. } => stored = true,
+                InlineInstr::Jump { target } if *target <= index => return None,
+                InlineInstr::JumpCond { target, .. } => {
+                    if stored || *target <= index {
+                        return None;
+                    }
+                }
+                InlineInstr::GetArgProp { .. }
+                | InlineInstr::GetArgLength { .. }
+                | InlineInstr::CheckTdz { .. }
+                | InlineInstr::Bail
+                    if stored =>
+                {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+    }
+    let stub = if method == FusionMethod::Sort {
         Some(std::rc::Rc::new(
             super::super::jit::compile_comparator_stub(&plan)?,
+        ))
+    } else if stub_driver {
+        Some(std::rc::Rc::new(
+            super::super::jit::compile_for_each_stub(&plan)?,
         ))
     } else {
         None
@@ -2445,6 +2698,8 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
             (RuntimeFunction::ArrayPrototype_find, FusionMethod::Find),
             (RuntimeFunction::ArrayPrototype_find_index, FusionMethod::FindIndex),
             (RuntimeFunction::ArrayPrototype_sort, FusionMethod::Sort),
+            (RuntimeFunction::MapPrototype_for_each, FusionMethod::MapForEach),
+            (RuntimeFunction::SetPrototype_for_each, FusionMethod::SetForEach),
         ]
         .into_iter()
         .find(|(runtime, _)| is_builtin_function(callee, *runtime, realm))
@@ -3662,7 +3917,10 @@ fn fusion_resume(
                                 result_index += 1;
                             }
                         }
-                        FusionMethod::ForEach | FusionMethod::Sort => {
+                        FusionMethod::ForEach
+                        | FusionMethod::Sort
+                        | FusionMethod::MapForEach
+                        | FusionMethod::SetForEach => {
                             call_object(
                                 cx,
                                 callback,
@@ -3702,7 +3960,7 @@ fn fusion_resume(
             Ok(match method {
                 FusionMethod::Map | FusionMethod::Filter => result_value,
                 FusionMethod::Reduce | FusionMethod::ReduceRight => accumulator,
-                FusionMethod::ForEach | FusionMethod::Find | FusionMethod::Sort => cx.undefined(),
+                FusionMethod::ForEach | FusionMethod::Find | FusionMethod::Sort | FusionMethod::MapForEach | FusionMethod::SetForEach => cx.undefined(),
                 FusionMethod::Some => cx.bool(false),
                 FusionMethod::Every => cx.bool(true),
                 FusionMethod::FindIndex => cx.negative_one(),
@@ -4177,6 +4435,271 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_sort(
         let fp = vm.fp().cast::<u8>();
         unsafe {
             *(fp.offset((dest_reg * 8) as isize) as *mut Value) = *receiver;
+        }
+        Ok(after_pc)
+    })();
+    let vm = unsafe { &mut *vm };
+    let result = unsafe { &mut *result };
+    let resume = if budget_exhausted {
+        JitNamedStoreResume::BudgetExhausted
+    } else {
+        JitNamedStoreResume::Eligible
+    };
+    jit_finish_effect(
+        vm,
+        result,
+        offset,
+        JitEffectOrigin::Bytecode,
+        resume,
+        activation,
+        Some(completion),
+    )
+    .status()
+}
+
+/// Callback fusion: Map/Set.prototype.forEach with a leaf
+/// callback. The iteration driver lives here in Rust, mirroring
+/// the builtin exactly (GcSafeEntriesIter: entries added during
+/// iteration are visited, deleted-before-visit entries are
+/// skipped, resize tombstones are followed); each entry first
+/// tries the compiled callback stub (InlinePlan expansion,
+/// scope-store allowed, arg-prop shape guards patched on miss)
+/// and falls back to call_object for that one entry on a stub
+/// miss. Returns 0 on miss before any observable side effect
+/// (generic builtin runs, reproducing brand/callable TypeErrors
+/// and sloppy this-boxing), otherwise an effect-exit status
+/// like fusion sort.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_map_set_for_each(
+    vm: *mut VM,
+    offset: u32,
+    result: *mut JitHelperResult,
+    state: *mut u64,
+) -> u32 {
+    use super::super::jit::{FusionMethod, JitNamedStoreResume};
+    use crate::runtime::intrinsics::{map_object::MapObject, set_object::SetObject};
+    // Entry key/value handles plus callback fallback handles: all
+    // consumed before return (dest slot gets undefined).
+    let _scope = JitHelperHandleScope::new(unsafe { &*vm }.cx(), result);
+    let (dest_reg, receiver_reg, argv_reg, argc, after, activation, budget_exhausted, plan) = {
+        let vm = unsafe { &mut *vm };
+        unsafe { &mut *result }.account_helper(vm);
+        let Some(site) = fusion_site_operands(vm, offset) else {
+            return 0;
+        };
+        if !(1..=2).contains(&site.3) {
+            return 0;
+        }
+        let function = vm.stack_frame().closure().function_ptr();
+        let base = function.bytecode().as_ptr().addr();
+        let Some(plan) = vm
+            .jit
+            .fusion_sites
+            .get(&(base, offset as usize))
+            .filter(|site| {
+                matches!(site.method, FusionMethod::MapForEach | FusionMethod::SetForEach)
+                    && site.mature
+            })
+            .and_then(|site| site.plan.clone())
+        else {
+            return 0;
+        };
+        if plan.stub.is_none() {
+            return 0;
+        }
+        let activation = JitEffectActivation::capture(vm, function.bytecode().as_ptr());
+        let budget_exhausted = unsafe { &*result }.helper_remaining == 0;
+        (site.0, site.1, site.2, site.3, site.4, activation, budget_exhausted, plan)
+    };
+    // Validate before any side effect; miss -> generic builtin.
+    let (receiver, callback, this_arg) = {
+        let vm = unsafe { &mut *vm };
+        let receiver = fusion_read_reg(vm, receiver_reg);
+        let callback = fusion_read_reg(vm, argv_reg);
+        let this_arg = if argc >= 2 {
+            fusion_read_reg(vm, argv_reg - 1)
+        } else {
+            Value::undefined()
+        };
+        let expected = unsafe { *state.add(3) } as usize;
+        let Some(callback_closure) = callback.as_opt::<ClosureObject>() else {
+            return 0;
+        };
+        if callback_closure.function_ptr().as_ptr().addr() != expected
+            || expected != plan.callback.function
+            || !receiver.is_object()
+        {
+            return 0;
+        }
+        let kind = receiver.as_object().shape_ptr().kind();
+        let kind_ok = match plan.method {
+            FusionMethod::MapForEach => kind == HeapItemKind::MapObject,
+            _ => kind == HeapItemKind::SetObject,
+        };
+        if !kind_ok {
+            return 0;
+        }
+        // Sloppy this-boxing (primitive/null/undefined thisArg)
+        // is not reproduced by the stub; generic handles it.
+        if plan.callback.uses_this && !plan.callback.is_strict && !this_arg.is_object() {
+            return 0;
+        }
+        (receiver, callback, this_arg)
+    };
+    let completion = (|| -> EvalResult<usize> {
+        let vm = unsafe { &mut *vm };
+        let cx = vm.cx();
+        let function = vm.stack_frame().closure().function_ptr();
+        let bytes = function.bytecode();
+        vm.publish_pc(unsafe { bytes.as_ptr().add(after) });
+        let after_pc = unsafe { bytes.as_ptr().add(after) }.addr();
+        let receiver = receiver.to_handle(cx);
+        let callback = callback.to_handle(cx);
+        let this_arg = this_arg.to_handle(cx);
+        let stub = plan.stub.clone().expect("checked above");
+        let stub_fn: unsafe extern "win64" fn(u64, *const u64, u64, *mut u64) -> u32 =
+            unsafe { std::mem::transmute(stub.stub_entry()) };
+        let epoch = vm.jit.code_epoch;
+        let mut stub_enabled = true;
+        let mut entries: u64 = 0;
+        // Share key/value handles during iteration, like the
+        // builtin. The iterator itself is GC-safe and follows
+        // resize tombstones, so callback mutation (add/delete/
+        // clear, via a stub-miss call_object) observes exactly
+        // the builtin's visitation rules.
+        let mut key_handle = Handle::<Value>::empty(cx);
+        let mut value_handle = Handle::<Value>::empty(cx);
+        vm.jit.effectful_depth += 1;
+        let outcome = (|| -> EvalResult<()> {
+            let mut visit = |vm: &mut VM,
+                             value: Handle<Value>,
+                             key: Handle<Value>|
+             -> EvalResult<()> {
+                entries += 1;
+                if entries % 4096 == 0 {
+                    vm.instructions_since_safepoint += 4096 * 8;
+                    if vm.control.requires_poll() {
+                        let steps = vm.instructions_since_safepoint;
+                        vm.safepoint(steps)?;
+                        vm.instructions_since_safepoint = 0;
+                    }
+                    if vm.jit.gc_stress || vm.jit.direct_gc_stress {
+                        crate::runtime::gc::Heap::run_gc(
+                            cx,
+                            crate::runtime::gc::GcType::Normal,
+                        );
+                        vm.jit.stats.gc_safepoints += 1;
+                        // Collection invalidated code/plans and
+                        // patched shape guards; finish generically.
+                        stub_enabled = false;
+                    }
+                }
+                if stub_enabled {
+                    let args = [
+                        value.as_raw_bits(),
+                        key.as_raw_bits(),
+                        receiver.as_raw_bits(),
+                    ];
+                    let mut out: u64 = 0;
+                    let hit = unsafe {
+                        stub_fn(
+                            callback.as_raw_bits(),
+                            args.as_ptr(),
+                            this_arg.as_raw_bits(),
+                            &mut out,
+                        )
+                    };
+                    if hit != 0 {
+                        return Ok(());
+                    }
+                    if vm.jit.code_epoch == epoch
+                        && !plan.callback.arg_prop_names.is_empty()
+                    {
+                        // Patch arg-prop shape guards from the
+                        // operands and retry once.
+                        for (prop, &name_bits) in
+                            plan.callback.arg_prop_names.iter().enumerate()
+                        {
+                            for operand in [value, key, receiver] {
+                                if !operand.is_object() {
+                                    continue;
+                                }
+                                let operand_object = operand.as_object();
+                                let shape = operand_object.shape_ptr();
+                                if shape.is_map_mode() || shape.is_prototype_object() {
+                                    continue;
+                                }
+                                let key_prop = PropertyKey::from_raw_value(
+                                    Value::from_raw_bits(name_bits),
+                                );
+                                let Some(def) = shape.lookup_own_property(key_prop)
+                                else {
+                                    continue;
+                                };
+                                if def.attributes.is_accessor() {
+                                    continue;
+                                }
+                                let CachedPropertyLocation::Inline { byte_offset } =
+                                    ObjectValue::cached_location(def.location)
+                                else {
+                                    continue;
+                                };
+                                stub.patch_guard_key(
+                                    (prop + 1) << 32,
+                                    shape.as_ptr().addr(),
+                                    i32::from(byte_offset),
+                                );
+                                break;
+                            }
+                        }
+                        let args = [
+                            value.as_raw_bits(),
+                            key.as_raw_bits(),
+                            receiver.as_raw_bits(),
+                        ];
+                        let hit = unsafe {
+                            stub_fn(
+                                callback.as_raw_bits(),
+                                args.as_ptr(),
+                                this_arg.as_raw_bits(),
+                                &mut out,
+                            )
+                        };
+                        if hit != 0 {
+                            return Ok(());
+                        }
+                    }
+                }
+                call_object(cx, callback.as_object(), this_arg, &[value, key, receiver])?;
+                if vm.jit.code_epoch != epoch {
+                    stub_enabled = false;
+                }
+                Ok(())
+            };
+            match plan.method {
+                FusionMethod::MapForEach => {
+                    let map = receiver.as_object().cast::<MapObject>();
+                    for (key, value) in map.map_data_inner().iter_gc_safe() {
+                        key_handle.replace(key.into());
+                        value_handle.replace(value);
+                        visit(vm, value_handle, key_handle)?;
+                    }
+                }
+                _ => {
+                    let set = receiver.as_object().cast::<SetObject>();
+                    for (value, _) in set.set_data_inner().iter_gc_safe() {
+                        value_handle.replace(value.into());
+                        visit(vm, value_handle, value_handle)?;
+                    }
+                }
+            }
+            Ok(())
+        })();
+        vm.jit.effectful_depth -= 1;
+        outcome?;
+        let fp = vm.fp().cast::<u8>();
+        unsafe {
+            *(fp.offset((dest_reg * 8) as isize) as *mut Value) = Value::undefined();
         }
         Ok(after_pc)
     })();

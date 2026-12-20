@@ -2509,6 +2509,15 @@ mod x64 {
         /// Phase 3: comparator stub + Rust merge driver in the
         /// helper; no generated loop driver.
         Sort,
+        /// Map/Set forEach: callback stub + Rust iteration
+        /// driver in the helper (like Sort). Scope-store
+        /// callbacks are allowed here: the driver state lives
+        /// in Rust locals/handles, not driver stack slots, and
+        /// analysis keeps miss-capable ops before the first
+        /// scope store, so a stub miss re-executes that one
+        /// callback generically.
+        MapForEach,
+        SetForEach,
     }
 
     impl FusionMethod {
@@ -2536,6 +2545,10 @@ mod x64 {
             matches!(self, Self::Find | Self::FindIndex)
         }
         /// Result is decided by callback truthiness per element.
+        /// Stub + Rust driver methods (no generated loop).
+        pub fn is_stub_driver(self) -> bool {
+            matches!(self, Self::Sort | Self::MapForEach | Self::SetForEach)
+        }
         pub fn truthiness_result(self) -> bool {
             matches!(
                 self,
@@ -2608,6 +2621,63 @@ mod x64 {
             ; ret);
         let code = ops.finalize().ok()?;
         let mut code = publish_with_frame(code, Some(56), 0, 0)?;
+        code.patch_sites = patch_sites;
+        Some(code)
+    }
+
+    /// Compile a Map/Set forEach callback InlinePlan as a
+    /// standalone native stub: win64 fn(closure, args, receiver,
+    /// out) -> u32, where args points to [value, key, collection]
+    /// (1 = result in *out, 0 = guard miss before any observable
+    /// side effect; the driver falls back to call_object for
+    /// that one entry). Scope load/store plans are allowed: R11
+    /// is loaded from the actual closure at plan entry.
+    pub fn compile_for_each_stub(plan: &InlinePlan) -> Option<Code> {
+        let mut ops = VecAssembler::<dynasmrt::x64::X64Relocation>::new(0);
+        let mut patch_sites: Vec<(usize, u32, u32, u32, u32, u32)> = Vec::new();
+        let success = ops.new_dynamic_label();
+        // Frame layout from RCX: +0 closure, +8 arg2, +16 arg1,
+        // +24 arg0 (argv base; Arg(i) is base - i*8), +32
+        // receiver (thisArg), +40 dest, +48 saved out ptr.
+        dynasm!(ops
+            ; sub rsp, 64
+            ; mov QWORD [rsp], rcx
+            ; mov rax, QWORD [rdx]
+            ; mov QWORD [rsp+24], rax
+            ; mov rax, QWORD [rdx+8]
+            ; mov QWORD [rsp+16], rax
+            ; mov rax, QWORD [rdx+16]
+            ; mov QWORD [rsp+8], rax
+            ; mov QWORD [rsp+32], r8
+            ; mov QWORD [rsp+48], r9
+            ; mov rcx, rsp
+            ; mov edx, 100);
+        emit_inline_plan(
+            &mut ops,
+            plan,
+            0,
+            InlineAddr::Frame(40),
+            0,
+            Some(InlineAddr::Frame(32)),
+            InlineAddr::Frame(24),
+            success,
+            &mut patch_sites,
+            None,
+            None,
+        );
+        dynasm!(ops
+            ; xor eax, eax
+            ; add rsp, 64
+            ; ret
+            ; =>success
+            ; mov rax, QWORD [rsp+40]
+            ; mov r9, QWORD [rsp+48]
+            ; mov QWORD [r9], rax
+            ; mov eax, 1
+            ; add rsp, 64
+            ; ret);
+        let code = ops.finalize().ok()?;
+        let mut code = publish_with_frame(code, Some(64), 0, 0)?;
         code.patch_sites = patch_sites;
         Some(code)
     }
@@ -4699,7 +4769,7 @@ mod x64 {
         patch_sites: &mut Vec<(usize, u32, u32, u32, u32, u32)>,
     ) {
         let method = fusion.method;
-        if method == FusionMethod::Sort {
+        if method.is_stub_driver() {
             // Sort: identity guard, then the Rust merge driver
             // helper runs the whole sort, invoking the compiled
             // comparator stub per comparison (miss -> call_object
@@ -4710,7 +4780,11 @@ mod x64 {
             let miss = ops.new_dynamic_label();
             let method_function = fusion.method_function as i64;
             let expected = fusion.callback.function as i64;
-            let helper = jit_bridge::jit_fusion_sort as *const () as i64;
+            let helper = if method == FusionMethod::Sort {
+                jit_bridge::jit_fusion_sort as *const () as i64
+            } else {
+                jit_bridge::jit_fusion_map_set_for_each as *const () as i64
+            };
             dynasm!(ops
                 ; mov rax, QWORD [rcx+function_off]
                 ; mov r9, rax ; shr r9, BYTE 48 ; test r9d, r9d ; jnz =>miss
@@ -4820,6 +4894,9 @@ mod x64 {
             FusionMethod::Find => jit_bridge::jit_fusion_prepare_find as *const () as i64,
             FusionMethod::FindIndex => jit_bridge::jit_fusion_prepare_find_index as *const () as i64,
             FusionMethod::Sort => jit_bridge::jit_fusion_sort as *const () as i64,
+            FusionMethod::MapForEach | FusionMethod::SetForEach => {
+                jit_bridge::jit_fusion_map_set_for_each as *const () as i64
+            }
         };
         dynasm!(ops
             ; mov rcx, QWORD [rsp+160]
@@ -4950,7 +5027,7 @@ mod x64 {
                     ; =>falsy
                     ; jmp =>next);
             }
-            FusionMethod::ForEach | FusionMethod::Sort => {
+            FusionMethod::ForEach | FusionMethod::Sort | FusionMethod::MapForEach | FusionMethod::SetForEach => {
                 dynasm!(ops ; jmp =>next);
             }
             FusionMethod::Reduce | FusionMethod::ReduceRight => {
@@ -5001,7 +5078,7 @@ mod x64 {
             FusionMethod::Map | FusionMethod::Filter | FusionMethod::Reduce | FusionMethod::ReduceRight => {
                 dynasm!(ops ; mov rax, QWORD [rsp+32]);
             }
-            FusionMethod::ForEach | FusionMethod::Find | FusionMethod::Sort => {
+            FusionMethod::ForEach | FusionMethod::Find | FusionMethod::Sort | FusionMethod::MapForEach | FusionMethod::SetForEach => {
                 dynasm!(ops ; mov rax, QWORD undefined_bits);
             }
             FusionMethod::Some => {
@@ -5036,6 +5113,9 @@ mod x64 {
             FusionMethod::Find => jit_bridge::jit_fusion_resume_find as *const () as i64,
             FusionMethod::FindIndex => jit_bridge::jit_fusion_resume_find_index as *const () as i64,
             FusionMethod::Sort => jit_bridge::jit_fusion_sort as *const () as i64,
+            FusionMethod::MapForEach | FusionMethod::SetForEach => {
+                jit_bridge::jit_fusion_map_set_for_each as *const () as i64
+            }
         };
         dynasm!(ops
             ; mov rcx, QWORD [rsp+160]
@@ -10396,7 +10476,7 @@ mod x64 {
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) use x64::{
-    Code, FusionMethod, FusionPlan, InlinePlan, PLAN_BUILTIN_CHAR_CODE_AT,
+    Code, FusionMethod, FusionPlan, InlineInstr, InlinePlan, PLAN_BUILTIN_CHAR_CODE_AT,
     PLAN_BUILTIN_DELETE, PLAN_BUILTIN_HAS, PLAN_BUILTIN_JOIN, PLAN_BUILTIN_JOIN_NOARG,
     PLAN_BUILTIN_MAP_GET, PLAN_BUILTIN_MAP_SET, PLAN_BUILTIN_PUSH,
     PLAN_BUILTIN_REPLACE, PLAN_BUILTIN_REPLACE_ALL, PLAN_BUILTIN_REPLACE_ALL_COMPILED,
@@ -10407,5 +10487,5 @@ pub(super) use x64::{
     PLAN_BUILTIN_EXEC_COMPILED, PLAN_BUILTIN_TO_FIXED,
     PLAN_BUILTIN_TO_FIXED_NOARG, PLAN_BUILTIN_TO_STRING,
     PLAN_BUILTIN_TO_STRING_NOARG,
-    analyze_inline, compile, compile_comparator_stub,
+    analyze_inline, compile, compile_comparator_stub, compile_for_each_stub,
 };
