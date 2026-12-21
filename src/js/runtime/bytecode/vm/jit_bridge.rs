@@ -64,7 +64,7 @@ pub(in crate::runtime::bytecode) fn ic_slot(code_id: u64, pc: usize) -> usize {
 }
 
 /// Byte offset of the inline-cache table pointer from the VM pointer,
-/// for generated code (which holds the VM in [rsp+32]).
+/// for generated code (which holds the VM pinned in R12).
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(in crate::runtime::bytecode) fn ic_table_offset() -> i32 {
     (std::mem::offset_of!(VM, jit) + std::mem::offset_of!(super::jit_state::JitState, ic_table))

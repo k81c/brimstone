@@ -1693,3 +1693,54 @@ re-warmup to repair/survival) + 22/22 core JIT unit; all 22
 bench/realworld checksums ok under --jit-gc-stress,
 --jit-direct-gc-stress and 4MB heap; Windows msvc type-check
 passes (link/runtime unverified).
+
+## Round B2 integrated slice 1: callee-saved register pinning (2026-12-22, local unpushed)
+
+Survey item 2, first slice. Before: RCX=frame, EDX=budget, VM and
+helper-result spilled to [rsp+32]/[rsp+56]; every helper call saved
+frame+budget to stack, loaded VM from stack, and restored both from
+stack (5 memory ops), and IC walks loaded the VM pointer first.
+
+Design: helper-tier bodies pin frame in RBX, VM in R12, result in
+R13, and budget across helper calls in R14D -- callee-saved under
+both Win64 and SysV, so win64 helpers preserve them and the caller
+(SysV on Linux, Win64 on Windows) sees them restored. RCX/EDX stay
+the working frame/budget registers, so slot addressing and budget
+arithmetic are unchanged. Frame stays 72 bytes: push RBX/R12/R13/
+R14 (saved at +64/+56/+48/+40) plus sub rsp,40 (shadow space +
+scratch at +32, now the direct-link packed-exit slot); RSP stays
+16-byte aligned at helper calls. Leaf bodies are untouched (no
+frame, no callee-saved use) and still cannot accept direct links.
+A direct-link tail jump reuses the frame and pinned VM/result,
+updating only RCX/RBX and EDX. Helper sites become register moves
+(mov r14d,edx / mov rcx,r12 / ... / mov rcx,rbx / mov edx,r14d);
+IC-table loads go through [r12+table_off] directly. Inline plans
+keep their stack saves (RCX may be an inner recursive frame) but
+take VM/result from R12/R13; fusion drivers likewise. The read
+helper stencil (build.rs, codegen B and C) shrinks 60->49 bytes
+with the pinned sequence; persistent-cache key gains ABI version 2
+so pre-pinning bodies never load. Windows unwind: publish takes a
+Prologue enum (Leaf/Alloc/Pinned); Pinned emits UNWIND_INFO v1,
+11-byte prologue, UWOP_ALLOC_SMALL(40) + UWOP_PUSH_NONVOL for
+R14/R13/R12/RBX in descending offset order. New unit test pins
+sentinels in RBX/R12-R14 across a helper call and (Windows)
+virtual-unwinds the frame checking restored registers.
+
+Numbers (median of 5 interleaved vs parent 828ed0e3 binary,
+non-PGO, checksums match): bench TOTAL jit 390 -> 392 (+0.5%,
+1ms-resolution noise; fib 14->13, callLoop/methodCall/closureLoop
+flat 13/10/9), realworld TOTAL 1472 -> 1462 (-0.7%;
+closureHandlers 45->43, regexMatch 81->78, stringProcess 118->114,
+jsonTransform 166->161, callbackPipeline 75->76). With
+BRIMSTONE_JIT_DIRECT_LINK=auto: bench 395 -> 390 (-1.3%),
+realworld 1497 -> 1492 (-0.3%, callbackPipeline 101->95, mutual
+micro ~420 -> ~410). Pinning alone is roughly neutral on
+already-inlined kernels and mildly positive where helpers are
+frequent; its value is as the enabler for the frame-push slice.
+
+Tests: 120/120 JIT integration + 23/23 core JIT unit (22 + new
+pinned-frame test); all *_correct micros ok under --jit-gc-stress;
+bench/realworld checksums ok under --jit-gc-stress and
+--jit-direct-gc-stress; codegen a/b/c smoke ok; persistent cache
+store+load ok; Windows msvc type-check passes incl. tests
+(link/runtime unverified).

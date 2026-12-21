@@ -172,10 +172,10 @@ fn typed_emitters() -> String {
     e.load("left", false);
     e.load("right", true);
     out.push_str(&format!("fn c_compare_load({args}, left: i32, right: i32, smi_tag: i32, fallback: {label}) {{ {} }}\n", e.finish()));
+    // Pinned-register helper call: budget to R14D, VM from R12, three u32
+    // operands, call, frame from RBX and budget from R14D restored.
     let mut e = Emitter::default();
-    e.bytes(&[
-        0x48, 0x89, 0x4c, 0x24, 0x28, 0x89, 0x54, 0x24, 0x30, 0x48, 0x8b, 0x4c, 0x24, 0x20, 0xba,
-    ]);
+    e.bytes(&[0x41, 0x89, 0xd6, 0x4c, 0x89, 0xe1, 0xba]);
     e.i32("dest");
     e.bytes(&[0x41, 0xb8]);
     e.i32("object");
@@ -183,9 +183,7 @@ fn typed_emitters() -> String {
     e.i32("key");
     e.bytes(&[0x48, 0xb8]);
     e.i64("helper");
-    e.bytes(&[
-        0xff, 0xd0, 0x48, 0x8b, 0x4c, 0x24, 0x28, 0x8b, 0x54, 0x24, 0x30, 0x85, 0xc0,
-    ]);
+    e.bytes(&[0xff, 0xd0, 0x48, 0x89, 0xd9, 0x44, 0x89, 0xf2, 0x85, 0xc0]);
     e.branch("jz", "read_miss");
     out.push_str(&format!("fn c_read({args}, dest: i32, object: i32, key: i32, helper: i64, read_miss: {label}) {{ {} }}\n", e.finish()));
     // Branch condition checks by tag: bool tag is 0x8003, undefined
@@ -252,12 +250,14 @@ fn main() {
             generated.push_str(&format!("const B_{name}: &[u8] = &{bytes:?};\n"));
         }
     }
-    // Win64 helper call: save frame/budget, pass VM and three u32 operands,
-    // call the existing read helper, restore frame/budget, test its result.
+    // Win64 helper call with pinned registers: budget to R14D, VM from
+    // R12, three u32 operands, call the read helper, frame from RBX and
+    // budget from R14D restored, test its result. Patch offsets in the
+    // emitter are dest 7, object 13, key 19, helper 25.
     let read: &[u8] = &[
-        0x48, 0x89, 0x4c, 0x24, 0x28, 0x89, 0x54, 0x24, 0x30, 0x48, 0x8b, 0x4c, 0x24, 0x20, 0xba,
-        0, 0, 0, 0, 0x41, 0xb8, 0, 0, 0, 0, 0x41, 0xb9, 0, 0, 0, 0, 0x48, 0xb8, 0, 0, 0, 0, 0, 0,
-        0, 0, 0xff, 0xd0, 0x48, 0x8b, 0x4c, 0x24, 0x28, 0x8b, 0x54, 0x24, 0x30, 0x85, 0xc0,
+        0x41, 0x89, 0xd6, 0x4c, 0x89, 0xe1, 0xba, 0, 0, 0, 0, 0x41, 0xb8, 0, 0, 0, 0, 0x41, 0xb9,
+        0, 0, 0, 0, 0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xd0, 0x48, 0x89, 0xd9, 0x44, 0x89,
+        0xf2, 0x85, 0xc0,
     ];
     generated.push_str(&format!("const B_READ_CALL: &[u8] = &{read:?};\n"));
     let branch: &[u8] = &[
