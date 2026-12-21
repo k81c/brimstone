@@ -6871,6 +6871,81 @@ fn regexp_general_match_exec_replace() {
 }
 
 #[test]
+fn regexp_match_result_allocation() {
+    // Match-result construction: global match collects ranges
+    // then fills an exact-size dense array (empty matches share
+    // the empty singleton), general replace builds one flat
+    // string, and compiled-literal plan ops run without
+    // materializing the RegExp object. Result objects keep
+    // ordinary mutable-array semantics and property order.
+    let script = r##"
+        function check(name, cond) { if (!cond) throw Error("FAIL " + name); }
+        function eq(actual, expected, name) {
+            check(name, JSON.stringify(actual) === JSON.stringify(expected));
+        }
+        function warm(fn, n) { let r; for (let i = 0; i < (n || 2000); i++) r = fn(); return r; }
+        const text = "user@example.com, admin@test.org, hello 123-4567";
+        // Property order/descriptors and mutation of the result.
+        const m = warm(() => /(?<a>\d+)-(\d+)/d.exec(text));
+        eq(Object.keys(m), ["0", "1", "2", "index", "input", "groups", "indices"],
+           "match keys order");
+        eq(Object.keys(m.indices), ["0", "1", "2", "groups"], "indices keys order");
+        const dIndex = Object.getOwnPropertyDescriptor(m, "index");
+        check("index descriptor", dIndex.writable && dIndex.enumerable && dIndex.configurable);
+        check("groups proto null", Object.getPrototypeOf(m.groups) === null);
+        check("indices groups proto null",
+              Object.getPrototypeOf(m.indices.groups) === null);
+        eq([m.groups.a, m.indices.groups.a, m.indices[2]], ["123", [40, 43], [44, 48]],
+           "named + indices");
+        m[0] = "mutated"; m.index = -1; m.extra = 1; m.length = 1;
+        eq([m[0], m.index, m.extra, m.length], ["mutated", -1, 1, 1], "result mutable");
+        check("result is array", Array.isArray(m));
+        const mNoD = warm(() => /(\d+)/.exec(text));
+        check("no indices without d", !("indices" in mNoD));
+        check("groups undefined unnamed", mNoD.groups === undefined);
+        // Empty captures / empty global matches.
+        eq(warm(() => /(x*)/.exec("ab").slice(0)), ["", ""], "empty capture");
+        eq(warm(() => "a1b2".match(/\d*/g)), ["", "1", "", "2", ""], "empty global");
+        eq(warm(() => "abc".replace(/x*/g, "-")), "-a-b-c-", "replace empty global");
+        // Two-byte text/replacement through the flat builder.
+        eq(warm(() => "héllo 123 wörld 456".replace(/\d+/g, "ßß")),
+           "héllo ßß wörld ßß", "replace two-byte");
+        eq(warm(() => "héllo".replace(/l+/g, "😀")), "hé😀o", "replace surrogate repl");
+        eq(warm(() => "a😀b😀c".match(/😀/g)), ["😀", "😀"], "match surrogate g");
+        eq(warm(() => "a😀b".replace(/😀/, "x")), "axb", "replace surrogate text");
+        // Compiled-literal wrappers (no materialization): every op.
+        const matchW = s => s.match(/[\w.]+@[\w.]+\.\w+/g);
+        eq(warm(() => matchW(text)).length, 2, "compiled match wrapper");
+        const replaceW = s => s.replace(/\d+/g, "#");
+        eq(warm(() => replaceW(text)),
+           "user@example.com, admin@test.org, hello #-#", "compiled replace wrapper");
+        const replaceAllW = s => s.replaceAll(/\d+/g, "#");
+        eq(warm(() => replaceAllW("a1b22")), "a#b#", "compiled replaceAll wrapper");
+        const execW = s => /(?<a>\d+)-(\d+)/.exec(s);
+        eq(warm(() => execW(text)).groups.a, "123", "compiled exec wrapper named");
+        const testW = s => /\d+-\d+/.test(s);
+        eq(warm(() => testW(text)), true, "compiled test wrapper");
+        const searchW = s => s.search(/\d+-\d+/);
+        eq(warm(() => searchW(text)), 40, "compiled search wrapper");
+        // Global/sticky compiled forms stay idempotent per call.
+        const testG = s => /\d+/g.test(s);
+        let sum = 0;
+        for (let i = 0; i < 5000; i++) sum += testG("a1") ? 1 : 0;
+        check("compiled global test repeat", sum === 5000);
+        // No-match replace returns an equal string; match null.
+        eq(warm(() => "abc".replace(/\d+/g, "#")), "abc", "replace no match");
+        eq(warm(() => "abc".match(/\d+/g)), null, "match g no match");
+    "##;
+    run(script, false, false);
+    with_test_context(
+        OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(true),
+        |mut cx| {
+            eval_checked(cx, script);
+        },
+    );
+}
+
+#[test]
 fn number_format_parse_builtin_cache() {
     // Number.prototype.toFixed/toString and global
     // parseFloat/parseInt/Number/String run in the helper

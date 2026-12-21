@@ -6069,10 +6069,7 @@ fn jit_regexp_op(
             regexp_object::RegExpObject,
             rust_runtime::RuntimeFunction,
         },
-        regexp::{
-            fast_proto_guard::FastRegExpProtoGuard,
-            matcher::{Match, MatchSearch, run_matcher},
-        },
+        regexp::fast_proto_guard::FastRegExpProtoGuard,
     };
     let cx = vm.cx();
     handle_scope_guard!(cx);
@@ -6110,6 +6107,43 @@ fn jit_regexp_op(
     } else {
         regexp.flags()
     };
+    // Entry lastIndex; only integral values are handled (generic
+    // ToLength coercion otherwise).
+    let entry_last_index = jit_regexp_last_index(cx, regexp_object);
+    jit_regexp_op_inner(
+        vm,
+        text_handle,
+        arg1_handle,
+        op,
+        Some(regexp_object),
+        regexp.compiled_regexp(),
+        flags,
+        regexp.flags(),
+        entry_last_index,
+    )
+}
+
+/// Shared matcher/result construction for jit_regexp_op and the
+/// compiled-literal path. `regexp_object` is None for a fresh
+/// unobservable literal: entry lastIndex is 0 and no lastIndex
+/// write occurs. All operands arrive rooted behind handles.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+#[allow(clippy::too_many_arguments)]
+fn jit_regexp_op_inner(
+    vm: &mut VM,
+    text_handle: Handle<Value>,
+    arg1_handle: Handle<Value>,
+    op: usize,
+    regexp_object: Option<Handle<ObjectValue>>,
+    compiled: Handle<crate::runtime::regexp::compiled_regexp::CompiledRegExp>,
+    flags: crate::parser::regexp::RegExpFlags,
+    raw_flags: crate::parser::regexp::RegExpFlags,
+    entry_last_index: Option<usize>,
+) -> Option<Value> {
+    use crate::runtime::regexp::matcher::{Match, MatchSearch, run_matcher};
+    let cx = vm.cx();
+    handle_scope_guard!(cx);
+    let arg1 = *arg1_handle;
     let is_global = flags.is_global();
     let is_sticky = flags.is_sticky();
     let is_unicode = flags.has_any_unicode_flag();
@@ -6126,7 +6160,7 @@ fn jit_regexp_op(
         if (0..flat.len()).any(|i| flat.code_unit_at(i) == b'$' as u16) {
             return None;
         }
-        Some(arg1_handle.as_string())
+        Some(flat)
     } else {
         None
     };
@@ -6135,14 +6169,11 @@ fn jit_regexp_op(
     // below may GC and move the flat text.
     let text_flat = text.flatten_to_handle().ok()?;
     let text_len = text_flat.len();
-    // Entry lastIndex; only integral values are handled (generic
-    // ToLength coercion otherwise). Irrelevant unless global or
-    // sticky, except that global match/replace reset it to 0.
-    let entry_last_index = jit_regexp_last_index(cx, regexp_object);
+    // Irrelevant unless global or sticky, except that global
+    // match/replace reset it to 0.
     if (is_global || is_sticky) && entry_last_index.is_none() {
         return None;
     }
-    let compiled = regexp.compiled_regexp();
     // One builtin-exec step from `pos`: Ok(None) is no match,
     // None is a miss (matcher error; generic re-runs and throws).
     let exec_at = |pos: u32| -> Option<Option<Match>> {
@@ -6180,7 +6211,9 @@ fn jit_regexp_op(
         }
     };
     let set_last_index = |index: usize| {
-        jit_regexp_set_last_index(cx, regexp_object, index);
+        if let Some(object) = regexp_object {
+            jit_regexp_set_last_index(cx, object, index);
+        }
     };
     match op {
         // exec / test / search / non-global match: single step.
@@ -6208,25 +6241,24 @@ fn jit_regexp_op(
                 _ => match matched {
                     None => Some(Value::null()),
                     Some(match_) => {
-                        jit_build_match_object(cx, regexp, text, &match_)
+                        jit_build_match_object(cx, compiled, raw_flags, text, text_flat, &match_)
                     }
                 },
             }
         }
-        // Global match: collect full-match strings.
+        // Global match: collect full-match ranges first (no
+        // allocation per match), then build the exact-size dense
+        // result and fill it with flat substrings. Empty matches
+        // share the empty-string singleton.
         0 => {
-            let mut pieces: Vec<Handle<Value>> = Vec::new();
+            let mut ranges: Vec<(u32, u32)> = Vec::new();
             let mut pos = 0u32;
             loop {
                 let Some(match_) = exec_at(pos)? else {
                     break;
                 };
                 let capture = match_.full_capture();
-                let piece = text
-                    .substring(cx, capture.start, capture.end)
-                    .ok()?
-                    .as_string();
-                pieces.push(piece.into());
+                ranges.push((capture.start, capture.end));
                 pos = if capture.is_empty() {
                     advance(capture.end)
                 } else {
@@ -6237,17 +6269,28 @@ fn jit_regexp_op(
                 }
             }
             set_last_index(0);
-            if pieces.is_empty() {
+            if ranges.is_empty() {
                 return Some(Value::null());
             }
             let array =
-                crate::runtime::array_object::array_create(cx, pieces.len() as u64, None)
+                crate::runtime::array_object::array_create(cx, ranges.len() as u64, None)
                     .ok()?;
-            for (index, piece) in pieces.iter().enumerate() {
-                let mut dense = array.as_object().array_properties().as_dense_opt()?;
-                dense.set_unchecked(index as u32, **piece);
+            // Root the result across substring allocations; the
+            // dense storage is re-fetched per element because a
+            // substring allocation may GC and move it.
+            let array = array.as_object();
+            for (index, &(start, end)) in ranges.iter().enumerate() {
+                let piece: Value = if start == end {
+                    *cx.names.empty_string().as_string().as_value()
+                } else {
+                    // text_flat is behind a handle, so it stays
+                    // valid across the substring allocation.
+                    *text_flat.substring(cx, start, end).ok()?.as_value()
+                };
+                let mut dense = array.array_properties().as_dense_opt()?;
+                dense.set_unchecked(index as u32, piece);
             }
-            Some(*array.as_object().as_value())
+            Some(*array.as_value())
         }
         // replace / replaceAll with a $-free string replacement.
         _ => {
@@ -6281,6 +6324,19 @@ fn jit_regexp_op(
                     matches.push((capture.start, capture.end));
                 }
             }
+            // Oversized result: miss before the lastIndex write
+            // so the generic path re-runs from the entry state
+            // (and produces the length-limit RangeError when
+            // applicable).
+            let matched_len: usize = matches
+                .iter()
+                .map(|&(start, end)| (end - start) as usize)
+                .sum();
+            if text_len as usize - matched_len + matches.len() * replacement.len() as usize
+                > 16 * 1024 * 1024
+            {
+                return None;
+            }
             if is_global {
                 set_last_index(0);
             } else if is_sticky {
@@ -6289,18 +6345,44 @@ fn jit_regexp_op(
             if matches.is_empty() {
                 return Some(*text_handle);
             }
-            let mut parts: Vec<Handle<crate::runtime::string_value::StringValue>> =
-                Vec::with_capacity(matches.len() * 2 + 1);
-            let mut last = 0u32;
-            for &(start, end) in &matches {
-                parts.push(text.substring(cx, last, start).ok()?.as_string());
-                parts.push(replacement);
-                last = end;
+            // Build the result in one flat allocation from the
+            // flat text/replacement code units: no per-part
+            // substring strings and no concat rope nodes. Both
+            // flats are behind handles; the byte/unit buffer is
+            // fully copied before the single allocation, so no
+            // raw pointer crosses it.
+            use crate::common::string::StringWidth;
+            use crate::runtime::string_value::FlatString;
+            let result_len =
+                text_len as usize - matched_len + matches.len() * replacement.len() as usize;
+            if text_flat.width() == StringWidth::OneByte
+                && replacement.width() == StringWidth::OneByte
+            {
+                let text_units = text_flat.as_one_byte_slice();
+                let replacement_units = replacement.as_one_byte_slice();
+                let mut buf: Vec<u8> = Vec::with_capacity(result_len);
+                let mut last = 0usize;
+                for &(start, end) in &matches {
+                    buf.extend_from_slice(&text_units[last..start as usize]);
+                    buf.extend_from_slice(replacement_units);
+                    last = end as usize;
+                }
+                buf.extend_from_slice(&text_units[last..]);
+                let result = FlatString::from_one_byte_slice(cx, &buf).ok()?;
+                Some(Value::from(result.as_string()))
+            } else {
+                let mut buf: Vec<u16> = Vec::with_capacity(result_len);
+                let mut last = 0u32;
+                for &(start, end) in &matches {
+                    buf.extend((last..start).map(|i| text_flat.code_unit_at(i)));
+                    buf.extend((0..replacement.len()).map(|i| replacement.code_unit_at(i)));
+                    last = end;
+                }
+                buf.extend((last..text_len).map(|i| text_flat.code_unit_at(i)));
+                let code_points: Vec<u32> = buf.iter().map(|&unit| unit as u32).collect();
+                let result = FlatString::from_code_points(cx, &code_points).ok()?;
+                Some(*result.as_value())
             }
-            parts.push(text.substring(cx, last, text_len).ok()?.as_string());
-            let result =
-                crate::runtime::string_value::StringValue::concat_all(cx, &parts).ok()?;
-            Some(*result.as_value())
         }
     }
 }
@@ -6311,8 +6393,10 @@ fn jit_regexp_op(
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 fn jit_build_match_object(
     cx: Context,
-    regexp: Handle<crate::runtime::intrinsics::regexp_object::RegExpObject>,
+    compiled: Handle<crate::runtime::regexp::compiled_regexp::CompiledRegExp>,
+    flags: crate::parser::regexp::RegExpFlags,
     text: Handle<crate::runtime::string_value::StringValue>,
+    text_flat: Handle<crate::runtime::string_value::FlatString>,
     match_: &crate::runtime::regexp::matcher::Match,
 ) -> Option<Value> {
     use crate::runtime::{
@@ -6325,10 +6409,9 @@ fn jit_build_match_object(
         ordinary_object::ordinary_object_create_without_proto,
     };
     handle_scope_guard!(cx);
-    let compiled = regexp.compiled_regexp();
     let capture_groups = &match_.capture_groups;
     let full_capture = match_.full_capture();
-    let has_indices = regexp.flags().has_indices();
+    let has_indices = flags.has_indices();
     let realm = cx.current_realm();
     let mut result_array = array_create_in_realm(
         cx,
@@ -6345,7 +6428,10 @@ fn jit_build_match_object(
         cx.undefined()
     };
     result_array.init_inline_properties(&[index_value, text.into(), named_groups_object]);
-    let mut matched_group_names = std::collections::HashSet::new();
+    // Only allocated when named groups exist.
+    let mut matched_group_names = compiled
+        .has_named_capture_groups
+        .then(std::collections::HashSet::new);
     let indices_result = if has_indices {
         let indices_array = array_create(cx, capture_groups.len() as u64, None)
             .ok()?
@@ -6363,10 +6449,17 @@ fn jit_build_match_object(
     };
     for (i, capture) in capture_groups.iter().enumerate() {
         let captured_value: Handle<Value> = if let Some(capture) = capture {
-            text.substring(cx, capture.start, capture.end)
-                .ok()?
-                .as_string()
-                .into()
+            if capture.start == capture.end {
+                cx.names.empty_string().as_string().into()
+            } else {
+                // text_flat is behind a handle, so it stays valid
+                // across the substring allocation.
+                text_flat
+                    .substring(cx, capture.start, capture.end)
+                    .ok()?
+                    .as_string()
+                    .into()
+            }
         } else {
             cx.undefined()
         };
@@ -6393,7 +6486,10 @@ fn jit_build_match_object(
             let group_name_key =
                 crate::runtime::PropertyKey::string_handle(cx, group_name.as_string()).ok()?;
             let groups = named_groups_object.as_object();
-            if !matched_group_names.contains(&group_name) {
+            if !matched_group_names
+                .as_ref()
+                .is_some_and(|names| names.contains(&group_name))
+            {
                 create_data_property_or_throw(cx, groups, group_name_key, captured_value).ok()?;
                 if let Some((match_index_pair, indices_groups)) = match_index_pair {
                     let groups = indices_groups.as_object();
@@ -6406,8 +6502,10 @@ fn jit_build_match_object(
                     .ok()?;
                 }
             }
-            if !captured_value.is_undefined() {
-                matched_group_names.insert(group_name);
+            if !captured_value.is_undefined()
+                && let Some(names) = matched_group_names.as_mut()
+            {
+                names.insert(group_name);
             }
         }
     }
@@ -6424,9 +6522,14 @@ fn jit_build_match_object(
 }
 
 /// General RegExp operation on a compiled-regexp literal: the
-/// fresh RegExp object is materialized in the helper (lastIndex
-/// 0, unobservable) and the general operation runs on it. `text`
-/// is the string operand; op is the jit_regexp_op op code.
+/// fresh RegExp object is unobservable (lastIndex 0), so the
+/// shared inner operation runs directly on the CompiledRegExp
+/// constant without materializing the object or re-validating
+/// the prototype chain. `text` is the string operand; op is the
+/// jit_regexp_op op code. The caller validated the
+/// String.prototype / RegExp.prototype method identity; Symbol
+/// protocol and flag getters are not read, matching a fresh
+/// literal whose prototype chain is the realm one.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 fn jit_regexp_compiled_op(
     vm: &mut VM,
@@ -6435,28 +6538,30 @@ fn jit_regexp_compiled_op(
     arg1: Value,
     op: usize,
 ) -> Option<Value> {
-    use crate::runtime::{
-        intrinsics::regexp_object::RegExpObject,
-        regexp::compiled_regexp::CompiledRegExp,
-    };
+    use crate::runtime::regexp::compiled_regexp::CompiledRegExp;
     let cx = vm.cx();
     handle_scope_guard!(cx);
     if !text.is_string() {
         return None;
     }
-    // Root text/replacement before materializing the RegExp.
+    // Root text/replacement before any flattening allocation.
     let text_handle = text.to_handle(cx);
     let arg1_handle = arg1.to_handle(cx);
     let compiled = Value::from_raw_bits(compiled_bits)
         .to_handle(cx)
         .cast::<CompiledRegExp>();
-    let regexp = RegExpObject::new_from_compiled_regexp(cx, compiled).ok()?;
-    let regexp_value = *regexp.as_object().as_value();
-    if op == 1 || op == 5 {
-        jit_regexp_op(vm, regexp_value, *text_handle, *arg1_handle, op)
-    } else {
-        jit_regexp_op(vm, *text_handle, regexp_value, *arg1_handle, op)
-    }
+    let flags = compiled.flags;
+    jit_regexp_op_inner(
+        vm,
+        text_handle,
+        arg1_handle,
+        op,
+        None,
+        compiled,
+        flags,
+        flags,
+        Some(0),
+    )
 }
 
 /// Generated-code entry for the general RegExp inline cache
