@@ -1871,3 +1871,93 @@ ok under --jit-gc-stress; bench/realworld checksums ok under
 gc-stress and direct-gc-stress; persistent cache store+load
 ok; Windows msvc type-check passes incl. tests
 (link/runtime unverified).
+
+## Round C1 integrated: inline bump allocation (2026-12-22, local unpushed)
+
+Survey item 1. Design: the VM gains alloc_current/alloc_limit/
+alloc_epoch fields (plus cached header defaults and the singleton
+string shape), reached through the pinned R12 VM register. The
+allocation region is a 64KiB slice of the current semispace carved
+by Heap::reserve_alloc_region: the heap top advances past the whole
+region at carve time, so ordinary Rust allocation can never overlap
+it and no sync is needed at helper calls. ContextCell::gc_epoch is
+bumped by every collection; generated code compares it against
+alloc_epoch before every bump, so a region left pointing into the
+old semispace (or a replaced heap after resize) is never used. The
+unused tail is released back to the heap on segment exit when the
+heap top is still exactly the region limit; otherwise it is bounded
+dead space until the next collection. Region re-carve happens in
+the alloc slow helper, on segment entry after a collection, and in
+the string-concat helper when nearly full. Sizes are the exact
+object sizes (8-byte aligned, no size classes beyond the layouts
+themselves); partially initialized objects are never observable
+because the header/shape is written first and initialization
+completes before the next safepoint. No write barrier is needed in
+the non-generational semispace; the barrier hook point for survey
+item 11 is documented at each publication store (stores into the
+fresh young object itself stay barrier-free under a nursery).
+
+Per-site state is an alloc cache table (512 entries, keyed by code
+id+pc like the IC table, repaired through forwarding pointers on
+GC, cleared when a target dies): shape, guard BytecodeFunction
+(same function = same realm/constants, so the cached layout is
+exact), kind-specific extra pointer, packed kind+size meta. The
+slow helper jit_alloc_bytecode executes the bytecode exactly like
+the effectful helper, then fills the entry from the
+interpreter-created object after validating the layout generated
+code will reproduce, and re-carves the region. Kill switch
+BRIMSTONE_JIT_INLINE_ALLOC=0; disabled in gc_stress_test builds so
+every allocation still collects there; region size tunable via
+BRIMSTONE_JIT_ALLOC_REGION_KB. Persistent-cache ABI version 4.
+
+Slices (each committed, pros-only):
+- NewObject (<=16 inline props): header + undefined inline slots.
+  objectAlloc 33->9ms, objLit micro 135->35.
+- Closures (NewClosure/async/generator): lazy layout, function
+  constant from entry extra, scope from frame. closureAlloc
+  80->21, scopeClosure 85->17 (with scope slice).
+- Dense array literal (capacity <=32): array object + dense
+  properties block bumped contiguously (array object is 32B, the
+  writable byte sits in header padding; dense header 24B; elements
+  uninitialized as in DenseArrayProperties::new, GC visits only
+  length). arrLit 231->54, arrLit8 141->50.
+- PushLexicalScope/PushFunctionScope (slot count from the
+  scope-names constant at compile time, <=32) and DupScope
+  (slot-count validated against entry meta, wholesale copy).
+- Flat string: short (<=32) one-byte flat+flat and flat+SMI concat
+  in the numeric cold block, SMI digits generated into a stack
+  buffer, rep-movsb copy; chain adds keep the rope helper.
+  strConcat 128->34. (First version missed always: no alloc site
+  had carved a region in concat-only loops; fixed by segment-entry
+  and concat-helper re-carve.)
+
+Numbers (median of 5 interleaved A/B vs parent 9caa503c binary,
+non-PGO, checksums match): bench TOTAL jit 386->360 (-6.7%;
+objectAlloc 33->9, arrayMap 14->12, closureLoop flat 9); realworld
+TOTAL jit 1501->1377 (-8.3%; closureHandlers 46->31,
+destructuringSpread 83->58, sortObjects 184->152, stringProcess
+122->103, jsonTransform 167->149, templateLiteral 106->100,
+callbackPipeline flat 79, classInstances 53->56 noise, treeTraversal
+flat). Alloc micro TOTAL 1306->495 (-62%; classAlloc flat, construct
+is not inline). Interp bench/realworld flat within noise
+(--jit-off pays only the gc_epoch increment per collection).
+Direct-link auto: bench TOTAL 370, realworld 1345 (single runs).
+
+Tests: 121/121 JIT integration + 24/24 core JIT unit, plus new
+inline_bump_allocation_shapes_and_gc (stats-off, GC-stress, 4MB
+heap variants; 122nd integration test) and
+micro/inline_alloc_correct.js. All 25 *_correct micros ok under
+--jit-gc-stress, --jit-direct-gc-stress and 4MB heap;
+bench/realworld checksums ok under gc-stress; BRIMSTONE_JIT_GC_
+SURVIVE=0 + 4MB heap ok; Windows msvc type-check passes incl.
+tests (link/runtime unverified).
+
+Remaining: construct (`new C()`) allocation is not inline
+(classAlloc/classInstances unchanged; needs constructor-identity +
+prototype-shape guarding); callbackPipeline flat (arrow creation
+is not in a JIT-compiled allocation loop there); alloc sites inside
+inline plans/fusion still take helpers; two-byte/long concat and
+template chains keep helpers; region tail can strand up to 64KiB
+when Rust allocation interleaves; canonical short-string cache is
+bypassed by inline concat (identity unobservable, but repeated
+identical concats re-allocate instead of hitting the cache).

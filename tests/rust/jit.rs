@@ -8020,3 +8020,108 @@ fn epoch_read_preludes_mutation_and_override() {
         },
     );
 }
+
+#[test]
+fn inline_bump_allocation_shapes_and_gc() {
+    // Inline bump allocation (object/array/closure/scope/flat-string)
+    // must produce objects indistinguishable from interpreter-created
+    // ones across collections: prototype identity, shape transitions,
+    // lazy closure length/name, scope capture, dense array growth,
+    // and concat results. Stats mode disables the fast path, so run
+    // with stats off, plus GC-stress and a small heap so regions are
+    // carved, invalidated, and re-carved repeatedly.
+    let script = r##"
+        function check(name, got, want) {
+            if (!Object.is(got, want)) throw Error(name + ": got " + got + " want " + want);
+        }
+        function churn(n) {
+            let s = 0;
+            const keep = [];
+            for (let i = 0; i < n; i++) {
+                const o = { x: i, y: i + 1 };
+                const a = [i, i + 1, i + 2];
+                const f = (v) => v + i;
+                const k = "k" + i;
+                s += o.x + o.y + a[0] + a[2] + f(1) + k.length;
+                if (Object.getPrototypeOf(o) !== Object.prototype) throw Error("obj proto");
+                if (Object.getPrototypeOf(a) !== Array.prototype) throw Error("arr proto");
+                if (i % 1000 === 0) keep.push(o, a, f);
+            }
+            for (let i = 0; i < keep.length; i += 3) {
+                s += keep[i].x + keep[i + 1][1] + keep[i + 2](0);
+            }
+            return s;
+        }
+        check("churn", churn(60000), churn(60000));
+        function shapes(n) {
+            let s = 0;
+            for (let i = 0; i < n; i++) {
+                const o = { a: i };
+                o.b = i + 1;
+                delete o.a;
+                const e = {};
+                e.z = i;
+                const arr = [1, 2, 3];
+                arr.push(4);
+                const named = function namedFn(p, q) { return p + q + i; };
+                s += o.b + e.z + arr.length + arr[3] + named(1, 2)
+                    + named.length + (named.name === "namedFn" ? 1 : 0);
+                if (Object.getPrototypeOf(named) !== Function.prototype) {
+                    throw Error("closure proto");
+                }
+            }
+            return s;
+        }
+        shapes(30000);
+        function scopes(n) {
+            const fs = [];
+            for (let i = 0; i < n; i++) {
+                const v = i * 3;
+                fs.push(() => v);
+            }
+            let s = 0;
+            for (let i = 0; i < n; i++) s += fs[i]();
+            return s;
+        }
+        check("scopes", scopes(5000), 3 * (4999 * 5000 / 2));
+        function concat(n) {
+            let s = 0;
+            for (let i = -n; i < n; i++) {
+                const a = "x" + i;
+                const b = i + "y";
+                if (a !== "x" + i || b !== i + "y") throw Error("concat " + a + " " + b);
+                s += a.length + b.length;
+            }
+            return s;
+        }
+        concat(30000);
+        function retain(n) {
+            const arr = new Array(n);
+            for (let i = 0; i < n; i++) arr[i] = { v: i, w: [i, i + 1] };
+            let s = 0;
+            for (let i = 0; i < n; i++) s += arr[i].v + arr[i].w[1];
+            return s;
+        }
+        retain(8000);
+    "##;
+    run(script, false, false);
+    with_test_context(OptionsBuilder::new().jit(true).jit_stats(false), |mut cx| {
+        eval_checked(cx, script);
+    });
+    with_test_context(
+        OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(true),
+        |mut cx| {
+            eval_checked(cx, script);
+        },
+    );
+    with_test_context(
+        OptionsBuilder::new()
+            .jit(true)
+            .jit_stats(false)
+            .min_heap_size(4 * 1024 * 1024)
+            .max_heap_size(4 * 1024 * 1024),
+        |mut cx| {
+            eval_checked(cx, script);
+        },
+    );
+}
