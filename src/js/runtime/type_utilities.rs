@@ -741,6 +741,13 @@ pub fn same_value_zero(v1_handle: Handle<Value>, v2_handle: Handle<Value>) -> Al
 // Same as same_value_zero but cannot allocate. Callers must ensure that all string values passed to
 // this function are flat.
 pub fn same_value_zero_non_allocating(v1: Value, v2: Value) -> bool {
+    // Fast path: identical bit patterns are always SameValueZero-equal
+    // (same SMI, same pointer, same canonical NaN, same boolean/null/etc).
+    // This is the common case for Map/Set chain probes with a repeated key.
+    if v1.as_raw_bits() == v2.as_raw_bits() {
+        return true;
+    }
+
     // Same as same_value, but treats differently signed zeros as equal
     if v1.is_number() {
         if v2.is_number() {

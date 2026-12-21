@@ -4,7 +4,8 @@ use crate::{
         Context, EvalResult, Handle, HeapPtr, Value,
         alloc_error::AllocResult,
         collections::{
-            BsIndexMap, BsIndexMapField, HashDosResistantHasher, index_map::IndexMapInstance,
+            BsIndexMap, BsIndexMapField, HashDosResistantHasher, IndexMapEntry,
+            index_map::IndexMapInstance,
         },
         gc::{HeapItem, HeapVisitor},
         intrinsics::intrinsics::Intrinsic,
@@ -54,6 +55,14 @@ impl Handle<MapObject> {
         MapObjectMapField(*self)
     }
 
+    /// Insert or overwrite, returning whether the key was already present.
+    ///
+    /// Single probe via the entry API: an existing key is overwritten in
+    /// place even when the table is full, instead of growing and rehashing
+    /// the whole table first (the old `maybe_grow_for_insertion` order).
+    /// Growth -- and its unavoidable second probe into the new table --
+    /// happens only for a genuinely new key in a full table.
+    #[inline]
     pub fn insert(
         &self,
         cx: Context,
@@ -61,12 +70,58 @@ impl Handle<MapObject> {
         value: Handle<Value>,
     ) -> AllocResult<bool> {
         let key_handle = ValueCollectionKeyHandle::new(key)?;
+        let key = key_handle.get();
 
-        Ok(self
-            .map_data_field()
-            .maybe_grow_for_insertion(cx)?
-            .insert_without_growing(key_handle.get(), *value)
-            .is_some())
+        let mut data = self.map_data();
+        match data.entry(key) {
+            IndexMapEntry::Occupied(mut entry) => {
+                entry.insert(*value);
+                Ok(true)
+            }
+            IndexMapEntry::Vacant(entry) if entry.has_room() => {
+                entry.insert(*value);
+                Ok(false)
+            }
+            IndexMapEntry::Vacant(entry) => {
+                // Release the entry borrow; key and value are rooted by
+                // their handles across the grow.
+                drop(entry);
+                Ok(self
+                    .map_data_field()
+                    .maybe_grow_for_insertion(cx)?
+                    .insert_without_growing(key_handle.get(), *value)
+                    .is_some())
+            }
+        }
+    }
+
+    /// `Map.prototype.getOrInsert`: return the existing value for `key`, or
+    /// insert `value` and return it. Single probe when the table has room
+    /// or the key is present.
+    #[inline]
+    pub fn get_or_insert(
+        &self,
+        cx: Context,
+        key: Handle<Value>,
+        value: Handle<Value>,
+    ) -> AllocResult<Value> {
+        let key_handle = ValueCollectionKeyHandle::new(key)?;
+
+        let mut data = self.map_data();
+        match data.entry(key_handle.get()) {
+            IndexMapEntry::Occupied(entry) => Ok(*entry.value()),
+            IndexMapEntry::Vacant(entry) if entry.has_room() => {
+                entry.insert(*value);
+                Ok(*value)
+            }
+            IndexMapEntry::Vacant(entry) => {
+                drop(entry);
+                self.map_data_field()
+                    .maybe_grow_for_insertion(cx)?
+                    .insert_without_growing(key_handle.get(), *value);
+                Ok(*value)
+            }
+        }
     }
 }
 

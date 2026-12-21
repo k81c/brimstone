@@ -6,7 +6,9 @@ use crate::runtime::{
     collections::{
         BsIndexMap,
         hasher::BsBuildHasher,
-        index_map::{GcSafeEntriesIter, GcUnsafeKeysIterMut, maybe_grow_for_insertion},
+        index_map::{
+            GcSafeEntriesIter, GcUnsafeKeysIterMut, IndexMapEntry, maybe_grow_for_insertion,
+        },
     },
     gc::{HeapVisitor, IsHeapItem, WithHeapItemKind},
 };
@@ -69,6 +71,13 @@ impl<T: Eq + Hash + Clone, H: BsBuildHasher> BsIndexSet<T, H> {
     /// Assumes there is room to insert the element, silently fails to insert if set is full.
     pub fn insert_without_growing(&mut self, element: T) -> bool {
         self.0.insert_without_growing(element, ()).is_some()
+    }
+
+    /// Single-probe entry API over the inner map; see `BsIndexMap::entry`.
+    /// The vacant entry's value is `()`.
+    #[inline]
+    pub fn entry(&mut self, element: T) -> IndexMapEntry<'_, T, (), H> {
+        self.0.entry(element)
     }
 }
 

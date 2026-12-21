@@ -11,7 +11,7 @@ pub use array::{ArrayInstance, BsArray};
 pub use hash_map::{BsHashMap, BsHashMapField, HashMapInstance};
 pub use hash_set::{BsHashSet, BsHashSetField, HashSetInstance};
 pub use hasher::{FastHasher, HashDosResistantHasher};
-pub use index_map::{BsIndexMap, BsIndexMapField, IndexMapInstance};
+pub use index_map::{BsIndexMap, BsIndexMapField, IndexMapEntry, IndexMapInstance};
 pub use index_set::{BsIndexSet, BsIndexSetField, IndexSetInstance};
 pub use inline_array::InlineArray;
 pub use vec::{BsVec, BsVecField, VecInstance};

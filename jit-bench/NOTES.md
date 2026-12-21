@@ -1451,3 +1451,98 @@ realm templates (NEW item 18, startup only - unscheduled), PGO release build
 Sources: crates.io/crates/quickjs-jit, docs.rs/quickjs-jit-runtime,
 quickjs-ng.github.io internals, github.com/expo/ibex, ibex.expo.dev,
 ibex llp/0000-ibex3.explainer.md.
+
+## Round A3 integrated: Map/Set seeded hash + single-probe entry API (2026-12-22, local unpushed)
+
+Profile first: the "HashDosResistantHasher" was `SipHasher13::new()` --
+zero keys, so no hash-flooding resistance at all despite the name, while
+costing a full SipHash compression per probe. String keys paid it twice
+over: `FlatString::hash_code` is SipHash13 (DefaultHasher) fed one code
+unit at a time, then the table SipHashes that u32 again; get+set probes
+twice, JIT Set.add probed with `contains` then re-probed in the scoped
+insert path for every new element, `getOrInsert` probed twice, and
+insert-into-full-table grew+rehashed even when the key already existed
+(maybe_grow before probe). Decomp (1.2M ops/row, jit): prekeyGetSet 154,
+prekeyGet 69, prekeySetExist 69, numGetSet 148, setAddNum 128,
+getOrInsert 257.
+
+Implemented (VM changes, upstream-shaped):
+- SeededHasher replaces SipHasher13 as HashDosResistantHasher (siphasher
+  dep dropped): per-map secret 64-bit seed stored in the BsIndexMap /
+  BsHashMap header (drawn from cx.rand at creation; deterministic during
+  initial-heap setup so serialized snapshots stay reproducible and the
+  seed travels with the map, entropy-seeded afterwards, so every user
+  Map/Set gets an independent seed; unseeded FxHasher maps store zero and
+  draw nothing). State = seed, each write xor+multiply, finish is a
+  Stafford/splitmix xorshift-multiply-xorshift avalanche -- the dominant
+  single-write keys (string/object/symbol u32 hash code, number raw u64,
+  sparse index u32) hash in two multiplies. Security model documented in
+  hasher.rs: not a PRF, but standard seeded flooding resistance (Go
+  memhash shape) -- without the seed, bucket collisions cannot be
+  precomputed and do not transfer between maps; strictly stronger than
+  the previous unkeyed SipHash. Residual: initial-heap maps (module
+  cache) keep deterministic seeds, and GlobalSymbolRegistry/interned
+  strings remain on unseeded FxHasher (pre-existing, untouched).
+- String hash_code: wyhash-style multiply-fold (mum) over code units
+  packed 4-per-u64 in u16 lanes, length mixed in; one-byte and two-byte
+  spellings hash identically, short strings are one 128-bit mul-fold.
+  Deliberately unseeded (cached in heap, must agree across equal strings
+  and the serialized heap); flooding resistance comes from the table
+  seed re-mixing it. Avalanche quality + no cheap algebraic
+  multicollisions, unlike polynomial/FNV.
+- BsIndexMap::entry single-probe API (Occupied/Vacant, vacant links onto
+  the probed chain tail directly, has_room/into_key for the grow case).
+  Used by MapObject::insert/get_or_insert, SetObject::insert (existing
+  key in a full table now overwrites in place instead of growing),
+  Map.prototype.getOrInsert, and the JIT helper: Map set and Set add are
+  single-probe entry ops, Set add inserts in the fast path when there is
+  room instead of contains+scoped-insert. getOrInsertComputed still
+  re-probes after the callback, as the spec requires. insert_without_
+  growing is now implemented via entry. BsIndexSet::entry passthrough.
+- Last-entry probe cache in the index-map header (entry index in the
+  is_tombstone padding + full hash code): set-after-get (and repeated
+  has/delete/set of the same key) rehashes with the cheap seeded mix,
+  compares the hash, and validates the cached slot instead of loading
+  the bucket and walking the chain. Self-validating (slot must still be
+  occupied by an equal key), no pointer stored, so delete/clear/resize/
+  GC/snapshot need no invalidation. First version validated by equality
+  first and regressed alternating-key rows ~10% (doomed string eq with
+  shape derefs per probe); hash-fingerprint-first fixed it.
+- same_value_zero_non_allocating raw-bits fast path (identical bits are
+  always SameValueZero-equal), speeding every chain eq compare.
+
+Numbers (median of 5 interleaved A/B vs parent ad95febe, alternating
+order, all checksums match): decomp jit prekeyGetSet 154->140,
+freshGetSet 213->192, prekeyGet 69->56, prekeySetExist 69->55,
+numGetSet 148->113, setAddNum 128->99, setAddStr 139->113,
+freshUniqueInsert 381->376, prebuiltUniqueInsert 408->358,
+getOrInsert 257->237, prekeyHas 68->49, construct parity; interp rows
+-5..-19% (prekeyGetSet 316->272, setAddNum 188->168, getOrInsert
+251->209), so --jit-off improves too. mapset_decomp jit mapGetSet
+104->96, prekey 77->69, setAdd 64->50, full 299->268 (interp full
+698->680); concat interp +20% is layout noise (jit flat 29), mapIter
+jit 62->65. Adversarial-ish key micros (20k keys insert+lookup x20,
+jit): seqInt 92->77, stridedInt (i*8192) 179->162, seqStr 437->405,
+common-prefix 599->486, common-suffix 660->555, grid 759->697,
+"Aa"-repeat flood classic 797->689 -- no distribution blowups; hasher
+unit tests assert max chain <=8 / occupied >3000 for 4096 sequential,
+strided, high-bit, and grid keys in 8192 buckets across seeds, and that
+changing the seed rebuckets keys. realworld mapSetOps interp 692->669,
+jit 285->263 (-7.7%; survey estimate was 288->225-250, not reached);
+TOTAL interp 4895->4927, jit 1860->1869 (noise; numberFormat/template
+in-suite heap effects dominate the delta). bench TOTAL interp
+2013->1968, jit 403->403.
+Tests: 119/119 JIT integration + 22/22 core JIT unit + 4/4 new hasher
+unit tests; new tests/integration/built-ins/Map/
+entry_api_and_seeded_hash.js (SameValueZero, order, full-table, cache
+invalidation shapes, getOrInsertComputed, mutation/grow/clear during
+iteration, adversarial keys) passes interp/jit/--jit-gc-stress/4MB-heap
+via assert shim; mapcorrect micro (same areas + subclass/wrong
+receiver/override) passes parent/new interp/jit, gc_stress_test feature
+build, and 4MB heap; Windows msvc type-check passes (link/runtime
+unverified).
+Remaining: mapSetOps 263 -- entries destructuring pair + array-iterator
+steps, fresh-key canonical-cache lookup, iterator result allocation;
+inline probe loop in generated code (survey item 7 third leg) not done,
+helper boundary remains; header grew 16B per index map (seed + cached
+hash) and 8B per hash map.

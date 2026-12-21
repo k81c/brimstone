@@ -5565,6 +5565,7 @@ fn jit_map_set_op(
     op: usize,
 ) -> Option<Value> {
     use crate::runtime::{
+        collections::IndexMapEntry,
         intrinsics::{map_object::MapObject, set_object::SetObject},
         value::ValueCollectionKey,
     };
@@ -5604,17 +5605,20 @@ fn jit_map_set_op(
                     )),
                     1 => Some(Some(Value::bool(data.contains_key(&key)))),
                     2 => Some(Some(Value::bool(data.remove(&key)))),
-                    _ if data.num_entries_used() < data.capacity() => {
-                        data.insert_without_growing(key, arg1);
-                        Some(Some(receiver))
-                    }
-                    _ => match data.get_mut(&key) {
-                        Some(slot) => {
-                            *slot = arg1;
+                    // Single-probe entry: overwrite in place (validating
+                    // the last-entry cache after a preceding get of the
+                    // same key), insert if there is room, and only take
+                    // the scoped path for a new key in a full table.
+                    _ => match data.entry(key) {
+                        IndexMapEntry::Occupied(mut entry) => {
+                            entry.insert(arg1);
                             Some(Some(receiver))
                         }
-                        // Full table, new key: scoped path grows it.
-                        None => None,
+                        IndexMapEntry::Vacant(entry) if entry.has_room() => {
+                            entry.insert(arg1);
+                            Some(Some(receiver))
+                        }
+                        IndexMapEntry::Vacant(_) => None,
                     },
                 }
             }
@@ -5625,12 +5629,20 @@ fn jit_map_set_op(
                 match op {
                     4 => Some(Some(Value::bool(data.contains(&key)))),
                     5 => Some(Some(Value::bool(data.remove(&key)))),
-                    // Adding an already-present element never writes a
-                    // new entry, so it is safe even when the table is
-                    // full; a genuinely new element takes the scoped
-                    // path, which grows the table if needed.
-                    _ if data.contains(&key) => Some(Some(receiver)),
-                    _ => None,
+                    // Single-probe entry: previously this probed with
+                    // `contains` and then re-probed in the scoped insert
+                    // path for every new element. Now a new element
+                    // inserts here directly when the table has room; only
+                    // a new element in a full table takes the scoped
+                    // path, which grows the table.
+                    _ => match data.entry(key) {
+                        IndexMapEntry::Occupied(_) => Some(Some(receiver)),
+                        IndexMapEntry::Vacant(entry) if entry.has_room() => {
+                            entry.insert(());
+                            Some(Some(receiver))
+                        }
+                        IndexMapEntry::Vacant(_) => None,
+                    },
                 }
             }
             _ => Some(None),

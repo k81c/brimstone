@@ -6,6 +6,8 @@ use std::{
     slice,
 };
 
+use rand::Rng;
+
 use crate::runtime::{
     Context, HeapItemKind, HeapPtr,
     alloc_error::AllocResult,
@@ -22,6 +24,9 @@ use crate::runtime::{
 #[repr(C)]
 pub struct BsHashMap<K, V, H, E = ()> {
     shape: HeapPtr<Shape>,
+    /// Per-map hash seed for seeded hashers (zero for unseeded hashers);
+    /// see `BsIndexMap::hash_seed`.
+    hash_seed: u64,
     /// Extra data stored in the header, if any
     extra_data: E,
     /// Marker for the hasher type this map is specialized for
@@ -61,8 +66,9 @@ impl<K: Eq + Hash + Clone, V: Clone, H: BsBuildHasher, E> BsHashMap<K, V, H, E> 
         Ok(hash_map)
     }
 
-    pub fn init(&mut self, cx: Context, kind: HeapItemKind, capacity: usize) {
+    pub fn init(&mut self, mut cx: Context, kind: HeapItemKind, capacity: usize) {
         self.shape = cx.shapes.get(kind);
+        self.hash_seed = if H::SEEDED { cx.rand.r#gen() } else { 0 };
         self.len = 0;
 
         // Note that extra data is uninitialized, caller must initialize it if needed
@@ -211,7 +217,7 @@ impl<K: Eq + Hash + Clone, V: Clone, H: BsBuildHasher, E> BsHashMap<K, V, H, E> 
         K: Borrow<Q>,
         Q: Eq + Hash + ?Sized,
     {
-        let mut hasher = H::build_hasher(self.shape);
+        let mut hasher = H::build_hasher(self.hash_seed);
         key.borrow().hash(&mut hasher);
         hasher.finish() as usize
     }

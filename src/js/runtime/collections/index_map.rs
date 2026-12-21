@@ -1,9 +1,12 @@
 use std::{
+    cell::Cell,
     hash::{Hash, Hasher},
     marker::PhantomData,
     mem::size_of,
     slice,
 };
+
+use rand::Rng;
 
 use crate::runtime::{
     Context, Handle, HeapItemKind, HeapPtr,
@@ -26,6 +29,28 @@ pub struct BsIndexMap<K, V, H> {
     /// moved to during a resize. Tombstone objects are used to update iterators that point to the
     /// tombstone.
     is_tombstone: bool,
+    /// Entry index of the most recent successful lookup/insert, or
+    /// `NO_CACHED_ENTRY`, together with that key's full hash code in
+    /// `last_hash_code`. This makes the common `set(k, get(k) + 1)` pattern
+    /// (and repeated same-key has/delete) a single probe: the second
+    /// operation rehashes (now a two-multiply seeded mix) and, on a hash
+    /// match, validates the cached slot directly instead of loading the
+    /// bucket and walking the chain with an equality compare per entry.
+    /// Checking the hash first means a different key costs one integer
+    /// compare, not a doomed equality check. The cache is self-validating
+    /// -- it is only used when the slot is still occupied by an equal key --
+    /// so deletions, clears, and reinsertions need no explicit invalidation
+    /// (entry indices are stable until a resize, and a resize builds a
+    /// fresh map). It stores no pointer, so GC and serialized-heap
+    /// snapshots need no special handling. The index fits in the header
+    /// padding next to `is_tombstone`.
+    last_entry_index: Cell<u32>,
+    /// Per-map hash seed for seeded hashers (zero for unseeded hashers).
+    /// Stored in the header so it travels with the map across GC moves and
+    /// serialized-heap snapshots; see `collections::hasher::SeededHasher`.
+    hash_seed: u64,
+    /// Hash code of the key cached in `last_entry_index`.
+    last_hash_code: Cell<u64>,
     /// Number of entries currently inserted, excluding deleted entries
     num_occupied: usize,
     /// Number of deleted entries
@@ -39,19 +64,23 @@ pub struct BsIndexMap<K, V, H> {
     /// This requires that the map is non-empty, so we must not create any empty maps.
     indices: InlineArray<usize>,
     /// Array of entries in insertion order. Must have the same capacity as the indices array.
-    _entries: [Entry<K, V>; 1],
+    _entries: [EntrySlot<K, V>; 1],
 }
 
 const EMPTY_INDEX: usize = usize::MAX;
 
+/// Sentinel for `last_entry_index` meaning no entry is cached. Entry indices
+/// at or above this are simply never cached.
+const NO_CACHED_ENTRY: u32 = u32::MAX;
+
 /// Entries hold the entry index of the next entry in the chain. The last entry in the chain is
 /// marked by EMPTY_INDEX.
-enum Entry<K, V> {
+enum EntrySlot<K, V> {
     Deleted { chain: usize },
-    Occupied(OccupiedEntry<K, V>),
+    Occupied(OccupiedSlot<K, V>),
 }
 
-struct OccupiedEntry<K, V> {
+struct OccupiedSlot<K, V> {
     key: K,
     value: V,
     chain: usize,
@@ -65,13 +94,16 @@ impl<K: Eq + Hash + Clone, V: Clone, H: BsBuildHasher> BsIndexMap<K, V, H> {
 
     // Public interface
 
-    pub fn new(cx: Context, kind: HeapItemKind, capacity: usize) -> AllocResult<HeapPtr<Self>> {
+    pub fn new(mut cx: Context, kind: HeapItemKind, capacity: usize) -> AllocResult<HeapPtr<Self>> {
         // Size of a dense array with the given capacity, in bytes
         let size = Self::calculate_size_in_bytes(capacity);
         let mut hash_map = cx.alloc_uninit_with_size::<Self>(size)?;
 
         hash_map.shape = cx.shapes.get(kind);
         hash_map.is_tombstone = false;
+        hash_map.last_entry_index = Cell::new(NO_CACHED_ENTRY);
+        hash_map.last_hash_code = Cell::new(0);
+        hash_map.hash_seed = if H::SEEDED { cx.rand.r#gen() } else { 0 };
         hash_map.num_occupied = 0;
         hash_map.num_deleted = 0;
 
@@ -163,7 +195,7 @@ impl<K: Eq + Hash + Clone, V: Clone, H: BsBuildHasher> BsIndexMap<K, V, H> {
             None => false,
             Some(entry_index) => {
                 let entry = self.get_entry_unchecked_mut(entry_index);
-                *entry = Entry::Deleted { chain: entry.as_occupied_mut().chain };
+                *entry = EntrySlot::Deleted { chain: entry.as_occupied_mut().chain };
 
                 self.num_occupied -= 1;
                 self.num_deleted += 1;
@@ -175,13 +207,15 @@ impl<K: Eq + Hash + Clone, V: Clone, H: BsBuildHasher> BsIndexMap<K, V, H> {
 
     /// Remove all entries from this map.
     pub fn clear(&mut self) {
+        self.last_entry_index.set(NO_CACHED_ENTRY);
+
         // Clear indices array
         self.indices.init_with(self.capacity(), EMPTY_INDEX);
 
         // Mark all used entries as deleted so that iterators that are in flight will skip over them
         let num_entries_used = self.num_entries_used();
         for entry in &mut self.entries_as_slice_mut()[..num_entries_used] {
-            *entry = Entry::Deleted { chain: EMPTY_INDEX };
+            *entry = EntrySlot::Deleted { chain: EMPTY_INDEX };
         }
 
         self.num_occupied = 0;
@@ -258,7 +292,7 @@ impl<K: Eq + Hash + Clone, V: Clone, H: BsBuildHasher> BsIndexMap<K, V, H> {
     // Entries accessors
 
     #[inline]
-    fn entries_as_ptr(&self) -> *const Entry<K, V> {
+    fn entries_as_ptr(&self) -> *const EntrySlot<K, V> {
         let entries_byte_offset = Self::entries_byte_offset(self.capacity());
         unsafe {
             (self as *const _ as *const u8)
@@ -274,31 +308,31 @@ impl<K: Eq + Hash + Clone, V: Clone, H: BsBuildHasher> BsIndexMap<K, V, H> {
 
     #[inline]
     fn entries_byte_size(capacity: usize) -> usize {
-        size_of::<Entry<K, V>>() * capacity
+        size_of::<EntrySlot<K, V>>() * capacity
     }
 
     #[inline]
-    fn entries_as_slice(&self) -> &[Entry<K, V>] {
+    fn entries_as_slice(&self) -> &[EntrySlot<K, V>] {
         unsafe { std::slice::from_raw_parts(self.entries_as_ptr(), self.capacity()) }
     }
 
     #[inline]
-    fn entries_as_slice_mut(&mut self) -> &mut [Entry<K, V>] {
+    fn entries_as_slice_mut(&mut self) -> &mut [EntrySlot<K, V>] {
         unsafe { std::slice::from_raw_parts_mut(self.entries_as_ptr().cast_mut(), self.capacity()) }
     }
 
     #[inline]
-    fn get_entry_unchecked(&self, entry_index: usize) -> &Entry<K, V> {
+    fn get_entry_unchecked(&self, entry_index: usize) -> &EntrySlot<K, V> {
         unsafe { self.entries_as_slice().get_unchecked(entry_index) }
     }
 
     #[inline]
-    fn get_entry_unchecked_mut(&mut self, entry_index: usize) -> &mut Entry<K, V> {
+    fn get_entry_unchecked_mut(&mut self, entry_index: usize) -> &mut EntrySlot<K, V> {
         unsafe { self.entries_as_slice_mut().get_unchecked_mut(entry_index) }
     }
 
     #[inline]
-    fn set_entry_unchecked(&mut self, entry_index: usize, entry: Entry<K, V>) {
+    fn set_entry_unchecked(&mut self, entry_index: usize, entry: EntrySlot<K, V>) {
         unsafe {
             *self.entries_as_slice_mut().get_unchecked_mut(entry_index) = entry;
         }
@@ -319,9 +353,46 @@ impl<K: Eq + Hash + Clone, V: Clone, H: BsBuildHasher> BsIndexMap<K, V, H> {
 
     #[inline]
     fn key_hash_code(&self, key: &K) -> usize {
-        let mut hasher = H::build_hasher(self.shape);
+        let mut hasher = H::build_hasher(self.hash_seed);
         key.hash(&mut hasher);
         hasher.finish() as usize
+    }
+
+    /// Validate the last-entry cache for a key with the given hash code,
+    /// returning its entry index if the cached slot is still occupied by an
+    /// equal key. The hash compare comes first so that probing a different
+    /// key costs one integer compare rather than an equality check.
+    #[inline]
+    fn cached_index(&self, key: &K, hash_code: usize) -> Option<usize> {
+        if self.last_hash_code.get() != hash_code as u64 {
+            return None;
+        }
+
+        let cached = self.last_entry_index.get();
+        if cached == NO_CACHED_ENTRY {
+            return None;
+        }
+
+        let entry_index = cached as usize;
+        if entry_index >= self.num_entries_used() {
+            return None;
+        }
+
+        match self.get_entry_unchecked(entry_index) {
+            EntrySlot::Occupied(entry) if entry.key == *key => Some(entry_index),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn cache_index(&self, entry_index: usize, hash_code: usize) {
+        if entry_index < NO_CACHED_ENTRY as usize
+            && (self.last_entry_index.get() != entry_index as u32
+                || self.last_hash_code.get() != hash_code as u64)
+        {
+            self.last_entry_index.set(entry_index as u32);
+            self.last_hash_code.set(hash_code as u64);
+        }
     }
 
     /// Return the index of the key if the key is present in the map, otherwise return None.
@@ -334,6 +405,10 @@ impl<K: Eq + Hash + Clone, V: Clone, H: BsBuildHasher> BsIndexMap<K, V, H> {
         }
 
         let hash_code = self.key_hash_code(key);
+        if let Some(entry_index) = self.cached_index(key, hash_code) {
+            return Some(entry_index);
+        }
+
         let hash_index = self.hash_index(hash_code);
         let mut current_entry_index = self.get_index_unchecked(hash_index);
 
@@ -344,17 +419,101 @@ impl<K: Eq + Hash + Clone, V: Clone, H: BsBuildHasher> BsIndexMap<K, V, H> {
             }
 
             match self.get_entry_unchecked(current_entry_index) {
-                Entry::Occupied(entry) => {
+                EntrySlot::Occupied(entry) => {
                     if entry.key == *key {
+                        self.cache_index(current_entry_index, hash_code);
                         return Some(current_entry_index);
                     }
 
                     current_entry_index = entry.chain;
                 }
-                Entry::Deleted { chain } => {
+                EntrySlot::Deleted { chain } => {
                     current_entry_index = *chain;
                 }
             }
+        }
+    }
+
+    /// Single-probe entry API, in the style of `std::collections::hash_map::Entry`.
+    ///
+    /// Probes once (or validates the last-entry cache) and returns either the
+    /// occupied slot for `key` or a vacant slot that can be filled without
+    /// hashing or probing again. This replaces get-then-insert and
+    /// contains-then-insert pairs, which previously paid two hashes and two
+    /// chain walks -- and, via `maybe_grow_for_insertion`, could even grow
+    /// and rehash the whole table for a key that was already present.
+    ///
+    /// A vacant entry does not guarantee room: check `VacantEntry::has_room`
+    /// before inserting, and if the table is full recover the key with
+    /// `VacantEntry::into_key`, grow, and insert into the new table (the one
+    /// case where a second probe is unavoidable). The returned entry borrows
+    /// the map mutably, so no allocation or user code may run while it is
+    /// held; callers that must run user code between lookup and insert
+    /// (e.g. `Map.prototype.getOrInsertComputed`) cannot use it across that
+    /// boundary and must re-probe, as the spec requires anyway.
+    #[inline(always)]
+    pub fn entry(&mut self, key: K) -> IndexMapEntry<'_, K, V, H> {
+        // An empty map has no buckets to probe; report vacant with no bucket
+        // so the caller grows first (has_room is false at capacity 0).
+        if self.capacity() == 0 {
+            return IndexMapEntry::Vacant(VacantEntry {
+                map: self,
+                key,
+                hash_code: 0,
+                hash_index: 0,
+                tail_entry_index: None,
+            });
+        }
+
+        let hash_code = self.key_hash_code(&key);
+        if let Some(entry_index) = self.cached_index(&key, hash_code) {
+            let entry = self.get_entry_unchecked_mut(entry_index).as_occupied_mut();
+            return IndexMapEntry::Occupied(OccupiedEntry { entry });
+        }
+
+        let hash_index = self.hash_index(hash_code);
+        let mut current_entry_index = self.get_index_unchecked(hash_index);
+
+        if current_entry_index == EMPTY_INDEX {
+            return IndexMapEntry::Vacant(VacantEntry {
+                map: self,
+                key,
+                hash_code,
+                hash_index,
+                tail_entry_index: None,
+            });
+        }
+
+        // Follow the chain until we hit the key or the end of the chain,
+        // remembering the tail so a vacant insert can link onto it directly.
+        // Each step copies out what it needs so no borrow of the map is held
+        // across the return of an entry that borrows the map itself.
+        loop {
+            let (is_match, next_entry_index) =
+                match self.get_entry_unchecked(current_entry_index) {
+                    EntrySlot::Deleted { chain } => (false, *chain),
+                    EntrySlot::Occupied(entry) => (entry.key == key, entry.chain),
+                };
+
+            if is_match {
+                self.cache_index(current_entry_index, hash_code);
+                let entry = self
+                    .get_entry_unchecked_mut(current_entry_index)
+                    .as_occupied_mut();
+                return IndexMapEntry::Occupied(OccupiedEntry { entry });
+            }
+
+            if next_entry_index == EMPTY_INDEX {
+                return IndexMapEntry::Vacant(VacantEntry {
+                    map: self,
+                    key,
+                    hash_code,
+                    hash_index,
+                    tail_entry_index: Some(current_entry_index),
+                });
+            }
+
+            current_entry_index = next_entry_index;
         }
     }
 
@@ -364,58 +523,15 @@ impl<K: Eq + Hash + Clone, V: Clone, H: BsBuildHasher> BsIndexMap<K, V, H> {
     /// Assumes there is room to insert a key value pair, silently fails to insert if map is full.
     #[inline]
     pub fn insert_without_growing(&mut self, key: K, value: V) -> Option<V> {
-        let hash_code = self.key_hash_code(&key);
-        let hash_index = self.hash_index(hash_code);
-        let mut current_entry_index = self.get_index_unchecked(hash_index);
-        let next_empty_entry_index = self.num_entries_used();
-
-        if current_entry_index == EMPTY_INDEX {
-            // Very first entry with this hash index. Write index of the new entry as it will be the
-            // start of the chain.
-            self.set_index_unchecked(hash_index, next_empty_entry_index);
-        } else {
-            // Follow the chain until we hit the key or an empty index
-            loop {
-                match self.get_entry_unchecked_mut(current_entry_index) {
-                    Entry::Deleted { chain } => {
-                        // Found the end of the chain, so set old end to new entry
-                        let next_entry_index = *chain;
-                        if next_entry_index == EMPTY_INDEX {
-                            *chain = next_empty_entry_index;
-                            break;
-                        }
-
-                        current_entry_index = next_entry_index;
-                    }
-                    Entry::Occupied(entry) => {
-                        // Key is already present, so overwrite it and don't change order
-                        if entry.key == key {
-                            let old_value = std::mem::replace(&mut entry.value, value);
-                            return Some(old_value);
-                        }
-
-                        // Found the end of the chain, so set old end to new entry
-                        let next_entry_index = entry.chain;
-                        if next_entry_index == EMPTY_INDEX {
-                            entry.chain = next_empty_entry_index;
-                            break;
-                        }
-
-                        current_entry_index = next_entry_index;
-                    }
+        match self.entry(key) {
+            IndexMapEntry::Occupied(mut entry) => Some(entry.insert(value)),
+            IndexMapEntry::Vacant(entry) => {
+                if entry.has_room() {
+                    entry.insert(value);
                 }
+                None
             }
         }
-
-        // Add new entry to end of entries array
-        self.set_entry_unchecked(
-            next_empty_entry_index,
-            Entry::Occupied(OccupiedEntry { key, value, chain: EMPTY_INDEX }),
-        );
-        self.num_occupied += 1;
-
-        // Did not overwrite an entry
-        None
     }
 
     /// Given a tombstone and a next index for that tombstone, return the new map and the new next
@@ -430,11 +546,115 @@ impl<K: Eq + Hash + Clone, V: Clone, H: BsBuildHasher> BsIndexMap<K, V, H> {
             .entries_as_slice()
             .iter()
             .take(*next_entry_index)
-            .filter(|entry| matches!(entry, Entry::Occupied(_)))
+            .filter(|entry| matches!(entry, EntrySlot::Occupied(_)))
             .count();
 
         // Each tombstone contains a pointer to the new map
         tombstone_map.get_new_map_ptr()
+    }
+}
+
+/// Result of `BsIndexMap::entry`: a single probe's outcome.
+pub enum IndexMapEntry<'a, K, V, H> {
+    Occupied(OccupiedEntry<'a, K, V>),
+    Vacant(VacantEntry<'a, K, V, H>),
+}
+
+/// An occupied slot from `BsIndexMap::entry`.
+pub struct OccupiedEntry<'a, K, V> {
+    entry: &'a mut OccupiedSlot<K, V>,
+}
+
+impl<K, V> OccupiedEntry<'_, K, V> {
+    #[inline]
+    pub fn key(&self) -> &K {
+        &self.entry.key
+    }
+
+    #[inline]
+    pub fn value(&self) -> &V {
+        &self.entry.value
+    }
+
+    #[inline]
+    pub fn value_mut(&mut self) -> &mut V {
+        &mut self.entry.value
+    }
+
+    /// Overwrite the value, returning the previous one. Iteration order is
+    /// unchanged, matching `Map.prototype.set` on an existing key.
+    #[inline]
+    pub fn insert(&mut self, value: V) -> V {
+        std::mem::replace(&mut self.entry.value, value)
+    }
+}
+
+/// A vacant slot from `BsIndexMap::entry`. Inserting links the new entry
+/// onto the probed chain directly, with no second hash or probe.
+pub struct VacantEntry<'a, K, V, H> {
+    map: &'a mut BsIndexMap<K, V, H>,
+    key: K,
+    hash_code: usize,
+    hash_index: usize,
+    /// Last entry in the bucket's chain, or None if the bucket is empty.
+    tail_entry_index: Option<usize>,
+}
+
+impl<'a, K: Eq + Hash + Clone, V: Clone, H: BsBuildHasher> VacantEntry<'a, K, V, H> {
+    #[inline]
+    pub fn key(&self) -> &K {
+        &self.key
+    }
+
+    /// Whether the table has room for a new entry without growing.
+    #[inline]
+    pub fn has_room(&self) -> bool {
+        self.map.num_entries_used() < self.map.capacity()
+    }
+
+    /// Recover the key, releasing the borrow of the map. Used when the
+    /// table must grow before inserting.
+    #[inline]
+    pub fn into_key(self) -> K {
+        self.key
+    }
+
+    /// Insert the value for this entry's key, returning a mutable reference
+    /// to it. The caller must have checked `has_room` first (growing the
+    /// table instead if it is full); inserting into a full table would write
+    /// past the entries array.
+    #[inline(always)]
+    pub fn insert(self, value: V) -> &'a mut V {
+        debug_assert!(self.has_room(), "VacantEntry::insert on a full table");
+        let map = self.map;
+        let next_empty_entry_index = map.num_entries_used();
+
+        // Link the new entry into its bucket chain.
+        match self.tail_entry_index {
+            None => map.set_index_unchecked(self.hash_index, next_empty_entry_index),
+            Some(tail_entry_index) => {
+                match map.get_entry_unchecked_mut(tail_entry_index) {
+                    EntrySlot::Deleted { chain } => *chain = next_empty_entry_index,
+                    EntrySlot::Occupied(entry) => entry.chain = next_empty_entry_index,
+                }
+            }
+        }
+
+        map.set_entry_unchecked(
+            next_empty_entry_index,
+            EntrySlot::Occupied(OccupiedSlot {
+                key: self.key,
+                value,
+                chain: EMPTY_INDEX,
+            }),
+        );
+        map.num_occupied += 1;
+        map.cache_index(next_empty_entry_index, self.hash_code);
+
+        &mut map
+            .get_entry_unchecked_mut(next_empty_entry_index)
+            .as_occupied_mut()
+            .value
     }
 }
 
@@ -594,17 +814,17 @@ pub trait BsIndexMapField<I: IndexMapInstance> {
     }
 }
 
-impl<K, V> Entry<K, V> {
-    fn as_occupied(&self) -> &OccupiedEntry<K, V> {
-        if let Entry::Occupied(entry) = self {
+impl<K, V> EntrySlot<K, V> {
+    fn as_occupied(&self) -> &OccupiedSlot<K, V> {
+        if let EntrySlot::Occupied(entry) = self {
             entry
         } else {
             unreachable!()
         }
     }
 
-    fn as_occupied_mut(&mut self) -> &mut OccupiedEntry<K, V> {
-        if let Entry::Occupied(entry) = self {
+    fn as_occupied_mut(&mut self) -> &mut OccupiedSlot<K, V> {
+        if let EntrySlot::Occupied(entry) = self {
             entry
         } else {
             unreachable!()
@@ -612,7 +832,7 @@ impl<K, V> Entry<K, V> {
     }
 }
 
-pub struct GcUnsafeEntriesIter<'a, K, V>(slice::Iter<'a, Entry<K, V>>);
+pub struct GcUnsafeEntriesIter<'a, K, V>(slice::Iter<'a, EntrySlot<K, V>>);
 
 impl<K: Clone, V: Clone> Iterator for GcUnsafeEntriesIter<'_, K, V> {
     type Item = (K, V);
@@ -622,18 +842,18 @@ impl<K: Clone, V: Clone> Iterator for GcUnsafeEntriesIter<'_, K, V> {
         loop {
             match self.0.next() {
                 // Found an entry
-                Some(Entry::Occupied(entry)) => {
+                Some(EntrySlot::Occupied(entry)) => {
                     return Some((entry.key.clone(), entry.value.clone()));
                 }
                 // Reached the end of the entries slice
                 None => return None,
-                Some(Entry::Deleted { .. }) => {}
+                Some(EntrySlot::Deleted { .. }) => {}
             }
         }
     }
 }
 
-pub struct GcUnsafeEntriesIterMut<'a, K, V>(slice::IterMut<'a, Entry<K, V>>);
+pub struct GcUnsafeEntriesIterMut<'a, K, V>(slice::IterMut<'a, EntrySlot<K, V>>);
 
 impl<'a, K: Clone, V: Clone> Iterator for GcUnsafeEntriesIterMut<'a, K, V> {
     type Item = (&'a mut K, &'a mut V);
@@ -643,18 +863,18 @@ impl<'a, K: Clone, V: Clone> Iterator for GcUnsafeEntriesIterMut<'a, K, V> {
         loop {
             match self.0.next() {
                 // Found an entry
-                Some(Entry::Occupied(entry)) => {
+                Some(EntrySlot::Occupied(entry)) => {
                     return Some((&mut entry.key, &mut entry.value));
                 }
                 // Reached the end of the entries slice
                 None => return None,
-                Some(Entry::Deleted { .. }) => {}
+                Some(EntrySlot::Deleted { .. }) => {}
             }
         }
     }
 }
 
-pub struct GcUnsafeKeysIter<'a, K, V>(slice::Iter<'a, Entry<K, V>>);
+pub struct GcUnsafeKeysIter<'a, K, V>(slice::Iter<'a, EntrySlot<K, V>>);
 
 impl<K: Clone, V: Clone> Iterator for GcUnsafeKeysIter<'_, K, V> {
     type Item = K;
@@ -664,18 +884,18 @@ impl<K: Clone, V: Clone> Iterator for GcUnsafeKeysIter<'_, K, V> {
         loop {
             match self.0.next() {
                 // Found an entry
-                Some(Entry::Occupied(entry)) => {
+                Some(EntrySlot::Occupied(entry)) => {
                     return Some(entry.key.clone());
                 }
                 // Reached the end of the entries array
                 None => return None,
-                Some(Entry::Deleted { .. }) => {}
+                Some(EntrySlot::Deleted { .. }) => {}
             }
         }
     }
 }
 
-pub struct GcUnsafeKeysIterMut<'a, K, V>(slice::IterMut<'a, Entry<K, V>>);
+pub struct GcUnsafeKeysIterMut<'a, K, V>(slice::IterMut<'a, EntrySlot<K, V>>);
 
 impl<'a, K: Clone, V: Clone> Iterator for GcUnsafeKeysIterMut<'a, K, V> {
     type Item = &'a mut K;
@@ -685,12 +905,12 @@ impl<'a, K: Clone, V: Clone> Iterator for GcUnsafeKeysIterMut<'a, K, V> {
         loop {
             match self.0.next() {
                 // Found an entry
-                Some(Entry::Occupied(entry)) => {
+                Some(EntrySlot::Occupied(entry)) => {
                     return Some(&mut entry.key);
                 }
                 // Reached the end of the entries array
                 None => return None,
-                Some(Entry::Deleted { .. }) => {}
+                Some(EntrySlot::Deleted { .. }) => {}
             }
         }
     }
@@ -738,10 +958,10 @@ impl<K: Eq + Hash + Clone, V: Clone, H: BsBuildHasher> Iterator for GcSafeEntrie
 
         while current_entry_index < self.map.num_entries_used() {
             match self.map.get_entry_unchecked(current_entry_index) {
-                Entry::Deleted { .. } => {
+                EntrySlot::Deleted { .. } => {
                     current_entry_index += 1;
                 }
-                Entry::Occupied(entry) => {
+                EntrySlot::Occupied(entry) => {
                     self.next_entry_index = current_entry_index + 1;
                     return Some((entry.key.clone(), entry.value.clone()));
                 }

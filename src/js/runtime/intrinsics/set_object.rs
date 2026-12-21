@@ -3,7 +3,10 @@ use crate::{
     runtime::{
         Context, EvalResult, Handle, HeapPtr, Value,
         alloc_error::AllocResult,
-        collections::{BsIndexSet, BsIndexSetField, HashDosResistantHasher, IndexSetInstance},
+        collections::{
+            BsIndexSet, BsIndexSetField, HashDosResistantHasher, IndexMapEntry,
+            IndexSetInstance,
+        },
         gc::{HeapItem, HeapVisitor},
         intrinsics::intrinsics::Intrinsic,
         object_value::ObjectValue,
@@ -71,13 +74,27 @@ impl Handle<SetObject> {
         SetObjectSetField(*self)
     }
 
+    /// Insert, returning whether the element was already present.
+    /// Single probe via the entry API; see `MapObject::insert`.
+    #[inline]
     pub fn insert(&self, cx: Context, item: Handle<Value>) -> AllocResult<bool> {
         let item_handle = ValueCollectionKeyHandle::new(item)?;
 
-        Ok(self
-            .set_data_field()
-            .maybe_grow_for_insertion(cx)?
-            .insert_without_growing(item_handle.get()))
+        let mut data = self.set_data_ptr();
+        match data.entry(item_handle.get()) {
+            IndexMapEntry::Occupied(_) => Ok(true),
+            IndexMapEntry::Vacant(entry) if entry.has_room() => {
+                entry.insert(());
+                Ok(false)
+            }
+            IndexMapEntry::Vacant(entry) => {
+                drop(entry);
+                Ok(self
+                    .set_data_field()
+                    .maybe_grow_for_insertion(cx)?
+                    .insert_without_growing(item_handle.get()))
+            }
+        }
     }
 }
 

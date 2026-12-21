@@ -1,10 +1,9 @@
 use std::{
     cell::Cell,
     cmp::Ordering,
-    collections::hash_map::DefaultHasher,
     convert::TryFrom,
     fmt::{self, Write},
-    hash::{self, Hash, Hasher},
+    hash::{self},
     mem::{align_of, size_of},
     num::NonZeroU32,
     ptr::copy_nonoverlapping,
@@ -1081,6 +1080,91 @@ impl FlatString {
     }
 }
 
+/// Deterministic string hash code, cached on the flat string.
+///
+/// Replaces SipHash13 (via `DefaultHasher`) fed one code unit at a time,
+/// which cost a full SipHash compression even for a two-character key --
+/// paid by every fresh string used as a Map/Set/property key. This is a
+/// wyhash-style multiply-fold (`mum`) mix over code units packed four to a
+/// `u64` in little-endian `u16` lanes: a short string is a single 128-bit
+/// multiply-fold, longer strings one per four code units. Packing by code
+/// unit (not by storage byte) makes one-byte and two-byte spellings of the
+/// same string hash identically, as equality requires; the length is mixed
+/// in so trailing zero code units cannot alias a shorter string.
+///
+/// The hash code is intentionally *not* seeded: it is cached in the heap
+/// object and must agree between equal strings created at different times
+/// (and between the serialized initial heap and runtime strings, which are
+/// built by the same code). Hash-flooding resistance for Map/Set does not
+/// rely on this value being secret -- the table hash re-mixes it with a
+/// per-map secret seed (see `collections::hasher::SeededHasher`). What this
+/// hash must provide is avalanche quality (so all 32 bits are usable) and
+/// resistance to cheap algebraic multicollisions, which the multiply-fold
+/// mix gives and a polynomial/FNV-style hash would not.
+fn compute_hash_code(string: HeapPtr<FlatString>) -> NonZeroU32 {
+    #[inline]
+    fn mum_mix(a: u64, b: u64) -> u64 {
+        let product = (a as u128).wrapping_mul(b as u128);
+        (product as u64) ^ ((product >> 64) as u64)
+    }
+
+    const SEED: u64 = 0xa076_1d64_78bd_642f;
+    const MIX_1: u64 = 0xe703_7ed1_a0b4_28db;
+    const MIX_2: u64 = 0x8ebc_6af0_9c88_c6e3;
+
+    let len = string.len() as u64;
+    let mut hash = SEED ^ len;
+
+    match string.width() {
+        StringWidth::OneByte => {
+            let bytes = string.as_one_byte_slice();
+            let mut chunks = bytes.chunks_exact(4);
+            for chunk in &mut chunks {
+                let packed = chunk[0] as u64
+                    | (chunk[1] as u64) << 16
+                    | (chunk[2] as u64) << 32
+                    | (chunk[3] as u64) << 48;
+                hash = mum_mix(hash ^ MIX_1, packed ^ MIX_2);
+            }
+            let remainder = chunks.remainder();
+            if !remainder.is_empty() {
+                let mut packed = 0u64;
+                for (i, &byte) in remainder.iter().enumerate() {
+                    packed |= (byte as u64) << (16 * i);
+                }
+                hash = mum_mix(hash ^ MIX_1, packed ^ MIX_2);
+            }
+        }
+        StringWidth::TwoByte => {
+            let units = string.as_two_byte_slice();
+            let mut chunks = units.chunks_exact(4);
+            for chunk in &mut chunks {
+                let packed = chunk[0] as u64
+                    | (chunk[1] as u64) << 16
+                    | (chunk[2] as u64) << 32
+                    | (chunk[3] as u64) << 48;
+                hash = mum_mix(hash ^ MIX_1, packed ^ MIX_2);
+            }
+            let remainder = chunks.remainder();
+            if !remainder.is_empty() {
+                let mut packed = 0u64;
+                for (i, &unit) in remainder.iter().enumerate() {
+                    packed |= (unit as u64) << (16 * i);
+                }
+                hash = mum_mix(hash ^ MIX_1, packed ^ MIX_2);
+            }
+        }
+    }
+
+    // Final avalanche so the truncated low 32 bits are as strong as the
+    // high bits. The empty string skips the loop and still mixes here.
+    hash = mum_mix(hash ^ MIX_2, len ^ MIX_1);
+
+    // Truncate hash code, making sure it is nonzero
+    let hash_code = (hash ^ (hash >> 32)) as u32;
+    NonZeroU32::try_from(hash_code).unwrap_or(NonZeroU32::new(1).unwrap())
+}
+
 impl HeapPtr<FlatString> {
     #[inline]
     pub fn as_string(&self) -> HeapPtr<StringValue> {
@@ -1092,19 +1176,8 @@ impl HeapPtr<FlatString> {
             Some(hash_code) => hash_code,
             // Lazily compute and cache hash code
             None => {
-                let mut hasher = DefaultHasher::new();
-
-                for code_unit in self.iter_code_units() {
-                    code_unit.hash(&mut hasher);
-                }
-
-                // Truncate hash code, making sure it is nonzero
-                let hash_code = hasher.finish() as u32;
-                let hash_code =
-                    NonZeroU32::try_from(hash_code).unwrap_or(NonZeroU32::new(1).unwrap());
-
+                let hash_code = compute_hash_code(*self);
                 self.hash_code.set(Some(hash_code));
-
                 hash_code
             }
         }

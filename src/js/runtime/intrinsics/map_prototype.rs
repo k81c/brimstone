@@ -142,15 +142,10 @@ impl MapPrototype {
         let key = arguments.get(cx, 0);
         let value = arguments.get(cx, 1);
 
-        // May allocate
-        let map_key = ValueCollectionKey::from(key)?;
-
-        if let Some(existing_value) = map.map_data().get(&map_key) {
-            Ok(existing_value.to_handle(cx))
-        } else {
-            map.insert(cx, key, value)?;
-            Ok(value)
-        }
+        // Single probe: existing value, or insert and return `value`.
+        // May allocate (string flattening, table growth).
+        let result = map.get_or_insert(cx, key, value)?;
+        Ok(result.to_handle(cx))
     }}
 
     runtime_fn! {
