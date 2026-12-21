@@ -7729,3 +7729,44 @@ fn named_store_function_compiles_non_stats() {
         );
     });
 }
+
+#[test]
+fn planless_inline_site_last_cache() {
+    // A call site whose callee has no inline plan (step calls its
+    // callback argument) is recorded once and then skipped via the
+    // last-planless-site cache. Changing the callee at the same
+    // site afterwards must still record and mature a plan, and
+    // template Add chains (rope-preferring concat helper) must
+    // keep exact contents.
+    let script = r##"
+        function check(name, cond) { if (!cond) throw Error("FAIL " + name); }
+        function step(v, cb) { cb(v + 1); }
+        let out = 0;
+        for (let k = 0; k < 2000; k++) {
+            let v = k;
+            for (let i = 0; i < 100; i++) step(v, (x) => { v = x * 2 - 1; });
+            out += v % 100003;
+        }
+        check("chain " + out, out === 99937455);
+        function leaf(x) { return x * 3 + 1; }
+        let f = step;
+        let s = 0;
+        for (let i = 0; i < 100000; i++) s += f(i, (x) => x);
+        check("step result undefined", Number.isNaN(s));
+        f = leaf;
+        let t = 0;
+        for (let i = 0; i < 100000; i++) t += f(i);
+        check("leaf after switch " + t, t === 14999950000);
+        let str = "";
+        for (let i = 0; i < 1000; i++) str += `a${i}b${"x" + i}c\n`;
+        check("template chain length " + str.length, str.length === 10780);
+        check("template chain tail", str.endsWith("a999bx999c\n"));
+    "##;
+    run(script, false, false);
+    with_test_context(
+        OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(true),
+        |mut cx| {
+            eval_checked(cx, script);
+        },
+    );
+}

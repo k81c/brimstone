@@ -5868,7 +5868,7 @@ mod x64 {
         let nonleaf = direct_gc || has_helper || collect_stats || direct_link;
         // Persistent cache: helper identity is the position in this
         // list, constructed identically on store and load.
-        let helper_identities: [i64; 29] = [
+        let helper_identities: [i64; 30] = [
             read_helper as *const () as i64,
             index_helper as *const () as i64,
             scope_helper as *const () as i64,
@@ -5898,6 +5898,7 @@ mod x64 {
             jit_bridge::jit_number_call as *const () as i64,
             jit_bridge::jit_to_string_fast as *const () as i64,
             jit_bridge::jit_string_add as *const () as i64,
+            jit_bridge::jit_string_add_chain as *const () as i64,
         ];
         let cache_key = {
             static EXE: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
@@ -6041,6 +6042,9 @@ mod x64 {
                 // Add with a string operand takes the dedicated
                 // concat helper before the numeric slow path.
                 string_add: bool,
+                // Result feeds the next Add (template chain):
+                // rope instead of short flat copy.
+                string_chain: bool,
             },
             NumberHelper {
                 label: dynasmrt::DynamicLabel,
@@ -9610,6 +9614,14 @@ mod x64 {
                     dest: reg(0)?,
                     lhs: reg(1)?,
                     string_add: op == 3 && numeric_miss.is_some(),
+                    string_chain: op == 3
+                        && instructions.get(index + 1).is_some_and(
+                            |(next, _, _)| {
+                                next.opcode() == OpCode::Add
+                                    && next.get_raw_operand_signed(1)
+                                        == instr.get_raw_operand_signed(0)
+                            },
+                        ),
                     rhs: if immediate {
                         Ok(Value::number(instr.get_raw_operand_signed(2) as i32).as_raw_bits()
                             as i64)
@@ -9961,7 +9973,7 @@ mod x64 {
                         dynasm!(ops ; mov eax, pc as i32 ; jmp =>shared);
                     }
                 }
-                ColdBlock::Numeric { label, fallback, dest, lhs, rhs, op, after, string_add } => {
+                ColdBlock::Numeric { label, fallback, dest, lhs, rhs, op, after, string_add, string_chain } => {
                     dynasm!(ops ; =>label);
                     if string_add && let Err(rhs_slot) = rhs {
                         // String concatenation (template chains,
@@ -9998,7 +10010,11 @@ mod x64 {
                             ; mov rcx, QWORD [rsp+32] ; mov edx, dest
                             ; mov r8d, lhs ; mov r9d, rhs_slot
                             );
-                        let helper = jit_bridge::jit_string_add as *const () as i64;
+                        let helper = if string_chain {
+                            jit_bridge::jit_string_add_chain as *const () as i64
+                        } else {
+                            jit_bridge::jit_string_add as *const () as i64
+                        };
                         call_helper!(helper);
                         dynasm!(ops
                             ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]

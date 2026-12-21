@@ -903,6 +903,33 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_string_add(
     lhs: i32,
     rhs: i32,
 ) -> u32 {
+    unsafe { jit_string_add_inner(vm, dest, lhs, rhs, false) }
+}
+
+/// Add whose result feeds the next Add (template-literal
+/// chains): prefer a rope node over a short flat copy. The
+/// flat copy is allocation + memcpy garbage that the next
+/// concat immediately discards, and under heap pressure from
+/// prior work that garbage is what triggers collections
+/// inside the chain; a rope node is the interpreter's shape.
+/// The single-Add key shape (`"k" + i`) keeps the flat path,
+/// where flattening would otherwise be paid at first probe.
+pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_string_add_chain(
+    vm: *mut VM,
+    dest: i32,
+    lhs: i32,
+    rhs: i32,
+) -> u32 {
+    unsafe { jit_string_add_inner(vm, dest, lhs, rhs, true) }
+}
+
+unsafe fn jit_string_add_inner(
+    vm: *mut VM,
+    dest: i32,
+    lhs: i32,
+    rhs: i32,
+    prefer_rope: bool,
+) -> u32 {
     let vm = unsafe { &mut *vm };
     let cx = vm.cx();
     let _scope = JitHelperHandleScope::new(cx, std::ptr::null_mut());
@@ -928,7 +955,10 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_string_add(
         *right_handle.as_value()
     } else if right_handle.len() == 0 {
         *left_handle.as_value()
-    } else if let Some(flat) = jit_short_flat_concat(cx, *left_handle.as_value(), *right_handle.as_value()) {
+    } else if !prefer_rope
+        && let Some(flat) =
+            jit_short_flat_concat(cx, *left_handle.as_value(), *right_handle.as_value())
+    {
         flat
     } else {
         match crate::runtime::string_value::StringValue::concat(
@@ -2821,6 +2851,9 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
     };
     let closure_addr = closure.function_ptr().as_ptr().addr();
     let key = (base, offset as usize);
+    if vm.jit.last_planless_inline_site == Some((base, offset as usize, closure_addr)) {
+        return;
+    }
     // Callback fusion recording (Phase 1 map, Phase 2 the rest).
     // The callee is the builtin; the callback is argv[0].
     if with_receiver && (1..=2).contains(&argc) {
@@ -2958,6 +2991,15 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
                 },
             );
         }
+    }
+    if vm
+        .jit
+        .inline_sites
+        .get(&key)
+        .is_some_and(|site| site.plan.is_none())
+    {
+        vm.jit.last_planless_inline_site =
+            Some((base, offset as usize, closure_addr));
     }
     if just_matured {
         vm.jit.invalidate_code_keep_inline_plans();

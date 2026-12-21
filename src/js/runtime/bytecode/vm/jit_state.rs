@@ -287,6 +287,15 @@ pub(super) struct JitState {
     pub(super) link_recorded_return: Option<(u64, usize, u64)>,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) inline_sites: rustc_hash::FxHashMap<(usize, usize), InlineSite>,
+    /// Last call site recorded with no inline plan
+    /// (caller bytecode base, pc, callee function): repeat
+    /// calls there skip the site hashmap lookup in
+    /// record_inline_site. Planless is stable for a given
+    /// callee/argc, and the count it skips only feeds plan
+    /// maturation. Cleared on GC with the sites themselves,
+    /// since the raw addresses may be reused afterwards.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) last_planless_inline_site: Option<(usize, usize, usize)>,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) fusion_sites: rustc_hash::FxHashMap<(usize, usize), FusionSite>,
     /// Whole-cache invalidations performed to install matured
@@ -373,6 +382,8 @@ impl JitState {
             link_recorded_return: None,
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             inline_sites: rustc_hash::FxHashMap::default(),
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+            last_planless_inline_site: None,
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             fusion_sites: rustc_hash::FxHashMap::default(),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -523,6 +534,7 @@ impl JitState {
         self.string_units.fill(None);
         self.smi_strings.fill(None);
         self.inline_sites.clear();
+        self.last_planless_inline_site = None;
         self.fusion_sites.clear();
         self.strkey_table.fill(StrKeyEntry::default());
         self.plan_builtin_cache.fill(PlanBuiltinCacheEntry::default());
