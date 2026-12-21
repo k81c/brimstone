@@ -8969,6 +8969,23 @@ mod x64 {
                                     .unwrap_or(true)
                         })
                     };
+                    // Push-scope slot count is fixed by the scope-names
+                    // constant, resolved at compile time.
+                    let push_scope_slots = match instr.opcode() {
+                        OpCode::PushLexicalScope | OpCode::PushFunctionScope => {
+                            let index = instr.get_raw_operand_unsigned(0) as usize;
+                            function.constant_table_ptr().and_then(|table| {
+                                let value = table.get_constant(index);
+                                value.is::<crate::runtime::scope_names::ScopeNames>().then(|| {
+                                    value
+                                        .as_pointer()
+                                        .cast::<crate::runtime::scope_names::ScopeNames>()
+                                        .len()
+                                })
+                            })
+                        }
+                        _ => None,
+                    };
                     let alloc_site = inline_alloc
                         && tier.is_none()
                         && !collect_stats
@@ -8976,14 +8993,30 @@ mod x64 {
                         && instructions.get(index + 1).is_some()
                         && match instr.opcode() {
                             OpCode::NewObject => instr.get_raw_operand_unsigned(1) <= 16,
+                            OpCode::NewArray => instr.get_raw_operand_unsigned(1) <= 32,
                             OpCode::NewClosure
                             | OpCode::NewAsyncClosure
                             | OpCode::NewGenerator
                             | OpCode::NewAsyncGenerator => true,
+                            OpCode::PushLexicalScope | OpCode::PushFunctionScope => {
+                                push_scope_slots.is_some_and(|slots| slots <= 32)
+                            }
+                            OpCode::DupScope => true,
                             _ => false,
                         };
                     if alloc_site {
-                        let dest = reg(0)?;
+                        let is_scope = matches!(
+                            instr.opcode(),
+                            OpCode::PushLexicalScope | OpCode::PushFunctionScope
+                        );
+                        let is_dup_scope = instr.opcode() == OpCode::DupScope;
+                        let scope_slot =
+                            (crate::runtime::bytecode::stack_frame::SCOPE_SLOT_INDEX * 8) as i32;
+                        let dest = if is_scope || is_dup_scope {
+                            scope_slot
+                        } else {
+                            reg(0)?
+                        };
                         let successor_pc = instructions[index + 1].1;
                         let slow = ops.new_dynamic_label();
                         let entry_off = (jit_bridge::alloc_slot(id, pc) * 40) as i32;
@@ -9009,15 +9042,36 @@ mod x64 {
                         let inline_base =
                             crate::runtime::object_value::OBJECT_INLINE_PROPERTIES_OFFSET as i32;
                         let is_object = instr.opcode() == OpCode::NewObject;
+                        let is_array = instr.opcode() == OpCode::NewArray;
                         let num_properties = if is_object {
+                            instr.get_raw_operand_unsigned(1) as i32
+                        } else {
+                            0
+                        };
+                        let capacity = if is_array {
                             instr.get_raw_operand_unsigned(1) as i32
                         } else {
                             0
                         };
                         let scope_off =
                             crate::runtime::bytecode::function::CLOSURE_SCOPE_OFFSET as i32;
-                        let size = if is_object {
+                        let array_object_size =
+                            crate::runtime::array_object::ARRAY_OBJECT_SIZE as i32;
+                        let dense_header =
+                            crate::runtime::array_properties::DENSE_ARRAY_HEADER_SIZE as i32;
+                        let scope_slots = push_scope_slots.unwrap_or(0) as i32;
+                        let scope_data_off =
+                            crate::runtime::scope::SCOPE_SLOTS_DATA_OFFSET as i32;
+                        let size = if is_scope {
+                            scope_data_off + scope_slots * 8
+                        } else if is_object {
                             inline_base + num_properties * 8
+                        } else if is_array {
+                            if capacity == 0 {
+                                array_object_size
+                            } else {
+                                array_object_size + dense_header + capacity * 8
+                            }
                         } else {
                             scope_off + 8
                         };
@@ -9033,17 +9087,99 @@ mod x64 {
                             ; mov rax, QWORD [r12+cx_off]
                             ; mov rax, QWORD [rax+gc_epoch_off]
                             ; cmp QWORD [r12+epoch_off], rax ; jne =>slow
-                            ; mov r11, QWORD [r12+cur_off]
-                            ; lea rax, [r11+size]
-                            ; cmp rax, QWORD [r12+limit_off] ; ja =>slow
-                            ; mov QWORD [r12+cur_off], rax
+                            ; mov r11, QWORD [r12+cur_off]);
+                        if is_dup_scope {
+                            // Size and slot count come from the entry
+                            // meta; the source scope must match the
+                            // cached slot count exactly.
+                            let slots_len_off =
+                                crate::runtime::scope::SCOPE_SLOTS_LEN_OFFSET as i32;
+                            dynasm!(ops
+                                ; mov r8, QWORD [rcx+scope_slot]
+                                ; mov eax, DWORD [r10+32]
+                                ; mov r9d, eax ; shr r9d, BYTE 24
+                                ; cmp QWORD [r8+slots_len_off], r9 ; jne =>slow
+                                ; shr eax, BYTE 8 ; and eax, 0xffff
+                                ; lea rax, [r11+rax]
+                                ; cmp rax, QWORD [r12+limit_off] ; ja =>slow
+                                ; mov QWORD [r12+cur_off], rax);
+                        } else {
+                            dynasm!(ops
+                                ; lea rax, [r11+size]
+                                ; cmp rax, QWORD [r12+limit_off] ; ja =>slow
+                                ; mov QWORD [r12+cur_off], rax);
+                        }
+                        if is_scope || is_dup_scope {
+                            // Scope header: shape first, then kind,
+                            // parent, scope names, object, slot count
+                            // and undefined slots (dup-scope copies the
+                            // source scope wholesale below instead).
+                            let kind_off = crate::runtime::scope::SCOPE_KIND_OFFSET as i32;
+                            let parent_off = crate::runtime::scope::SCOPE_PARENT_OFFSET as i32;
+                            let names_off = crate::runtime::scope::SCOPE_NAMES_OFFSET as i32;
+                            let object_off = crate::runtime::scope::SCOPE_OBJECT_OFFSET as i32;
+                            let slots_len_off =
+                                crate::runtime::scope::SCOPE_SLOTS_LEN_OFFSET as i32;
+                            if is_dup_scope {
+                                let copy_loop = ops.new_dynamic_label();
+                                let copy_done = ops.new_dynamic_label();
+                                dynasm!(ops
+                                    ; mov r8, QWORD [rcx+scope_slot]
+                                    ; mov eax, DWORD [r10+32]
+                                    ; shr eax, BYTE 8 ; and eax, 0xffff
+                                    ; xor r9d, r9d
+                                    ; =>copy_loop
+                                    ; cmp r9, rax ; jae =>copy_done
+                                    ; mov r10, QWORD [r8+r9]
+                                    ; mov QWORD [r11+r9], r10
+                                    ; add r9, BYTE 8
+                                    ; jmp =>copy_loop
+                                    ; =>copy_done);
+                            } else {
+                                let kind_byte = match instr.opcode() {
+                                    OpCode::PushLexicalScope => {
+                                        crate::runtime::scope::ScopeKind::Lexical as i8
+                                    }
+                                    _ => crate::runtime::scope::ScopeKind::Function as i8,
+                                };
+                                dynasm!(ops
+                                    ; mov rax, QWORD [r10+8]
+                                    ; mov QWORD [r11], rax
+                                    ; mov QWORD [r11+8], 0
+                                    ; mov BYTE [r11+kind_off], kind_byte
+                                    ; mov rax, QWORD [rcx+scope_slot]
+                                    ; mov QWORD [r11+parent_off], rax
+                                    ; mov rax, QWORD [r10+24]
+                                    ; mov QWORD [r11+names_off], rax
+                                    ; mov QWORD [r11+object_off], 0
+                                    ; mov eax, scope_slots
+                                    ; mov QWORD [r11+slots_len_off], rax);
+                                if scope_slots > 0 {
+                                    dynasm!(ops ; mov rax, QWORD undefined_bits);
+                                    for slot in 0..scope_slots {
+                                        let at = scope_data_off + slot * 8;
+                                        dynasm!(ops ; mov QWORD [r11+at], rax);
+                                    }
+                                }
+                            }
+                        } else {
+                        dynasm!(ops
                             ; mov rax, QWORD [r10+8]
                             ; mov QWORD [r11], rax
                             ; mov rax, QWORD [r12+named_off]
-                            ; mov QWORD [r11+named_field], rax
-                            ; mov rax, QWORD [r12+array_off]
-                            ; mov QWORD [r11+array_field], rax
-                            ; mov QWORD [r11+hash_field], 0);
+                            ; mov QWORD [r11+named_field], rax);
+                        if is_array && capacity > 0 {
+                            // Array properties block follows the array
+                            // object in the same bump allocation.
+                            dynasm!(ops
+                                ; lea rax, [r11+array_object_size]
+                                ; mov QWORD [r11+array_field], rax);
+                        } else {
+                            dynasm!(ops
+                                ; mov rax, QWORD [r12+array_off]
+                                ; mov QWORD [r11+array_field], rax);
+                        }
+                        dynasm!(ops ; mov QWORD [r11+hash_field], 0);
                         if num_properties > 0 {
                             dynasm!(ops ; mov rax, QWORD undefined_bits);
                             for slot in 0..num_properties {
@@ -9051,17 +9187,40 @@ mod x64 {
                                 dynasm!(ops ; mov QWORD [r11+at], rax);
                             }
                         }
-                        if !is_object {
+                        if is_array {
+                            // is_length_writable byte plus padding, then
+                            // the dense block: shape (entry extra),
+                            // length 0, capacity. Elements stay
+                            // uninitialized exactly as in
+                            // DenseArrayProperties::new; GC visits only
+                            // `length` of them.
+                            let writable_off =
+                                crate::runtime::array_object::ARRAY_LENGTH_WRITABLE_OFFSET
+                                    as i32;
+                            dynasm!(ops ; mov DWORD [r11+writable_off], 1);
+                            if capacity > 0 {
+                                let dense_len_off = array_object_size
+                                    + crate::runtime::array_properties::DENSE_ARRAY_LEN_OFFSET
+                                        as i32;
+                                let dense_cap_off = array_object_size
+                                    + crate::runtime::array_properties::DENSE_ARRAY_CAPACITY_OFFSET
+                                        as i32;
+                                dynasm!(ops
+                                    ; mov rax, QWORD [r10+24]
+                                    ; mov QWORD [r11+array_object_size], rax
+                                    ; mov QWORD [r11+dense_len_off], 0
+                                    ; mov eax, capacity
+                                    ; mov QWORD [r11+dense_cap_off], rax);
+                            }
+                        } else if !is_object {
                             // Lazy closure: function constant from the
                             // alloc entry, current scope from the frame.
-                            let scope_slot =
-                                (crate::runtime::bytecode::stack_frame::SCOPE_SLOT_INDEX * 8)
-                                    as i32;
                             dynasm!(ops
                                 ; mov rax, QWORD [r10+24]
                                 ; mov QWORD [r11+function_off], rax
                                 ; mov rax, QWORD [rcx+scope_slot]
                                 ; mov QWORD [r11+scope_off], rax);
+                        }
                         }
                         dynasm!(ops
                             ; mov QWORD [rcx+dest], r11

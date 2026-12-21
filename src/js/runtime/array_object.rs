@@ -41,6 +41,10 @@ extend_object! {
 pub const ARRAY_LENGTH_WRITABLE_OFFSET: usize =
     std::mem::offset_of!(ArrayObject, is_length_writable);
 
+/// Total array object size with no inline properties (the writable
+/// byte sits in the header padding, so this is not writable+8).
+pub const ARRAY_OBJECT_SIZE: usize = std::mem::size_of::<ArrayObject>();
+
 pub enum ArrayCreateShape {
     Default,
     Common(CommonShape),

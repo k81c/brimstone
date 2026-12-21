@@ -2537,9 +2537,101 @@ fn jit_fill_alloc_entry<W: Width>(
                 _pad: 0,
             }
         }
+        OpCode::NewArray => {
+            // Dense array literal: array object plus its dense
+            // properties block, bumped contiguously. Extra carries
+            // the dense properties shape (zero for capacity 0, where
+            // the shared default array properties are used).
+            let instr = unsafe { operands.cast::<NewArrayInstruction<W>>().read_unaligned() };
+            let capacity = instr.capacity().value().to_usize();
+            let value = vm.read_register(instr.dest());
+            if !value.is_object() {
+                return false;
+            }
+            let object = value.as_object();
+            let shape = object.shape_ptr();
+            let object_size = crate::runtime::array_object::ARRAY_OBJECT_SIZE;
+            if shape.kind() != HeapItemKind::ArrayObject
+                || shape.is_map_mode()
+                || shape.inline_properties_capacity() != 0
+                || shape.object_byte_size() != object_size
+                || object.array_properties_length() != 0
+            {
+                return false;
+            }
+            let (extra, size) = if capacity == 0 {
+                (0, object_size)
+            } else {
+                let Some(dense) = object.array_properties().as_dense_opt() else {
+                    return false;
+                };
+                if dense.len() != 0
+                    || crate::runtime::gc::HeapItem::byte_size(dense)
+                        != crate::runtime::array_properties::DENSE_ARRAY_HEADER_SIZE
+                            + capacity * 8
+                {
+                    return false;
+                }
+                (
+                    dense.shape_ptr().as_ptr().addr(),
+                    object_size
+                        + crate::runtime::array_properties::DENSE_ARRAY_HEADER_SIZE
+                        + capacity * 8,
+                )
+            };
+            AllocEntry {
+                key: (code_id << 32) | pc as u64,
+                shape: shape.as_ptr().addr(),
+                guard,
+                extra,
+                meta: ALLOC_KIND_ARRAY | ((size as u32) << 8),
+                _pad: 0,
+            }
+        }
+        OpCode::PushLexicalScope | OpCode::PushFunctionScope | OpCode::DupScope => {
+            // The new scope is the frame's current scope after
+            // execution. Extra carries the scope-names constant for
+            // pushes; dup-scope copies the current scope wholesale
+            // and needs no extra. Meta packs size and slot count so
+            // generated dup-scope can validate the source scope.
+            let scope = vm.scope();
+            let expected_kind = match opcode {
+                OpCode::PushLexicalScope => Some(crate::runtime::scope::ScopeKind::Lexical),
+                OpCode::PushFunctionScope => Some(crate::runtime::scope::ScopeKind::Function),
+                _ => None,
+            };
+            if expected_kind.is_some_and(|kind| scope.kind() != kind)
+                || scope.num_slots() > 255
+            {
+                return false;
+            }
+            let size = crate::runtime::scope::Scope::calculate_size_in_bytes(scope.num_slots());
+            if size
+                != crate::runtime::scope::SCOPE_SLOTS_DATA_OFFSET + scope.num_slots() * 8
+                || size > 0xffff
+            {
+                return false;
+            }
+            AllocEntry {
+                key: (code_id << 32) | pc as u64,
+                shape: scope.shape_ptr().as_ptr().addr(),
+                guard,
+                extra: if expected_kind.is_some() {
+                    scope.scope_names_ptr().as_ptr().addr()
+                } else {
+                    0
+                },
+                meta: if expected_kind.is_some() {
+                    ALLOC_KIND_SCOPE
+                } else {
+                    ALLOC_KIND_DUP_SCOPE
+                } | ((size as u32) << 8)
+                    | ((scope.num_slots() as u32) << 24),
+                _pad: 0,
+            }
+        }
         _ => return false,
     };
-    let _ = (ALLOC_KIND_ARRAY, ALLOC_KIND_SCOPE, ALLOC_KIND_DUP_SCOPE);
     vm.jit.alloc_table[alloc_slot(code_id, pc)] = entry;
     vm.jit.stats.alloc_slow_fills += 1;
     true

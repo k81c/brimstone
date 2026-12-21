@@ -39,6 +39,13 @@ pub struct Scope {
 pub(crate) const SCOPE_PARENT_OFFSET: usize = std::mem::offset_of!(Scope, parent);
 pub(crate) const SCOPE_SLOTS_DATA_OFFSET: usize =
     std::mem::offset_of!(Scope, slots) + std::mem::size_of::<usize>();
+/// Remaining field offsets for inline scope allocation in generated
+/// code. The kind byte sits in the padding after the shape pointer;
+/// generated code zeroes the whole word before writing it.
+pub(crate) const SCOPE_KIND_OFFSET: usize = std::mem::offset_of!(Scope, kind);
+pub(crate) const SCOPE_NAMES_OFFSET: usize = std::mem::offset_of!(Scope, scope_names);
+pub(crate) const SCOPE_OBJECT_OFFSET: usize = std::mem::offset_of!(Scope, object);
+pub(crate) const SCOPE_SLOTS_LEN_OFFSET: usize = std::mem::offset_of!(Scope, slots);
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum ScopeKind {
@@ -147,6 +154,11 @@ impl Scope {
     #[inline]
     pub fn kind(&self) -> ScopeKind {
         self.kind
+    }
+
+    #[inline]
+    pub fn shape_ptr(&self) -> HeapPtr<Shape> {
+        self.shape
     }
 
     #[inline]

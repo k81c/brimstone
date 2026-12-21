@@ -456,6 +456,16 @@ pub struct DenseArrayProperties {
 
 const DENSE_ARRAY_DATA_OFFSET: usize = std::mem::offset_of!(DenseArrayProperties, array);
 
+/// Dense array properties header size / field offsets for JIT
+/// generated code (inline array allocation): shape at 0, length at
+/// `DENSE_ARRAY_LEN_OFFSET`, capacity (InlineArray length) at
+/// `DENSE_ARRAY_CAPACITY_OFFSET`, elements at the header size.
+pub(crate) const DENSE_ARRAY_HEADER_SIZE: usize =
+    DENSE_ARRAY_DATA_OFFSET + std::mem::size_of::<usize>();
+pub(crate) const DENSE_ARRAY_LEN_OFFSET: usize = std::mem::offset_of!(DenseArrayProperties, len);
+pub(crate) const DENSE_ARRAY_CAPACITY_OFFSET: usize =
+    std::mem::offset_of!(DenseArrayProperties, array);
+
 impl DenseArrayProperties {
     pub fn new(cx: Context, capacity: u32) -> AllocResult<HeapPtr<DenseArrayProperties>> {
         // Size of a dense array with the given capacity, in bytes
@@ -471,6 +481,11 @@ impl DenseArrayProperties {
 
     fn calculate_size_in_bytes(capacity: usize) -> usize {
         DENSE_ARRAY_DATA_OFFSET + InlineArray::<Value>::calculate_size_in_bytes(capacity)
+    }
+
+    #[inline]
+    pub fn shape_ptr(&self) -> HeapPtr<Shape> {
+        self.shape
     }
 
     #[inline]
