@@ -325,10 +325,13 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_get_named_property
             return 0;
         }
         let location = ObjectValue::cached_location(def.location);
-        let value = prototype.lookup_cached_location_unchecked(location);
         let Ok(guard) = prototype.request_own_validity_guard(cx) else {
             return 0;
         };
+        // Guard allocation may GC: re-derive shape/value from the
+        // rooted prototype instead of stale raw copies.
+        let shape = prototype.shape_ptr();
+        let value = prototype.lookup_cached_location_unchecked(location);
         let code_id = site >> 20;
         let pc = (site & 0xf_ffff) as usize;
         // One way: the entry lives at the site's exact slot
@@ -925,7 +928,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_string_add(
         *right_handle.as_value()
     } else if right_handle.len() == 0 {
         *left_handle.as_value()
-    } else if let Some(flat) = jit_short_flat_concat(cx, left_string, right_string) {
+    } else if let Some(flat) = jit_short_flat_concat(cx, *left_handle.as_value(), *right_handle.as_value()) {
         flat
     } else {
         match crate::runtime::string_value::StringValue::concat(
@@ -1356,6 +1359,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_set_string_propert
         Ok(name) => name,
         Err(_) => return 0,
     };
+    let fp = state.fp() as *mut u8;
     let receiver_value = unsafe { *(fp.offset(object as isize) as *const Value) };
     if !receiver_value.is_object() {
         return 0;
@@ -1505,6 +1509,10 @@ fn strkey_transition_fill(
         }
     }
     let cx = state.cx();
+    // Root shape/name/key before guard/define allocations.
+    let shape_handle = shape.to_handle();
+    let name_handle = name.to_handle();
+    let key_handle = key.to_handle(cx);
     let mut receiver_handle = receiver.to_handle();
     let guard = match receiver_handle.request_prototype_validity_guard(cx) {
         Ok(guard) => guard.map_or(0, |guard| guard.inner_ptr()),
@@ -1518,13 +1526,13 @@ fn strkey_transition_fill(
         return 0;
     }
     let mut receiver = receiver_value.as_object();
-    if !receiver.shape_ptr().ptr_eq(&shape) {
+    if !receiver.shape_ptr().ptr_eq(&*shape_handle) {
         return 0;
     }
-    let mut shape_handle = shape.to_handle();
+    let mut shape_handle = shape_handle;
     let (new_shape, location) = match shape_handle.define_own_property(
         cx,
-        key.to_handle(cx),
+        key_handle,
         crate::runtime::property::DEFAULT_DATA_PROPERTY_FLAGS,
     ) {
         Ok(result) => result,
@@ -1544,12 +1552,13 @@ fn strkey_transition_fill(
         }
     };
     // Re-read receiver/value after possible allocation in define.
+    let fp = state.fp() as *mut u8;
     let receiver_value = unsafe { *(fp.offset(object_slot as isize) as *const Value) };
     if !receiver_value.is_object() {
         return 0;
     }
     receiver = receiver_value.as_object();
-    if !receiver.shape_ptr().ptr_eq(&shape) {
+    if !receiver.shape_ptr().ptr_eq(&*shape_handle) {
         return 0;
     }
     let value = unsafe { *(fp.offset(value_slot as isize) as *const Value) };
@@ -1567,10 +1576,10 @@ fn strkey_transition_fill(
         receiver.set_shape(new_shape);
         receiver.set_inline_property_unchecked((location_bits & 0xffff) as usize, value);
     }
-    let slot = strkey_slot(shape.as_ptr().addr(), name);
+    let slot = strkey_slot(shape_handle.as_ptr().addr(), *name_handle);
     state.jit.strkey_table[slot] = super::jit_state::StrKeyEntry {
-        shape: shape.as_ptr().addr(),
-        name: name.as_ptr().addr(),
+        shape: shape_handle.as_ptr().addr(),
+        name: name_handle.as_ptr().addr(),
         location: location_bits,
         writable: true,
         new_shape: new_shape.as_ptr().addr(),
@@ -3346,9 +3355,14 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_builtin_call(
         JitHelperHandleScope::new(unsafe { &*vm }.cx(), std::ptr::null_mut());
     let vm = unsafe { &mut *vm };
     let cx = vm.cx();
-    let receiver = Value::from_raw_bits(receiver_bits);
-    let arg0 = Value::from_raw_bits(arg0_bits);
-    let arg1 = Value::from_raw_bits(arg1_bits);
+    // Root operands: a first op attempt may allocate (flatten)
+    // and miss, and the fallback attempt must not reuse stale
+    // raw copies. Op calls below re-derive from these handles.
+    let receiver_handle = Value::from_raw_bits(receiver_bits).to_handle(cx);
+    let arg0_handle = Value::from_raw_bits(arg0_bits).to_handle(cx);
+    let arg1_handle = Value::from_raw_bits(arg1_bits).to_handle(cx);
+    let receiver = *receiver_handle;
+    let arg0 = *arg0_handle;
     let epoch = vm.jit.code_epoch;
     let rooted_state: Vec<(usize, Handle<Value>)> = if state.is_null() {
         Vec::new()
@@ -3392,7 +3406,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_builtin_call(
                     RuntimeFunction::ArrayPrototype_join,
                 ))
             .then(|| {
-                jit_join_op(vm, receiver, arg0, op == PLAN_BUILTIN_JOIN)
+                jit_join_op(vm, *receiver_handle, *arg0_handle, op == PLAN_BUILTIN_JOIN)
             })
             .flatten()
         }
@@ -3488,13 +3502,13 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_builtin_call(
             .then(|| {
                 jit_split_op(
                     vm,
-                    receiver,
+                    *receiver_handle,
                     if op == PLAN_BUILTIN_SPLIT_NOARG {
                         Value::undefined()
                     } else {
-                        arg0
+                        *arg0_handle
                     },
-                    arg1,
+                    *arg1_handle,
                     op == PLAN_BUILTIN_SPLIT_LIMIT,
                 )
             })
@@ -3534,13 +3548,13 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_builtin_call(
             {
                 None
             } else if op >= PLAN_BUILTIN_REPLACE_COMPILED {
-                jit_string_literal_compiled_op(vm, receiver, arg0_bits, arg1, literal_op)
+                jit_string_literal_compiled_op(vm, *receiver_handle, arg0_bits, *arg1_handle, literal_op)
                     .or_else(|| {
                         jit_regexp_compiled_op(
                             vm,
-                            receiver,
+                            *receiver_handle,
                             arg0_bits,
-                            arg1,
+                            *arg1_handle,
                             [2, 3, 4][literal_op],
                         )
                     })
@@ -3550,8 +3564,8 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_builtin_call(
             {
                 None
             } else {
-                jit_string_literal_op(vm, receiver, arg0, arg1, literal_op).or_else(|| {
-                    jit_regexp_op(vm, receiver, arg0, arg1, [2, 3, 4][literal_op])
+                jit_string_literal_op(vm, *receiver_handle, *arg0_handle, *arg1_handle, literal_op).or_else(|| {
+                    jit_regexp_op(vm, *receiver_handle, *arg0_handle, *arg1_handle, [2, 3, 4][literal_op])
                 })
             }
         }
@@ -3567,8 +3581,8 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_builtin_call(
             } else if op == PLAN_BUILTIN_TEST_COMPILED {
                 // Receiver bits are the CompiledRegExp constant;
                 // arg0 is the text.
-                jit_string_literal_compiled_op(vm, arg0, receiver_bits, arg1, 3)
-                    .or_else(|| jit_regexp_compiled_op(vm, arg0, receiver_bits, arg1, 5))
+                jit_string_literal_compiled_op(vm, *arg0_handle, receiver_bits, *arg1_handle, 3)
+                    .or_else(|| jit_regexp_compiled_op(vm, *arg0_handle, receiver_bits, *arg1_handle, 5))
             } else if !plan_receiver_proto(
                 cx,
                 receiver,
@@ -3579,8 +3593,8 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_builtin_call(
             {
                 None
             } else {
-                jit_string_literal_op(vm, receiver, arg0, arg1, 3)
-                    .or_else(|| jit_regexp_op(vm, receiver, arg0, arg1, 5))
+                jit_string_literal_op(vm, *receiver_handle, *arg0_handle, *arg1_handle, 3)
+                    .or_else(|| jit_regexp_op(vm, *receiver_handle, *arg0_handle, *arg1_handle, 5))
             }
         }
         PLAN_BUILTIN_MATCH | PLAN_BUILTIN_MATCH_COMPILED => {
@@ -3595,7 +3609,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_builtin_call(
             {
                 None
             } else if op == PLAN_BUILTIN_MATCH_COMPILED {
-                jit_regexp_compiled_op(vm, receiver, arg0_bits, arg1, 0)
+                jit_regexp_compiled_op(vm, *receiver_handle, arg0_bits, *arg1_handle, 0)
             } else if regexp_flags(arg0)
                 .is_some_and(|flags| flags.is_sticky() && !flags.is_global())
             {
@@ -3603,7 +3617,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_builtin_call(
                 // is not idempotent under epoch-miss re-execution.
                 None
             } else {
-                jit_regexp_op(vm, receiver, arg0, arg1, 0)
+                jit_regexp_op(vm, *receiver_handle, *arg0_handle, *arg1_handle, 0)
             }
         }
         PLAN_BUILTIN_EXEC | PLAN_BUILTIN_EXEC_COMPILED => {
@@ -3616,7 +3630,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_builtin_call(
             ) {
                 None
             } else if op == PLAN_BUILTIN_EXEC_COMPILED {
-                jit_regexp_compiled_op(vm, arg0, receiver_bits, arg1, 1)
+                jit_regexp_compiled_op(vm, *arg0_handle, receiver_bits, *arg1_handle, 1)
             } else if !plan_receiver_proto(
                 cx,
                 receiver,
@@ -3629,7 +3643,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_builtin_call(
                 // not idempotent under epoch-miss re-execution.
                 None
             } else {
-                jit_regexp_op(vm, receiver, arg0, arg1, 1)
+                jit_regexp_op(vm, *receiver_handle, *arg0_handle, *arg1_handle, 1)
             }
         }
         PLAN_BUILTIN_TO_FIXED
@@ -3669,7 +3683,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_builtin_call(
             {
                 None
             } else {
-                jit_number_op(vm, receiver, arg0, arg1, number_op)
+                jit_number_op(vm, *receiver_handle, *arg0_handle, *arg1_handle, number_op)
             }
         }
         PLAN_BUILTIN_CHAR_CODE_AT => {
@@ -3713,7 +3727,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_builtin_call(
             };
             (plan_receiver_proto(cx, receiver, Intrinsic::MapPrototype, name)
                 && plan_proto_method_intact(vm, cx, Intrinsic::MapPrototype, name, runtime))
-            .then(|| jit_map_set_op(vm, receiver, arg0, arg1, map_op))
+            .then(|| jit_map_set_op(vm, *receiver_handle, *arg0_handle, *arg1_handle, map_op))
             .flatten()
         }
         PLAN_BUILTIN_SET_ADD => {
@@ -3725,7 +3739,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_builtin_call(
                     cx.names.add(),
                     RuntimeFunction::SetPrototype_add,
                 ))
-            .then(|| jit_map_set_op(vm, receiver, arg0, arg1, 6))
+            .then(|| jit_map_set_op(vm, *receiver_handle, *arg0_handle, *arg1_handle, 6))
             .flatten()
         }
         PLAN_BUILTIN_HAS | PLAN_BUILTIN_DELETE => {
@@ -3756,7 +3770,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_builtin_call(
                         name,
                         runtime,
                     ))
-                .then(|| jit_map_set_op(vm, receiver, arg0, arg1, map_op))
+                .then(|| jit_map_set_op(vm, *receiver_handle, *arg0_handle, *arg1_handle, map_op))
                 .flatten()
             } else if receiver.is_object()
                 && receiver.as_object().shape_ptr().kind() == HeapItemKind::SetObject
@@ -3778,7 +3792,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_builtin_call(
                         name,
                         runtime,
                     ))
-                .then(|| jit_map_set_op(vm, receiver, arg0, arg1, set_op))
+                .then(|| jit_map_set_op(vm, *receiver_handle, *arg0_handle, *arg1_handle, set_op))
                 .flatten()
             } else {
                 None
@@ -3872,7 +3886,12 @@ fn fusion_prepare(
         return 0;
     }
     let length = object.array_properties_length();
-    // Allocation may GC; receiver/callback/thisArg/accumulator
+    // Root thisArg across result allocation and write it back
+    // below: driver state[7] is not a GC root, so a collection
+    // here would otherwise leave it stale. Receiver/callback
+    // are re-read from caller frame slots by the driver.
+    let this_arg_handle = this_arg.to_handle(cx);
+    // Allocation may GC; receiver/callback/accumulator
     // are rooted in caller frame slots, result handles root
     // themselves.
     let (result_bits, index): (u64, i64) = match method {
@@ -3932,6 +3951,7 @@ fn fusion_prepare(
         *state = result_bits;
         *state.add(1) = u64::from(length);
         *state.add(2) = index as u64;
+        *state.add(7) = this_arg_handle.as_raw_bits();
         *state.add(11) = 0;
     }
     1
@@ -5265,6 +5285,8 @@ fn jit_map_set_op(
     handle_scope_guard!(cx);
     let receiver_handle = receiver.to_handle(cx);
     let arg0_handle = arg0.to_handle(cx);
+    // Root arg1 before key flattening allocation can move it.
+    let arg1_handle = arg1.to_handle(cx);
     match op {
         // Map get / has / delete / set
         0..=3 => {
@@ -5280,8 +5302,7 @@ fn jit_map_set_op(
                 1 => Some(Value::bool(map.map_data().contains_key(&key))),
                 2 => Some(Value::bool(map.map_data().remove(&key))),
                 _ => {
-                    let value_handle = arg1.to_handle(cx);
-                    map.insert(cx, arg0_handle, value_handle).ok()?;
+                    map.insert(cx, arg0_handle, arg1_handle).ok()?;
                     Some(*receiver_handle)
                 }
             }
@@ -5331,6 +5352,8 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_map_set_call(
     let op = (offsets2 >> 32) as usize;
     match jit_map_set_op(vm, receiver, arg0, arg1, op) {
         Some(result) => {
+            // Fresh fp: allocation in the op may have moved it.
+            let fp = vm.fp() as *mut u8;
             unsafe {
                 *(fp.offset(offsets1 as u32 as i32 as isize) as *mut Value) = result;
             }
@@ -5399,7 +5422,7 @@ fn jit_try_map_set<W: Width>(
         vm.jit.ic_table[slot] = super::jit_state::IcEntry {
             key: (code_id << 32) | u64::from(pc),
             shape: 0,
-            proto: function.as_raw_bits() as usize,
+            proto: vm.read_register(instr.function()).as_raw_bits() as usize,
             guard: op,
             location: 1 << 26,
             _pad: 0,
@@ -5616,6 +5639,14 @@ fn jit_string_literal_op(
     use crate::runtime::intrinsics::rust_runtime::RuntimeFunction;
     let cx = vm.cx();
     handle_scope_guard!(cx);
+    // Root every operand before pattern resolution allocates
+    // (flattening a concat pattern/regexp source may GC and move
+    // the text and replacement strings).
+    let receiver_handle = receiver.to_handle(cx);
+    let arg0_handle = arg0.to_handle(cx);
+    let arg1_handle = arg1.to_handle(cx);
+    let receiver = *receiver_handle;
+    let arg0 = *arg0_handle;
     // Resolve text, pattern, and flags. `regexp` is Some when the
     // pattern came from a RegExp (lastIndex semantics apply).
     let (text_value, pattern, flags, regexp) = if op == 3 {
@@ -5626,7 +5657,7 @@ fn jit_string_literal_op(
         // Symbol method or flag getter is read by the generic path.
         let (flags, pattern, object) =
             jit_literal_regexp(cx, receiver.as_object().to_handle(), None, false)?;
-        (arg0, pattern, Some(flags), Some(object))
+        (*arg0_handle, pattern, Some(flags), Some(object))
     } else {
         if !receiver.is_string() {
             return None;
@@ -5637,9 +5668,9 @@ fn jit_string_literal_op(
                 // the pattern is not literal text.
                 return None;
             }
-            let flat = arg0.to_handle(cx).as_string().flatten().ok()?;
+            let flat = arg0_handle.as_string().flatten_to_handle().ok()?;
             let pattern: Vec<u16> = (0..flat.len()).map(|i| flat.code_unit_at(i)).collect();
-            (receiver, pattern, None, None)
+            (*receiver_handle, pattern, None, None)
         } else if arg0.is_object() {
             let (symbol, check_flags) = if op == 2 {
                 (
@@ -5660,12 +5691,12 @@ fn jit_string_literal_op(
             };
             let (flags, pattern, object) =
                 jit_literal_regexp(cx, arg0.as_object().to_handle(), symbol, check_flags)?;
-            (receiver, pattern, Some(flags), Some(object))
+            (*receiver_handle, pattern, Some(flags), Some(object))
         } else {
             return None;
         }
     };
-    jit_string_literal_execute(vm, text_value, pattern, flags, regexp, arg1, op, false)
+    jit_string_literal_execute(vm, text_value, pattern, flags, regexp, *arg1_handle, op, false)
 }
 
 /// Literal operation with a regexp-literal pattern that is never
@@ -5692,6 +5723,9 @@ fn jit_string_literal_compiled_op(
     if !text_value.is_string() {
         return None;
     }
+    // Root text/replacement before source flattening allocates.
+    let text_handle = text_value.to_handle(cx);
+    let arg1_handle = arg1.to_handle(cx);
     let compiled = Value::from_raw_bits(compiled_bits)
         .to_handle(cx)
         .cast::<CompiledRegExp>();
@@ -5699,7 +5733,7 @@ fn jit_string_literal_compiled_op(
     let source = compiled.escaped_pattern_source().flatten_to_handle().ok()?;
     let units: Vec<u16> = (0..source.len()).map(|i| source.code_unit_at(i)).collect();
     let pattern = jit_literal_pattern_units(units)?;
-    jit_string_literal_execute(vm, text_value, pattern, Some(flags), None, arg1, op, true)
+    jit_string_literal_execute(vm, *text_handle, pattern, Some(flags), None, *arg1_handle, op, true)
 }
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -5726,12 +5760,17 @@ fn jit_string_literal_execute(
         // replaceAll with a non-global RegExp throws; generic path.
         return None;
     }
+    // Root text and replacement before either flattening
+    // allocation can move the other; flat results stay behind
+    // handles for the same reason.
+    let text_handle = text_value.to_handle(cx);
+    let arg1_handle = arg1.to_handle(cx);
     // Replacement: string primitive without $-substitution patterns.
     let replacement_flat = if op <= 1 {
         if !arg1.is_string() {
             return None;
         }
-        let flat = arg1.to_handle(cx).as_string().flatten().ok()?;
+        let flat = arg1_handle.as_string().flatten_to_handle().ok()?;
         if (0..flat.len()).any(|i| flat.code_unit_at(i) == b'$' as u16) {
             return None;
         }
@@ -5739,7 +5778,7 @@ fn jit_string_literal_execute(
     } else {
         None
     };
-    let text_flat = text_value.to_handle(cx).as_string().flatten().ok()?;
+    let text_flat = text_handle.as_string().flatten_to_handle().ok()?;
     let text_len = text_flat.len() as usize;
     // Case-insensitive matching is only handled for an ASCII
     // pattern over one-byte text, where ASCII folding is exact:
@@ -5866,7 +5905,7 @@ fn jit_string_literal_execute(
             let replacement_flat = replacement_flat?;
             if positions.is_empty() {
                 // No match: the target string itself.
-                Value::from(text_flat.as_string())
+                *text_flat.as_value()
             } else if text_flat.width() == StringWidth::OneByte
                 && replacement_flat.width() == StringWidth::OneByte
             {
@@ -5930,6 +5969,8 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_string_literal_cal
     let op = (offsets2 >> 32) as usize;
     match jit_string_literal_op(vm, receiver, arg0, arg1, op) {
         Some(result) => {
+            // Fresh fp: allocation in the op may have moved it.
+            let fp = vm.fp() as *mut u8;
             unsafe {
                 *(fp.offset(offsets1 as u32 as i32 as isize) as *mut Value) = result;
             }
@@ -5988,7 +6029,7 @@ fn jit_try_string_literal<W: Width>(
         vm.jit.ic_table[slot] = super::jit_state::IcEntry {
             key: (code_id << 32) | u64::from(pc),
             shape: 0,
-            proto: function.as_raw_bits() as usize,
+            proto: vm.read_register(instr.function()).as_raw_bits() as usize,
             guard: op,
             location: 1 << 27,
             _pad: 0,
@@ -6042,6 +6083,9 @@ fn jit_regexp_op(
     if !text_value.is_string() || !regexp_value.is_object() {
         return None;
     }
+    // Root text/replacement before any flattening allocation.
+    let text_handle = text_value.to_handle(cx);
+    let arg1_handle = arg1.to_handle(cx);
     let regexp_object = regexp_value.as_object().to_handle();
     if !FastRegExpProtoGuard::has_fast_builtin_exec(cx, regexp_object).ok()? {
         return None;
@@ -6078,16 +6122,18 @@ fn jit_regexp_op(
         if !arg1.is_string() {
             return None;
         }
-        let flat = arg1.to_handle(cx).as_string().flatten().ok()?;
+        let flat = arg1_handle.as_string().flatten_to_handle().ok()?;
         if (0..flat.len()).any(|i| flat.code_unit_at(i) == b'$' as u16) {
             return None;
         }
-        Some(arg1.to_handle(cx).as_string())
+        Some(arg1_handle.as_string())
     } else {
         None
     };
-    let text = text_value.to_handle(cx).as_string();
-    let text_flat = text.flatten().ok()?;
+    let text = text_handle.as_string();
+    // Handle, not raw HeapPtr: matcher/substring allocations
+    // below may GC and move the flat text.
+    let text_flat = text.flatten_to_handle().ok()?;
     let text_len = text_flat.len();
     // Entry lastIndex; only integral values are handled (generic
     // ToLength coercion otherwise). Irrelevant unless global or
@@ -6241,7 +6287,7 @@ fn jit_regexp_op(
                 set_last_index(matches.first().map_or(0, |&(_, end)| end as usize));
             }
             if matches.is_empty() {
-                return Some(text_value);
+                return Some(*text_handle);
             }
             let mut parts: Vec<Handle<crate::runtime::string_value::StringValue>> =
                 Vec::with_capacity(matches.len() * 2 + 1);
@@ -6398,15 +6444,18 @@ fn jit_regexp_compiled_op(
     if !text.is_string() {
         return None;
     }
+    // Root text/replacement before materializing the RegExp.
+    let text_handle = text.to_handle(cx);
+    let arg1_handle = arg1.to_handle(cx);
     let compiled = Value::from_raw_bits(compiled_bits)
         .to_handle(cx)
         .cast::<CompiledRegExp>();
     let regexp = RegExpObject::new_from_compiled_regexp(cx, compiled).ok()?;
     let regexp_value = *regexp.as_object().as_value();
     if op == 1 || op == 5 {
-        jit_regexp_op(vm, regexp_value, text, arg1, op)
+        jit_regexp_op(vm, regexp_value, *text_handle, *arg1_handle, op)
     } else {
-        jit_regexp_op(vm, text, regexp_value, arg1, op)
+        jit_regexp_op(vm, *text_handle, regexp_value, *arg1_handle, op)
     }
 }
 
@@ -6431,6 +6480,8 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_regexp_call(
     let op = (offsets2 >> 32) as usize;
     match jit_regexp_op(vm, receiver, arg0, arg1, op) {
         Some(result) => {
+            // Fresh fp: allocation in the op may have moved it.
+            let fp = vm.fp() as *mut u8;
             unsafe {
                 *(fp.offset(offsets1 as u32 as i32 as isize) as *mut Value) = result;
             }
@@ -6495,7 +6546,7 @@ fn jit_try_regexp<W: Width>(
         vm.jit.ic_table[slot] = super::jit_state::IcEntry {
             key: (code_id << 32) | u64::from(pc),
             shape: 0,
-            proto: function.as_raw_bits() as usize,
+            proto: vm.read_register(instr.function()).as_raw_bits() as usize,
             guard: op,
             location: 1 << 29,
             _pad: 0,
@@ -6868,6 +6919,8 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_number_call(
     let op = (offsets2 >> 32) as usize;
     match jit_number_op(vm, receiver, arg0, arg1, op) {
         Some(result) => {
+            // Fresh fp: allocation in the op may have moved it.
+            let fp = vm.fp() as *mut u8;
             unsafe {
                 *(fp.offset(offsets1 as u32 as i32 as isize) as *mut Value) = result;
             }
@@ -6931,7 +6984,7 @@ fn jit_try_number_method<W: Width>(
     let Some(result) = jit_number_op(vm, receiver, arg0, Value::undefined(), op) else {
         return false;
     };
-    jit_fill_number_ic(vm, code_id, pc, function, op);
+    jit_fill_number_ic(vm, code_id, pc, vm.read_register(instr.function()), op);
     vm.write_register(instr.dest(), result);
     true
 }
@@ -6986,7 +7039,7 @@ fn jit_try_number_global<W: Width>(
     let Some(result) = jit_number_op(vm, Value::undefined(), arg0, arg1, op) else {
         return false;
     };
-    jit_fill_number_ic(vm, code_id, pc, function, op);
+    jit_fill_number_ic(vm, code_id, pc, vm.read_register(instr.function()), op);
     vm.write_register(instr.dest(), result);
     true
 }
@@ -7089,23 +7142,19 @@ fn jit_split_op(
         return Some(*array.as_object().as_value());
     }
     // One handle for the text: substring allocations may GC and
-    // move it. The separator is only read during the scan, before
-    // any allocation, so a flat separator needs no handle.
+    // move it. Root the separator before flattening the text: that
+    // allocation may GC and move the separator string.
+    let separator_handle = separator.to_handle(cx);
     let text = receiver
         .to_handle(cx)
         .as_string()
         .flatten_to_handle()
         .ok()?;
     let text_len = text.len();
-    let sep_string = separator.as_string();
-    let sep_flat = match sep_string.as_flat_if_available() {
-        Some(flat) => flat,
-        None => *separator
-            .to_handle(cx)
-            .as_string()
-            .flatten_to_handle()
-            .ok()?,
-    };
+    let sep_flat = separator_handle
+        .as_string()
+        .flatten_to_handle()
+        .ok()?;
     let sep_len = sep_flat.len();
     // Piece ranges (start, end) in code units, capped by limit.
     let mut pieces: Vec<(u32, u32)> = Vec::with_capacity(16);
@@ -7372,6 +7421,8 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_split_join_call(
     };
     match result {
         Some(result) => {
+            // Fresh fp: allocation in the op may have moved it.
+            let fp = vm.fp() as *mut u8;
             unsafe {
                 *(fp.offset(offsets1 as u32 as i32 as isize) as *mut Value) = result;
             }
@@ -7464,7 +7515,7 @@ fn jit_try_split_join<W: Width>(
         vm.jit.ic_table[slot] = super::jit_state::IcEntry {
             key: (code_id << 32) | u64::from(pc),
             shape: 0,
-            proto: function.as_raw_bits() as usize,
+            proto: vm.read_register(instr.function()).as_raw_bits() as usize,
             guard: op,
             location: 1 << 28,
             _pad: 0,
@@ -7654,7 +7705,7 @@ fn jit_try_math<W: Width>(
         vm.jit.ic_table[slot] = super::jit_state::IcEntry {
             key: (code_id << 32) | u64::from(pc),
             shape: 0,
-            proto: function.as_raw_bits() as usize,
+            proto: vm.read_register(instr.function()).as_raw_bits() as usize,
             guard: op,
             location: 1 << 25,
             _pad: 0,

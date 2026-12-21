@@ -7409,3 +7409,130 @@ eq(hot(()=>{const base={a:1,b:2,c:3,d:4,e:5};
         },
     );
 }
+
+#[test]
+fn raw_value_across_allocation_regression() {
+    // Regression: helpers held raw Values/HeapPtrs across
+    // allocations that can GC and move them (jit_string_add flat
+    // concat segfaulted on regexMatch -> numberFormat kernel
+    // order). Every path below feeds rope (concat) operands so
+    // flattening/conversion allocates, interleaved with churn;
+    // the GC-stress variant collects at safepoints so stale raw
+    // copies would deref moved objects.
+    let script = r##"
+        function check(name, cond) { if (!cond) throw Error("FAIL " + name); }
+        function eq(actual, expected, name) {
+            check(name + " got " + actual, actual === expected);
+        }
+        let churn = [];
+        function allocChurn(i) {
+            churn.push({ a: i, b: "s" + i, c: [i, i + 1] });
+            if (churn.length > 64) churn = churn.slice(32);
+        }
+        // String Add: right-side number conversion allocates
+        // after the left string is read (the original segfault).
+        function fmt(n) {
+            let out = "";
+            for (let i = 0; i < n; i++) {
+                allocChurn(i);
+                out = "v" + parseFloat("1.5") + ":" + (i % 7);
+                out = ("ab" + (i % 10)) + (i * 1.5);
+            }
+            return out;
+        }
+        eq(fmt(3000), "ab9" + (2999 * 1.5), "string add");
+        // Literal replace/search/test with rope text, pattern,
+        // and replacement.
+        function lit(n) {
+            let out = "";
+            for (let i = 0; i < n; i++) {
+                allocChurn(i);
+                const text = "hello " + "world" + (i % 3);
+                out = text.replace("o", "0" + "x");
+                out += text.replace(/l/g, "L" + "!");
+                out += text.search(/wor/);
+                out += /ell/.test(text) ? "y" : "n";
+            }
+            return out;
+        }
+        eq(lit(3000), "hell0x world2heL!L!o worL!d26y", "literal");
+        // General RegExp replace/match/exec with rope operands.
+        function gen(n) {
+            let out = "";
+            for (let i = 0; i < n; i++) {
+                allocChurn(i);
+                const text = "a1b2" + "c3" + (i % 5);
+                out = text.replace(/[0-9]/g, "#" + "!");
+                out += text.match(/[a-z][0-9]/g).join(",");
+                const m = /([a-z])([0-9])/.exec(text);
+                out += m[1] + m[2] + m.index;
+            }
+            return out;
+        }
+        check("general regexp", gen(3000).startsWith("a#!b#!c#!"));
+        // Split with rope receiver and rope separator; join.
+        function spl(n) {
+            let out = "";
+            for (let i = 0; i < n; i++) {
+                allocChurn(i);
+                const text = "x-y" + "-z" + (i % 4);
+                out = text.split("-" + "").join("|" + "");
+            }
+            return out;
+        }
+        eq(spl(3000), "x|y|z3", "split join");
+        // Map set with rope key: value identity must survive
+        // key flattening allocation.
+        function mapSet(n) {
+            const m = new Map();
+            let last = null;
+            for (let i = 0; i < n; i++) {
+                allocChurn(i);
+                last = { i };
+                m.set("key" + i, last);
+            }
+            return m.get("key" + (n - 1)) === last && m.size === n;
+        }
+        check("map set rope key", mapSet(3000));
+        // Primitive method fetch (mega IC primitive entry).
+        function prim(n) {
+            let out = "";
+            for (let i = 0; i < n; i++) {
+                allocChurn(i);
+                out = (i * 1.25).toFixed(1) + (i % 2 === 0).toString();
+            }
+            return out;
+        }
+        eq(prim(3000), (2999 * 1.25).toFixed(1) + "false", "primitive method");
+        // Dynamic string-key transition store + read back.
+        function strkey(n) {
+            let out = 0;
+            for (let i = 0; i < n; i++) {
+                allocChurn(i);
+                const o = {};
+                for (let j = 0; j < 20; j++) o["k" + j] = j + i;
+                out = o["k" + 19];
+            }
+            return out;
+        }
+        eq(strkey(3000), 19 + 2999, "strkey transition");
+        // Fusion with object thisArg across result allocation.
+        function fus(n) {
+            const ctx = { mul: 3 };
+            let out = 0;
+            for (let i = 0; i < n; i++) {
+                allocChurn(i);
+                out = [1, 2, 3].map(function (x) { return x * this.mul; }, ctx)[2];
+            }
+            return out;
+        }
+        eq(fus(3000), 9, "fusion thisArg");
+    "##;
+    run(script, false, false);
+    with_test_context(
+        OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(true),
+        |mut cx| {
+            eval_checked(cx, script);
+        },
+    );
+}
