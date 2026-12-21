@@ -8974,8 +8974,14 @@ mod x64 {
                         && !collect_stats
                         && id < 0xff_ffff
                         && instructions.get(index + 1).is_some()
-                        && matches!(instr.opcode(), OpCode::NewObject)
-                        && instr.get_raw_operand_unsigned(1) <= 16;
+                        && match instr.opcode() {
+                            OpCode::NewObject => instr.get_raw_operand_unsigned(1) <= 16,
+                            OpCode::NewClosure
+                            | OpCode::NewAsyncClosure
+                            | OpCode::NewGenerator
+                            | OpCode::NewAsyncGenerator => true,
+                            _ => false,
+                        };
                     if alloc_site {
                         let dest = reg(0)?;
                         let successor_pc = instructions[index + 1].1;
@@ -9002,8 +9008,19 @@ mod x64 {
                             crate::runtime::object_value::OBJECT_HASH_CODE_OFFSET as i32;
                         let inline_base =
                             crate::runtime::object_value::OBJECT_INLINE_PROPERTIES_OFFSET as i32;
-                        let num_properties = instr.get_raw_operand_unsigned(1) as i32;
-                        let size = inline_base + num_properties * 8;
+                        let is_object = instr.opcode() == OpCode::NewObject;
+                        let num_properties = if is_object {
+                            instr.get_raw_operand_unsigned(1) as i32
+                        } else {
+                            0
+                        };
+                        let scope_off =
+                            crate::runtime::bytecode::function::CLOSURE_SCOPE_OFFSET as i32;
+                        let size = if is_object {
+                            inline_base + num_properties * 8
+                        } else {
+                            scope_off + 8
+                        };
                         let undefined_bits = Value::undefined().as_raw_bits() as i64;
                         dynasm!(ops
                             ; mov r10, QWORD [r12+table_off]
@@ -9033,6 +9050,18 @@ mod x64 {
                                 let at = inline_base + slot * 8;
                                 dynasm!(ops ; mov QWORD [r11+at], rax);
                             }
+                        }
+                        if !is_object {
+                            // Lazy closure: function constant from the
+                            // alloc entry, current scope from the frame.
+                            let scope_slot =
+                                (crate::runtime::bytecode::stack_frame::SCOPE_SLOT_INDEX * 8)
+                                    as i32;
+                            dynasm!(ops
+                                ; mov rax, QWORD [r10+24]
+                                ; mov QWORD [r11+function_off], rax
+                                ; mov rax, QWORD [rcx+scope_slot]
+                                ; mov QWORD [r11+scope_off], rax);
                         }
                         dynasm!(ops
                             ; mov QWORD [rcx+dest], r11

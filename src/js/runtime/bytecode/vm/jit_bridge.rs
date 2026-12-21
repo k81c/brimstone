@@ -2506,9 +2506,40 @@ fn jit_fill_alloc_entry<W: Width>(
                 _pad: 0,
             }
         }
+        OpCode::NewClosure
+        | OpCode::NewAsyncClosure
+        | OpCode::NewGenerator
+        | OpCode::NewAsyncGenerator => {
+            // All four share the lazy-closure layout: common header,
+            // function, scope; length/name/prototype materialize on
+            // first access. Extra carries the function constant.
+            let instr = unsafe { operands.cast::<NewClosureInstruction<W>>().read_unaligned() };
+            let value = vm.read_register(instr.dest());
+            if !value.is_object() {
+                return false;
+            }
+            let closure = value.as_object().cast::<ClosureObject>();
+            let shape = closure.shape_ptr();
+            let size = crate::runtime::bytecode::function::CLOSURE_SCOPE_OFFSET + 8;
+            if shape.kind() != HeapItemKind::ClosureObject
+                || shape.is_map_mode()
+                || shape.inline_properties_capacity() != 0
+                || shape.object_byte_size() != size
+            {
+                return false;
+            }
+            AllocEntry {
+                key: (code_id << 32) | pc as u64,
+                shape: shape.as_ptr().addr(),
+                guard,
+                extra: closure.function_ptr().as_ptr().addr(),
+                meta: ALLOC_KIND_CLOSURE | ((size as u32) << 8),
+                _pad: 0,
+            }
+        }
         _ => return false,
     };
-    let _ = (ALLOC_KIND_CLOSURE, ALLOC_KIND_ARRAY, ALLOC_KIND_SCOPE, ALLOC_KIND_DUP_SCOPE);
+    let _ = (ALLOC_KIND_ARRAY, ALLOC_KIND_SCOPE, ALLOC_KIND_DUP_SCOPE);
     vm.jit.alloc_table[alloc_slot(code_id, pc)] = entry;
     vm.jit.stats.alloc_slow_fills += 1;
     true
