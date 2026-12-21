@@ -32,6 +32,11 @@ impl Wtf8String<Global> {
     }
 
     #[inline]
+    pub fn with_capacity(capacity: usize) -> Self {
+        Wtf8String { buf: alloc::Vec::with_capacity(capacity) }
+    }
+
+    #[inline]
     pub fn from_string(mut string: String) -> Self {
         // Decompose the string into its constituent parts
         let ptr = string.as_mut_ptr();
@@ -130,6 +135,13 @@ impl<A: Allocator + Clone> Wtf8String<A> {
     #[inline]
     pub fn push_bytes_unchecked(&mut self, bytes: &[u8]) {
         self.buf.extend_from_slice(bytes);
+    }
+
+    /// Push a single byte. Caller must ensure the resulting byte sequence remains valid WTF-8
+    /// (e.g. pushing ASCII bytes, or the bytes of a complete encoded code point in order).
+    #[inline]
+    pub fn push_byte_unchecked(&mut self, byte: u8) {
+        self.buf.push(byte);
     }
 
     #[inline]

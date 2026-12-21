@@ -218,6 +218,40 @@ impl StringLexer {
     pub fn width(&self) -> StringWidth {
         self.iter.width()
     }
+
+    /// Advance by `n` code units at once. Caller must ensure at least `n` code units remain
+    /// (including the current one).
+    pub fn advance_by(&mut self, n: usize) {
+        if n == 0 {
+            return;
+        }
+        // The iterator points just past the current code unit; skip all but the last of the
+        // `n` units, then prime the lexer on the following unit as usual.
+        self.iter.advance_by(n - 1);
+        self.advance();
+    }
+
+    /// Remaining input including the current code unit, if the source is a one-byte string.
+    /// GC-unsafe like the underlying iterator: invalid after any heap allocation.
+    pub fn remaining_one_byte(&self) -> Option<&[u8]> {
+        if self.iter.width() != StringWidth::OneByte {
+            return None;
+        }
+        let start = self.prev_ptr;
+        let end = self.iter.end_ptr();
+        Some(unsafe { std::slice::from_raw_parts(start, end as usize - start as usize) })
+    }
+
+    /// Remaining input including the current code unit, if the source is a two-byte string.
+    /// GC-unsafe like the underlying iterator: invalid after any heap allocation.
+    pub fn remaining_two_byte(&self) -> Option<&[u16]> {
+        if self.iter.width() != StringWidth::TwoByte {
+            return None;
+        }
+        let start = self.prev_ptr as *const u16;
+        let end = self.iter.end_ptr() as *const u16;
+        Some(unsafe { std::slice::from_raw_parts(start, end as usize - start as usize) })
+    }
 }
 
 /// Parse string to a number following the grammar in:

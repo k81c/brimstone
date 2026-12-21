@@ -1265,3 +1265,73 @@ A/B vs parent commit, targeted micro, tests 119/119 + 22/22, GC-stress
 variant for anything touching allocation/identity, Windows msvc
 type-check; VM-side items additionally need interp-only A/B (they must
 not regress --jit-off) and test262 spot areas. Keep/revert pros-only.
+
+## Round A1 integrated: JSON + number-format VM fast paths (2026-12-22, local unpushed)
+
+Profile first: jsonTransform/numberFormat kernels do not call JSON at
+all (manual concat; toFixed/toString/parseFloat), so JSON gains are
+absolute, not ratio. Direct micros (interp, 2000x 50-record array,
+3.6KB text): stringify 145ms, parse 193ms; escape scan 200k x 63-char
+plain string 175ms; stringify number 93ms/200k. Generic serializer
+paid per-property get + toJSON proto lookup, enumerable-names Vec,
+key materialization, code-point-at-a-time escape; parser paid
+unit-at-a-time string building plus per-key string alloc + re-intern
+on materialization. Number formatting already ryu-js (no Dragonbox
+needed); toFixed already ryu format_to_fixed.
+
+Implemented (VM changes, upstream-shaped, all bail-to-generic):
+- JSON.stringify side-effect-free iterative fast path
+  (json_serializer.rs try_fast_stringify), no-replacer/no-gap only,
+  after spec-order replacer/space processing. Explicit frame stack,
+  no JS-heap allocation and no user code during the walk (raw heap
+  pointers stay valid; builder is Rust-side). Ordinary objects +
+  dense arrays only; shape named-property validation cached per
+  shape for the call (no own toJSON, no enumerable accessors);
+  prototype-chain toJSON and hole index-property checks cached per
+  prototype with a conservative kind whitelist (ordinary/array/
+  Object.prototype/closure). Bails to generic from scratch on
+  toJSON/getters/proxies/exotics (Date, wrappers, Map, typed
+  arrays, rawJSON), sparse/map-mode, BigInt, cycles, polluted
+  holes, depth beyond generic limit -- so getter/toJSON order and
+  counts, cycle/BigInt TypeErrors, and depth RangeError are exactly
+  generic. Key order indices-then-insertion, omission/null rules,
+  shared references handled in the walk.
+- QuoteJSONString writer shared by fast and generic paths: SWAR
+  8-byte escape scan for one-byte strings (false positives
+  rechecked scalarly), ASCII run copy, two-byte narrowing runs,
+  concat-rope segment walk with pending-surrogate state (split
+  pairs combine, lone surrogates escape), no flattening.
+- Number formatting: format_number_to_string scratch-buffer API;
+  integral |x| <= 2^53 via direct digit loop (above that the
+  shortest round-trip decimal is not the exact integer, ryu-js
+  keeps those plus 1e21/1e-7 thresholds, -0 -> "0"). Serializer
+  and number_to_string no longer allocate a String per number;
+  JIT SMI toString uses the same digit loop.
+- JSON.parse: SWAR plain-ASCII run copy in parse_json_string
+  (one-byte; scalar run for two-byte) via new StringLexer
+  remaining-slice/advance_by; per-parse interned-key cache in
+  materialization (hash + verify against interned key, no clone;
+  starts after 16 keys so tiny docs pay nothing, cap 64 entries).
+  AST/reviver structure unchanged.
+
+Numbers (median of 3 interleaved A/B vs parent binary, checksums
+match): stringify rows interp 145->67 (2.16x), jit 146->63;
+parse rows interp 193->143 (1.35x), jit 192->146; escape string
+175->64 (2.73x); stringify number 93->51; parse objs50 126->82
+(1.54x), parse strs500 123->108, parse small obj parity 134/134,
+parse nums parity. numberFormat kernel interp 180->181, jit
+127->124 (noise; kernel is concat/toFixed-bound, already IC'd).
+realworld TOTAL interp 4857->4794, jit 1853->1790; bench TOTAL
+interp 1966->1928, jit 417->406 (both noise-level; jsonTransform
+itself unchanged as it never calls JSON). --jit-off is the interp
+column above (VM change improves it, no regression).
+Tests: 119/119 JIT integration + 22/22 core JIT unit; 135-check
+JSON semantics micro (toJSON/replacer/cycles/BigInt/getter
+once+order/proto pollution/holes/key order/number edges/parse
+grammar+dup keys) interp/jit/GC-stress/4MB-heap all pass; new
+tests/integration/built-ins/JSON/stringify_fast_path.js.
+Remaining: parse still AST + second materialization walk
+(string-heavy parse only 1.14x; direct no-reviver materialization
+is the next step, needs offset-based lexer for GC safety);
+stringify bail shapes redo generic work (late getter/toJSON);
+map-mode/sparse objects not fast-pathed.

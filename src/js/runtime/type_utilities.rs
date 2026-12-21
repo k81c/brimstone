@@ -1263,6 +1263,49 @@ pub fn same_opt_object_value_handles(
 
 /// Number::toString (https://tc39.es/ecma262/#sec-numeric-types-number-tostring)
 pub fn number_to_string(x: f64) -> String {
-    let mut buf = ryu_js::Buffer::new();
-    buf.format(x).to_string()
+    let mut int_buf = [0u8; 32];
+    let mut ryu_buf = ryu_js::Buffer::new();
+    format_number_to_string(x, &mut int_buf, &mut ryu_buf).to_string()
+}
+
+/// Format a number exactly as Number::toString, writing into caller-provided scratch buffers
+/// instead of allocating. Integral values up to 2^53 are formatted with a direct integer digit
+/// loop: in that range the spec's shortest round-trip decimal is exactly the integer value.
+/// Larger magnitudes must go through ryu-js, since the shortest decimal that round-trips is
+/// generally not the exact integer (e.g. 123456789012345680000), and ryu-js also implements
+/// the exponential thresholds at 1e21 and 1e-7. Note -0 formats as "0", matching the spec.
+pub fn format_number_to_string<'a>(
+    x: f64,
+    int_buf: &'a mut [u8; 32],
+    ryu_buf: &'a mut ryu_js::Buffer,
+) -> &'a str {
+    if x.is_finite() && x.fract() == 0.0 && x.abs() <= 9007199254740992.0 {
+        // Exact: integral f64 values are exact integers, and |x| <= 2^53 fits in i128.
+        return format_i128_to_string(x as i128, int_buf);
+    }
+
+    ryu_buf.format(x)
+}
+
+/// Format an i128 in decimal into the tail of `buf`, returning the written slice.
+pub fn format_i128_to_string(value: i128, buf: &mut [u8; 32]) -> &str {
+    let mut pos = buf.len();
+    let mut magnitude = value.unsigned_abs();
+
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (magnitude % 10) as u8;
+        magnitude /= 10;
+        if magnitude == 0 {
+            break;
+        }
+    }
+
+    if value < 0 {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+
+    // Only ASCII digits and an optional minus sign were written.
+    unsafe { std::str::from_utf8_unchecked(&buf[pos..]) }
 }

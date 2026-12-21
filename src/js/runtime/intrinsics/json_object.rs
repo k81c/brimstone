@@ -21,7 +21,7 @@ use crate::{
         intrinsics::{
             intrinsics::Intrinsic,
             json_parser::{JSONParseRecord, JSONParseRecordChildren, parse_json},
-            json_serializer::JSONSerializer,
+            json_serializer::{JSONSerializer, try_fast_stringify},
             raw_json_object::RawJSONObject,
         },
         object_value::ObjectValue,
@@ -210,9 +210,23 @@ impl JSONObject {
             Wtf8String::new()
         };
 
-        let wrapper = ordinary_object_create(cx)?;
-
         let value = arguments.get(cx, 0);
+
+        // Side-effect-free fast path for the common no-replacer, no-gap case. Replacer and
+        // space arguments have already been processed above in spec order; the fast path
+        // itself runs no user code and bails to the generic serializer on anything exotic.
+        if replacer_function.is_none()
+            && property_list.is_none()
+            && gap.is_empty()
+            && let Some(result) = try_fast_stringify(cx, value, cx.options.max_json_depth)
+        {
+            return Ok(match result {
+                Some(builder) => cx.alloc_wtf8_string(&builder)?.as_value(),
+                None => cx.undefined(),
+            });
+        }
+
+        let wrapper = ordinary_object_create(cx)?;
         must!(create_data_property_or_throw(cx, wrapper, cx.names.empty_string(), value));
 
         let mut serializer =

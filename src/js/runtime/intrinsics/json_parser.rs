@@ -5,6 +5,7 @@ use crate::{
     runtime::{
         Context, EvalResult, Handle, PropertyKey, Value,
         abstract_operations::create_data_property_or_throw,
+        alloc_error::AllocResult,
         array_object::{array_create, create_dense_data_property},
         ordinary_object::ordinary_object_create,
         string_parsing::{StringLexer, parse_between_ptrs_to_f64_fast, skip_decimal_digits},
@@ -228,6 +229,33 @@ fn parse_json_string(lexer: &mut StringLexer) -> Option<Wtf8String> {
     let mut string = Wtf8String::new();
 
     while !lexer.current_equals('"') && !lexer.is_end() {
+        // Fast path: copy a run of plain ASCII code units (no quote, backslash, control
+        // character, or non-ASCII) in one slice copy instead of pushing unit by unit.
+        if let Some(bytes) = lexer.remaining_one_byte() {
+            let run = plain_ascii_run_one_byte(bytes);
+            if run > 0 {
+                string.push_bytes_unchecked(&bytes[..run]);
+                lexer.advance_by(run);
+                continue;
+            }
+        } else if let Some(units) = lexer.remaining_two_byte() {
+            let run = plain_ascii_run_two_byte(units);
+            if run > 0 {
+                let mut chunk = [0u8; 64];
+                let mut chunk_len = 0;
+                for unit in &units[..run] {
+                    chunk[chunk_len] = *unit as u8;
+                    chunk_len += 1;
+                    if chunk_len == chunk.len() {
+                        string.push_bytes_unchecked(&chunk);
+                        chunk_len = 0;
+                    }
+                }
+                string.push_bytes_unchecked(&chunk[..chunk_len]);
+                lexer.advance_by(run);
+                continue;
+            }
+        }
         // Escape sequence which must be decoded
         if lexer.eat('\\') {
             if lexer.current_equals('"') {
@@ -286,6 +314,53 @@ fn parse_json_string(lexer: &mut StringLexer) -> Option<Wtf8String> {
     Some(string)
 }
 
+/// Length of the prefix of `bytes` made of plain ASCII JSON string content: no quote,
+/// backslash, control character (below 0x20), or non-ASCII byte. SWAR scan over 8 bytes at
+/// a time; borrow propagation between lanes can only add false positives, which are
+/// rechecked scalarly, never false negatives.
+fn plain_ascii_run_one_byte(bytes: &[u8]) -> usize {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGHS: u64 = 0x8080_8080_8080_8080;
+
+    let mut i = 0;
+    while bytes.len() - i >= 8 {
+        let word = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+        let has_zero_byte = |x: u64| x.wrapping_sub(ONES) & !x & HIGHS;
+        let mask = has_zero_byte(word ^ (ONES * b'"' as u64))
+            | has_zero_byte(word ^ (ONES * b'\\' as u64))
+            | (word.wrapping_sub(ONES * 0x20) & !word & HIGHS)
+            | (word & HIGHS);
+        if mask == 0 {
+            i += 8;
+            continue;
+        }
+        i += (mask.trailing_zeros() / 8) as usize;
+        break;
+    }
+
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if !(0x20..0x80).contains(&byte) || byte == b'"' || byte == b'\\' {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
+/// Two-byte analogue of `plain_ascii_run_one_byte`.
+fn plain_ascii_run_two_byte(units: &[u16]) -> usize {
+    let mut i = 0;
+    while i < units.len() {
+        let unit = units[i];
+        if !(0x20..0x80).contains(&unit) || unit == b'"' as u16 || unit == b'\\' as u16 {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
 /// Parse a JSON number following the syntax specified in ECMA-404
 fn parse_json_number(lexer: &mut StringLexer, start_pos: Pos) -> Option<JSONValue> {
     let start_ptr = lexer.current_ptr();
@@ -339,8 +414,90 @@ fn parse_json_number(lexer: &mut StringLexer, start_pos: Pos) -> Option<JSONValu
     Some(JSONValue::Number { value: number, loc })
 }
 
+/// Per-parse cache from object key text to its interned property key. JSON documents
+/// typically repeat the same keys for every record; without this each occurrence allocates a
+/// fresh string and re-interns it (hash + table lookup) during materialization. Entries are
+/// keyed by a hash of the key text and verified against the interned key string itself, so
+/// caching a key costs no extra allocation (important for small documents with no reuse).
+struct PropertyKeyCache {
+    entries: Vec<(u64, Handle<PropertyKey>)>,
+    /// Total keys seen; caching only starts once a document has enough keys that reuse is
+    /// plausible, so tiny documents pay no cache overhead at all.
+    seen: usize,
+}
+
+impl PropertyKeyCache {
+    fn new() -> Self {
+        PropertyKeyCache { entries: Vec::new(), seen: 0 }
+    }
+
+    fn get(
+        &mut self,
+        mut cx: Context,
+        key_string: &Wtf8String,
+    ) -> AllocResult<Handle<PropertyKey>> {
+        self.seen += 1;
+        let caching = self.seen >= 16 || !self.entries.is_empty();
+
+        // FNV-1a over the WTF-8 bytes, seeded with the length.
+        let mut hash = 0xcbf29ce484222325u64 ^ (key_string.len() as u64);
+        for byte in key_string.as_bytes() {
+            hash ^= *byte as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+
+        for (cached_hash, cached_key) in &self.entries {
+            if !caching {
+                break;
+            }
+            if *cached_hash == hash && key_string_equals(key_string, *cached_key) {
+                return Ok(*cached_key);
+            }
+        }
+
+        let key_value = must_a!(cx.alloc_wtf8_string_ptr(key_string))
+            .as_string()
+            .to_handle();
+        let key = PropertyKey::string(cx, key_value)?.to_handle(cx);
+
+        // Bound the cache; documents with very many distinct keys fall back to interning
+        // each occurrence as before rather than paying linear scans over a huge cache.
+        // Array-index keys are not cached (their text form is not stored on the key).
+        if caching && self.entries.len() < 64 && key.is_string() {
+            self.entries.push((hash, key));
+        }
+
+        Ok(key)
+    }
+}
+
+/// Whether the WTF-8 key text equals the interned string property key, comparing code
+/// points (the two encodings differ for non-ASCII text).
+fn key_string_equals(key_string: &Wtf8String, key: Handle<PropertyKey>) -> bool {
+    let Some(flat) = (*key.as_string()).as_flat_if_available() else {
+        return false;
+    };
+    let mut key_code_points = key_string.iter_code_points();
+    let mut flat_code_points = flat.iter_code_points();
+    loop {
+        match (key_code_points.next(), flat_code_points.next()) {
+            (None, None) => return true,
+            (Some(a), Some(b)) if a == b => {}
+            _ => return false,
+        }
+    }
+}
+
 impl JSONValue {
-    pub fn to_js_value(&self, mut cx: Context) -> EvalResult<Handle<Value>> {
+    pub fn to_js_value(&self, cx: Context) -> EvalResult<Handle<Value>> {
+        self.to_js_value_inner(cx, &mut PropertyKeyCache::new())
+    }
+
+    fn to_js_value_inner(
+        &self,
+        mut cx: Context,
+        key_cache: &mut PropertyKeyCache,
+    ) -> EvalResult<Handle<Value>> {
         let value = match self {
             Self::Null { .. } => cx.null(),
             Self::Boolean { value, .. } => cx.bool(*value),
@@ -350,7 +507,7 @@ impl JSONValue {
                 let array = array_create(cx, elements.len() as u64, None)?;
 
                 for (i, value) in elements.iter().enumerate() {
-                    let value = value.to_js_value(cx)?;
+                    let value = value.to_js_value_inner(cx, key_cache)?;
                     create_dense_data_property(cx, array.into(), i as u64, value)?;
                 }
 
@@ -359,15 +516,9 @@ impl JSONValue {
             Self::Object { properties, .. } => {
                 let object = ordinary_object_create(cx)?;
 
-                // Key is shared between iterations
-                let mut key_value: Handle<Value> = Handle::empty(cx);
-                let mut key = PropertyKey::uninit().to_handle(cx);
-
                 for (key_string, value) in properties {
-                    key_value.replace(cx.alloc_wtf8_string_ptr(key_string)?.as_string().into());
-                    key.replace(PropertyKey::string(cx, key_value.as_string())?);
-
-                    let value = value.to_js_value(cx)?;
+                    let key = key_cache.get(cx, key_string)?;
+                    let value = value.to_js_value_inner(cx, key_cache)?;
 
                     must_a!(create_data_property_or_throw(cx, object, key, value));
                 }
@@ -379,7 +530,15 @@ impl JSONValue {
         Ok(value)
     }
 
-    pub fn to_json_parse_record(&self, mut cx: Context) -> EvalResult<JSONParseRecord> {
+    pub fn to_json_parse_record(&self, cx: Context) -> EvalResult<JSONParseRecord> {
+        self.to_json_parse_record_inner(cx, &mut PropertyKeyCache::new())
+    }
+
+    fn to_json_parse_record_inner(
+        &self,
+        mut cx: Context,
+        key_cache: &mut PropertyKeyCache,
+    ) -> EvalResult<JSONParseRecord> {
         match self {
             Self::Null { loc } => {
                 let null_value = cx.null();
@@ -403,7 +562,7 @@ impl JSONValue {
                 let mut record_elements = vec![];
 
                 for (i, json_value) in elements.iter().enumerate() {
-                    let parse_record = json_value.to_json_parse_record(cx)?;
+                    let parse_record = json_value.to_json_parse_record_inner(cx, key_cache)?;
                     let value = parse_record.value;
                     record_elements.push(parse_record);
 
@@ -418,13 +577,9 @@ impl JSONValue {
                 let mut record_properties = vec![];
 
                 for (key_string, json_value) in properties {
-                    let key_value = cx
-                        .alloc_wtf8_string_ptr(key_string)?
-                        .as_string()
-                        .to_handle();
-                    let key = PropertyKey::string(cx, key_value)?.to_handle(cx);
+                    let key = key_cache.get(cx, key_string)?;
 
-                    let value_record = json_value.to_json_parse_record(cx)?;
+                    let value_record = json_value.to_json_parse_record_inner(cx, key_cache)?;
                     let value = value_record.value;
                     record_properties.push((key, value_record));
 

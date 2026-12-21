@@ -7031,8 +7031,12 @@ fn jit_try_regexp<W: Width>(
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 fn jit_number_to_string_value(mut cx: Context, value: Value) -> Option<Value> {
     if value.is_smi() {
-        let text = value.as_smi().to_string();
-        return cx.alloc_string(&text).ok().map(|s| *s.as_value());
+        let mut int_buf = [0u8; 32];
+        let text = crate::runtime::type_utilities::format_i128_to_string(
+            value.as_smi() as i128,
+            &mut int_buf,
+        );
+        return cx.alloc_string(text).ok().map(|s| *s.as_value());
     }
     let number = value.as_number();
     if number.is_nan() {

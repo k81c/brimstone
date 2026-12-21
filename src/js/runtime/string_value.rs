@@ -1388,6 +1388,18 @@ impl ConcatString {
     fn width(&self) -> StringWidth {
         self.width
     }
+
+    /// Left segment of the concat tree. If the string has been flattened this is the flat
+    /// string holding the entire contents and `right` is None.
+    #[inline]
+    pub fn left(&self) -> HeapPtr<StringValue> {
+        self.left
+    }
+
+    #[inline]
+    pub fn right(&self) -> Option<HeapPtr<StringValue>> {
+        self.right
+    }
 }
 
 impl HeapPtr<ConcatString> {
@@ -1447,6 +1459,14 @@ impl UnsafeCodeUnitIterator {
 
     pub fn ptr(&self) -> *const u8 {
         self.iter.ptr()
+    }
+
+    pub fn end_ptr(&self) -> *const u8 {
+        self.iter.ptr_back()
+    }
+
+    pub fn advance_by(&mut self, n: usize) {
+        self.iter.advance_by(n)
     }
 
     pub fn width(&self) -> StringWidth {

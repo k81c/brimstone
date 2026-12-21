@@ -65,6 +65,18 @@ impl HeapPtr<ArrayProperties> {
         }
     }
 
+    /// Whether any array-index property is present (dense holes do not count). GC-unsafe in the
+    /// same sense as the dense iterator: caller must ensure no GC occurs while scanning.
+    pub fn has_index_properties(&self) -> bool {
+        if let Some(dense_properties) = self.as_dense_opt() {
+            dense_properties
+                .iter_gc_unsafe()
+                .any(|value| !value.is_empty())
+        } else {
+            self.as_sparse().len() != 0
+        }
+    }
+
     pub fn get_property(&self, cx: Context, array_index: u32) -> Option<Property> {
         if let Some(dense_properties) = self.as_dense_opt() {
             if array_index >= dense_properties.len() {

@@ -55,6 +55,16 @@ impl CodeUnitIterator {
         self.end
     }
 
+    /// Skip `n` code units without reading them. Caller must ensure at least `n` remain.
+    pub fn advance_by(&mut self, n: usize) {
+        let byte_count = match self.width {
+            StringWidth::OneByte => n,
+            StringWidth::TwoByte => n * 2,
+        };
+        debug_assert!(self.ptr as usize + byte_count <= self.end as usize);
+        self.ptr = unsafe { self.ptr.add(byte_count) };
+    }
+
     pub fn width(&self) -> StringWidth {
         self.width
     }
