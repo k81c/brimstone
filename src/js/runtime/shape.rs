@@ -86,6 +86,17 @@ pub struct Shape {
     /// Start of the inline properties array in bytes.
     inline_properties_offset: u8,
 
+    /// Validity epoch for prototype object shapes: bumped (wrapping)
+    /// whenever this shape's validity guard is invalidated, i.e. on
+    /// any mutation of this shape or of a registered ancestor in its
+    /// prototype chain (the invalidation DFS visits every registered
+    /// descendant). Generated JIT code compares this word against the
+    /// epoch captured when a prototype read was cached, which is
+    /// exactly the guard's validity at that moment without chasing
+    /// the boxed guard cell. Meaningless for non-prototype shapes.
+    /// Occupies former padding, so the shape size is unchanged.
+    validity_epoch: u32,
+
     /// The parent shape which links to this shape via a transition, if in the transition tree.
     parent_shape: Option<HeapPtr<Shape>>,
 
@@ -246,6 +257,7 @@ impl Shape {
         s.array_mode_property_count = 0;
         s.inline_properties_capacity = inline_properties_capacity;
         s.inline_properties_offset = HeapItemKind::INLINE_PROPERTIES_OFFSETS[kind as usize];
+        s.validity_epoch = 0;
         s.parent_shape = None;
         s.transitions_or_next_shape = None;
         s.validity_guard = None;
@@ -470,12 +482,24 @@ impl Shape {
     }
 
     /// Invalidate the current guard for this shape. Note that we do not need to allocate a new
-    /// guard since guards are lazily created when requested.
+    /// guard since guards are lazily created when requested. The validity epoch is bumped
+    /// unconditionally so epoch checks captured before this invalidation miss afterwards,
+    /// whether or not a boxed guard had been materialized.
     fn invalidate_own_guard(&mut self) {
+        self.validity_epoch = self.validity_epoch.wrapping_add(1);
         if let Some(mut guard) = self.validity_guard {
             guard.invalidate();
             self.validity_guard = None;
         }
+    }
+
+    /// Current validity epoch (see the field documentation). Only
+    /// meaningful on prototype object shapes whose chain has been
+    /// registered by a validity-guard request, which is exactly the
+    /// precondition for caching a prototype read against it.
+    #[inline]
+    pub fn validity_epoch(&self) -> u32 {
+        self.validity_epoch
     }
 
     /// Shallowly remove this cloned shape from the transition tree.
@@ -1178,6 +1202,9 @@ pub enum TransitionResult {
     Transitioned(HeapPtr<Shape>),
     EnterMapMode,
 }
+
+/// Layout offset of the validity epoch word, for JIT generated code.
+pub(crate) const SHAPE_VALIDITY_EPOCH_OFFSET: usize = std::mem::offset_of!(Shape, validity_epoch);
 
 #[derive(Clone, Copy)]
 #[repr(transparent)]

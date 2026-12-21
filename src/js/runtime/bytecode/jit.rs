@@ -1056,6 +1056,245 @@ mod x64 {
         Some(CodeBuffer::Owned(writable.make_exec().ok()?))
     }
 
+    /// One repatchable read prelude (GetNamedProperty or LoadGlobal)
+    /// whose whole instruction sequence is rewritten in place through
+    /// the arena RW alias when the site's inline cache fills
+    /// (repatching v2). The region is reserved at the maximum
+    /// variant size and padded with NOPs after the initial
+    /// own-inline form's jump, so specializing a site to a
+    /// prototype/external/primitive/global form never taxes the
+    /// monomorphic own-inline form that was there before -- the
+    /// failure mode of the earlier universal-prelude attempt.
+    /// Prototype and primitive forms check the guard shape's
+    /// validity epoch word (Shape::validity_epoch) instead of
+    /// chasing the boxed validity guard through the IC table;
+    /// the global form checks the GlobalProperty epoch instead of
+    /// its valid/accessor bytes. Epoch immediates need no GC
+    /// repair (the word travels with its heap item); address
+    /// immediates are repaired like patch-site guards.
+    #[derive(Clone)]
+    pub struct EpochSite {
+        pub pc: usize,
+        pub region: u32,
+        pub len: u32,
+        pub obj: i32,
+        pub dest: i32,
+        pub slow: u32,
+        pub done: u32,
+        pub ic_entry: u32,
+        /// Miss-jump rel32 offsets of the initially emitted form,
+        /// for a flip that happens before any variant patch
+        /// (length entries).
+        pub initial_jne: [u32; 2],
+        /// Current variant kind (EPOCH_KIND_*), Cell because Code
+        /// is shared through Rc and patching is interior.
+        pub kind: std::cell::Cell<u8>,
+        /// Miss jumps have been redirected to the IC walk.
+        pub flipped: std::cell::Cell<bool>,
+    }
+
+    pub const EPOCH_KIND_NONE: u8 = 0;
+    pub const EPOCH_KIND_OWN_INLINE: u8 = 1;
+    pub const EPOCH_KIND_OWN_EXTERNAL: u8 = 2;
+    pub const EPOCH_KIND_PROTO_INLINE: u8 = 3;
+    pub const EPOCH_KIND_PROTO_EXTERNAL: u8 = 4;
+    pub const EPOCH_KIND_PRIM_NUMBER: u8 = 5;
+    pub const EPOCH_KIND_PRIM_BOOL: u8 = 6;
+    pub const EPOCH_KIND_GLOBAL: u8 = 7;
+
+    /// Reserved read-prelude region size: the longest variant
+    /// (prototype-external) is exactly this many bytes.
+    pub const EPOCH_READ_REGION_LEN: u32 = 102;
+
+    /// A specialized read-prelude form to patch into an EpochSite.
+    #[derive(Clone, Copy)]
+    pub enum EpochVariant {
+        Own {
+            shape: usize,
+            disp: i32,
+            external: bool,
+        },
+        Proto {
+            shape: usize,
+            guard_shape: usize,
+            epoch: u32,
+            proto: usize,
+            disp: i32,
+            external: bool,
+        },
+        Prim {
+            is_bool: bool,
+            guard_shape: usize,
+            epoch: u32,
+            method_bits: u64,
+        },
+        Global {
+            property: usize,
+            epoch: u32,
+        },
+    }
+
+    impl EpochVariant {
+        fn kind(&self) -> u8 {
+            match self {
+                EpochVariant::Own { external: false, .. } => EPOCH_KIND_OWN_INLINE,
+                EpochVariant::Own { external: true, .. } => EPOCH_KIND_OWN_EXTERNAL,
+                EpochVariant::Proto { external: false, .. } => EPOCH_KIND_PROTO_INLINE,
+                EpochVariant::Proto { external: true, .. } => EPOCH_KIND_PROTO_EXTERNAL,
+                EpochVariant::Prim { is_bool: false, .. } => EPOCH_KIND_PRIM_NUMBER,
+                EpochVariant::Prim { is_bool: true, .. } => EPOCH_KIND_PRIM_BOOL,
+                EpochVariant::Global { .. } => EPOCH_KIND_GLOBAL,
+            }
+        }
+    }
+
+    /// Miss-jump rel32 offsets (region-relative) per variant kind,
+    /// for the shadow flip to the IC walk.
+    fn epoch_miss_rel_offsets(kind: u8) -> &'static [u32] {
+        match kind {
+            EPOCH_KIND_OWN_INLINE | EPOCH_KIND_OWN_EXTERNAL => &[19, 41],
+            EPOCH_KIND_PROTO_INLINE | EPOCH_KIND_PROTO_EXTERNAL => &[19, 41, 65],
+            EPOCH_KIND_PRIM_NUMBER => &[19, 45, 69],
+            EPOCH_KIND_PRIM_BOOL => &[23, 47],
+            EPOCH_KIND_GLOBAL => &[15, 28],
+            _ => &[],
+        }
+    }
+
+    /// Address-immediate offsets (region-relative) per variant
+    /// kind, for moving-GC repair.
+    fn epoch_imm_offsets(kind: u8) -> &'static [u32] {
+        match kind {
+            EPOCH_KIND_OWN_INLINE | EPOCH_KIND_OWN_EXTERNAL => &[28],
+            EPOCH_KIND_PROTO_INLINE | EPOCH_KIND_PROTO_EXTERNAL => &[28, 47, 71],
+            EPOCH_KIND_PRIM_NUMBER => &[51, 75],
+            EPOCH_KIND_PRIM_BOOL => &[29, 53],
+            EPOCH_KIND_GLOBAL => &[2],
+            _ => &[],
+        }
+    }
+
+    /// Hand-encode one read-prelude variant into a region-sized
+    /// buffer (NOP-padded). Encodings are the fixed sequences
+    /// documented on EpochSite; miss jumps target `miss`, the
+    /// final jump targets the site's done label. Frame is RCX,
+    /// receiver slot `site.obj`, destination slot `site.dest`.
+    fn epoch_template(site: &EpochSite, variant: EpochVariant, miss: u32) -> Vec<u8> {
+        let shape_epoch_off =
+            crate::runtime::shape::SHAPE_VALIDITY_EPOCH_OFFSET as u8;
+        let mut buf: Vec<u8> = Vec::with_capacity(site.len as usize);
+        let mut bytes = |buf: &mut Vec<u8>, b: &[u8]| buf.extend_from_slice(b);
+        let mut imm32 = |buf: &mut Vec<u8>, v: i32| buf.extend_from_slice(&v.to_le_bytes());
+        let mut imm64 = |buf: &mut Vec<u8>, v: u64| buf.extend_from_slice(&v.to_le_bytes());
+        // Conditional jump (0F 8x rel32) to an absolute code offset.
+        macro_rules! jcc {
+            ($buf:expr, $cc:expr, $target:expr) => {{
+                $buf.extend_from_slice(&[0x0f, $cc]);
+                let rel = $target as i32 - (site.region as i32 + $buf.len() as i32 + 4);
+                $buf.extend_from_slice(&rel.to_le_bytes());
+            }};
+        }
+        macro_rules! jmp_done {
+            ($buf:expr) => {{
+                $buf.push(0xe9);
+                let rel = site.done as i32 - (site.region as i32 + $buf.len() as i32 + 4);
+                $buf.extend_from_slice(&rel.to_le_bytes());
+            }};
+        }
+        macro_rules! store_dest {
+            ($buf:expr) => {{
+                bytes($buf, &[0x48, 0x89, 0x81]);
+                imm32($buf, site.dest);
+            }};
+        }
+        match variant {
+            EpochVariant::Own { shape, disp, external }
+            | EpochVariant::Proto { shape, disp, external, .. } => {
+                bytes(&mut buf, &[0x48, 0x8b, 0x81]);
+                imm32(&mut buf, site.obj); // mov rax, [rcx+obj]
+                bytes(&mut buf, &[0x49, 0x89, 0xc0]); // mov r8, rax
+                bytes(&mut buf, &[0x49, 0xc1, 0xe8, 0x30]); // shr r8, 48
+                bytes(&mut buf, &[0x45, 0x85, 0xc0]); // test r8d, r8d
+                jcc!(&mut buf, 0x85, miss); // jnz miss (non-pointer)
+                bytes(&mut buf, &[0x4c, 0x8b, 0x00]); // mov r8, [rax] (shape)
+                bytes(&mut buf, &[0x49, 0xba]);
+                imm64(&mut buf, shape as u64); // mov r10, shape
+                bytes(&mut buf, &[0x4d, 0x39, 0xd0]); // cmp r8, r10
+                jcc!(&mut buf, 0x85, miss); // jne miss
+                if let EpochVariant::Proto { guard_shape, epoch, proto, .. } = variant {
+                    bytes(&mut buf, &[0x49, 0xba]);
+                    imm64(&mut buf, guard_shape as u64); // mov r10, guard shape
+                    bytes(&mut buf, &[0x41, 0x81, 0x7a, shape_epoch_off]);
+                    imm32(&mut buf, epoch as i32); // cmp dword [r10+epoch], epoch
+                    jcc!(&mut buf, 0x85, miss); // jne miss (chain mutated)
+                    bytes(&mut buf, &[0x48, 0xb8]);
+                    imm64(&mut buf, proto as u64); // mov rax, proto holder
+                }
+                if external {
+                    bytes(&mut buf, &[0x48, 0x8b, 0x40, 0x08]); // mov rax, [rax+8]
+                }
+                bytes(&mut buf, &[0x48, 0x8b, 0x80]);
+                imm32(&mut buf, disp); // mov rax, [rax+disp]
+                store_dest!(&mut buf);
+                jmp_done!(&mut buf);
+            }
+            EpochVariant::Prim { is_bool, guard_shape, epoch, method_bits } => {
+                bytes(&mut buf, &[0x48, 0x8b, 0x81]);
+                imm32(&mut buf, site.obj); // mov rax, [rcx+obj]
+                bytes(&mut buf, &[0x49, 0x89, 0xc0]); // mov r8, rax
+                bytes(&mut buf, &[0x49, 0xc1, 0xe8, 0x30]); // shr r8, 48
+                if is_bool {
+                    bytes(&mut buf, &[0x41, 0x81, 0xf8]);
+                    imm32(&mut buf, 0x8003); // cmp r8d, bool tag
+                    jcc!(&mut buf, 0x85, miss); // jne miss
+                } else {
+                    // Number: tag != 0 (pointer) and not in
+                    // 0x8002..=0x8006 (bool/null/undefined/...);
+                    // SMI 0x8001 and doubles (incl. NaN 0x8007)
+                    // pass.
+                    bytes(&mut buf, &[0x45, 0x85, 0xc0]); // test r8d, r8d
+                    jcc!(&mut buf, 0x84, miss); // jz miss
+                    bytes(&mut buf, &[0x41, 0x81, 0xf8]);
+                    imm32(&mut buf, 0x8002); // cmp r8d, 0x8002
+                    let ok = site.region + 49;
+                    jcc!(&mut buf, 0x82, ok); // jb ok
+                    bytes(&mut buf, &[0x41, 0x81, 0xf8]);
+                    imm32(&mut buf, 0x8006); // cmp r8d, 0x8006
+                    jcc!(&mut buf, 0x86, miss); // jbe miss
+                    debug_assert_eq!(site.region as usize + buf.len(), ok as usize);
+                }
+                bytes(&mut buf, &[0x49, 0xba]);
+                imm64(&mut buf, guard_shape as u64); // mov r10, intrinsic proto shape
+                bytes(&mut buf, &[0x41, 0x81, 0x7a, shape_epoch_off]);
+                imm32(&mut buf, epoch as i32); // cmp dword [r10+epoch], epoch
+                jcc!(&mut buf, 0x85, miss); // jne miss (builtin overridden)
+                bytes(&mut buf, &[0x48, 0xb8]);
+                imm64(&mut buf, method_bits); // mov rax, method bits
+                store_dest!(&mut buf);
+                jmp_done!(&mut buf);
+            }
+            EpochVariant::Global { property, epoch } => {
+                let epoch_off =
+                    crate::runtime::global_object::GLOBAL_PROPERTY_EPOCH_OFFSET as u8;
+                let value_off =
+                    crate::runtime::global_object::GLOBAL_PROPERTY_VALUE_OFFSET as u8;
+                bytes(&mut buf, &[0x48, 0xb8]);
+                imm64(&mut buf, property as u64); // mov rax, property
+                bytes(&mut buf, &[0x48, 0x85, 0xc0]); // test rax, rax
+                jcc!(&mut buf, 0x84, miss); // jz miss
+                bytes(&mut buf, &[0x81, 0x78, epoch_off]);
+                imm32(&mut buf, epoch as i32); // cmp dword [rax+epoch], epoch
+                jcc!(&mut buf, 0x85, miss); // jne miss (deleted/shadowed/accessor)
+                bytes(&mut buf, &[0x48, 0x8b, 0x40, value_off]); // mov rax, [rax+value]
+                store_dest!(&mut buf);
+                jmp_done!(&mut buf);
+            }
+        }
+        debug_assert!(buf.len() <= site.len as usize);
+        buf.resize(site.len as usize, 0x90);
+        buf
+    }
+
     pub struct Code {
         buffer: CodeBuffer,
         continuations: Vec<(usize, usize)>,
@@ -1087,6 +1326,8 @@ mod x64 {
         /// it when the target died), so a patched shape address
         /// can never outlive its shape.
         pub patch_sites: Vec<(usize, u32, u32, u32, u32, u32)>,
+        /// Repatchable read preludes (see EpochSite).
+        pub epoch_sites: Vec<EpochSite>,
         /// Compiled with mature inline/fusion plans expanded.
         /// Plan emission embeds heap addresses (callee function,
         /// name/constant value bits, method identity) at
@@ -1147,12 +1388,74 @@ mod x64 {
             let _ = (shape_off, disp_off);
         }
 
+        /// Rewrite the read prelude at `pc` to the given variant
+        /// through the arena RW alias. Returns false when this
+        /// body has no epoch site at `pc` (store/builtin sites
+        /// keep the patch-site path) or the buffer is not
+        /// arena-backed (preludes then keep their initial
+        /// always-miss form and the IC walk serves the site).
+        pub fn patch_epoch_variant(&self, pc: usize, variant: EpochVariant) -> bool {
+            let Some(site) = self.epoch_sites.iter().find(|site| site.pc == pc) else {
+                return false;
+            };
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            if let CodeBuffer::Arena { chunk, offset, .. } = &self.buffer {
+                let miss = if site.flipped.get() {
+                    site.ic_entry
+                } else {
+                    site.slow
+                };
+                let template = epoch_template(site, variant, miss);
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        template.as_ptr(),
+                        chunk.rw.add(*offset + site.region as usize),
+                        template.len(),
+                    );
+                }
+                site.kind.set(variant.kind());
+                return true;
+            }
+            let _ = variant;
+            false
+        }
+
         /// Shadow flip: redirect the guard-miss jumps from the
         /// slow helper to the eight-way IC walk once the site
         /// turns polymorphic. Monomorphic sites keep the short
         /// guard-only path; polymorphic sites pay one helper
         /// fill, then walk the IC like before.
         pub fn flip_guard_to_ic(&self, pc: usize) {
+            if let Some(site) = self.epoch_sites.iter().find(|site| site.pc == pc) {
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
+                if let CodeBuffer::Arena { chunk, offset, .. } = &self.buffer {
+                    let kind = site.kind.get();
+                    let rels: &[u32] = if kind == EPOCH_KIND_NONE {
+                        &site.initial_jne
+                    } else {
+                        epoch_miss_rel_offsets(kind)
+                    };
+                    unsafe {
+                        let base = chunk.rw.add(*offset);
+                        for &rel_off in rels {
+                            if rel_off == 0 {
+                                continue;
+                            }
+                            let at = if kind == EPOCH_KIND_NONE {
+                                rel_off
+                            } else {
+                                site.region + rel_off
+                            };
+                            let rel = site.ic_entry as i32 - (at as i32 + 4);
+                            base.add(at as usize)
+                                .cast::<i32>()
+                                .write_unaligned(rel);
+                        }
+                    }
+                    site.flipped.set(true);
+                }
+                return;
+            }
             let Some(&(_, _, _, jne1, jne2, ic_entry)) =
                 self.patch_sites.iter().find(|&&(site_pc, ..)| site_pc == pc)
             else {
@@ -1196,6 +1499,64 @@ mod x64 {
                         if current != 0 {
                             slot.write_unaligned(resolve(current).unwrap_or(0) as u64);
                         }
+                    }
+                }
+                // Epoch preludes: address immediates move with
+                // their targets; epoch immediates stay valid
+                // because the epoch word travels with the shape /
+                // global property. If any immediate's target died,
+                // the whole prelude becomes an unconditional jump
+                // to its miss path (a zeroed guard-shape immediate
+                // would otherwise be dereferenced by the epoch
+                // compare) and the next helper fill re-specializes
+                // it.
+                for site in &self.epoch_sites {
+                    let kind = site.kind.get();
+                    if kind == EPOCH_KIND_NONE {
+                        continue;
+                    }
+                    let mut dead = false;
+                    for &imm_off in epoch_imm_offsets(kind) {
+                        unsafe {
+                            let slot = chunk
+                                .rw
+                                .add(*offset + (site.region + imm_off) as usize)
+                                .cast::<u64>();
+                            let current = slot.read_unaligned() as usize;
+                            if current != 0 {
+                                match resolve(current) {
+                                    Some(new) => slot.write_unaligned(new as u64),
+                                    None => dead = true,
+                                }
+                            }
+                        }
+                    }
+                    if dead {
+                        let miss = if site.flipped.get() {
+                            site.ic_entry
+                        } else {
+                            site.slow
+                        };
+                        let mut template = vec![0x90u8; site.len as usize];
+                        template[0] = 0xe9;
+                        let rel = miss as i32 - (site.region as i32 + 5);
+                        template[1..5].copy_from_slice(&rel.to_le_bytes());
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                template.as_ptr(),
+                                chunk.rw.add(*offset + site.region as usize),
+                                template.len(),
+                            );
+                        }
+                        site.kind.set(EPOCH_KIND_NONE);
+                        // The jump-to-miss form has no miss jumps
+                        // of its own to flip; mark flipped state
+                        // through initial_jne being stale is
+                        // harmless because flip only rewrites
+                        // rel32s at those offsets, which are now
+                        // NOP padding after the jump -- except a
+                        // later variant patch re-encodes the whole
+                        // region with the flipped miss target.
                     }
                 }
             }
@@ -2036,7 +2397,7 @@ mod x64 {
     /// check, not a signature: like Wasmtime's cache, write access
     /// to the directory is code execution, so it stays opt-in.
     mod persistent_cache {
-        use super::EntrySite;
+        use super::{EntrySite, EpochSite};
 
         pub struct Cached {
             pub code: Vec<u8>,
@@ -2047,6 +2408,7 @@ mod x64 {
             pub entry_is_function: bool,
             pub accepts_links: bool,
             pub patch_sites: Vec<(usize, u32, u32, u32, u32, u32)>,
+            pub epoch_sites: Vec<EpochSite>,
         }
 
         fn fnv(bytes: &[u8], mut hash: u64) -> u64 {
@@ -2263,6 +2625,46 @@ mod x64 {
                     patch_sites.push((site_pc, shape_off, disp_off, jne1, jne2, ic_entry));
                 }
             }
+            // Optional trailing epoch sites (older records lack them).
+            let mut epoch_sites = Vec::new();
+            if reader.pos < payload.len() {
+                let count = reader.u32()? as usize;
+                if count > 8192 {
+                    return None;
+                }
+                for _ in 0..count {
+                    let site_pc = reader.u64()? as usize;
+                    let region = reader.u32()?;
+                    let len = reader.u32()?;
+                    let obj = reader.u32()? as i32;
+                    let dest = reader.u32()? as i32;
+                    let slow = reader.u32()?;
+                    let done = reader.u32()?;
+                    let ic_entry = reader.u32()?;
+                    let jne1 = reader.u32()?;
+                    let jne2 = reader.u32()?;
+                    if region as usize + len as usize > code_len
+                        || slow as usize >= code_len
+                        || done as usize >= code_len
+                        || ic_entry as usize >= code_len
+                    {
+                        return None;
+                    }
+                    epoch_sites.push(EpochSite {
+                        pc: site_pc,
+                        region,
+                        len,
+                        obj,
+                        dest,
+                        slow,
+                        done,
+                        ic_entry,
+                        initial_jne: [jne1, jne2],
+                        kind: std::cell::Cell::new(0),
+                        flipped: std::cell::Cell::new(false),
+                    });
+                }
+            }
             if reader.pos != payload.len() {
                 return None;
             }
@@ -2275,6 +2677,7 @@ mod x64 {
                 entry_is_function,
                 accepts_links,
                 patch_sites,
+                epoch_sites,
             })
         }
 
@@ -2324,6 +2727,19 @@ mod x64 {
                 payload.u32(jne1);
                 payload.u32(jne2);
                 payload.u32(ic_entry);
+            }
+            payload.u32(cached.epoch_sites.len() as u32);
+            for site in &cached.epoch_sites {
+                payload.u64(site.pc as u64);
+                payload.u32(site.region);
+                payload.u32(site.len);
+                payload.u32(site.obj as u32);
+                payload.u32(site.dest as u32);
+                payload.u32(site.slow);
+                payload.u32(site.done);
+                payload.u32(site.ic_entry);
+                payload.u32(site.initial_jne[0]);
+                payload.u32(site.initial_jne[1]);
             }
             let mut out = Writer(Vec::new());
             out.0.extend_from_slice(b"BSJIT001");
@@ -6130,8 +6546,9 @@ mod x64 {
                 u64::from(link_short_functions),
                 codegen as u64,
                 // Generated-code ABI version: 2 = pinned callee-saved
-                // registers (RBX/R12/R13/R14) in helper-tier bodies.
-                2,
+                // registers (RBX/R12/R13/R14) in helper-tier bodies;
+                // 3 = epoch read preludes (reserved regions).
+                3,
                 exe.0,
                 exe.1,
             ];
@@ -6176,6 +6593,7 @@ mod x64 {
                     code.accepts_links = cached.accepts_links;
                     code.seeds = seeds.clone();
                     code.patch_sites = cached.patch_sites.clone();
+                    code.epoch_sites = cached.epoch_sites.clone();
                     code
                 });
             }
@@ -6189,6 +6607,7 @@ mod x64 {
         // address when cached code is loaded.
         let mut pool: Vec<i64> = Vec::new();
         let mut patch_sites: Vec<(usize, u32, u32, u32, u32, u32)> = Vec::new();
+        let mut epoch_sites: Vec<EpochSite> = Vec::new();
         let mut pool_patches: Vec<(usize, usize)> = Vec::new();
         // Absolute helper addresses embedded by read stencils
         // (offset of the imm64, helper address).
@@ -7362,11 +7781,20 @@ mod x64 {
                             let site = ((pc as u64) | (id << 20)) as i64;
                             let slots =
                                 ((dest as u32 as u64) | ((object as u32 as u64) << 32)) as i64;
-                            // In-place repatchable guard: shape
-                            // immediate and load displacement start
-                            // zeroed (always miss) and are patched
-                            // through the arena RW alias on the
-                            // first own-inline IC fill.
+                            // Epoch read prelude (repatching v2):
+                            // initially the own-inline guard form
+                            // with zeroed shape immediate (always
+                            // miss), in a region reserved at the
+                            // longest variant size and NOP-padded
+                            // after the done jump. On IC fill the
+                            // bridge rewrites the whole region to
+                            // the own/external/proto/primitive
+                            // form for the filled entry; proto and
+                            // primitive forms check the guard
+                            // shape's validity epoch word instead
+                            // of walking the IC and chasing the
+                            // boxed guard cell.
+                            let epoch_region = ops.offset().0 as u32;
                             {
                                 let patched_miss = ops.new_dynamic_label();
                                 dynasm!(ops
@@ -7378,20 +7806,33 @@ mod x64 {
                                     ; jnz =>slow
                                     ; mov r8, QWORD [rax]
                                     ; mov r10, QWORD 0);
-                                let shape_off = (ops.offset().0 - 8) as u32;
                                 dynasm!(ops ; cmp r8, r10);
                                 let jne2 = ops.offset().0 as u32 + 2;
                                 dynasm!(ops
                                     ; jne =>slow
-                                    ; mov rax, QWORD [rax+256]);
-                                let disp_off = (ops.offset().0 - 4) as u32;
-                                dynasm!(ops
-                                    ; mov QWORD [rcx+dest], rax ; jmp =>done
-                                    ; =>patched_miss);
-                                let ic_entry = ops.offset().0 as u32;
-                                patch_sites.push((
-                                    pc, shape_off, disp_off, jne1, jne2, ic_entry,
+                                    ; mov rax, QWORD [rax+256]
+                                    ; mov QWORD [rcx+dest], rax ; jmp =>done);
+                                let emitted = ops.offset().0 as u32 - epoch_region;
+                                debug_assert!(emitted <= EPOCH_READ_REGION_LEN);
+                                ops.extend(std::iter::repeat_n(
+                                    0x90,
+                                    (EPOCH_READ_REGION_LEN - emitted) as usize,
                                 ));
+                                dynasm!(ops ; =>patched_miss);
+                                let ic_entry = ops.offset().0 as u32;
+                                epoch_sites.push(EpochSite {
+                                    pc,
+                                    region: epoch_region,
+                                    len: EPOCH_READ_REGION_LEN,
+                                    obj: object,
+                                    dest,
+                                    slow: 0,
+                                    done: 0,
+                                    ic_entry,
+                                    initial_jne: [jne1, jne2],
+                                    kind: std::cell::Cell::new(EPOCH_KIND_NONE),
+                                    flipped: std::cell::Cell::new(false),
+                                });
                             }
                             dynasm!(ops
                                 ; mov rax, QWORD [rcx+object]
@@ -7436,6 +7877,11 @@ mod x64 {
                                 ; inc r11d ; cmp r11d, BYTE 8 ; jae =>slow
                                 ; add r9, BYTE 40 ; jmp =>check
                                 ; =>slow);
+                            if let Some(site) =
+                                epoch_sites.iter_mut().rev().find(|site| site.pc == pc)
+                            {
+                                site.slow = ops.offset().0 as u32;
+                            }
                             // Primitive receiver method fetch
                             // (v.toFixed, b.toString): scan the
                             // same eight ways for a primitive
@@ -7502,6 +7948,11 @@ mod x64 {
                                 ; mov rcx, rbx ; mov edx, r14d
                                 ; jmp =>read_miss
                                 ; =>done);
+                            if let Some(site) =
+                                epoch_sites.iter_mut().rev().find(|site| site.pc == pc)
+                            {
+                                site.done = ops.offset().0 as u32;
+                            }
                         } else {
                             dynasm!(ops ; mov r14d, edx
                                 ; mov rcx, r12 ; mov edx, dest ; mov r8d, object
@@ -7545,20 +7996,20 @@ mod x64 {
                             let valid_off =
                                 crate::runtime::global_object::GLOBAL_PROPERTY_VALID_OFFSET
                                     as i32;
-                            // Global property pointer repatching:
-                            // imm64 starts null (miss), patched to
-                            // the GlobalProperty address on fill.
+                            // Global epoch prelude: imm64 starts
+                            // null (miss); on fill the bridge
+                            // rewrites the region to the epoch
+                            // form (property pointer + epoch word
+                            // compare, replacing the valid/accessor
+                            // byte tests below).
+                            let epoch_region = ops.offset().0 as u32;
                             {
                                 let patched_miss = ops.new_dynamic_label();
-                                dynasm!(ops ; mov rax, QWORD 0);
-                                let shape_off = (ops.offset().0 - 8) as u32;
-                                dynasm!(ops ; test rax, rax);
-                                let jne1 = ops.offset().0 as u32 + 2;
                                 dynasm!(ops
+                                    ; mov rax, QWORD 0
+                                    ; test rax, rax
                                     ; jz =>slow
-                                    ; cmp BYTE [rax+valid_off], BYTE 0);
-                                let jne2 = ops.offset().0 as u32 + 2;
-                                dynasm!(ops
+                                    ; cmp BYTE [rax+valid_off], BYTE 0
                                     ; je =>slow
                                     ; test BYTE [rax+flags_off], BYTE 8
                                     ; jnz =>patched_miss
@@ -7566,9 +8017,19 @@ mod x64 {
                                     ; mov QWORD [rcx+dest], rax ; jmp =>done
                                     ; =>patched_miss);
                                 let ic_entry = ops.offset().0 as u32;
-                                patch_sites.push((
-                                    pc, shape_off, 0, jne1, jne2, ic_entry,
-                                ));
+                                epoch_sites.push(EpochSite {
+                                    pc,
+                                    region: epoch_region,
+                                    len: ic_entry - epoch_region,
+                                    obj: 0,
+                                    dest,
+                                    slow: 0,
+                                    done: 0,
+                                    ic_entry,
+                                    initial_jne: [0, 0],
+                                    kind: std::cell::Cell::new(EPOCH_KIND_NONE),
+                                    flipped: std::cell::Cell::new(false),
+                                });
                             }
                             dynasm!(ops
                                 ; mov r9, QWORD [r12+table_off]
@@ -7580,7 +8041,13 @@ mod x64 {
                                 ; test BYTE [rax+flags_off], BYTE 8 ; jnz =>slow
                                 ; mov rax, QWORD [rax+value_off]
                                 ; mov QWORD [rcx+dest], rax ; jmp =>done
-                                ; =>slow
+                                ; =>slow);
+                            if let Some(site) =
+                                epoch_sites.iter_mut().rev().find(|site| site.pc == pc)
+                            {
+                                site.slow = ops.offset().0 as u32;
+                            }
+                            dynasm!(ops
                                 ; mov r14d, edx
                                 ; mov rcx, r12 ; mov edx, dest
                                 ; mov r8, QWORD packed ; xor r9d, r9d
@@ -7590,6 +8057,11 @@ mod x64 {
                                 ; mov rcx, rbx ; mov edx, r14d
                                 ; test eax, eax ; jz =>read_miss
                                 ; =>done);
+                            if let Some(site) =
+                                epoch_sites.iter_mut().rev().find(|site| site.pc == pc)
+                            {
+                                site.done = ops.offset().0 as u32;
+                            }
                         } else {
                             dynasm!(ops ; mov r14d, edx
                                 ; mov rcx, r12 ; mov edx, dest
@@ -10497,6 +10969,7 @@ mod x64 {
                 entry_is_function: is_function,
                 accepts_links: direct_link,
                 patch_sites: patch_sites.clone(),
+                epoch_sites: epoch_sites.clone(),
             })
         } else {
             None
@@ -10513,6 +10986,7 @@ mod x64 {
                 code.relocations = relocations;
                 code.seeds = seeds;
                 code.patch_sites = patch_sites;
+                code.epoch_sites = epoch_sites;
                 code.has_plans = !inline_plans.is_empty() || !fusion_plans.is_empty();
                 code
             });
@@ -10642,6 +11116,7 @@ mod x64 {
             relocations: Vec::new(),
             seeds: Vec::new(),
             patch_sites: Vec::new(),
+            epoch_sites: Vec::new(),
             has_plans: false,
         })
     }
@@ -10649,6 +11124,76 @@ mod x64 {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn epoch_template_encodings_and_lengths() {
+            let site = EpochSite {
+                pc: 0,
+                region: 100,
+                len: EPOCH_READ_REGION_LEN,
+                obj: 16,
+                dest: 24,
+                slow: 500,
+                done: 600,
+                ic_entry: 202,
+                initial_jne: [0, 0],
+                kind: std::cell::Cell::new(0),
+                flipped: std::cell::Cell::new(false),
+            };
+            let own = epoch_template(
+                &site,
+                EpochVariant::Own { shape: 0x1000, disp: 32, external: false },
+                500,
+            );
+            assert_eq!(own.len(), EPOCH_READ_REGION_LEN as usize);
+            // mov rax,[rcx+16]; mov r8,rax; shr r8,48; test r8d,r8d
+            assert_eq!(
+                &own[..17],
+                &[
+                    0x48, 0x8b, 0x81, 16, 0, 0, 0, 0x49, 0x89, 0xc0, 0x49, 0xc1, 0xe8, 0x30,
+                    0x45, 0x85, 0xc0,
+                ]
+            );
+            assert_eq!(&own[17..19], &[0x0f, 0x85]); // jnz miss
+            assert_eq!(&own[28..36], &0x1000u64.to_le_bytes()); // shape imm
+            assert_eq!(&own[45..52], &[0x48, 0x8b, 0x80, 32, 0, 0, 0]); // load disp
+            assert!(own[64..].iter().all(|&b| b == 0x90));
+            let proto = epoch_template(
+                &site,
+                EpochVariant::Proto {
+                    shape: 0x1000,
+                    guard_shape: 0x2000,
+                    epoch: 7,
+                    proto: 0x3000,
+                    disp: 40,
+                    external: true,
+                },
+                500,
+            );
+            assert_eq!(&proto[47..55], &0x2000u64.to_le_bytes()); // guard shape imm
+            assert_eq!(&proto[71..79], &0x3000u64.to_le_bytes()); // proto imm
+            assert_eq!(proto[97], 0xe9); // final jmp at region end - 5
+            let prim = epoch_template(
+                &site,
+                EpochVariant::Prim {
+                    is_bool: false,
+                    guard_shape: 0x2000,
+                    epoch: 3,
+                    method_bits: 0x4000,
+                },
+                500,
+            );
+            assert_eq!(&prim[51..59], &0x2000u64.to_le_bytes());
+            assert_eq!(&prim[75..83], &0x4000u64.to_le_bytes());
+            let global_site = EpochSite { len: 55, ..site.clone() };
+            let global = epoch_template(
+                &global_site,
+                EpochVariant::Global { property: 0x5000, epoch: 9 },
+                500,
+            );
+            assert_eq!(&global[2..10], &0x5000u64.to_le_bytes());
+            assert_eq!(global[43], 0xe9);
+        }
 
         #[test]
         fn cache_evicts_one_cold_entry_and_keeps_active_code_alive() {
@@ -11377,7 +11922,8 @@ mod x64 {
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) use x64::{
-    Code, FusionMethod, FusionPlan, InlineInstr, InlinePlan, PLAN_BUILTIN_CHAR_CODE_AT,
+    Code, EpochVariant, FusionMethod, FusionPlan, InlineInstr, InlinePlan,
+    PLAN_BUILTIN_CHAR_CODE_AT,
     PLAN_BUILTIN_DELETE, PLAN_BUILTIN_HAS, PLAN_BUILTIN_JOIN, PLAN_BUILTIN_JOIN_NOARG,
     PLAN_BUILTIN_MAP_GET, PLAN_BUILTIN_MAP_SET, PLAN_BUILTIN_PUSH,
     PLAN_BUILTIN_REPLACE, PLAN_BUILTIN_REPLACE_ALL, PLAN_BUILTIN_REPLACE_ALL_COMPILED,

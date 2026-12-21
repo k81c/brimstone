@@ -207,6 +207,15 @@ pub struct GlobalProperty {
     /// Whether this property is still valid. Set to false when the property is deleted or shadowed
     /// by a global lexical binding.
     is_valid: bool,
+    /// Validity epoch for cached global loads: bumped (wrapping)
+    /// when the property is deleted, shadowed by a lexical binding,
+    /// or changes between data and accessor form -- exactly the
+    /// events that make a cached data-property load stale. A plain
+    /// value store does not bump it, since cached loads re-read the
+    /// value slot. Generated JIT code compares this word against
+    /// the epoch captured at cache fill instead of testing the
+    /// valid/accessor bytes. Occupies former padding.
+    validity_epoch: u32,
 }
 
 /// Layout offsets for JIT generated code.
@@ -216,6 +225,8 @@ pub(crate) const GLOBAL_PROPERTY_FLAGS_OFFSET: usize =
     std::mem::offset_of!(GlobalProperty, flags);
 pub(crate) const GLOBAL_PROPERTY_VALID_OFFSET: usize =
     std::mem::offset_of!(GlobalProperty, is_valid);
+pub(crate) const GLOBAL_PROPERTY_EPOCH_OFFSET: usize =
+    std::mem::offset_of!(GlobalProperty, validity_epoch);
 
 impl GlobalProperty {
     pub fn new(cx: Context, property: Property) -> AllocResult<Handle<GlobalProperty>> {
@@ -225,6 +236,7 @@ impl GlobalProperty {
         global_property.value = *property.value();
         global_property.flags = property.flags();
         global_property.is_valid = true;
+        global_property.validity_epoch = 0;
 
         Ok(global_property.to_handle())
     }
@@ -244,9 +256,19 @@ impl GlobalProperty {
         self.is_valid
     }
 
+    #[inline]
+    pub fn validity_epoch(&self) -> u32 {
+        self.validity_epoch
+    }
+
+    fn bump_epoch(&mut self) {
+        self.validity_epoch = self.validity_epoch.wrapping_add(1);
+    }
+
     /// Invalidate due to the property being deleted.
     pub fn invalidate_deleted(&mut self) {
         self.is_valid = false;
+        self.bump_epoch();
         // Clear the value so it can be GC'd
         self.value = Value::undefined();
         self.flags = DEFAULT_DATA_PROPERTY_FLAGS;
@@ -256,6 +278,7 @@ impl GlobalProperty {
     /// accessed via `globalThis` so the value is not cleared.
     pub fn invalidate_shadowed(&mut self) {
         self.is_valid = false;
+        self.bump_epoch();
     }
 
     #[inline]
@@ -268,6 +291,13 @@ impl GlobalProperty {
     }
 
     pub fn set_from_property(&mut self, property: Property) {
+        // Only a data<->accessor change stales a cached data load;
+        // value and other attribute changes are re-read or
+        // irrelevant to loads, so they must not bump the epoch
+        // (generic global stores go through here per store).
+        if self.flags.is_accessor() != property.flags().is_accessor() {
+            self.bump_epoch();
+        }
         self.value = *property.value();
         self.flags = property.flags();
     }

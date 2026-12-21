@@ -1802,3 +1802,72 @@ binaries, under --jit-gc-stress, direct-link auto + gc-stress, and
 bench/realworld checksums match under --jit-gc-stress and
 --jit-direct-gc-stress; Windows msvc type-check passes incl. tests
 (link/runtime unverified).
+
+### B3: watchpoint/epoch words + repatching v2 (2026-12-22)
+
+Survey item 10. Design: exact-granularity epoch words instead of
+per-realm counters, so unrelated mutations never over-invalidate.
+Shape gains a u32 validity_epoch in former padding (size
+unchanged), bumped in invalidate_own_guard -- i.e. for every
+registered descendant shape in the existing invalidation DFS, on
+prototype define/delete/setPrototypeOf/preventExtensions/
+map-mode conversion/materialize and map-mode named mutation.
+GlobalProperty gains a u32 epoch in former padding, bumped on
+delete, lexical shadowing, and data<->accessor conversion only;
+a plain value store (incl. generic globalThis stores) does not
+bump, since cached loads re-read the value slot. Builtin
+override is covered by the intrinsic prototype shape's epoch
+(method on prototype) plus fresh value load + identity check
+(global builtin). Non-prototype shape transitions still change
+shape identity, which the receiver-shape compare already covers.
+Epoch capture is only sound where the boxed guard was requested
+(chain registered); seeded entries with an invalid guard get no
+epoch and miss through the IC guard check as before.
+
+Repatching v2: each GetNamedProperty site reserves a 102-byte
+prelude region (initial own-inline form + NOP padding after its
+done jump, so mono own reads execute exactly the old sequence)
+and the bridge rewrites the whole region on IC fill to the
+own-inline / own-external / proto-inline / proto-external /
+primitive-number / primitive-bool form for the filled entry.
+Proto/primitive forms compare the guard shape's epoch word
+against the captured epoch instead of walking the 8-way IC and
+chasing the boxed guard cell; primitive forms constant-fold the
+method bits under the intrinsic prototype epoch (builtin
+identity cheapening), and string/symbol/bigint proto reads use
+the intrinsic prototype as guard shape. LoadGlobal preludes
+rewrite to property-pointer + epoch compare, replacing the
+valid/accessor byte tests. Polymorphic sites flip miss jumps
+to the IC walk as before (prelude still hits for the last
+filled shape). Length/store-transition entries keep the IC
+walk. GC repair (B1): address immediates in the region are
+repaired through forwarding pointers; epoch immediates need no
+repair because the word travels with the shape/property; if any
+immediate's target died the region becomes an unconditional
+jump to its miss path and the next fill re-specializes.
+Persistent cache serializes epoch sites; ABI version 3.
+Hand-encoded templates are unit-tested (a mov r8,rax direction
+bug was caught by measurement: every read helper-missed).
+
+Numbers (median of 7 interleaved vs parent 8dbc63aa binary,
+non-PGO, checksums match): protoread5m 58.6 -> 49.9ms (-15%),
+external5m 55.2 -> 48.3 (-13%), global5m 42.0 -> 39.4 (-6%),
+propread5m flat 66.2, poly8 48.5 -> 45.7; bench TOTAL jit
+400 -> 386 (-3.5%; protoRead 20 -> 16, arrayMap 17 -> 14,
+stringIndex 17 -> 15, stringOps/methodCall -1, polyRead flat
+20, propRead 21 -> 20); realworld TOTAL jit 1493 -> 1479
+(-0.9%; stringProcess 115 -> 112, classInstances 55 -> 52,
+jsonTransform 173 -> 164, treeTraversal +3/templateLiteral +3
+noise); interp realworld TOTAL flat (4367 -> 4387, noise), so
+--jit-off pays only the epoch bump inside the existing
+invalidation DFS. String method-fetch micro -10%.
+
+Tests: 121/121 JIT integration (120 + new
+epoch_read_preludes_mutation_and_override, non-stats and
+GC-stress variants) + 24/24 core JIT unit (23 + template
+encoding test); micro/epoch_correct.js ok interp/jit/
+gc-stress/direct-gc-stress/4MB heap; all 24 *_correct micros
+ok under --jit-gc-stress; bench/realworld checksums ok under
+gc-stress and direct-gc-stress; persistent cache store+load
+ok; Windows msvc type-check passes incl. tests
+(link/runtime unverified).

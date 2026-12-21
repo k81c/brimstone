@@ -122,6 +122,12 @@ fn fill_ic(
     pc: usize,
     ways: usize,
     entry: super::jit_state::IcEntry,
+    // Guard shape (address, validity epoch) for prototype /
+    // primitive entries: the shape whose epoch the prelude
+    // checks. Its chain is registered for invalidation because
+    // the fill requested the boxed validity guard, so any
+    // mutation in the chain bumps this epoch.
+    guard_epoch: Option<(usize, u32)>,
 ) {
     let base = super::jit_state::ic_slot(code_id, pc) & !(ways - 1);
     let mut slot = base + ways - 1;
@@ -139,21 +145,85 @@ fn fill_ic(
         .iter()
         .any(|candidate| candidate.key == entry.key && candidate.shape != entry.shape);
     vm.jit.ic_table[slot] = entry;
+    // Repatching v2: rewrite the read prelude to the form for
+    // this entry (own/external/proto/primitive). Length and
+    // store-transition entries have no prelude form and keep
+    // the IC walk; store sites have no epoch site at their pc,
+    // so patch_epoch_variant declines and the patch-site path
+    // below still applies.
+    use super::super::jit::EpochVariant;
+    let variant = if entry.location >> 31 != 0 {
+        // Primitive receiver method fetch: proto field holds
+        // the method value bits, guard shape is the intrinsic
+        // prototype's shape.
+        guard_epoch.map(|(guard_shape, epoch)| EpochVariant::Prim {
+            is_bool: entry.location & (1 << 30) != 0,
+            guard_shape,
+            epoch,
+            method_bits: entry.proto as u64,
+        })
+    } else if entry.location >> 17 != 0 {
+        None
+    } else if entry.guard != 0 && entry.proto != 0 {
+        guard_epoch.map(|(guard_shape, epoch)| EpochVariant::Proto {
+            shape: entry.shape,
+            guard_shape,
+            epoch,
+            proto: entry.proto,
+            disp: (entry.location & 0xffff) as i32,
+            external: entry.location & (1 << 16) != 0,
+        })
+    } else if entry.proto == 0 && entry.guard == 0 {
+        Some(EpochVariant::Own {
+            shape: entry.shape,
+            disp: (entry.location & 0xffff) as i32,
+            external: entry.location & (1 << 16) != 0,
+        })
+    } else {
+        None
+    };
+    let patched = variant
+        .map(|variant| vm.jit.code.patch_epoch_variant(code_id, pc, variant))
+        .unwrap_or(false);
     if polymorphic
-        || entry.proto != 0
-        || entry.guard != 0
-        || entry.location >= (1 << 16)
+        || (!patched
+            && (entry.proto != 0 || entry.guard != 0 || entry.location >= (1 << 16)))
     {
         vm.jit.code.flip_guard_to_ic(code_id, pc);
     }
-    // In-place guard repatching for own-inline reads: patch the
-    // shape immediate and load displacement in the published
-    // code through the arena RW alias.
-    if entry.proto == 0 && entry.guard == 0 && entry.location < (1 << 16) {
+    // In-place guard repatching for own-inline stores (read
+    // sites took the epoch prelude above).
+    if !patched && entry.proto == 0 && entry.guard == 0 && entry.location < (1 << 16) {
         vm.jit
             .code
             .patch_guard(code_id, pc, entry.shape, entry.location as i32);
     }
+}
+
+/// Guard shape + epoch for a prototype entry with receiver
+/// `shape`: the immediate prototype's shape, whose validity
+/// epoch the prelude checks. Primitive receivers (string /
+/// symbol / bigint) cache against their singleton shape, which
+/// has no prototype pointer; their guard is the intrinsic
+/// prototype's, matching fill_primitive's guard request on the
+/// coerced wrapper.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn guard_epoch_for_shape(
+    vm: &VM,
+    shape: HeapPtr<crate::runtime::shape::Shape>,
+) -> Option<(usize, u32)> {
+    let guard_shape = if let Some(prototype) = shape.prototype_ptr() {
+        prototype.shape_ptr()
+    } else {
+        let intrinsic = match shape.kind() {
+            HeapItemKind::StringValue => Intrinsic::StringPrototype,
+            HeapItemKind::SymbolValue => Intrinsic::SymbolPrototype,
+            HeapItemKind::BigIntValue => Intrinsic::BigIntPrototype,
+            _ => return None,
+        };
+        vm.cx().get_intrinsic(intrinsic).shape_ptr()
+    };
+    Some((guard_shape.as_ptr().addr(), guard_shape.validity_epoch()))
 }
 
 /// IC-seeded versioning: at compile time the interpreter cache
@@ -208,7 +278,7 @@ fn seed_ic_from_caches(
                         shape,
                         location,
                         is_accessor: false,
-                    }) => Some((shape.as_ptr().addr(), 0, 0, location_bits(*location))),
+                    }) => Some((shape.as_ptr().addr(), 0, 0, location_bits(*location), None)),
                     Cache::SetNamedProperty(SetNamedPropertyCache::TransitionStore {
                         shape,
                         guard,
@@ -228,6 +298,7 @@ fn seed_ic_from_caches(
                             new_shape.as_ptr().addr(),
                             guard.map_or(0, |guard| guard.inner_ptr()),
                             bits,
+                            None,
                         ))
                     }
                     _ => None,
@@ -238,7 +309,7 @@ fn seed_ic_from_caches(
                         shape,
                         location,
                         is_accessor: false,
-                    }) => Some((shape.as_ptr().addr(), 0, 0, location_bits(*location))),
+                    }) => Some((shape.as_ptr().addr(), 0, 0, location_bits(*location), None)),
                     Cache::GetNamedProperty(GetNamedPropertyCache::Proto {
                         shape,
                         guard,
@@ -250,11 +321,21 @@ fn seed_ic_from_caches(
                         proto.as_ptr().addr(),
                         guard.inner_ptr(),
                         location_bits(*location),
+                        // Epoch prelude only when the guard is
+                        // still valid; a stale seed must miss
+                        // through the IC guard check to the
+                        // helper instead of hitting on a fresh
+                        // epoch captured after the mutation.
+                        if guard.is_valid() {
+                            guard_epoch_for_shape(vm, *shape)
+                        } else {
+                            None
+                        },
                     )),
                     _ => None,
                 }
             };
-            if let Some((shape, proto, guard, location)) = seeded {
+            if let Some((shape, proto, guard, location, guard_epoch)) = seeded {
                 fill_ic(
                     vm,
                     code_id,
@@ -268,6 +349,7 @@ fn seed_ic_from_caches(
                         location,
                         _pad: 0,
                     },
+                    guard_epoch,
                 );
             }
         }
@@ -352,6 +434,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_get_named_property
                 location: (1 << 31) | kind_bit,
                 _pad: 0,
             },
+            Some((shape.as_ptr().addr(), shape.validity_epoch())),
         );
         unsafe { *(fp.offset(dest as isize) as *mut Value) = value };
         return 1;
@@ -392,6 +475,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_get_named_property
             location,
             _pad: 0,
         },
+        None,
     );
     unsafe { *(fp.offset(dest as isize) as *mut Value) = value };
     1
@@ -454,6 +538,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_set_named_property
             location,
             _pad: 0,
         },
+        None,
     );
     1
 }
@@ -608,6 +693,7 @@ unsafe extern "win64" fn jit_set_named_property<const POLYMORPHIC: bool>(
                 location: location_bits,
                 _pad: 0,
             },
+            None,
         );
     }
     if poly {
@@ -1036,7 +1122,16 @@ unsafe extern "win64" fn jit_load_global(vm: *mut VM, dest: i32, packed: u64, _:
                     location: 1 << 19,
                     _pad: 0,
                 };
-                vm.jit.code.patch_guard(code_id, pc, property.as_ptr().addr(), 0);
+                // try_match_load just validated data form, so the
+                // property's current epoch is the valid epoch.
+                vm.jit.code.patch_epoch_variant(
+                    code_id,
+                    pc,
+                    super::super::jit::EpochVariant::Global {
+                        property: property.as_ptr().addr(),
+                        epoch: property.validity_epoch(),
+                    },
+                );
             }
             unsafe {
                 *(vm.fp().cast::<u8>().offset(dest as isize) as *mut Value) = property.value()
@@ -1080,7 +1175,7 @@ unsafe extern "win64" fn jit_get_named_property<
                         shape,
                         location,
                         is_accessor: false,
-                    }) => Some((shape.as_ptr().addr(), 0, 0, location)),
+                    }) => Some((shape.as_ptr().addr(), 0, 0, location, None)),
                     Some(GetNamedPropertyCache::Proto {
                         shape,
                         guard,
@@ -1092,22 +1187,28 @@ unsafe extern "win64" fn jit_get_named_property<
                         proto.as_ptr().addr(),
                         guard.inner_ptr(),
                         location,
+                        // try_match just validated the guard, so
+                        // the guard shape's current epoch is the
+                        // valid-chain epoch.
+                        guard_epoch_for_shape(vm, shape),
                     )),
                     Some(GetNamedPropertyCache::ArrayLength) => Some((
                         receiver.as_pointer().shape().as_ptr().addr(),
                         0,
                         0,
                         CachedPropertyLocation::Inline { byte_offset: 0 },
+                        None,
                     )),
                     Some(GetNamedPropertyCache::StringLength) => Some((
                         receiver.as_pointer().shape().as_ptr().addr(),
                         0,
                         0,
                         CachedPropertyLocation::Inline { byte_offset: 0 },
+                        None,
                     )),
                     _ => None,
                 };
-                if let Some((shape, proto, guard, location)) = filled {
+                if let Some((shape, proto, guard, location, guard_epoch)) = filled {
                     let location = match entry {
                         Some(GetNamedPropertyCache::ArrayLength) => (1 << 17) | (1 << 18),
                         Some(GetNamedPropertyCache::StringLength) => 1 << 17,
@@ -1133,6 +1234,7 @@ unsafe extern "win64" fn jit_get_named_property<
                             location,
                             _pad: 0,
                         },
+                        guard_epoch,
                     );
                 }
             }

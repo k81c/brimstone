@@ -11,7 +11,7 @@ use std::{
 
 use rustc_hash::FxHashMap;
 
-use super::jit::{Code, JitStats};
+use super::jit::{Code, EpochVariant, JitStats};
 
 type Key = usize;
 type Activation = (Rc<Code>, bool, u64, *const u8);
@@ -275,6 +275,17 @@ impl CodeCache {
                 return;
             }
         }
+    }
+
+    /// Rewrite a read prelude to an epoch variant; false when the
+    /// body has no epoch site at `pc`.
+    pub fn patch_epoch_variant(&self, id: u64, pc: usize, variant: EpochVariant) -> bool {
+        for body in self.entries.values() {
+            if body.code.id == id {
+                return body.code.patch_epoch_variant(pc, variant);
+            }
+        }
+        false
     }
 
     pub fn flip_guard_to_ic(&self, id: u64, pc: usize) {
