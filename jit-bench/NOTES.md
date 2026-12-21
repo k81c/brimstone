@@ -1429,3 +1429,25 @@ length/name/prototype on every fresh closure pays materialization
 closure-alloc-plus-prototype-read shapes can regress; private-element
 closures materialize on first private set; combined closure+scope
 allocation and small-capture inline slots remain open.
+
+## Survey addendum 2026-12-22: quickjs-JIT + expo/ibex
+quickjs-JIT (Longbridge, QuickJS-NG + Cranelift tiers): baseline+helper/reject
+opcode policy (already have shape), feedback tables incl. call-signature/
+conversion (sharpen item 13), prototype dependency tokens (item 10 finer
+fallback), deopt/stack maps (N/A, guard-exit covers), background compile
+(rejected), Cranelift SSA (rejected, multi-level exclusion), refcount GC
+(rejected). NEW item 16: measured-profitability admission (funded trial,
+native-vs-interp per function, demote/retry backoff) - JIT-side, Phase E
+with item 13. Their tied scenarios (collections/JSON/Map/Set/closures)
+confirm allocation/builtin ceiling.
+expo/ibex (ibex3, Rust VM, JIT-less default, experimental JIT, AOT to C):
+generational bump GC + inline alloc (items 11+1 confirmed), NaN-box/compressed
+slots (rejected retrofit), C computed-goto dispatch kernel (possible item 13
+extension, upstream-trackability doubtful), flat closures (item 4 adjacent),
+AOT/static subset (rejected), host-seam pre-shaped records (NEW item 17,
+only if embedding bulk data matters - flagged unscheduled), heap snapshot/
+realm templates (NEW item 18, startup only - unscheduled), PGO release build
+(NEW Phase A freebie, measure). No reordering of items 1-15.
+Sources: crates.io/crates/quickjs-jit, docs.rs/quickjs-jit-runtime,
+quickjs-ng.github.io internals, github.com/expo/ibex, ibex.expo.dev,
+ibex llp/0000-ibex3.explainer.md.
