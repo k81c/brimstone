@@ -6256,7 +6256,9 @@ mod x64 {
                 }
                 let dest = instr.get_raw_operand_signed(0);
                 let mut dead = false;
-                for (next, next_pc, next_route) in &instructions[index + 1..] {
+                // Bound compile time on long runs of independent writes.
+                // If no overwrite is proved within the window, emit the write.
+                for (next, next_pc, next_route) in instructions[index + 1..].iter().take(16) {
                     if jump_targets.contains(next_pc)
                         || osr_entries.binary_search(next_pc).is_ok()
                         || next_route.uses_helper()
