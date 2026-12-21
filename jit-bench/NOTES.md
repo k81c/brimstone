@@ -1142,3 +1142,126 @@ objectAlloc 55/46, compareLoop 264/38. TOTAL 1898/402 = 4.72x.
 Weakest ratios: objectAlloc 1.20x, fib 2.15x, arraySum 2.48x,
 doubleMath 2.78x. Largest jit absolutes: doubleMath 54,
 objectAlloc 46, compareLoop 38.
+
+## Integrated branch survey 2026-12-22
+
+Premise change (jit/integrated, from jit/perf cc8b3fed): VM/interpreter
+changes are now allowed if upstream-trackable, i.e. general mechanisms
+an upstream maintainer could plausibly accept (no bench-shape hacks, no
+semantics change, GC-stress/test262-clean), not only JIT-side files.
+Still excluded: multi-level/optimizing tier (no SSA tier, no trace JIT),
+anything outside k81c. This reopens NOTES "Proposals only" 1-10 and
+MATRIX boundary row; most of the ranking below is those proposals
+re-scored against current numbers, plus VM-side items never surveyed
+because they were out of bounds (JSON, Map hash, closure/scope layout,
+GC policy, elements kind).
+
+Current weakest points (2026-12-22 measures above): bench TOTAL
+jit 402 vs interp 1898 (4.72x); weakest ratios objectAlloc 1.20x,
+fib 2.15x, arraySum 2.48x, doubleMath 2.78x; largest jit absolutes
+doubleMath 54, objectAlloc 46, compareLoop 38. Realworld TOTAL
+jit 1924 vs interp 5009 (2.60x); sub-parity callbackPipeline 0.63x
+(162ms) and templateLiteral 0.82x (239ms, heap/GC state), then
+jsonTransform 1.16x (163), regexMatch 1.22x (89), numberFormat 1.28x
+(136), treeTraversal 1.67x (213), classInstances 1.88x (65); largest
+absolutes mapSetOps 288, templateLiteral 239, sortObjects 217,
+treeTraversal 213. Reading: remaining cost is allocation/GC, call
+boundary for non-inlinable callees, and VM builtin/representation
+cost shared with the interpreter -- exactly what the old boundary
+fenced off. Pure JIT-codegen headroom (intLoop 27, propRead 20,
+callLoop 13) is comparatively small.
+
+External survey refresh (what is new or newly relevant):
+- Deegen (OOPSLA'26/arXiv:2411.11469) generates interpreter+baseline
+  JIT from bytecode semantics; its transferable ideas are register
+  pinning, tag register, call/generic IC with inline slab, type-check
+  removal, hot-cold splitting, OSR entry -- framework adoption is not
+  plausible for a Rust VM, idea adoption is. https://arxiv.org/html/2411.11469v1
+- Copy-and-patch (Xu&Kjolstad; CPython 3.13+, R VMIL'25): compile
+  speed is its win. Ours is already ~8.7us generation + 0.22us arena
+  publication, so stencil extraction buys little here; rejected again
+  as a direction, except supernode stencils already done.
+- TPDE (arXiv:2505.22610): single-pass instruction selection +
+  register allocation over an SSA IR, 8-24x faster compile than
+  LLVM -O0 at par runtime. SSA input conflicts with the no-multi-level
+  rule; borrow only the single-pass register-allocation discipline
+  for item 6. https://arxiv.org/abs/2505.22610
+- YJIT 3.4: lazy frame pushing for specialized callees, locals and
+  arguments in registers, trivial-method inlining (done here),
+  invalidation-based type propagation. Directly items 2/6/9.
+  https://railsatscale.com/2025-01-10-yjit-3-4-even-faster-and-more-memory-efficient/
+- Liftoff/Winch: single pass, virtual operand stack with
+  register/stack/constant slot kinds, lazy spill, spill-all at merges
+  and calls; baseline within 1.1-1.5x of optimizing tier at 15-20x
+  compile speed. Model for item 6 (we are register-bytecode, so the
+  analogue is a slot->register cache, not an operand stack).
+  https://raw.githubusercontent.com/bytecodealliance/rfcs/main/accepted/wasmtime-baseline-compilation.md
+- JSC LLInt/Baseline: interpreter and JIT share frame/calling
+  convention, callers relinked to JIT entry, watchpoints for
+  speculation invalidation, IC state scraped as profile. Items 2/10/13.
+- V8 Sparkplug/Maglev: baseline keeps interpreter frame (cheap OSR),
+  feedback vectors drive speculation, elements-kind lattice
+  PACKED_SMI->PACKED_DOUBLE->PACKED_ELEMENTS one-way, young-gen bump
+  allocation. Items 8/11/13. Multi-tier itself stays excluded.
+- SpiderMonkey CacheIR/Warp: ICs as structured guard+load recipes,
+  transpiled by the next tier; trial inlining for context-sensitive
+  call sites. Without a next tier, the transferable part is recording
+  IC recipes as data (item 13) and polymorphic/context plans (item 9).
+  https://bernsteinbear.com/assets/img/cacheir.pdf
+- CPython PEP 659 quickening/specializing adaptive interpreter:
+  per-instruction specialization + inline data caches, ~25% avg.
+  Item 13. https://peps.pythondiscord.com/pep-0659/
+- V8 JSON.stringify rework (side-effect-free iterative fast path,
+  shape fast-iterable flag, SWAR/SIMD escape scan, Dragonbox):
+  >2x in V8; our serializer is the generic recursive spec walk.
+  Item 5.
+
+Ranked plan (impact/feasibility/risk H/M/L; effects are rough
+estimates from absolute-ms share, to be gated by A/B measurement,
+pros-only as before):
+
+| # | Item | I/F/R | Expected effect | VM change |
+|---|---|---|---|---|
+| 1 | Inline bump allocation in generated code (ordinary object, dense array+elements, closure, scope, flat string): expose heap current/end to JIT, header+shape init inline, slow path = existing alloc/GC helper | H/M/M | objectAlloc 46->~25, classInstances/tree/callback/template/json all allocation-bound; bench TOTAL -5..10%, realworld -5..12% | Heap alloc-region accessors; no write barrier needed (non-generational semispace) -- reserve a barrier hook point for item 11 |
+| 2 | Native call protocol: callee-saved pinning (VM/fp/budget/alloc-ptr/tag), native-entry pointer on closure/BytecodeFunction, generated frame push, JIT entry from builtin callbacks (call_from_rust) and exception/generator resume | H/M/H | callbackPipeline 162->~105-120 (parity+), mutual/fib/general polymorphic calls, Promise/getter/Proxy callbacks become JIT-able; bench small (callLoop already 13), realworld -4..8% | Frame/ABI contract shared interp<->JIT (LLInt/Sparkplug shape); biggest single design risk, do in slices: pinning, then frame push, then callback entry |
+| 3 | GC-surviving identity: stable function/shape/string ids+generation, weak code/IC/plan tables keyed by id, stop invalidate_for_gc clearing everything | H/M/M | kills recompile/re-warm after every GC; allocation-heavy in-suite kernels (template/callback) and any GC-frequent workload; also unblocks items 1/2/10 correctness margins | Id fields + weak-ref/registry in GC; upstream-trackable as general identity mechanism |
+| 4 | Closure+scope single allocation; lazy length/name (materialize on first access via shape transition or accessor-free slot fill); small-capture slots inline in closure | M/H/M | callbackPipeline 500k closure+scope pairs halved allocs; closureHandlers/classInstances; realworld -2..5%, bench closureLoop already 9 | ClosureObject/Scope layout; spec-visible only via identity/GC, name/length semantics must stay exact |
+| 5 | JSON + number-format VM fast paths: side-effect-free iterative stringify, shape fast-iterable flag, SWAR escape scan, parse with interned-key shape reuse, Dragonbox/Ryu double->string + fast parse | M/H/L | jsonTransform 163->~90-110 (1.16x->~1.7x), numberFormat 136->~85-100; interp improves equally (ratio may not move, absolutes do) | intrinsics/json_*.rs, number_to_string; pure VM, most upstream-friendly item on the list |
+| 6 | Register-cache generalization: multi-slot loop-carried cache (SMI/double/pointer) + block-local value cache with writeback at merges/helpers/exits, dense length+elements pointer hoist under shape guard | H/M/M | doubleMath 54->~38-44, arraySum 29->~20, compareLoop/intLoop -15..25%; bench TOTAL -8..15% | None required; far easier after item 2 pinning. Liftoff/Winch/YJIT-locals analogue; not SSA |
+| 7 | Map/Set: faster seeded hash (keep DoS resistance; SipHash13 is the measured double-probe cost), single-probe get-or-insert entry API + fused helper for get+set pattern, inline probe loop in JIT for SMI/short-string keys | M/H/M | mapSetOps 288->~225-250 (largest realworld absolute); setAdd/mapGetSet micros | collections/hash_map,index_map,hasher; hash change must keep hash-flooding resistance and iteration-order semantics |
+| 8 | Elements-kind lattice: unboxed SMI (i32) and double dense arrays, one-way transitions, GC visit skips double/SMI elements | H/L/H | arraySum/arrayPipeline/sort-numeric/double-array loops -20..40% on those kernels; memory halved for numeric arrays | DenseArrayProperties representation + every array path in interp/JIT/builtins; biggest representation change, schedule after 1/6 prove array headroom |
+| 9 | Inline-plan expansion: CallArg plans with return-continuation transform (step-callback shape), 2-4-way polymorphic plans, callee backedge loops, mutual recursion via globals | M/M/M | callbackPipeline second half (after 2/4), polymorphic closureHandlers, mutual 0.92x->>1.2x | None (JIT-side); continuation transform is the hard part, previously measured CallArg-via-call_object as a loss |
+| 10 | Watchpoint/epoch words: VM-pinned validity epochs for proto chain, globals, builtin identities; proto/external/global repatching v2 without the rejected prelude tax; constant-fold guarded builtin/global loads | M/M/M | protoRead/classInstances/treeTraversal, method identity checks in fusion/plans; removes per-site guard-cell loads | Shape/global validity epoch fields; JSC watchpoint shape, simplified to epoch compare |
+| 11 | Generational GC: nursery semispace + promotion + write barriers (interp and JIT stores), or first a cheap experiment: heap sizing/growth/GC-trigger policy sweep | H/L/H | template/callback/json/tree GC pauses; whole-heap copying currently recopies all live old objects every collection | gc/heap.rs + barrier at every pointer store; do sizing sweep first (days), nursery only if sweep shows pause-bound |
+| 12 | String representation: segmented builder for concat/template chains, sliced strings (substring sharing), flattening policy/depth cap, inline flat alloc via item 1 | M/M/M | templateLiteral 239->~170-200 standalone-shape, stringProcess/regex substrings | string_value.rs layout + all string paths; sliced strings pin parent memory -- needs length threshold policy |
+| 13 | Feedback vector + quickening: per-function feedback slots (call target, shape, type) in CacheArray, adaptive specialized bytecodes in interpreter, JIT seeds plans/ICs from feedback | M/M/M | warmup/cold and never-JIT code (json glue, polymorphic sites), better plan formation; bench ~0 (already hot), realworld cold fraction | BytecodeFunction/cache layout + interpreter dispatch; PEP 659/CacheIR-as-data shape; also the upstream-visible profile story |
+| 14 | Limited escape analysis / scalar replacement: allocation-site-local proof in JIT/plans (temp object/array, iterator result, match result) dissolved into slots | M/L/H | objectAlloc/tree/json temp shapes; iterator-result alloc per step | None if JIT-local; soundness surface is the risk (alias sets -- cf. SpiderMonkey scalar-replacement CVEs); keep whitelist-shaped |
+| 15 | Builtin kernel specialization: numeric sort fast path (radix/TimSort hybrid, comparator-less), regex general-path DFA/cache + substring sharing | M/M/L | sortObjects 217 abs, regexMatch 89 (1.22x); interp-shared gains | intrinsics only; lowest risk, fill-in work between big items |
+
+Sequencing recommendation:
+- Phase A (quick, low-risk, mostly VM): 5, 4, 7-hash experiment,
+  11-sizing sweep. Each independently measurable, upstream-shaped.
+- Phase B (enablers): 3 identity/epochs, then 2-pinning slice,
+  10 epoch words. These de-risk everything after.
+- Phase C (big JIT wins): 1 inline allocation, 2 frame-push +
+  callback entry, 6 register cache, 9 plan expansion.
+- Phase D (representation): 8 elements kind, 12 strings,
+  11 nursery if justified. One at a time, full test262 + GC stress.
+- Phase E (profile/cold): 13 feedback/quickening, 14 escape
+  whitelist, 15 kernels as fill-in.
+
+Explicitly not now, with reasons refreshed: copy-and-patch stencil
+extraction and Deegen/TPDE adoption (compile already ~9us; TPDE
+needs SSA), background compilation (compile too small to hide),
+persistent native cache beyond current opt-in container, pointer
+compression (Value tagging already compact; heap <4GiB assumption is
+a product decision), concurrent/parallel GC (single-thread VM;
+pause problem is generational first), SIMD array kernels (semantics
+surface vs item 8 which makes them possible later), tiering/SSA/
+trace (standing exclusion).
+
+Measurement gates per item: bench + realworld median-of-3 interleaved
+A/B vs parent commit, targeted micro, tests 119/119 + 22/22, GC-stress
+variant for anything touching allocation/identity, Windows msvc
+type-check; VM-side items additionally need interp-only A/B (they must
+not regress --jit-off) and test262 spot areas. Keep/revert pros-only.
