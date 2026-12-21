@@ -112,6 +112,11 @@ pub(in crate::runtime::bytecode) fn alloc_default_array_offset() -> i32 {
     std::mem::offset_of!(VM, alloc_default_array) as i32
 }
 
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) fn alloc_string_shape_offset() -> i32 {
+    std::mem::offset_of!(VM, alloc_string_shape) as i32
+}
+
 /// Offset of the context pointer within the VM, and of the GC epoch /
 /// heap allocation pointer within the context cell it points to.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -1152,6 +1157,9 @@ unsafe fn jit_string_add_inner(
     };
     let fp = vm.fp().cast::<u8>();
     unsafe { *(fp.offset(dest as isize) as *mut Value) = result };
+    if !prefer_rope {
+        jit_maybe_reserve_alloc_region(vm);
+    }
     1
 }
 
@@ -2455,7 +2463,25 @@ fn jit_reserve_alloc_region(vm: &mut VM) {
         vm.alloc_epoch = cx.gc_epoch;
         vm.alloc_default_named = cx.default_named_properties_array.as_ptr().addr();
         vm.alloc_default_array = cx.default_array_properties.as_ptr().addr();
+        vm.alloc_string_shape = cx
+            .shapes
+            .get(crate::runtime::HeapItemKind::StringValue)
+            .as_ptr()
+            .addr();
         vm.jit.stats.alloc_region_reserves += 1;
+    }
+}
+
+/// Reserve the allocation region when it is stale (a collection ran
+/// since it was carved) or nearly full. Called on segment entry and
+/// from the string-concat helper, whose inline fast path has no
+/// alloc-cache slow helper of its own to refill the region.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn jit_maybe_reserve_alloc_region(vm: &mut VM) {
+    let stale = vm.alloc_epoch != vm.cx().gc_epoch;
+    let nearly_full = (vm.alloc_limit as usize) - (vm.alloc_current as usize) < 256;
+    if stale || nearly_full {
+        jit_reserve_alloc_region(vm);
     }
 }
 
@@ -9409,6 +9435,14 @@ impl VM {
                     self.jit.backoff_stats.native_entry_installs += 1;
                 }
             }
+        }
+        // A collection since the last segment invalidated the inline
+        // allocation region; re-carve it so allocation sites and
+        // inline concat hit without a slow-helper round trip. An
+        // empty-but-current region (tail released on exit) is left
+        // alone: the alloc slow helper refills it on demand.
+        if self.alloc_epoch != self.cx().gc_epoch {
+            jit_reserve_alloc_region(self);
         }
         let fp = self.fp() as *mut u8;
         // Bytecode is produced by the VM's trusted compiler, which guarantees

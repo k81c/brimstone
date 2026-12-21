@@ -224,6 +224,9 @@ pub struct VM {
     alloc_epoch: u64,
     alloc_default_named: usize,
     alloc_default_array: usize,
+    /// Singleton string shape for inline flat-string allocation,
+    /// refreshed with the defaults on every region reserve.
+    alloc_string_shape: usize,
 }
 
 /// Max number of nested dispatch loops to avoid overflowing the native stack. Rough limit set from
@@ -624,6 +627,7 @@ impl VM {
             alloc_epoch: u64::MAX,
             alloc_default_named: 0,
             alloc_default_array: 0,
+            alloc_string_shape: 0,
 
             stack,
         };

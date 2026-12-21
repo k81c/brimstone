@@ -6263,6 +6263,19 @@ mod x64 {
         dynasm!(ops ; =>miss);
     }
 
+    /// Inline bump allocation master switch (env kill switch for
+    /// A/B; disabled in gc_stress_test builds so every allocation
+    /// still collects there).
+    fn inline_alloc_enabled() -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            !cfg!(feature = "gc_stress_test")
+                && std::env::var("BRIMSTONE_JIT_INLINE_ALLOC")
+                    .map(|value| value != "0")
+                    .unwrap_or(true)
+        })
+    }
+
     pub fn compile(
         function: HeapPtr<BytecodeFunction>,
         entry: usize,
@@ -8960,15 +8973,7 @@ mod x64 {
                     // barrier hook point is the publication store to
                     // the destination slot below, and stores into the
                     // fresh (young) object itself stay barrier-free.
-                    let inline_alloc = {
-                        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                        *ENABLED.get_or_init(|| {
-                            !cfg!(feature = "gc_stress_test")
-                                && std::env::var("BRIMSTONE_JIT_INLINE_ALLOC")
-                                    .map(|value| value != "0")
-                                    .unwrap_or(true)
-                        })
-                    };
+                    let inline_alloc = inline_alloc_enabled();
                     // Push-scope slot count is fixed by the scope-names
                     // constant, resolved at compile time.
                     let push_scope_slots = match instr.opcode() {
@@ -11014,7 +11019,158 @@ mod x64 {
                             ; mov rax, QWORD [rcx+lhs]
                             ; shr rax, BYTE 48
                             ; test eax, eax ; jz =>numeric_path
-                            ; =>concat
+                            ; =>concat);
+                        if !string_chain && inline_alloc_enabled() {
+                            // Inline flat-string bump allocation for
+                            // short one-byte concat: both operands
+                            // flat one-byte strings, or one plus a
+                            // SMI (decimal digits generated into a
+                            // stack buffer). Total length <= 32, the
+                            // helper's flat-copy bound; anything else
+                            // misses to the helper before any side
+                            // effect. Chain adds keep the rope helper.
+                            // The fresh string is fully initialized
+                            // (shape, length, kind, hash) before
+                            // publication; no write barrier is needed
+                            // in the non-generational semispace (hook
+                            // point: the destination store below).
+                            let miss = ops.new_dynamic_label();
+                            let lhs_smi = ops.new_dynamic_label();
+                            let rhs_classify = ops.new_dynamic_label();
+                            let rhs_smi = ops.new_dynamic_label();
+                            let concat_copy = ops.new_dynamic_label();
+                            let len_off = crate::runtime::string_value::STRING_LEN_OFFSET as i32;
+                            let kind_off =
+                                crate::runtime::string_value::STRING_KIND_OFFSET as i32;
+                            let data_off =
+                                crate::runtime::string_value::FLAT_STRING_DATA_OFFSET as i32;
+                            let hash_off =
+                                crate::runtime::string_value::FLAT_STRING_HASH_OFFSET as i32;
+                            let one_byte =
+                                crate::runtime::string_value::STRING_KIND_ONE_BYTE as i8;
+                            let smi_tag = (Value::raw_smi(0).as_raw_bits() >> 48) as i32;
+                            // SMI payload in EAX -> decimal digits at
+                            // [rsp..rsp+16], ptr in $ptr, length in RAX.
+                            macro_rules! emit_digits {
+                                ($ptr:ident) => {{
+                                    let pos = ops.new_dynamic_label();
+                                    let digit_loop = ops.new_dynamic_label();
+                                    let done = ops.new_dynamic_label();
+                                    dynasm!(ops
+                                        ; lea $ptr, [rsp+16]
+                                        ; xor r8d, r8d
+                                        ; test eax, eax ; jns =>pos
+                                        ; neg eax ; mov r8d, 1
+                                        ; =>pos
+                                        ; =>digit_loop
+                                        ; xor edx, edx ; mov r11d, 10 ; div r11d
+                                        ; add dl, BYTE 48
+                                        ; dec $ptr ; mov BYTE [$ptr], dl
+                                        ; test eax, eax ; jnz =>digit_loop
+                                        ; test r8d, r8d ; jz =>done
+                                        ; dec $ptr ; mov BYTE [$ptr], BYTE 45
+                                        ; =>done
+                                        ; lea rax, [rsp+16] ; sub rax, $ptr);
+                                }};
+                            }
+                            dynasm!(ops
+                                ; push rsi ; push rdi ; sub rsp, BYTE 24
+                                ; mov r14d, edx
+                                ; mov rax, QWORD [rcx+lhs]
+                                ; mov r8, rax ; shr r8, BYTE 48
+                                ; test r8d, r8d ; jnz =>lhs_smi
+                                ; mov r8, QWORD [rax]
+                                ; cmp BYTE [r8+16], string_kind ; jne =>miss
+                                ; cmp BYTE [rax+kind_off], one_byte ; jne =>miss
+                                ; mov r9d, DWORD [rax+len_off]
+                                ; lea rsi, [rax+data_off]
+                                ; jmp =>rhs_classify
+                                ; =>lhs_smi
+                                ; mov r8, rax ; shr r8, BYTE 48
+                                ; cmp r8d, smi_tag ; jne =>miss);
+                            emit_digits!(rsi);
+                            dynasm!(ops
+                                ; mov r9, rax
+                                ; mov rax, QWORD [rcx+rhs_slot]
+                                ; mov r8, rax ; shr r8, BYTE 48
+                                ; test r8d, r8d ; jnz =>miss
+                                ; mov r8, QWORD [rax]
+                                ; cmp BYTE [r8+16], string_kind ; jne =>miss
+                                ; cmp BYTE [rax+kind_off], one_byte ; jne =>miss
+                                ; mov r10, rax
+                                ; mov eax, DWORD [r10+len_off]
+                                ; mov DWORD [rsp+20], eax
+                                ; add r10, data_off
+                                ; jmp =>concat_copy
+                                ; =>rhs_classify
+                                ; mov rax, QWORD [rcx+rhs_slot]
+                                ; mov r8, rax ; shr r8, BYTE 48
+                                ; test r8d, r8d ; jnz =>rhs_smi
+                                ; mov r8, QWORD [rax]
+                                ; cmp BYTE [r8+16], string_kind ; jne =>miss
+                                ; cmp BYTE [rax+kind_off], one_byte ; jne =>miss
+                                ; mov r10, rax
+                                ; mov eax, DWORD [r10+len_off]
+                                ; mov DWORD [rsp+20], eax
+                                ; add r10, data_off
+                                ; jmp =>concat_copy
+                                ; =>rhs_smi
+                                ; mov r8, rax ; shr r8, BYTE 48
+                                ; cmp r8d, smi_tag ; jne =>miss);
+                            emit_digits!(r10);
+                            let cur_off = jit_bridge::alloc_current_offset();
+                            let limit_off = jit_bridge::alloc_limit_offset();
+                            let epoch_off = jit_bridge::alloc_epoch_offset();
+                            let cx_off = jit_bridge::cx_offset();
+                            let gc_epoch_off = jit_bridge::gc_epoch_offset();
+                            let shape_off = jit_bridge::alloc_string_shape_offset();
+                            dynasm!(ops
+                                ; mov DWORD [rsp+20], eax
+                                ; =>concat_copy
+                                ; mov eax, DWORD [rsp+20]
+                                ; lea rax, [r9+rax]
+                                ; cmp rax, BYTE 32 ; ja =>miss
+                                ; test rax, rax ; jz =>miss
+                                ; mov DWORD [rsp+16], eax
+                                ; mov rax, QWORD [r12+cx_off]
+                                ; mov rax, QWORD [rax+gc_epoch_off]
+                                ; cmp QWORD [r12+epoch_off], rax ; jne =>miss
+                                ; cmp QWORD [r12+shape_off], BYTE 0 ; je =>miss
+                                ; mov eax, DWORD [rsp+16]
+                                ; lea rax, [rax+data_off+7]
+                                ; and rax, -8
+                                ; mov r11, QWORD [r12+cur_off]
+                                ; lea rax, [r11+rax]
+                                ; cmp rax, QWORD [r12+limit_off] ; ja =>miss
+                                ; mov QWORD [r12+cur_off], rax
+                                ; mov rax, QWORD [r12+shape_off]
+                                ; mov QWORD [r11], rax
+                                ; mov eax, DWORD [rsp+16]
+                                ; mov QWORD [r11+8], rax
+                                ; mov BYTE [r11+kind_off], one_byte
+                                ; mov DWORD [r11+hash_off], 0
+                                ; lea rdi, [r11+data_off]
+                                ; mov rcx, r9);
+                            ops.extend([0xf3, 0xa4]); // rep movsb
+                            dynasm!(ops
+                                ; mov rsi, r10
+                                ; mov ecx, DWORD [rsp+20]);
+                            ops.extend([0xf3, 0xa4]); // rep movsb
+                            dynasm!(ops
+                                ; mov rcx, rbx
+                                ; mov QWORD [rcx+dest], r11
+                                ; add rsp, BYTE 24 ; pop rdi ; pop rsi
+                                ; mov edx, r14d);
+                            match after {
+                                Some(after) => dynasm!(ops ; jmp =>after),
+                                None => dynasm!(ops ; jmp =>trap),
+                            }
+                            dynasm!(ops
+                                ; =>miss
+                                ; add rsp, BYTE 24 ; pop rdi ; pop rsi
+                                ; mov edx, r14d);
+                        }
+                        dynasm!(ops
                             ; mov r14d, edx
                             ; mov rcx, r12 ; mov edx, dest
                             ; mov r8d, lhs ; mov r9d, rhs_slot

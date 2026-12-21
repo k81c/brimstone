@@ -58,6 +58,8 @@ pub(crate) const STRING_KIND_OFFSET: usize = std::mem::offset_of!(StringValue, k
 pub(crate) const STRING_KIND_ONE_BYTE: u8 = StringKind::OneByte as u8;
 pub(crate) const STRING_KIND_TWO_BYTE: u8 = StringKind::TwoByte as u8;
 pub(crate) const FLAT_STRING_DATA_OFFSET: usize = FlatString::DATA_OFFSET;
+pub(crate) const FLAT_STRING_HASH_OFFSET: usize =
+    std::mem::offset_of!(FlatStringNoInteriorMutability, hash_code);
 
 /// Fields common to all strings.
 #[repr(C)]
