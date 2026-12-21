@@ -5323,7 +5323,12 @@ mod x64 {
             ; mov QWORD [rsp+104], rcx
             ; mov DWORD [rsp+112], edx
             ; mov QWORD [rsp+48], BYTE 0
-            ; mov QWORD [rsp+120], BYTE 0);
+            ; mov QWORD [rsp+120], BYTE 0
+            // arg3 slot is only written for reduce; initialize
+            // it so plan helpers can root every argv slot as a
+            // Value (uninitialized stack bits are not a Value).
+            ; mov rax, QWORD undefined_bits
+            ; mov QWORD [rsp+80], rax);
         let expected = plan.function as i64;
         let flags = (u64::from(plan.uses_this)
             | (u64::from(plan.is_strict) << 1)
@@ -8492,7 +8497,7 @@ mod x64 {
                                 );
                                 call_helper!(mega_helper);
                                 dynasm!(ops
-                                ; test eax, eax ; jz >miss_restore);
+                                ; test eax, eax ; jz =>miss_restore);
                         } else {
                             dynasm!(ops ; jmp =>miss_restore);
                         }

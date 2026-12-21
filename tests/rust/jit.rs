@@ -7677,3 +7677,55 @@ fn recursive_inline_plan() {
         },
     );
 }
+
+#[test]
+fn named_store_function_compiles_non_stats() {
+    // Regression: the store mega-miss jump referenced a dynasm local
+    // label (`>miss_restore`) that only the fusion driver defines, so
+    // finalize() failed and every function containing SetNamedProperty
+    // silently never compiled outside stats mode (propWrite/protoRead
+    // ran interpreted). Stats mode bypasses this route, so observe
+    // compilation via the code dump in a child process instead.
+    const CHILD: &str = "BRIMSTONE_TEST_STORE_COMPILE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "rust::jit::named_store_function_compiles_non_stats",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("BRIMSTONE_JIT_DUMP", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "store-compile subprocess failed: {stdout}\n{stderr}");
+        assert!(stdout.contains("1 passed"), "child test did not run: {stdout}\n{stderr}");
+        assert!(
+            stderr.contains("jit-code"),
+            "store function did not compile: {stderr}"
+        );
+        return;
+    }
+
+    with_test_context(OptionsBuilder::new().jit(true).jit_stats(false), |mut cx| {
+        eval_checked(
+            cx,
+            r#"
+            function propWrite(n) {
+                const o = { x: 0, y: 0 };
+                for (let i = 0; i < n; i++) { o.x = i; o.y = o.x + 1; }
+                return o.y;
+            }
+            if (propWrite(200000) !== 200000) throw Error('wrong result');
+            function P() { this.a = 4; }
+            P.prototype.b = 6;
+            const o = new P();
+            let s = 0;
+            for (let i = 0; i < 200000; i++) s += o.a + o.b;
+            if (s !== 2000000) throw Error('wrong proto result ' + s);
+            "#,
+        );
+    });
+}

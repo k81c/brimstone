@@ -3397,6 +3397,10 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_builtin_call(
     } else {
         [0usize, 3, 4, 5, 6, 7]
             .into_iter()
+            // Zero is not a Value; never root an uninitialized
+            // slot (the driver initializes arg3, this is a
+            // guard against future layout drift).
+            .filter(|&i| unsafe { *state.add(i) } != 0)
             .map(|i| {
                 (
                     i,
