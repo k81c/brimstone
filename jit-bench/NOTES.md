@@ -1619,3 +1619,77 @@ policy unit tests; gc_correct micro (retain 800k, 2M array, 5MB
 string, drop + churn) interp/jit/shrink-opt-in/PGO/--jit-gc-stress
 all ok, 4MB heap OOMs cleanly as before; mapset_fusion/template
 correct micros under --jit-gc-stress ok.
+
+## Round B1 integrated: GC-surviving identity (2026-12-22, local unpushed)
+
+Survey item 3. Before: every moving GC cleared code cache,
+admission/warmup, ICs, inline/fusion sites and weak string tables
+(invalidate_for_gc from VM root visiting), so allocation-heavy
+work paid 64-call function / 32-backedge OSR re-warmup plus
+recompile plus 8-call plan re-recording after every collection.
+Measured cost (parent 25f84ddc, stats): gc_churn at 8MB heap =
+60 collections, 122 compilations, 1.18M suppressed entries;
+gc_many (120 distinct hot functions + churn, 4MB) = 2419
+compilations over 20 collections.
+
+Design (weak-table repair, no steady-state cost, no id fields):
+identity stays address-keyed, but every key/embedded address is
+rewritten through the forwarding pointer in the same collection
+that moved it, and entries whose target died are dropped, so no
+stale address survives an epoch and address reuse cannot
+false-hit. VM changes, upstream-shaped: GarbageCollector gains
+resolve_weak_address (the existing resolve_weak, exposed) and
+calls Context::fix_jit_weak_tables from the weak-processing
+phase (after move_all_live_items, before semispace swap and the
+GC-stress old-heap overwrite); BytecodeFunction exports
+BYTECODE_DATA_OFFSET so a bytecode base recovers its item start.
+JitState::repair_for_gc then repairs: code cache (rekey bodies,
+return sites/cooldowns, last-entry cache; rebuild negative
+filters; drop link hints/opportunities), admission/hot/
+function_hot, IC table (decoded by location bits: named
+shape/proto/new-shape/guard addresses, builtin/typeof/iterator
+value bits, global property address, primitive shape+bits+guard;
+unknown encodings cleared), strkey/plan-builtin/short-string/
+string-unit/SMI-string tables, inline/fusion sites (caller
+rekey, callee identity, plan repair). Planless bodies survive:
+their only heap addresses are recorded patch-site guard
+immediates, repaired in place through the arena RW alias (zeroed
+when the shape/property died). Plan-bearing bodies embed heap
+addresses at unrecorded immediate sites, so they are evicted
+(Code::has_plans) and recompile on next entry from the repaired
+plan with admission READY -- no re-warmup, no re-recording.
+InlinePlan/FusionPlan repair is exhaustive over InlineInstr
+(function, name bits, Const locations; fusion method identity;
+stub recompiled from the repaired callback plan); a plan that
+cannot be repaired is dropped with maturity kept (stale_plan)
+and re-analyzed at next recording. Code/admission epochs still
+bump, so in-flight segments never resume on pre-GC assumptions
+and dispatch verdict caches revalidate. Plan maturation now
+evicts only the caller body (CodeCache::evict) instead of
+clearing the whole cache. BRIMSTONE_JIT_GC_SURVIVE=0 restores
+clear-everything for A/B. Repair is a no-op when --jit is off.
+New stats: gc_repairs/gc_bodies_survived/gc_bodies_evicted/
+gc_plans_repaired.
+
+Numbers (median of 5-7 interleaved vs parent binary, non-PGO
+both, checksums match): gc_plans 4MB jit 143 -> 110ms (-23%),
+8MB 126 -> 116; gc_many 4MB 204 -> 178 (-13%), compilations
+2419 -> 122; gc_churn 4MB 349 -> 342, 8MB flat, compilations
+122 -> 3; closureHandlers flat 54 -> 53; bench TOTAL jit flat
+394 vs 394 (interp 1902); realworld TOTAL jit 1554 -> 1487
+(-4.3%, treeTraversal 240 -> 194, closureHandlers 46 -> 45,
+templateLiteral 106 -> 105, callbackPipeline 79 -> 77; interp
+4367); interp-only realworld TOTAL flat 4344 -> 4343 and
+gc_churn interp flat, so --jit-off pays nothing. New micros:
+micro/gc_churn.js, gc_many.js, gc_plans.js,
+gc_survive_correct.js (all IC kinds, proto/global mutation,
+dead-function address reuse).
+
+Tests: 120/120 JIT integration (119 + new
+gc_surviving_identity_keeps_plans_admission_and_bodies; 12
+old-semantics assertions updated from cache_invalidations/
+re-warmup to repair/survival) + 22/22 core JIT unit; all 22
+*_correct micros ok under --jit, --jit-gc-stress and 4MB heap;
+bench/realworld checksums ok under --jit-gc-stress,
+--jit-direct-gc-stress and 4MB heap; Windows msvc type-check
+passes (link/runtime unverified).

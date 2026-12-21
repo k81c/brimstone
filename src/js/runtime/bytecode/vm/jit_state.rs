@@ -88,9 +88,10 @@ pub(super) enum Admission {
 /// layout directly; keep field offsets stable. `proto`/`guard` are zero
 /// for own properties. `location` is the cached byte offset with bit 16
 /// set for external (named-properties array) storage. Entries hold raw
-/// shape/proto/guard addresses, so the table is cleared on every GC
-/// along with the code cache; stale entries from evicted bodies are
-/// harmless because code ids are never reused.
+/// shape/proto/guard addresses (or value bits / small op codes,
+/// decoded by location bits), repaired against forwarding pointers
+/// on every moving GC and cleared when a target died; stale entries
+/// from evicted bodies are harmless because code ids are never reused.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
@@ -136,15 +137,18 @@ pub(super) struct LinkTransition {
 
 /// Speculative small-callee inline plan state for one call site,
 /// keyed by (caller bytecode base, call pc). `plan: None` records
-/// a rejected callee so analysis is not repeated per call. Plans
-/// embed closure addresses and are cleared on GC along with the
-/// code cache.
+/// a rejected callee so analysis is not repeated per call. Caller
+/// base, callee function address and the plan itself are repaired
+/// across a moving GC; if repair fails the plan is dropped and
+/// `stale_plan` asks recording to re-analyze (maturity is kept, so
+/// no re-warmup either way).
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) struct InlineSite {
     pub(super) closure: usize,
     pub(super) count: u32,
     pub(super) plan: Option<std::rc::Rc<super::super::jit::InlinePlan>>,
     pub(super) mature: bool,
+    pub(super) stale_plan: bool,
     /// Helper calls at a mature recursive-plan site: the plan
     /// missed (e.g. mutual recursion identity guard). Too
     /// many and the plan is dropped for good.
@@ -160,6 +164,7 @@ pub(super) struct FusionSite {
     pub(super) count: u32,
     pub(super) plan: Option<std::rc::Rc<super::super::jit::FusionPlan>>,
     pub(super) mature: bool,
+    pub(super) stale_plan: bool,
 }
 
 /// One dynamic string-key property cache entry: own data property
@@ -168,7 +173,8 @@ pub(super) struct FusionSite {
 /// instead the entry stores the interned name address and hits are
 /// validated by comparing the key's code units against the name's.
 /// `location` uses the IC encoding (byte offset, bit 16 external).
-/// Raw shape/name addresses: cleared on every GC.
+/// Raw shape/name addresses: repaired on every moving GC,
+/// cleared when a target died.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 #[derive(Clone, Copy, Default)]
 pub(super) struct StrKeyEntry {
@@ -197,7 +203,7 @@ pub(super) const STRKEY_SLOTS: usize = 1024;
 /// address plus the current value bits at the location (an
 /// override at the same location mismatches the bits; a
 /// delete/accessor change changes the shape). Raw addresses:
-/// cleared on every GC.
+/// repaired on every moving GC, cleared when a target died.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 #[derive(Clone, Copy, Default)]
 pub(super) struct PlanBuiltinCacheEntry {
@@ -213,7 +219,8 @@ pub(super) struct PlanBuiltinCacheEntry {
 /// the flat string built for them. Fresh concat keys (`"k" + i`)
 /// otherwise allocate and recompute hash_code on every iteration;
 /// string identity is unobservable, so returning the cached object
-/// for equal content is exact. Weak raw pointer: cleared on GC.
+/// for equal content is exact. Weak raw pointer: repaired on
+/// moving GC, cleared when the string died.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 #[derive(Clone, Copy)]
 pub(super) struct ShortStringEntry {
@@ -233,6 +240,10 @@ pub(super) struct JitState {
     /// allocation already depends on it); kept here so entry/exit paths
     /// do not chase through the context options per segment.
     pub(super) stats_enabled: bool,
+    /// Snapshot of options.jit; weak-table repair is a no-op when
+    /// the JIT never ran, so interpreter-only GCs pay nothing.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) enabled: bool,
     /// Snapshot of the options that gate direct linking and adaptive
     /// backoff, so resolve/finish paths do not chase context options.
     pub(super) link_eligible: bool,
@@ -240,6 +251,11 @@ pub(super) struct JitState {
     pub(super) read_tier: Option<crate::common::options::JitReadTier>,
     pub(super) gc_stress: bool,
     pub(super) direct_gc_stress: bool,
+    /// Repair weak JIT tables across moving GCs (default) instead
+    /// of clearing everything. BRIMSTONE_JIT_GC_SURVIVE=0 restores
+    /// the old clear-everything behavior for A/B measurement.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) gc_survive: bool,
     pub(super) stats: super::super::jit::JitStats,
     pub(super) backoff_stats: super::super::jit::JitBackoffStats,
     /// Suppressed-entry count accumulated through shared references in
@@ -268,7 +284,7 @@ pub(super) struct JitState {
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) string_units: [Option<HeapPtr<crate::runtime::string_value::FlatString>>; 256],
     /// Cached decimal strings for SMI 0..256 (template interpolation
-    /// of indices/ages); weak like string_units, cleared on GC.
+    /// of indices/ages); weak like string_units, repaired on GC.
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) smi_strings: [Option<HeapPtr<crate::runtime::string_value::FlatString>>; 256],
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -311,8 +327,7 @@ pub(super) struct JitState {
     /// calls there skip the site hashmap lookup in
     /// record_inline_site. Planless is stable for a given
     /// callee/argc, and the count it skips only feeds plan
-    /// maturation. Cleared on GC with the sites themselves,
-    /// since the raw addresses may be reused afterwards.
+    /// maturation. Repaired on GC like the sites themselves.
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) last_planless_inline_site: Option<(usize, usize, usize)>,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -338,6 +353,8 @@ impl JitState {
         let direct_link = matches!(link.as_str(), "1" | "wide" | "auto");
         Self {
             stats_enabled,
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+            enabled: options.jit,
             link_eligible: options.jit_read_tier.is_none()
                 && !options.jit_gc_stress
                 && !options.jit_direct_gc_stress,
@@ -345,6 +362,10 @@ impl JitState {
             read_tier: options.jit_read_tier,
             gc_stress: options.jit_gc_stress,
             direct_gc_stress: options.jit_direct_gc_stress,
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+            gc_survive: std::env::var("BRIMSTONE_JIT_GC_SURVIVE")
+                .map(|value| value != "0")
+                .unwrap_or(true),
             stats: super::super::jit::JitStats::default(),
             backoff_stats: Default::default(),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -418,7 +439,8 @@ impl JitState {
         }
     }
 
-    // Remember rejections until GC or the bounded warmup table is cleared.
+    // Remember rejections until the function dies or the bounded
+    // warmup table is cleared; admission survives moving GCs.
     // Rejecting one PC must not block a different entry into the same body.
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) fn reject_entry(&mut self, bytes: &[u8], offset: usize, is_function: bool) {
@@ -521,18 +543,15 @@ impl JitState {
         }
     }
 
-    /// Drop all compiled code (like a GC invalidation) but keep
-    /// inline plans, so the next compilation of a caller expands
-    /// its matured plans. There is no single-body eviction in the
-    /// code cache, and plan installation is capped, so the
-    /// whole-cache cost is bounded and rare.
+    /// A plan just matured (or was dropped) at a call site in the
+    /// caller at `base`: evict only that body so its next entry
+    /// recompiles with the plan expanded. Admission stays READY
+    /// and every other body/IC/warmup state survives; the epoch
+    /// bump keeps the in-flight segment from resuming into the
+    /// evicted body. (This used to clear the whole cache.)
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-    pub(super) fn invalidate_code_keep_inline_plans(&mut self) {
-        self.code.clear(&mut self.stats);
-        self.hot.clear();
-        self.function_hot.clear();
-        for slot in self.admission.iter() { slot.set(AdmissionSlot::default()); }
-        self.ic_table.fill(IcEntry::default());
+    pub(super) fn evict_caller_for_plan(&mut self, base: usize) {
+        self.code.evict(base);
         self.link_call_cache = None;
         self.link_return_cache = None;
         self.link_recorded_entry = None;
@@ -542,9 +561,190 @@ impl JitState {
         self.admission_epoch = self.admission_epoch.wrapping_add(1);
     }
 
+    /// Moving-GC weak-table repair, called by the collector after
+    /// every live item has moved and forwarding pointers are still
+    /// readable. `resolve` maps a heap-item start address to its
+    /// current address, or `None` when collected.
+    ///
+    /// Identity model: tables stay keyed by address, but every key
+    /// and embedded address is rewritten through the forwarding
+    /// pointer in the same collection that moved it, and entries
+    /// whose target died are dropped -- so no stale address can
+    /// survive into the next epoch and address reuse cannot
+    /// false-hit. Planless compiled bodies survive (their only
+    /// heap addresses are the recorded patch-site guard
+    /// immediates, repaired in place); plan-bearing bodies are
+    /// evicted and recompile on next entry from repaired plans
+    /// with admission intact, so neither re-warmup nor plan
+    /// re-recording is paid after a GC. The code/admission epochs
+    /// still bump: in-flight segments must not resume on pre-GC
+    /// assumptions, and dispatch verdict caches revalidate.
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-    #[inline(always)]
-    pub(super) fn invalidate_for_gc(&mut self) {
+    pub(super) fn repair_for_gc(&mut self, resolve: &dyn Fn(usize) -> Option<usize>) {
+        if !self.enabled {
+            return;
+        }
+        if !self.gc_survive {
+            self.invalidate_for_gc();
+            return;
+        }
+        self.stats.gc_repairs += 1;
+        let base_offset = super::super::function::BytecodeFunction::BYTECODE_DATA_OFFSET;
+        let resolve_base = |base: usize| {
+            base.checked_sub(base_offset)
+                .and_then(resolve)
+                .map(|addr| addr + base_offset)
+        };
+
+        let (survived, evicted) = self.code.repair_for_gc(&resolve_base, resolve);
+        self.stats.gc_bodies_survived += survived;
+        self.stats.gc_bodies_evicted += evicted;
+
+        // Warmup/admission: rekey by forwarded function, drop dead.
+        self.hot = std::mem::take(&mut self.hot)
+            .into_iter()
+            .filter_map(|((base, offset), count)| {
+                resolve_base(base).map(|base| ((base, offset), count))
+            })
+            .collect();
+        self.function_hot = std::mem::take(&mut self.function_hot)
+            .into_iter()
+            .filter_map(|(base, warmup)| resolve_base(base).map(|base| (base, warmup)))
+            .collect();
+        for slot in self.admission.iter() {
+            let mut entry = slot.get();
+            if entry.base != 0 {
+                match resolve_base(entry.base) {
+                    Some(base) => entry.base = base,
+                    None => entry = AdmissionSlot::default(),
+                }
+                slot.set(entry);
+            }
+        }
+
+        // Inline caches, decoded by location bits (see IcEntry
+        // fills in jit_bridge): builtin entries carry value bits
+        // in `proto` and a small op code in `guard`; named entries
+        // carry shape/proto-or-new-shape/guard addresses. Unknown
+        // shapes are cleared rather than guessed at.
+        for entry in self.ic_table.iter_mut() {
+            if entry.key == 0 {
+                continue;
+            }
+            if !repair_ic_entry(entry, resolve) {
+                *entry = IcEntry::default();
+            }
+        }
+        for entry in self.strkey_table.iter_mut() {
+            if entry.shape == 0 {
+                continue;
+            }
+            let repaired = (|| {
+                entry.shape = resolve(entry.shape)?;
+                entry.name = resolve(entry.name)?;
+                if entry.new_shape != 0 {
+                    entry.new_shape = resolve(entry.new_shape)?;
+                }
+                if entry.guard != 0 {
+                    entry.guard = resolve(entry.guard)?;
+                }
+                Some(())
+            })();
+            if repaired.is_none() {
+                *entry = StrKeyEntry::default();
+            }
+        }
+        for entry in self.plan_builtin_cache.iter_mut() {
+            if entry.proto == 0 {
+                continue;
+            }
+            let repaired = (|| {
+                entry.proto = resolve(entry.proto)?;
+                entry.shape = resolve(entry.shape)?;
+                entry.method_bits =
+                    super::super::jit::repair_value_bits(entry.method_bits, resolve)?;
+                Some(())
+            })();
+            if repaired.is_none() {
+                *entry = PlanBuiltinCacheEntry::default();
+            }
+        }
+        for entry in self.short_strings.iter_mut() {
+            if let Some(flat) = entry.flat {
+                entry.flat = resolve(flat.as_ptr().addr())
+                    .map(|addr| HeapPtr::from_ptr(addr as *mut _));
+                if entry.flat.is_none() {
+                    *entry = ShortStringEntry::default();
+                }
+            }
+        }
+        for table in [&mut self.string_units, &mut self.smi_strings] {
+            for slot in table.iter_mut() {
+                if let Some(flat) = *slot {
+                    *slot = resolve(flat.as_ptr().addr())
+                        .map(|addr| HeapPtr::from_ptr(addr as *mut _));
+                }
+            }
+        }
+
+        // Inline/fusion sites: rekey caller, repair callee
+        // identity and plan; a plan that cannot be repaired is
+        // dropped with maturity kept and re-analyzed at the next
+        // recording.
+        self.inline_sites = std::mem::take(&mut self.inline_sites)
+            .into_iter()
+            .filter_map(|((base, pc), mut site)| {
+                let base = resolve_base(base)?;
+                site.closure = resolve(site.closure)?;
+                if let Some(plan) = &mut site.plan {
+                    let repaired = std::rc::Rc::get_mut(plan)
+                        .is_some_and(|plan| plan.repair_for_gc(resolve));
+                    if repaired {
+                        self.stats.gc_plans_repaired += 1;
+                    } else {
+                        site.plan = None;
+                        site.stale_plan = true;
+                    }
+                }
+                Some(((base, pc), site))
+            })
+            .collect();
+        self.fusion_sites = std::mem::take(&mut self.fusion_sites)
+            .into_iter()
+            .filter_map(|((base, pc), mut site)| {
+                let base = resolve_base(base)?;
+                site.callback = resolve(site.callback)?;
+                if let Some(plan) = &mut site.plan {
+                    let repaired = std::rc::Rc::get_mut(plan)
+                        .is_some_and(|plan| plan.repair_for_gc(resolve));
+                    if repaired {
+                        self.stats.gc_plans_repaired += 1;
+                    } else {
+                        site.plan = None;
+                        site.stale_plan = true;
+                    }
+                }
+                Some(((base, pc), site))
+            })
+            .collect();
+        self.last_planless_inline_site = self.last_planless_inline_site.and_then(
+            |(base, pc, closure)| {
+                Some((resolve_base(base)?, pc, resolve(closure)?))
+            },
+        );
+
+        self.link_call_cache = None;
+        self.link_return_cache = None;
+        self.link_recorded_entry = None;
+        self.link_recorded_return = None;
+        self.code_epoch = self.code_epoch.wrapping_add(1);
+        self.admission_epoch = self.admission_epoch.wrapping_add(1);
+    }
+
+    /// Old clear-everything behavior, kept behind
+    /// BRIMSTONE_JIT_GC_SURVIVE=0 for A/B measurement.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    fn invalidate_for_gc(&mut self) {
         self.code.clear(&mut self.stats);
         self.hot.clear();
         self.function_hot.clear();
@@ -567,9 +767,83 @@ impl JitState {
     }
 }
 
+/// Repair one IC entry in place; false when a target died or the
+/// location encoding is not a known shape (caller clears it).
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn repair_ic_entry(entry: &mut IcEntry, resolve: &dyn Fn(usize) -> Option<usize>) -> bool {
+    fn addr(slot: &mut usize, resolve: &dyn Fn(usize) -> Option<usize>) -> bool {
+        if *slot == 0 {
+            return true;
+        }
+        match resolve(*slot) {
+            Some(repaired) => {
+                *slot = repaired;
+                true
+            }
+            None => false,
+        }
+    }
+    fn bits(slot: &mut usize, resolve: &dyn Fn(usize) -> Option<usize>) -> bool {
+        match super::super::jit::repair_value_bits(*slot as u64, resolve) {
+            Some(repaired) => {
+                *slot = repaired as usize;
+                true
+            }
+            None => false,
+        }
+    }
+    let location = entry.location;
+    if location & (1 << 31) != 0 {
+        // Primitive-receiver method fetch: shape + method bits +
+        // prototype validity guard.
+        addr(&mut entry.shape, resolve)
+            && bits(&mut entry.proto, resolve)
+            && addr(&mut entry.guard, resolve)
+    } else if matches!(
+        location,
+        0x10_0000
+            | 0x100_0000
+            | 0x200_0000
+            | 0x400_0000
+            | 0x800_0000
+            | 0x1000_0000
+            | 0x2000_0000
+            | 0x4000_0000
+    ) {
+        // Builtin identity entries (charCodeAt, push/pop, Math,
+        // Map/Set, literal replace, split/join, RegExp, Number):
+        // function value bits in proto, op code in guard.
+        bits(&mut entry.proto, resolve)
+    } else if location == 1 << 21 {
+        // typeof: type class in shape, result string bits in proto.
+        bits(&mut entry.proto, resolve)
+    } else if location == 1 << 23 {
+        // IteratorNext: iterator shape + next-method bits.
+        addr(&mut entry.shape, resolve) && bits(&mut entry.proto, resolve)
+    } else if location == 1 << 19 {
+        // Global property: GlobalProperty address in proto.
+        addr(&mut entry.proto, resolve)
+    } else if matches!(
+        location & !0xffff,
+        0 | 0x1_0000 | 0x2_0000 | 0x6_0000 | 0x40_0000 | 0x41_0000
+    ) {
+        // Named read/store: own (proto/guard zero), proto read
+        // (proto object + guard), transition store (new shape in
+        // proto + guard), length forms (proto/guard zero). Low 16
+        // bits are the byte offset; bits 16/17/18/22 are
+        // external/length/array-length/transition.
+        addr(&mut entry.shape, resolve)
+            && addr(&mut entry.proto, resolve)
+            && addr(&mut entry.guard, resolve)
+    } else {
+        false
+    }
+}
+
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 impl VM {
-    // These pointers are weak: root visitation clears the table before moving GC.
+    // These pointers are weak: repaired against forwarding
+    // pointers after a moving GC, cleared when the string died.
     // Read handles after the potentially allocating property access.
     #[inline(always)]
     pub(super) fn capture_jit_string_unit(

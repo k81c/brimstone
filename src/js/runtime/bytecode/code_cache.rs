@@ -1,4 +1,8 @@
-//! Bounded cache of function bodies shared by function, loop and return entries. Addresses in the keys are valid only until the next moving GC.
+//! Bounded cache of function bodies shared by function, loop and
+//! return entries. Keys are bytecode base addresses, repaired
+//! against forwarding pointers after every moving GC (see
+//! `repair_for_gc`); plan-bearing bodies and dead functions are
+//! evicted there instead.
 
 use std::{
     cell::Cell,
@@ -628,6 +632,111 @@ impl CodeCache {
         {
             site.observe(completed, vm_return, call_handoff, self.return_call_limit);
         }
+    }
+
+    /// Evict one body (plan maturation installs a recompiled caller;
+    /// only that body must go, not the whole cache). Return sites
+    /// owned by the body are removed; an active segment keeps its
+    /// Rc and is kept out by the caller's epoch bump.
+    pub fn evict(&mut self, key: Key) -> bool {
+        let Some(removed) = self.entries.remove(&key) else {
+            return false;
+        };
+        for &(pc, _) in removed.code.continuations() {
+            let addr = key + pc;
+            if self.returns.get(&addr).is_some_and(|site| site.owner == key) {
+                self.returns.remove(&addr);
+            }
+        }
+        self.bytes -= removed.code.size();
+        for last in &mut self.last_entries {
+            if last.as_ref().is_some_and(|last| last.base == key) {
+                *last = None;
+            }
+        }
+        true
+    }
+
+    /// Moving-GC weak repair. `resolve_base` maps a bytecode base
+    /// to its post-GC base (`None` = function collected);
+    /// `resolve_addr` maps any heap-item start (patched guard
+    /// immediates). Planless bodies of live functions survive with
+    /// rekeyed entries/return sites and repaired guard immediates;
+    /// plan-bearing bodies (embedded heap addresses at unrecorded
+    /// sites) and dead functions are evicted. Link hints and
+    /// opportunities are dropped (epoch-validated anyway); return
+    /// cooldown state is preserved for survivors. Returns
+    /// (survived, evicted).
+    pub fn repair_for_gc(
+        &mut self,
+        resolve_base: &dyn Fn(usize) -> Option<usize>,
+        resolve_addr: &dyn Fn(usize) -> Option<usize>,
+    ) -> (u64, u64) {
+        let mut survived = 0u64;
+        let mut evicted = 0u64;
+        let mut remap: FxHashMap<Key, Key> = FxHashMap::default();
+        let entries: Vec<(Key, Rc<CachedBody>)> = self.entries.drain().collect();
+        self.bytes = 0;
+        for (key, body) in entries {
+            let new_key = if body.code.has_plans {
+                None
+            } else {
+                resolve_base(key)
+            };
+            match new_key {
+                Some(new_key) => {
+                    body.code.repair_patch_guards(resolve_addr);
+                    self.bytes += body.code.size();
+                    remap.insert(key, new_key);
+                    // Two distinct live functions cannot move onto
+                    // one base, so this never overwrites a survivor.
+                    debug_assert!(!self.entries.contains_key(&new_key));
+                    self.entries.insert(new_key, body);
+                    survived += 1;
+                }
+                None => evicted += 1,
+            }
+        }
+        // Return sites: rekey by owner remap, drop the rest. The
+        // site address is owner base + pc; pc is recoverable from
+        // the old address.
+        let returns: Vec<(usize, ReturnSite)> = self.returns.drain().collect();
+        for (addr, mut site) in returns {
+            if let Some(&new_owner) = remap.get(&site.owner) {
+                let pc = addr - site.owner;
+                site.owner = new_owner;
+                self.returns.insert(new_owner + pc, site);
+            }
+        }
+        for last in &mut self.last_entries {
+            match last {
+                Some(entry) => match remap.get(&entry.base) {
+                    Some(&new_base) => entry.base = new_base,
+                    None => *last = None,
+                },
+                None => {}
+            }
+        }
+        if let Some(hints) = &mut self.link_hints {
+            hints.fill_with(|| None);
+        }
+        if let Some(opportunities) = &mut self.link_opportunities {
+            opportunities.fill(LinkOpportunity::default());
+        }
+        // Negative filters are hints; rebuild them exactly from the
+        // survivors so stale bits cannot accumulate across GCs.
+        self.filter.fill(0);
+        for &addr in self.returns.keys() {
+            self.filter[(addr >> 6) % FILTER_WORDS] |= 1 << (addr & 63);
+        }
+        self.function_filter.fill(0);
+        for (&key, body) in &self.entries {
+            if body.code.entry_target(0, true).is_some() {
+                let hash = key >> 3;
+                self.function_filter[(hash >> 6) % FILTER_WORDS] |= 1 << (hash & 63);
+            }
+        }
+        (survived, evicted)
     }
 
     pub fn clear(&mut self, stats: &mut JitStats) {

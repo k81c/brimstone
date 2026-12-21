@@ -753,6 +753,13 @@ impl BytecodeFunction {
 
     const BYTECODE_BYTE_OFFSET: usize = std::mem::offset_of!(BytecodeFunction, bytecode);
 
+    /// Byte offset of the first bytecode byte from the start of the
+    /// heap item. JIT tables key bodies by bytecode base address;
+    /// weak-table repair after a moving GC recovers the item start
+    /// (where the forwarding pointer lives) by subtracting this.
+    pub const BYTECODE_DATA_OFFSET: usize =
+        Self::BYTECODE_BYTE_OFFSET + InlineArray::<u8>::data_byte_offset();
+
     fn calculate_size_in_bytes(bytecode_len: usize) -> usize {
         Self::BYTECODE_BYTE_OFFSET + InlineArray::<u8>::calculate_size_in_bytes(bytecode_len)
     }

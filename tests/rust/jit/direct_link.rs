@@ -316,7 +316,7 @@ fn direct_links_preserve_calls_and_fallbacks() {
                         throw Error('calls after GC');
                 "#,
                 );
-                assert!(cx.vm().jit_stats().cache_invalidations > 0);
+                assert!(cx.vm().jit_stats().gc_repairs > 0);
                 let jit = cx.vm().jit_stats();
                 let links = cx.vm().jit_backoff_stats();
                 assert_eq!(

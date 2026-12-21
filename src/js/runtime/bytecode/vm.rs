@@ -7058,11 +7058,21 @@ impl VM {
         false
     }
 
+    /// Repair JIT weak tables after a moving GC (see JitState).
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub fn fix_jit_weak_tables(&mut self, gc: &crate::runtime::gc::GarbageCollector) {
+        self.jit.repair_for_gc(&|addr| gc.resolve_weak_address(addr));
+    }
+
     /// Visit all heap roots in the VM during GC root collection. Rewrites the stack in place,
     /// taking care to rewrite the current PC and return addresses.
     pub fn visit_roots(&mut self, visitor: &mut impl HeapVisitor) {
-        #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-        self.jit.invalidate_for_gc();
+        // JIT weak tables are NOT cleared here: they are repaired
+        // against forwarding pointers once every live item has moved
+        // (fix_jit_weak_tables, called from the collector's weak
+        // processing phase). No JIT code can run between root visiting
+        // and that repair, and the code/admission epochs bump there so
+        // no in-flight segment resumes on pre-GC assumptions.
         visitor.visit_pointer_opt(&mut self.thrown_non_error_info);
 
         if !self.is_executing() {

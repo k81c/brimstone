@@ -1,6 +1,7 @@
 //! Experimental JIT. All values remain in the interpreter's frame. Bodies with
 //! any helper call, including numeric slow paths, have registered x64 unwind data.
-//! Generated code contains no movable GC pointers.
+//! Planless generated code contains no movable GC pointers besides recorded
+//! patch-site guard immediates; plan-bearing bodies are evicted on GC.
 
 #[derive(Default, Clone, Copy, Debug)]
 pub struct JitStats {
@@ -21,6 +22,14 @@ pub struct JitStats {
     pub fusion_budget_refills: u64,
     pub compilations: u64,
     pub cache_invalidations: u64,
+    /// Moving-GC weak-table repairs performed, and how the resident
+    /// bodies fared: planless bodies survive with repaired keys and
+    /// guard immediates; plan-bearing bodies (embedded heap
+    /// addresses) and dead functions are evicted.
+    pub gc_repairs: u64,
+    pub gc_bodies_survived: u64,
+    pub gc_bodies_evicted: u64,
+    pub gc_plans_repaired: u64,
     pub rejected_compilations: u64,
     pub cache_evictions: u64,
     pub cache_peak_entries: usize,
@@ -1070,9 +1079,21 @@ mod x64 {
         /// lets the bridge patch the shape immediate and load
         /// displacement after the first IC fill, so the hot
         /// path is one compare against an immediate instead of
-        /// an IC table walk. GC clears the whole code cache, so
-        /// a patched shape address can never outlive its shape.
+        /// an IC table walk. A moving GC repairs each patched
+        /// immediate through the forwarding pointer (or zeroes
+        /// it when the target died), so a patched shape address
+        /// can never outlive its shape.
         pub patch_sites: Vec<(usize, u32, u32, u32, u32, u32)>,
+        /// Compiled with mature inline/fusion plans expanded.
+        /// Plan emission embeds heap addresses (callee function,
+        /// name/constant value bits, method identity) at
+        /// unrecorded immediate sites, so such bodies cannot be
+        /// repaired across a moving GC and are evicted instead;
+        /// the plans themselves are repaired and the caller
+        /// recompiles on next entry without re-warmup. Planless
+        /// bodies contain no movable heap pointers besides the
+        /// recorded patch-site immediates and survive.
+        pub has_plans: bool,
     }
 
     impl Code {
@@ -1147,6 +1168,35 @@ mod x64 {
                 }
             }
             let _ = (jne1, jne2, ic_entry);
+        }
+
+        /// Moving-GC repair of patched guard immediates: each
+        /// shape/global-property immediate is rewritten to the
+        /// target's new address, or zeroed (always miss) when the
+        /// target was collected. Disp-only sites carry no address
+        /// and belong to plan bodies, which are evicted instead.
+        /// Non-arena buffers were never patched (patch_guard is a
+        /// no-op there), so their immediates are still zero.
+        pub fn repair_patch_guards(&self, resolve: &dyn Fn(usize) -> Option<usize>) {
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            if let CodeBuffer::Arena { chunk, offset, .. } = &self.buffer {
+                for &(_, shape_off, _, _, _, _) in &self.patch_sites {
+                    if shape_off == 0 {
+                        continue;
+                    }
+                    unsafe {
+                        let slot = chunk
+                            .rw
+                            .add(*offset + shape_off as usize)
+                            .cast::<u64>();
+                        let current = slot.read_unaligned() as usize;
+                        if current != 0 {
+                            slot.write_unaligned(resolve(current).unwrap_or(0) as u64);
+                        }
+                    }
+                }
+            }
+            let _ = resolve;
         }
     }
     #[cfg(target_os = "windows")]
@@ -2320,8 +2370,9 @@ mod x64 {
     // re-execute the whole call through the helper. Partial plans
     // (C) contain a Bail on the complex path and no side effects at
     // all; trivial plans (A) are the Mov/Const/GetThis subset.
-    // Plans and the code containing them are cleared on GC, so the
-    // embedded closure address can never outlive the closure.
+    // Plans are repaired across a moving GC and code containing
+    // them is evicted, so embedded addresses can never outlive
+    // their targets.
     #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
     pub enum InlineLoc {
         Spill(u32),
@@ -2585,9 +2636,153 @@ mod x64 {
         pub method_function: usize,
         pub callback: std::rc::Rc<InlinePlan>,
         /// Compiled comparator stub (Sort only). Kept alive by
-        /// the fusion site; GC clears sites and code together,
-        /// so patched shape guards cannot outlive their shapes.
+        /// the fusion site; a moving GC recompiles it from the
+        /// repaired callback plan, so patched shape guards in
+        /// the old stub cannot outlive their shapes.
         pub stub: Option<std::rc::Rc<Code>>,
+    }
+
+    /// Repair one raw value-bits word across a moving GC: pointer
+    /// values follow their target, everything else is unchanged.
+    /// `None` when the target was collected.
+    pub fn repair_value_bits(
+        bits: u64,
+        resolve: &dyn Fn(usize) -> Option<usize>,
+    ) -> Option<u64> {
+        let value = Value::from_raw_bits(bits);
+        if value.is_pointer() {
+            resolve(value.as_pointer().as_ptr().addr()).map(|addr| addr as u64)
+        } else {
+            Some(bits)
+        }
+    }
+
+    impl InlinePlan {
+        /// Rewrite every heap address the plan embeds (callee
+        /// function, property-name bits, constant value bits in
+        /// instruction locations) to its post-GC location.
+        /// Returns false when any target died; the caller then
+        /// drops the plan and re-analyzes on next recording.
+        /// Exhaustive over InlineInstr so a new variant cannot
+        /// silently carry an unrepaired address.
+        pub fn repair_for_gc(&mut self, resolve: &dyn Fn(usize) -> Option<usize>) -> bool {
+            let Some(function) = resolve(self.function) else {
+                return false;
+            };
+            self.function = function;
+            for name in self
+                .this_prop_names
+                .iter_mut()
+                .chain(self.arg_prop_names.iter_mut())
+            {
+                let Some(bits) = repair_value_bits(*name, resolve) else {
+                    return false;
+                };
+                *name = bits;
+            }
+            fn loc(
+                loc: &mut InlineLoc,
+                resolve: &dyn Fn(usize) -> Option<usize>,
+            ) -> bool {
+                if let InlineLoc::Const(bits) = loc {
+                    match repair_value_bits(*bits as u64, resolve) {
+                        Some(repaired) => *bits = repaired as i64,
+                        None => return false,
+                    }
+                }
+                true
+            }
+            for instr in &mut self.instrs {
+                let ok = match instr {
+                    InlineInstr::Mov { dest, src } => {
+                        loc(dest, resolve) && loc(src, resolve)
+                    }
+                    InlineInstr::Bin { dest, l, r, .. }
+                    | InlineInstr::Rel { dest, l, r, .. }
+                    | InlineInstr::StrictEq { dest, l, r, .. } => {
+                        loc(dest, resolve) && loc(l, resolve) && loc(r, resolve)
+                    }
+                    InlineInstr::BinImm { dest, l, .. } => {
+                        loc(dest, resolve) && loc(l, resolve)
+                    }
+                    InlineInstr::IncDec { loc: l, .. }
+                    | InlineInstr::CheckTdz { src: l }
+                    | InlineInstr::Ret { src: l } => loc(l, resolve),
+                    InlineInstr::Neg { dest, src }
+                    | InlineInstr::BitNot { dest, src } => {
+                        loc(dest, resolve) && loc(src, resolve)
+                    }
+                    InlineInstr::JumpCond { src, .. } => loc(src, resolve),
+                    InlineInstr::GetThis { dest, .. }
+                    | InlineInstr::GetArgProp { dest, .. }
+                    | InlineInstr::GetArgLength { dest, .. }
+                    | InlineInstr::StringMethod { dest, .. }
+                    | InlineInstr::LoadScope { dest, .. }
+                    | InlineInstr::LoadGlobal { dest, .. } => loc(dest, resolve),
+                    InlineInstr::SetThis { src, .. }
+                    | InlineInstr::StoreScope { src, .. } => loc(src, resolve),
+                    InlineInstr::BuiltinCall {
+                        dest,
+                        receiver,
+                        arg0,
+                        arg1,
+                        ..
+                    } => {
+                        loc(dest, resolve)
+                            && loc(receiver, resolve)
+                            && loc(arg0, resolve)
+                            && loc(arg1, resolve)
+                    }
+                    InlineInstr::RecursiveCall {
+                        dest,
+                        callee,
+                        arg0,
+                        arg1,
+                        ..
+                    } => {
+                        loc(dest, resolve)
+                            && loc(callee, resolve)
+                            && loc(arg0, resolve)
+                            && loc(arg1, resolve)
+                    }
+                    InlineInstr::Jump { .. } | InlineInstr::Bail => true,
+                };
+                if !ok {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+
+    impl FusionPlan {
+        /// Like InlinePlan::repair_for_gc, plus the method
+        /// identity and a fresh stub compiled from the repaired
+        /// callback plan (the old stub embeds pre-GC addresses).
+        pub fn repair_for_gc(&mut self, resolve: &dyn Fn(usize) -> Option<usize>) -> bool {
+            let Some(method_function) = resolve(self.method_function) else {
+                return false;
+            };
+            self.method_function = method_function;
+            let Some(callback) = std::rc::Rc::get_mut(&mut self.callback) else {
+                return false;
+            };
+            if !callback.repair_for_gc(resolve) {
+                return false;
+            }
+            if self.stub.is_some() {
+                let stub = if self.method == FusionMethod::Sort {
+                    compile_comparator_stub(callback)
+                } else {
+                    compile_for_each_stub(callback)
+                };
+                match stub {
+                    Some(stub) => self.stub = Some(std::rc::Rc::new(stub)),
+                    None => return false,
+                }
+            }
+            true
+        }
     }
 
     /// Compile a comparator InlinePlan as a standalone native
@@ -3029,10 +3224,11 @@ mod x64 {
                 OpCode::LoadConstant => {
                     let table = function.constant_table_ptr()?;
                     let value = table.get_constant(instr.get_raw_operand_unsigned(1));
-                    // String constants embed their bits; plans and
-                    // code are cleared on GC, so the bits cannot
-                    // outlive a moving collection, and an epoch
-                    // miss re-executes through the constant table.
+                    // String constants embed their bits; plans are
+                    // repaired across a moving GC and code
+                    // containing them is evicted, so the bits
+                    // cannot outlive a moving collection, and an
+                    // epoch miss re-executes through the table.
                     if value.is_pointer() && !value.is_string() {
                         return None;
                     }
@@ -10304,6 +10500,7 @@ mod x64 {
                 code.relocations = relocations;
                 code.seeds = seeds;
                 code.patch_sites = patch_sites;
+                code.has_plans = !inline_plans.is_empty() || !fusion_plans.is_empty();
                 code
             });
         if result.is_some()
@@ -10403,6 +10600,7 @@ mod x64 {
             relocations: Vec::new(),
             seeds: Vec::new(),
             patch_sites: Vec::new(),
+            has_plans: false,
         })
     }
 
@@ -11016,4 +11214,5 @@ pub(super) use x64::{
     PLAN_BUILTIN_TO_FIXED_NOARG, PLAN_BUILTIN_TO_STRING,
     PLAN_BUILTIN_TO_STRING_NOARG,
     analyze_inline, compile, compile_comparator_stub, compile_for_each_stub,
+    repair_value_bits,
 };

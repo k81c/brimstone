@@ -524,8 +524,8 @@ fn polymorphic_own_store_probe_matches_each_shape_and_falls_back_without_replay(
                 );
                 stats = cx.vm().jit_stats();
                 assert!(
-                    stats.cache_invalidations > 0,
-                    "GC did not invalidate JIT caches: {stats:?}"
+                    stats.gc_repairs > 0 && stats.gc_bodies_survived > 0,
+                    "GC did not repair/survive JIT caches: {stats:?}"
                 );
             },
         );
@@ -599,15 +599,17 @@ fn repeated_short_unsupported_exit_is_suppressed_and_retried() {
                 assert!(row.completed_bytecodes > 0 && row.completed_bytecodes <= 8 * row.exits);
 
                 Heap::run_gc(cx, GcType::Normal);
-                assert!(cx.vm().jit_stats().cache_invalidations > stats.cache_invalidations);
+                assert!(cx.vm().jit_stats().gc_repairs > stats.gc_repairs);
                 eval_checked(cx, check);
                 let profiles = cx.vm().jit_exit_profiles();
+                // The body survives the GC: the same code id keeps
+                // accumulating exits, with no recompiled successor.
                 let old = profiles
                     .iter()
                     .find(|old| old.code_id == row.code_id && old.exit_pc == row.exit_pc)
                     .expect("lost exit profile after GC");
-                assert_eq!(old.exits, row.exits);
-                assert!(profiles.iter().any(|new| {
+                assert!(old.exits > row.exits, "{old:?} vs {row:?}");
+                assert!(!profiles.iter().any(|new| {
                     new.code_id != row.code_id
                         && new.entry_pc == row.entry_pc
                         && new.exit_pc == row.exit_pc
@@ -931,20 +933,22 @@ fn cached_only_function_warmup_requires_an_osr_body() {
         assert!(shared.function_entries > 0, "{shared:?}");
         assert_eq!(shared.function_compilations, 0, "{shared:?}");
         assert_eq!(shared.compilations, osr.compilations, "{shared:?}");
+        // Admission and the OSR body survive GC: function entry
+        // resumes immediately, with no re-warmup or recompile.
         Heap::run_gc(cx, GcType::Normal);
         eval_checked(cx, &call.repeat(4));
         let after_gc = cx.vm().jit_stats();
-        assert_eq!(after_gc.function_entries, shared.function_entries, "{after_gc:?}");
+        assert!(after_gc.function_entries > shared.function_entries, "{after_gc:?}");
         assert_eq!(after_gc.function_compilations, 0, "{after_gc:?}");
+        assert_eq!(after_gc.compilations, shared.compilations, "{after_gc:?}");
+        assert!(after_gc.gc_bodies_survived > shared.gc_bodies_survived, "{after_gc:?}");
         eval_checked(cx, "if (cachedOnly(1) !== 997) throw Error('OSR after GC');");
         let recompiled = cx.vm().jit_stats();
-        assert!(recompiled.osr_entries > after_gc.osr_entries, "{recompiled:?}");
-        eval_checked(cx, &call.repeat(2));
-        assert_eq!(cx.vm().jit_stats().function_entries, shared.function_entries);
-        eval_checked(cx, call);
-        let rewarmed = cx.vm().jit_stats();
-        assert!(rewarmed.function_entries > shared.function_entries, "{rewarmed:?}");
-        assert_eq!(rewarmed.function_compilations, 0, "{rewarmed:?}");
+        assert!(
+            recompiled.native_entries > after_gc.native_entries,
+            "{recompiled:?}"
+        );
+        assert_eq!(recompiled.compilations, shared.compilations, "{recompiled:?}");
     });
 }
 
@@ -2106,7 +2110,7 @@ fn osr_reuses_function_body_after_a_guard_exit_without_profiling() {
 }
 
 #[test]
-fn loopless_function_enters_from_vm_calls_and_rewarms_after_gc() {
+fn loopless_function_enters_from_vm_calls_and_survives_gc() {
     // Unroll the caller to exclude all OSR and native-to-JS handoffs.
     let definition = r#"
         function adjust(a, b) {
@@ -2128,12 +2132,15 @@ fn loopless_function_enters_from_vm_calls_and_rewarms_after_gc() {
         Heap::run_gc(cx, GcType::Normal);
         eval_checked(cx, "if (adjust(1, 2) !== 39) throw Error('after GC');");
         let cold = cx.vm().jit_stats();
-        assert!(cold.cache_invalidations > warm.cache_invalidations);
-        assert_eq!(cold.function_entries, warm.function_entries);
+        assert!(cold.gc_repairs > warm.gc_repairs);
+        assert!(cold.gc_bodies_survived > warm.gc_bodies_survived, "{cold:?}");
+        // No re-warmup: the very first call after GC enters native.
+        assert_eq!(cold.function_entries, warm.function_entries + 1, "{cold:?}");
         eval_checked(cx, &calls);
         let again = cx.vm().jit_stats();
         assert!(again.function_entries > cold.function_entries);
-        assert_eq!(again.function_compilations, 2, "{again:?}");
+        assert_eq!(again.function_compilations, 1, "{again:?}");
+        assert_eq!(again.compilations, warm.compilations, "{again:?}");
     });
     with_test_context(
         OptionsBuilder::new()
@@ -2144,6 +2151,60 @@ fn loopless_function_enters_from_vm_calls_and_rewarms_after_gc() {
             eval_checked(cx, definition);
             eval_checked(cx, &calls);
             assert_eq!(cx.vm().jit_stats().native_entries, 0);
+        },
+    );
+}
+
+#[test]
+fn gc_surviving_identity_keeps_plans_admission_and_bodies() {
+    // Stats mode disables plan recording, so run without it and
+    // read the always-maintained counters. Plan-bearing callers
+    // are evicted on GC but their plans are repaired, so the next
+    // entry recompiles with the plan expanded and no re-warmup.
+    with_test_context(
+        OptionsBuilder::new()
+            .jit(true)
+            .serialized_heap(None)
+            .expose_gc(true),
+        |mut cx| {
+            eval_checked(
+                cx,
+                r#"
+                function inc(o) { o.x += 1; o.y += o.x; return o.y; }
+                function runInc(n) {
+                    const o = { x: 0, y: 0 };
+                    let s = 0;
+                    for (let i = 0; i < n; i++) s += inc(o) % 89;
+                    return s;
+                }
+                function runMap(n) {
+                    const a = [];
+                    for (let i = 0; i < 100; i++) a.push(i);
+                    let s = 0;
+                    for (let r = 0; r < n; r++) s += a.map((v) => v * 2 + 1)[99];
+                    return s;
+                }
+                globalThis.__run = () => runInc(4000) + runMap(40);
+                "#,
+            );
+            eval_checked(cx, "globalThis.__want = __run();");
+            let warm = cx.vm().jit_stats();
+            assert!(warm.compilations > 0 && warm.native_entries > 0, "{warm:?}");
+            for _ in 0..5 {
+                eval_checked(cx, "gc.run(); if (__run() !== __want) throw Error('after GC');");
+            }
+            let after = cx.vm().jit_stats();
+            assert!(after.gc_repairs >= 5, "{after:?}");
+            assert!(after.gc_bodies_survived > 0, "{after:?}");
+            assert!(after.gc_plans_repaired > 0, "no plan repaired: {after:?}");
+            // Only plan-bearing callers recompile (once per GC at
+            // most); planless bodies and admission survive, so
+            // this stays far below the old clear-everything count.
+            assert!(
+                after.compilations <= warm.compilations + 5 * 4,
+                "{warm:?} -> {after:?}"
+            );
+            assert_eq!(after.cache_invalidations, 0, "{after:?}");
         },
     );
 }
@@ -2442,7 +2503,7 @@ fn unsupported_calls_exceptions_recursion_and_generators() {
 }
 
 #[test]
-fn gc_safepoints_keep_live_objects_and_invalidate_cache() {
+fn gc_safepoints_keep_live_objects_and_repair_cache() {
     let script = r#"
         let readAfterGc;
         function outer() {
@@ -2464,7 +2525,10 @@ fn gc_safepoints_keep_live_objects_and_invalidate_cache() {
         "no native execution: {stats:?}"
     );
     assert!(stats.gc_safepoints > 0, "no GC safepoint: {stats:?}");
-    assert!(stats.cache_invalidations > 0, "no cache invalidation: {stats:?}");
+    assert!(
+        stats.gc_repairs > 0 && stats.gc_bodies_survived > 0,
+        "no cache repair/survival: {stats:?}"
+    );
 }
 
 #[test]
@@ -2529,13 +2593,13 @@ fn managed_heap_grow_preserves_live_values_and_jit_reentry() {
         if jit {
             assert!(warm.native_instructions > 0, "no native warmup: {warm:?}");
             assert!(
-                grown.cache_invalidations > warm.cache_invalidations,
-                "no cache invalidation: {grown:?}"
+                grown.gc_repairs > warm.gc_repairs,
+                "no cache repair during grow: {grown:?}"
             );
             assert!(
-                final_stats.compilations > grown.compilations
+                final_stats.compilations == grown.compilations
                     && final_stats.native_instructions > grown.native_instructions,
-                "no compilation and native execution after grow: {grown:?} -> {final_stats:?}"
+                "body did not survive resize or no native execution: {grown:?} -> {final_stats:?}"
             );
         } else {
             assert_eq!(final_stats.native_entries, 0);
@@ -2593,8 +2657,8 @@ fn direct_gc_helper_preserves_live_values_and_type_guards() {
         "no repeated native GC: {stats:?}"
     );
     assert!(
-        stats.cache_invalidations > 0 && stats.compilations > 1,
-        "no cache invalidation and recompilation: {stats:?}"
+        stats.gc_repairs > 1 && stats.gc_bodies_survived > 0,
+        "no cache repair/survival: {stats:?}"
     );
     assert!(stats.guard_exits > 0, "no type or overflow guard: {stats:?}");
 }
@@ -2662,7 +2726,7 @@ fn native_named_stores_keep_inline_and_external_values_across_gc() {
                             "{after_jit:?}"
                         );
                         assert!(
-                            after_jit.cache_invalidations > before_jit.cache_invalidations,
+                            after_jit.gc_repairs > before_jit.gc_repairs,
                             "{after_jit:?}"
                         );
                     }
@@ -3167,7 +3231,7 @@ fn named_store_resume_uses_after_pc_when_successful_setter_collects() {
                 if resume {
                     assert_eq!(backoff.set_named_property_resume_invalidations, 1, "{backoff:?}");
                     assert!(backoff.set_named_property_resumes > 0, "{backoff:?}");
-                    assert!(cx.vm().jit_stats().cache_invalidations > 0);
+                    assert!(cx.vm().jit_stats().gc_repairs > 0);
                     assert!(cx.vm().jit_exit_profiles().iter().any(|row| {
                         row.reason == 6
                             && row.opcode == "SetNamedProperty"
@@ -5062,7 +5126,7 @@ fn vm_return_call_admission_is_scoped_and_recovers() {
 }
 
 #[test]
-fn return_after_callee_gc_must_rewarm_the_caller() {
+fn return_after_callee_gc_keeps_caller_warm() {
     let script = r#"
         let calls = 0;
         function step(i) {
@@ -5090,12 +5154,13 @@ fn return_after_callee_gc_must_rewarm_the_caller() {
         |mut cx| {
             eval_checked(cx, script);
             let stats = cx.vm().jit_stats();
-            assert!(stats.cache_invalidations > 0 && stats.compilations >= 2, "{stats:?}");
-            // At least one activation on each side of collection. Neither
-            // stretch alone has enough calls to reach this threshold.
+            assert!(stats.gc_repairs > 0 && stats.compilations >= 2, "{stats:?}");
+            // The caller body and its return continuation survive
+            // the callee-triggered GC, so return entries continue
+            // across it without a re-warmup gap.
             let returns = cx.vm().jit_backoff_stats();
             let hits = returns.return_vm_entries + returns.return_jit_entries;
-            assert!(hits > 140 && hits < 200, "{hits} return entries");
+            assert!(hits > 200, "{hits} return entries");
         },
     );
 }
@@ -5844,7 +5909,7 @@ fn effectful_key_and_setter_are_not_replayed_after_gc_or_throw() {
                     "{exits:?}"
                 );
             }
-            assert!(cx.vm().jit_stats().cache_invalidations > 0);
+            assert!(cx.vm().jit_stats().gc_repairs > 0);
             assert_eq!(cx.vm().jit_backoff_stats().set_named_property_post_throw_gc, 0);
         },
     );

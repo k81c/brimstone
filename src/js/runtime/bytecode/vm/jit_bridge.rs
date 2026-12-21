@@ -885,7 +885,7 @@ fn jit_short_flat_concat(vm: &mut VM, left: Value, right: Value) -> Option<Value
     // (`"k" + i` in a loop) return the same flat string, skipping
     // both the allocation and the hash_code recomputation at the
     // first Map/Set/property probe. Content-validated, weak
-    // (cleared on GC); string identity is unobservable.
+    // (repaired on GC); string identity is unobservable.
     let slot = if total <= 16 {
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325 ^ total as u64;
         for &byte in &buf[..total] {
@@ -1309,8 +1309,8 @@ fn strkey_lookup(
     if entry.shape != shape || entry.name == 0 {
         return None;
     }
-    // The name address is only dereferenced while no GC has run
-    // since the entry was filled (the table is cleared on GC).
+    // The name address is dereferenced only in the epoch it was
+    // filled or repaired into (weak-table repair on GC).
     let name = unsafe {
         HeapPtr::from_ptr(entry.name as *mut crate::runtime::string_value::FlatString)
     };
@@ -1465,8 +1465,8 @@ fn strkey_transition_store(
     value: Value,
 ) -> u32 {
     if entry.guard != 0 {
-        // BoxedValue validity flag at offset 8; only dereferenced
-        // while no GC has run since fill (table cleared on GC).
+        // BoxedValue validity flag at offset 8; dereferenced only
+        // in the epoch it was filled or repaired into.
         let flag = unsafe { *((entry.guard + 8) as *const Value) };
         if !flag.is_true() {
             return 0;
@@ -2924,6 +2924,14 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
                 match vm.jit.fusion_sites.get_mut(&key) {
                     Some(site) if site.method == method && site.callback == callback_addr => {
                         site.count = site.count.saturating_add(1);
+                        if site.stale_plan {
+                            // Plan could not be repaired across GC;
+                            // re-analyze now, maturity already earned.
+                            site.plan =
+                                fusion_plan_for(method, closure_addr, callback_closure);
+                            site.stale_plan = false;
+                            just_matured = site.mature && site.plan.is_some();
+                        }
                         if !site.mature
                             && site.plan.is_some()
                             && site.count >= 8
@@ -2934,11 +2942,15 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
                         }
                     }
                     Some(site) => {
-                        if !site.mature {
+                        if !site.mature || site.stale_plan {
                             site.method = method;
                             site.callback = callback_addr;
-                            site.count = 1;
+                            if !site.mature {
+                                site.count = 1;
+                            }
                             site.plan = fusion_plan_for(method, closure_addr, callback_closure);
+                            site.stale_plan = false;
+                            just_matured = site.mature && site.plan.is_some();
                         }
                     }
                     None => {
@@ -2952,13 +2964,14 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
                                     count: 1,
                                     plan,
                                     mature: false,
+                                    stale_plan: false,
                                 },
                             );
                         }
                     }
                 }
                 if just_matured {
-                    vm.jit.invalidate_code_keep_inline_plans();
+                    vm.jit.evict_caller_for_plan(base);
                 }
                 return;
             }
@@ -2968,6 +2981,14 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
     match vm.jit.inline_sites.get_mut(&key) {
         Some(site) if site.closure == closure_addr => {
             site.count = site.count.saturating_add(1);
+            if site.stale_plan {
+                site.plan = super::super::jit::analyze_inline(closure, argc, with_receiver)
+                    .map(std::rc::Rc::new);
+                site.stale_plan = false;
+                if site.mature && site.plan.is_some() {
+                    just_matured = true;
+                }
+            }
             if site.mature
                 && site
                     .plan
@@ -2998,16 +3019,22 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
             }
         }
         Some(site) => {
-            if site.mature {
+            if site.mature && !site.stale_plan {
                 // Polymorphic site: keep the existing plan; its
                 // identity guard misses to this helper.
                 return;
             }
             site.closure = closure_addr;
-            site.count = 1;
+            if !site.mature {
+                site.count = 1;
+            }
             site.miss_streak = 0;
             site.plan = super::super::jit::analyze_inline(closure, argc, with_receiver)
                 .map(std::rc::Rc::new);
+            site.stale_plan = false;
+            if site.mature && site.plan.is_some() {
+                just_matured = true;
+            }
         }
         None => {
             if vm.jit.inline_sites.len() >= 128 {
@@ -3022,6 +3049,7 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
                     count: 1,
                     plan,
                     mature: false,
+                    stale_plan: false,
                     miss_streak: 0,
                 },
             );
@@ -3037,7 +3065,7 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
             Some((base, offset as usize, closure_addr));
     }
     if just_matured {
-        vm.jit.invalidate_code_keep_inline_plans();
+        vm.jit.evict_caller_for_plan(base);
         return;
     }
     // Patch the receiver shape/disp guard for mature this-prop

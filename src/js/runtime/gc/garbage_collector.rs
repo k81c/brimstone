@@ -451,7 +451,7 @@ impl GarbageCollector {
         }
     }
 
-    fn prune_weak_references_and_handle_finalizers(&mut self, cx: Context) {
+    fn prune_weak_references_and_handle_finalizers(&mut self, mut cx: Context) {
         // Prune interned strings that are no longer referenced
         self.prune_weak_interned_strings(cx);
 
@@ -468,6 +468,31 @@ impl GarbageCollector {
         self.fix_weak_maps();
         self.fix_weak_vecs();
         self.fix_finalization_registries(cx);
+
+        // Repair the JIT's weak tables (code cache, admission, inline
+        // caches, inline/fusion plans) against forwarding pointers so
+        // compiled code and warmup state survive the collection. This
+        // must run while forwarding pointers are still readable, i.e.
+        // before the semispaces swap and before the GC-stress overwrite
+        // of the old heap in `run`.
+        #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+        cx.fix_jit_weak_tables(self);
+    }
+
+    /// Resolve a weak address (start of a heap item) after all live
+    /// items have been moved: `Some(current)` if the item is live
+    /// (unchanged outside moved spaces, e.g. permanent space on a
+    /// non-resizing GC), `None` if it was collected. This is the
+    /// general weak-table repair primitive; callers must not retain
+    /// the old address in any form that could later false-hit after
+    /// address reuse.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub fn resolve_weak_address(&self, addr: usize) -> Option<usize> {
+        let target = HeapPtr::from_ptr(addr as *mut AnyHeapItem);
+        match self.resolve_weak(target) {
+            WeakResolution::Live(ptr) => Some(ptr.as_ptr().addr()),
+            WeakResolution::Dead => None,
+        }
     }
 
     // Visit live weak refs and check if their targets are still live. Should only be called after

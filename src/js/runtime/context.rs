@@ -801,6 +801,16 @@ impl Context {
         }
     }
 
+    /// Repair JIT weak tables after a moving collection has copied
+    /// every live item (forwarding pointers still readable). See
+    /// GarbageCollector::resolve_weak_address.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub fn fix_jit_weak_tables(&mut self, gc: &GarbageCollector) {
+        if let Some(vm) = &mut self.vm {
+            vm.fix_jit_weak_tables(gc);
+        }
+    }
+
     #[cfg(feature = "gc_stress_test")]
     pub fn enable_gc_stress_test(&mut self) {
         self.heap.gc_stress_test = true;
