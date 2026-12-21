@@ -1,0 +1,14 @@
+const text = "The quick brown fox jumps over the lazy dog. Pack my box with five dozen liquor jugs! 0123456789";
+let out=0; let t0=Date.now();
+for(let k=0;k<200000;k++) out+=text.split(" ").length;
+console.log("splitSpace", Date.now()-t0, out);
+const words=text.split(" "); out=0; t0=Date.now();
+for(let k=0;k<200000;k++) out+=words.join("-").length;
+console.log("joinDash", Date.now()-t0, out);
+out=0; t0=Date.now();
+for(let k=0;k<200000;k++) out+=text.split(" ").join("-").length;
+console.log("splitJoin", Date.now()-t0, out);
+const nums=[];for(let i=0;i<50;i++)nums.push(i*1.5);
+out=0; t0=Date.now();
+for(let k=0;k<100000;k++) out+=nums.join(",").length;
+console.log("joinNums", Date.now()-t0, out);

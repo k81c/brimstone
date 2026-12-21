@@ -1,0 +1,22 @@
+function t(name, fn) { const s = Date.now(); const r = fn(); console.log(name, Date.now()-s, r); }
+const N = 200000;
+t("spreadObj", () => { let o=0; const base={a:1,b:2,c:3,d:4,e:5};
+  for(let k=0;k<N;k++){ const m={...base,c:k%10,f:6}; o+=m.a+m.c+m.f; } return o; });
+t("objDestr", () => { let o=0; const base={a:1,b:2,c:3,d:4,e:5};
+  for(let k=0;k<N;k++){ const {a,c,f}=base; o+=a+c; } return o; });
+t("objDestrRest", () => { let o=0; const m={a:1,b:2,c:3,d:4,e:5,f:6};
+  for(let k=0;k<N;k++){ const {a,c,f,...rest}=m; o+=a+rest.b+rest.d+rest.e; } return o; });
+t("objValues", () => { let o=0; const rest={b:2,d:4,e:5};
+  for(let k=0;k<N;k++){ const v=Object.values(rest); o+=v[0]+v[1]+v[2]; } return o; });
+t("arrSpread", () => { let o=0; const v=[2,4,5];
+  for(let k=0;k<N;k++){ const arr=[1,2,6,...v]; o+=arr[0]+arr[5]; } return o; });
+t("arrDestr", () => { let o=0; const arr=[1,2,6,2,4,5];
+  for(let k=0;k<N;k++){ const [first,second]=arr; o+=first+second; } return o; });
+t("arrDestrRest", () => { let o=0; const arr=[1,2,6,2,4,5];
+  for(let k=0;k<N;k++){ const [first,second,...tail]=arr; o+=first+second+tail.length+tail[0]; } return o; });
+t("full", () => { let o=0; const base={a:1,b:2,c:3,d:4,e:5};
+  for(let k=0;k<N;k++){ const merged={...base,c:k%10,f:6};
+    const {a,c,f,...rest}=merged;
+    const arr=[a,c,f,...Object.values(rest)];
+    const [first,second,...tail]=arr;
+    o+=first+second+tail.length+tail[0]; } return o; });

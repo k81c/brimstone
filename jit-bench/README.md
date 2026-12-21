@@ -1,0 +1,33 @@
+# JIT bench data and notes
+
+Measurement scripts, micro benchmarks, and design/measurement notes for the
+`jit/perf` branch. This directory is not part of the build or test suite.
+
+## Contents
+
+- `bench.js` — 18-kernel pure-compute bench. Run via `run.py`
+  (interleaved interp/jit, checksum-checked; `RUNS=5 python3 run.py`).
+- `realworld.js` — 13-kernel app-shaped bench. Run via `run_realworld.py`
+  (median of 3 interleaved).
+- `micro/` — decomposition and correctness micros referenced by the notes.
+- `NOTES.md` — chronological research, implementation, and measurement log.
+- `REALWORLD.md` — realworld results and remaining gaps.
+- `MATRIX.md` — technique classification matrix.
+- `CALL_BOUNDARY.md` — call-boundary candidates and inlining results.
+- `CALLBACK_FUSION.md` — callback fusion design and phase status.
+- `REPRESENTATION_PRIOR.md` — representation lattice / prior-seeding notes.
+
+## Running
+
+Build first (`cargo build --release`), then from this directory:
+
+```sh
+RUNS=5 python3 run.py
+python3 run_realworld.py
+../target/release/bs --jit micro/<name>.js
+```
+
+`run.py` / `run_realworld.py` expect the binary at
+`~/workspace/brimstone-jit/target/release/bs`; adjust the path if the
+checkout lives elsewhere. Absolute numbers drift with machine load —
+compare interleaved medians and ratios, not absolutes across sessions.
