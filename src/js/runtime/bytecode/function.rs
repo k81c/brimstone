@@ -51,6 +51,11 @@ extend_object! {
     }
 }
 
+/// Byte offsets of the closure's function/scope fields, for JIT
+/// generated code (inline closure allocation and alloc-site guards).
+pub(crate) const CLOSURE_FUNCTION_OFFSET: usize = std::mem::offset_of!(ClosureObject, function);
+pub(crate) const CLOSURE_SCOPE_OFFSET: usize = std::mem::offset_of!(ClosureObject, scope);
+
 impl ClosureObject {
     fn new_with_common_shape(
         cx: Context,

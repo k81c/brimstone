@@ -63,12 +63,71 @@ pub(in crate::runtime::bytecode) fn ic_slot(code_id: u64, pc: usize) -> usize {
     super::jit_state::ic_slot(code_id, pc)
 }
 
+/// Slot of an allocation site in the JIT alloc cache table.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) fn alloc_slot(code_id: u64, pc: usize) -> usize {
+    super::jit_state::alloc_slot(code_id, pc)
+}
+
 /// Byte offset of the inline-cache table pointer from the VM pointer,
 /// for generated code (which holds the VM pinned in R12).
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(in crate::runtime::bytecode) fn ic_table_offset() -> i32 {
     (std::mem::offset_of!(VM, jit) + std::mem::offset_of!(super::jit_state::JitState, ic_table))
         as i32
+}
+
+/// Byte offsets for generated-code inline bump allocation. The VM
+/// pointer is pinned in R12; the context pointer is loaded from the VM
+/// to reach the GC epoch and the heap allocation pointer (segment-exit
+/// region release). See the `alloc_*` fields on `VM`.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) fn alloc_table_offset() -> i32 {
+    (std::mem::offset_of!(VM, jit)
+        + std::mem::offset_of!(super::jit_state::JitState, alloc_table)) as i32
+}
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) fn alloc_current_offset() -> i32 {
+    std::mem::offset_of!(VM, alloc_current) as i32
+}
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) fn alloc_limit_offset() -> i32 {
+    std::mem::offset_of!(VM, alloc_limit) as i32
+}
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) fn alloc_epoch_offset() -> i32 {
+    std::mem::offset_of!(VM, alloc_epoch) as i32
+}
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) fn alloc_default_named_offset() -> i32 {
+    std::mem::offset_of!(VM, alloc_default_named) as i32
+}
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) fn alloc_default_array_offset() -> i32 {
+    std::mem::offset_of!(VM, alloc_default_array) as i32
+}
+
+/// Offset of the context pointer within the VM, and of the GC epoch /
+/// heap allocation pointer within the context cell it points to.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) fn cx_offset() -> i32 {
+    std::mem::offset_of!(VM, cx) as i32
+}
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) fn gc_epoch_offset() -> i32 {
+    std::mem::offset_of!(crate::runtime::context::ContextCell, gc_epoch) as i32
+}
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) fn heap_current_offset() -> i32 {
+    (std::mem::offset_of!(crate::runtime::context::ContextCell, heap)
+        + crate::runtime::gc::Heap::current_field_offset()) as i32
 }
 
 /// Byte offset of the string-unit cache array from the VM pointer.
@@ -2346,6 +2405,186 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_effectful_bytecode
     };
     let vm = unsafe { &mut *vm };
     vm.jit.effectful_depth -= 1;
+    let result = unsafe { &mut *result };
+    let outcome = jit_finish_effect(
+        vm,
+        result,
+        offset,
+        JitEffectOrigin::Bytecode,
+        resume,
+        activation,
+        Some(completion),
+    );
+    vm.record_jit_effect_completion(decoded.opcode, outcome);
+    outcome.status()
+}
+
+/// Allocation region size carved for generated-code bump allocation.
+/// Large enough that reserve slow paths are rare in allocation loops
+/// (64KiB holds ~1300 small objects), small enough that a stranded
+/// tail is negligible against a multi-megabyte semispace.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn alloc_region_size() -> usize {
+    use std::sync::OnceLock;
+    static SIZE: OnceLock<usize> = OnceLock::new();
+    *SIZE.get_or_init(|| {
+        std::env::var("BRIMSTONE_JIT_ALLOC_REGION_KB")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .map(|kb| kb.saturating_mul(1024))
+            .unwrap_or(64 * 1024)
+    })
+}
+
+/// (Re)carve the VM's inline allocation region from the heap and
+/// refresh the cached header defaults. The previous region's unused
+/// tail is released first when it is still the heap's topmost
+/// allocation and no collection has invalidated it.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn jit_reserve_alloc_region(vm: &mut VM) {
+    let mut cx = vm.cx();
+    if vm.alloc_epoch == cx.gc_epoch && !vm.alloc_limit.is_null() {
+        cx.heap.release_alloc_region(vm.alloc_current, vm.alloc_limit);
+    }
+    vm.alloc_current = std::ptr::null_mut();
+    vm.alloc_limit = std::ptr::null_mut();
+    vm.alloc_epoch = u64::MAX;
+    if let Some((start, limit)) = cx.heap.reserve_alloc_region(alloc_region_size()) {
+        vm.alloc_current = start;
+        vm.alloc_limit = limit;
+        vm.alloc_epoch = cx.gc_epoch;
+        vm.alloc_default_named = cx.default_named_properties_array.as_ptr().addr();
+        vm.alloc_default_array = cx.default_array_properties.as_ptr().addr();
+        vm.jit.stats.alloc_region_reserves += 1;
+    }
+}
+
+/// Fill the alloc cache entry for one allocation site from the object
+/// the interpreter just created for it, validating that the shape is
+/// exactly the layout generated code will reproduce inline. Returns
+/// whether the entry is usable. No allocation happens here, so the
+/// raw pointers read from the frame stay valid.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn jit_fill_alloc_entry<W: Width>(
+    vm: &mut VM,
+    code_id: u64,
+    pc: usize,
+    opcode: OpCode,
+    operands: *const u8,
+) -> bool {
+    use super::jit_state::{
+        ALLOC_KIND_ARRAY, ALLOC_KIND_CLOSURE, ALLOC_KIND_DUP_SCOPE, ALLOC_KIND_OBJECT,
+        ALLOC_KIND_SCOPE, AllocEntry, alloc_slot,
+    };
+    let guard = vm.stack_frame().closure().function_ptr().as_ptr().addr();
+    let entry = match opcode {
+        OpCode::NewObject => {
+            let instr = unsafe { operands.cast::<NewObjectInstruction<W>>().read_unaligned() };
+            let num_properties = instr.num_properties().value().to_usize();
+            let value = vm.read_register(instr.dest());
+            if !value.is_object() {
+                return false;
+            }
+            let shape = value.as_object().shape_ptr();
+            // Generated code writes the common header plus
+            // `num_properties` undefined inline slots at the shape's
+            // inline offset; only fill when that is the whole object.
+            if shape.kind() != HeapItemKind::OrdinaryObject
+                || shape.is_map_mode()
+                || shape.inline_properties_capacity() as usize != num_properties
+                || shape.object_byte_size()
+                    != shape.inline_properties_offset() as usize + num_properties * 8
+            {
+                return false;
+            }
+            AllocEntry {
+                key: (code_id << 32) | pc as u64,
+                shape: shape.as_ptr().addr(),
+                guard,
+                extra: 0,
+                meta: ALLOC_KIND_OBJECT | ((shape.object_byte_size() as u32) << 8),
+                _pad: 0,
+            }
+        }
+        _ => return false,
+    };
+    let _ = (ALLOC_KIND_CLOSURE, ALLOC_KIND_ARRAY, ALLOC_KIND_SCOPE, ALLOC_KIND_DUP_SCOPE);
+    vm.jit.alloc_table[alloc_slot(code_id, pc)] = entry;
+    vm.jit.stats.alloc_slow_fills += 1;
+    true
+}
+
+/// Slow path for generated-code inline bump allocation: execute the
+/// allocation bytecode exactly like `jit_effectful_bytecode`, then
+/// fill the site's alloc cache entry and (re)carve the allocation
+/// region so subsequent executions take the generated fast path.
+/// `packed` is the site key: code id in the high half, pc in the low.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_alloc_bytecode(
+    vm: *mut VM,
+    packed: u64,
+    result: *mut JitHelperResult,
+    resume: super::super::jit::JitNamedStoreResume,
+) -> u32 {
+    use super::super::{
+        instruction::decode_width_and_opcode_at_index, jit::JitExitKind, width::WidthEnum,
+    };
+    let offset = packed as u32;
+    let code_id = packed >> 32;
+    let vm_ref = unsafe { &mut *vm };
+    let _scope = JitHelperHandleScope::new(vm_ref.cx(), result);
+    if vm_ref.jit.effectful_depth != 0
+        || vm_ref.nested_dispatch_depth + 1 >= vm_ref.cx().options.stack.max_dispatch_depth as usize
+    {
+        return JitExitKind::PreflightMiss as u32;
+    }
+    let (decoded, operands, activation) = {
+        let function = vm_ref.stack_frame().closure().function_ptr();
+        let bytes = function.bytecode();
+        let decoded = decode_width_and_opcode_at_index(bytes, offset as usize);
+        let operands = unsafe { bytes.as_ptr().add(decoded.opcode_index + 1) };
+        (decoded, operands, JitEffectActivation::capture(vm_ref, bytes.as_ptr()))
+    };
+    unsafe { &mut *result }.account_helper(vm_ref);
+    vm_ref.jit.effectful_depth += 1;
+    let completion = unsafe {
+        match decoded.width {
+            WidthEnum::Narrow => jit_execute_effectful::<Narrow>(vm, decoded.opcode, operands),
+            WidthEnum::Wide => jit_execute_effectful::<Wide>(vm, decoded.opcode, operands),
+            WidthEnum::ExtraWide => {
+                jit_execute_effectful::<ExtraWide>(vm, decoded.opcode, operands)
+            }
+        }
+    };
+    let vm = unsafe { &mut *vm };
+    vm.jit.effectful_depth -= 1;
+    if completion.is_ok() {
+        // The operands pointer may have moved with the bytecode during
+        // a collection inside the allocation; re-derive it from the
+        // frame before reading the instruction back for the fill.
+        let function = vm.stack_frame().closure().function_ptr();
+        let bytes = function.bytecode();
+        let decoded = decode_width_and_opcode_at_index(bytes, offset as usize);
+        let operands = unsafe { bytes.as_ptr().add(decoded.opcode_index + 1) };
+        let filled = match decoded.width {
+            WidthEnum::Narrow => {
+                jit_fill_alloc_entry::<Narrow>(vm, code_id, offset as usize, decoded.opcode, operands)
+            }
+            WidthEnum::Wide => {
+                jit_fill_alloc_entry::<Wide>(vm, code_id, offset as usize, decoded.opcode, operands)
+            }
+            WidthEnum::ExtraWide => jit_fill_alloc_entry::<ExtraWide>(
+                vm,
+                code_id,
+                offset as usize,
+                decoded.opcode,
+                operands,
+            ),
+        };
+        if filled {
+            jit_reserve_alloc_region(vm);
+        }
+    }
     let result = unsafe { &mut *result };
     let outcome = jit_finish_effect(
         vm,

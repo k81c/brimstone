@@ -255,6 +255,17 @@ extend_object_without_conversions! {
     pub struct ObjectValue {}
 }
 
+/// Byte offsets of the common object header fields, for JIT generated
+/// code (inline bump allocation initializes the header in place).
+/// The shape is at offset 0 by construction of `extend_object!`.
+pub(crate) const OBJECT_NAMED_PROPERTIES_OFFSET: usize =
+    std::mem::offset_of!(ObjectValue, named_properties);
+pub(crate) const OBJECT_ARRAY_PROPERTIES_OFFSET: usize =
+    std::mem::offset_of!(ObjectValue, array_properties);
+pub(crate) const OBJECT_HASH_CODE_OFFSET: usize = std::mem::offset_of!(ObjectValue, hash_code);
+pub(crate) const OBJECT_INLINE_PROPERTIES_OFFSET: usize =
+    std::mem::offset_of!(ObjectValue, inline_properties);
+
 impl ObjectValue {
     // Array properties methods
     pub fn array_properties_length(&self) -> u32 {

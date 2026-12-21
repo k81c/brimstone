@@ -78,6 +78,15 @@ pub struct Context {
 
 pub struct ContextCell {
     pub heap: Heap,
+
+    /// Generation counter bumped by every garbage collection. The JIT's
+    /// inline allocation region (carved out of the heap semispace for
+    /// generated-code bump allocation) records the epoch it was carved
+    /// in; generated code compares the two before bumping, so a region
+    /// left pointing into the old semispace after a collection is never
+    /// used. Kept next to the heap so generated code reaches it through
+    /// the same context pointer.
+    pub gc_epoch: u64,
     pub names: BuiltinNames,
     pub symbols: BuiltinSymbols,
     pub shapes: ShapeRegistry,
@@ -166,6 +175,7 @@ impl Context {
     fn new(options: Rc<Options>) -> AllocResult<Context> {
         let cx_cell = Box::new(ContextCell {
             heap: Heap::new(options.min_heap_size),
+            gc_epoch: 0,
             global_symbol_registry: HeapPtr::uninit(),
             names: BuiltinNames::uninit(),
             symbols: BuiltinSymbols::uninit(),

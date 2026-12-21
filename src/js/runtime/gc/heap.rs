@@ -348,8 +348,55 @@ impl Heap {
         Ok(HeapPtr::from_ptr(start))
     }
 
-    pub fn run_gc(cx: Context, type_: GcType) {
+    pub fn run_gc(mut cx: Context, type_: GcType) {
+        // Invalidate any JIT inline allocation region carved from the
+        // current semispace: after the collection it points into the
+        // old semispace (or a replaced heap, on resize). Generated code
+        // checks this epoch before every bump allocation.
+        cx.gc_epoch = cx.gc_epoch.wrapping_add(1);
         GarbageCollector::run(cx, type_)
+    }
+
+    /// Carve an allocation region of up to `max_size` bytes out of the
+    /// current semispace for generated-code bump allocation, returning
+    /// `(start, limit)`. The heap allocation pointer advances past the
+    /// whole region immediately, so ordinary Rust allocation can never
+    /// overlap it; the caller owns the region until it is released with
+    /// `release_alloc_region` or invalidated by a collection (see
+    /// `ContextCell::gc_epoch`). Returns `None` when the remaining
+    /// semispace space is too small to be worth carving -- the next
+    /// ordinary allocation will collect or grow and a later reserve can
+    /// succeed. The region is 8-byte aligned like every heap item.
+    pub fn reserve_alloc_region(&mut self, max_size: usize) -> Option<(*mut u8, *mut u8)> {
+        let remaining = self.end as usize - self.current as usize;
+        let size = align_down(max_size.min(remaining), HEAP_ITEM_ALIGNMENT);
+        if size < 1024 {
+            return None;
+        }
+        let start = self.current.cast_mut();
+        self.current = unsafe { self.current.add(size) };
+        Some((start, self.current.cast_mut()))
+    }
+
+    /// Give back the unused tail `[current, limit)` of a reserved
+    /// allocation region. Only possible when nothing has been allocated
+    /// past the region since it was carved (the heap allocation pointer
+    /// is still exactly `limit`); otherwise the tail stays as dead space
+    /// until the next collection, bounded by the region size. Returns
+    /// whether the tail was reclaimed.
+    pub fn release_alloc_region(&mut self, current: *mut u8, limit: *mut u8) -> bool {
+        if self.current == limit.cast_const() && current <= limit {
+            self.current = current.cast_const();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Byte offset of the allocation pointer within `Heap`, for JIT
+    /// generated code (which releases the region tail on segment exit).
+    pub fn current_field_offset() -> usize {
+        std::mem::offset_of!(Heap, current)
     }
 
     /// Record the live-set size found by a collection. Called by the garbage collector with

@@ -107,6 +107,52 @@ pub(super) struct IcEntry {
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) const IC_SLOTS: usize = 1024;
 
+/// One JIT inline-allocation cache entry for an allocation site
+/// (NewObject/NewArray/NewClosure/PushLexicalScope/...), keyed by
+/// (code id, bytecode pc) packed into `key` like `IcEntry`. Generated
+/// code reads this layout directly; keep field offsets stable.
+/// `shape` is the shape written into the fresh object's header,
+/// `guard` is the executing BytecodeFunction address (same function
+/// means same realm, same constants, same operand meaning, so the
+/// cached shape/extra are exact for the site), and `extra` is a
+/// kind-specific second heap pointer (closure function constant, dense
+/// array properties shape, scope names) or zero. `meta` packs the
+/// allocation kind in the low byte and the total bump size in bytes
+/// above it. Raw addresses: repaired against forwarding pointers on
+/// every moving GC, cleared when a target died.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+pub(super) struct AllocEntry {
+    pub(super) key: u64,
+    pub(super) shape: usize,
+    pub(super) guard: usize,
+    pub(super) extra: usize,
+    pub(super) meta: u32,
+    pub(super) _pad: u32,
+}
+
+/// `AllocEntry::meta` low-byte allocation kinds.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(super) const ALLOC_KIND_OBJECT: u32 = 1;
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(super) const ALLOC_KIND_CLOSURE: u32 = 2;
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(super) const ALLOC_KIND_ARRAY: u32 = 3;
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(super) const ALLOC_KIND_SCOPE: u32 = 4;
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(super) const ALLOC_KIND_DUP_SCOPE: u32 = 5;
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(super) const ALLOC_SLOTS: usize = 512;
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(super) fn alloc_slot(code_id: u64, pc: usize) -> usize {
+    let mixed = code_id.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (pc as u64).wrapping_mul(0x85eb_ca6b);
+    (mixed ^ (mixed >> 29)) as usize & (ALLOC_SLOTS - 1)
+}
+
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) fn ic_slot(code_id: u64, pc: usize) -> usize {
     let mixed = code_id.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (pc as u64).wrapping_mul(0x85eb_ca6b);
@@ -312,6 +358,8 @@ pub(super) struct JitState {
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) ic_table: Box<[IcEntry; IC_SLOTS]>,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) alloc_table: Box<[AllocEntry; ALLOC_SLOTS]>,
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) link_call_cache: Option<LinkTransition>,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) link_return_cache: Option<LinkTransition>,
@@ -420,6 +468,8 @@ impl JitState {
             admission: Box::new(std::array::from_fn(|_| std::cell::Cell::default())),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             ic_table: Box::new([IcEntry::default(); IC_SLOTS]),
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+            alloc_table: Box::new([AllocEntry::default(); ALLOC_SLOTS]),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             link_call_cache: None,
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -641,6 +691,24 @@ impl JitState {
                 *entry = IcEntry::default();
             }
         }
+        // Inline-allocation entries: shape, guard function, and the
+        // kind-specific extra pointer all move with their targets.
+        for entry in self.alloc_table.iter_mut() {
+            if entry.key == 0 {
+                continue;
+            }
+            let repaired = (|| {
+                entry.shape = resolve(entry.shape)?;
+                entry.guard = resolve(entry.guard)?;
+                if entry.extra != 0 {
+                    entry.extra = resolve(entry.extra)?;
+                }
+                Some(())
+            })();
+            if repaired.is_none() {
+                *entry = AllocEntry::default();
+            }
+        }
         for entry in self.strkey_table.iter_mut() {
             if entry.shape == 0 {
                 continue;
@@ -756,6 +824,7 @@ impl JitState {
         self.function_hot.clear();
         for slot in self.admission.iter() { slot.set(AdmissionSlot::default()); }
         self.ic_table.fill(IcEntry::default());
+        self.alloc_table.fill(AllocEntry::default());
         self.link_call_cache = None;
         self.link_return_cache = None;
         self.link_recorded_entry = None;

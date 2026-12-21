@@ -201,6 +201,29 @@ pub struct VM {
 
     /// Instructions dispatched since the last safepoint.
     instructions_since_safepoint: u64,
+
+    /// Inline allocation region for generated-code bump allocation: a
+    /// slice of the current heap semispace carved out by
+    /// `Heap::reserve_alloc_region` (the heap allocation pointer already
+    /// sits past `alloc_limit`, so Rust allocation never overlaps it).
+    /// Generated code, which holds the VM pinned in R12, bumps
+    /// `alloc_current` toward `alloc_limit` and initializes the object
+    /// inline; the slow path (region full, stale epoch, unfilled alloc
+    /// cache entry) executes the bytecode in the helper, which refills
+    /// the entry and re-carves the region. `alloc_epoch` is the
+    /// `ContextCell::gc_epoch` the region was carved in: any collection
+    /// bumps the context epoch and the region must not be touched again
+    /// (it points into the old semispace). The unused tail is released
+    /// back to the heap on generated-code segment exit when possible.
+    /// `alloc_default_named`/`alloc_default_array` cache the context's
+    /// default named/array properties pointers for object header
+    /// initialization; they are refreshed on every reserve, and the
+    /// epoch check covers heap-resize moves of the permanent space.
+    alloc_current: *mut u8,
+    alloc_limit: *mut u8,
+    alloc_epoch: u64,
+    alloc_default_named: usize,
+    alloc_default_array: usize,
 }
 
 /// Max number of nested dispatch loops to avoid overflowing the native stack. Rough limit set from
@@ -595,6 +618,12 @@ impl VM {
             nested_dispatch_depth: 0,
             control: ExecutionControl::default(),
             instructions_since_safepoint: 0,
+            alloc_current: std::ptr::null_mut(),
+            alloc_limit: std::ptr::null_mut(),
+            // Never equal to a live gc_epoch until the first reserve.
+            alloc_epoch: u64::MAX,
+            alloc_default_named: 0,
+            alloc_default_array: 0,
 
             stack,
         };

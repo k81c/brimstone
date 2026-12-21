@@ -30,6 +30,11 @@ pub struct JitStats {
     pub gc_bodies_survived: u64,
     pub gc_bodies_evicted: u64,
     pub gc_plans_repaired: u64,
+    /// Inline bump allocation: slow-path site fills and allocation
+    /// region reserves (generated-code fast-path hits are not counted,
+    /// they would tax the path being measured).
+    pub alloc_slow_fills: u64,
+    pub alloc_region_reserves: u64,
     pub rejected_compilations: u64,
     pub cache_evictions: u64,
     pub cache_peak_entries: usize,
@@ -6482,7 +6487,7 @@ mod x64 {
         let nonleaf = direct_gc || has_helper || collect_stats || direct_link;
         // Persistent cache: helper identity is the position in this
         // list, constructed identically on store and load.
-        let helper_identities: [i64; 30] = [
+        let helper_identities: [i64; 31] = [
             read_helper as *const () as i64,
             index_helper as *const () as i64,
             scope_helper as *const () as i64,
@@ -6513,6 +6518,7 @@ mod x64 {
             jit_bridge::jit_to_string_fast as *const () as i64,
             jit_bridge::jit_string_add as *const () as i64,
             jit_bridge::jit_string_add_chain as *const () as i64,
+            jit_bridge::jit_alloc_bytecode as *const () as i64,
         ];
         let cache_key = {
             static EXE: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
@@ -6547,8 +6553,9 @@ mod x64 {
                 codegen as u64,
                 // Generated-code ABI version: 2 = pinned callee-saved
                 // registers (RBX/R12/R13/R14) in helper-tier bodies;
-                // 3 = epoch read preludes (reserved regions).
-                3,
+                // 3 = epoch read preludes (reserved regions);
+                // 4 = inline bump allocation (alloc table + region).
+                4,
                 exe.0,
                 exe.1,
             ];
@@ -6624,6 +6631,32 @@ mod x64 {
                 };
                 pool_patches.push((ops.offset().0 + 2, index));
                 ops.extend([0xff, 0x15, 0, 0, 0, 0]);
+            }};
+        }
+        // Release the inline allocation region's unused tail back to
+        // the heap on segment exit, when the region is still current
+        // (epoch matches) and nothing allocated past it (heap top is
+        // exactly the region limit). Clobbers R8-R10 only; RAX/RDX
+        // carry the packed exit. A no-op when no region is carved.
+        macro_rules! emit_alloc_release {
+            () => {{
+                let skip = ops.new_dynamic_label();
+                let cx_off = jit_bridge::cx_offset();
+                let gc_epoch_off = jit_bridge::gc_epoch_offset();
+                let heap_current_off = jit_bridge::heap_current_offset();
+                let cur_off = jit_bridge::alloc_current_offset();
+                let limit_off = jit_bridge::alloc_limit_offset();
+                let epoch_off = jit_bridge::alloc_epoch_offset();
+                dynasm!(ops
+                    ; mov r8, QWORD [r12+cx_off]
+                    ; mov r9, QWORD [r8+gc_epoch_off]
+                    ; cmp QWORD [r12+epoch_off], r9 ; jne =>skip
+                    ; mov r9, QWORD [r12+limit_off]
+                    ; cmp QWORD [r8+heap_current_off], r9 ; jne =>skip
+                    ; mov r9, QWORD [r12+cur_off]
+                    ; mov QWORD [r8+heap_current_off], r9
+                    ; mov QWORD [r12+limit_off], r9
+                    ; =>skip);
             }};
         }
         let direct_link_stub = ops.new_dynamic_label();
@@ -8902,6 +8935,110 @@ mod x64 {
                             ; jmp =>labels[&successor_pc]
                             ; =>slow);
                     }
+                    // Inline bump allocation: allocation bytecodes
+                    // whose result layout is fixed by the site
+                    // (object literal, closure, dense array literal,
+                    // scope) bump the VM's allocation region and
+                    // initialize the header inline, instead of paying
+                    // the effectful helper per allocation. The region
+                    // is a slice of the current semispace carved by
+                    // the slow helper (heap top already past its
+                    // limit, so Rust allocation cannot overlap it);
+                    // the GC epoch check rejects a region left over
+                    // from before a collection. The alloc cache entry
+                    // (shape + guard function + kind extra, filled by
+                    // the slow helper from the interpreter-created
+                    // object and repaired on GC) makes the cached
+                    // layout exact for this site: same guard function
+                    // means same realm and constants. The object is
+                    // fully initialized before the next safepoint --
+                    // shape first, then the remaining header fields
+                    // and inline slots -- so GC tracing never sees a
+                    // partially initialized object. No write barrier
+                    // is needed in the non-generational semispace;
+                    // when a nursery lands (survey item 11) the
+                    // barrier hook point is the publication store to
+                    // the destination slot below, and stores into the
+                    // fresh (young) object itself stay barrier-free.
+                    let inline_alloc = {
+                        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                        *ENABLED.get_or_init(|| {
+                            !cfg!(feature = "gc_stress_test")
+                                && std::env::var("BRIMSTONE_JIT_INLINE_ALLOC")
+                                    .map(|value| value != "0")
+                                    .unwrap_or(true)
+                        })
+                    };
+                    let alloc_site = inline_alloc
+                        && tier.is_none()
+                        && !collect_stats
+                        && id < 0xff_ffff
+                        && instructions.get(index + 1).is_some()
+                        && matches!(instr.opcode(), OpCode::NewObject)
+                        && instr.get_raw_operand_unsigned(1) <= 16;
+                    if alloc_site {
+                        let dest = reg(0)?;
+                        let successor_pc = instructions[index + 1].1;
+                        let slow = ops.new_dynamic_label();
+                        let entry_off = (jit_bridge::alloc_slot(id, pc) * 40) as i32;
+                        let key = ((id << 32) | pc as u64) as i64;
+                        let table_off = jit_bridge::alloc_table_offset();
+                        let cur_off = jit_bridge::alloc_current_offset();
+                        let limit_off = jit_bridge::alloc_limit_offset();
+                        let epoch_off = jit_bridge::alloc_epoch_offset();
+                        let cx_off = jit_bridge::cx_offset();
+                        let gc_epoch_off = jit_bridge::gc_epoch_offset();
+                        let named_off = jit_bridge::alloc_default_named_offset();
+                        let array_off = jit_bridge::alloc_default_array_offset();
+                        let closure_slot = (crate::runtime::bytecode::stack_frame::CLOSURE_SLOT_INDEX
+                            * 8) as i32;
+                        let function_off =
+                            crate::runtime::bytecode::function::CLOSURE_FUNCTION_OFFSET as i32;
+                        let named_field =
+                            crate::runtime::object_value::OBJECT_NAMED_PROPERTIES_OFFSET as i32;
+                        let array_field =
+                            crate::runtime::object_value::OBJECT_ARRAY_PROPERTIES_OFFSET as i32;
+                        let hash_field =
+                            crate::runtime::object_value::OBJECT_HASH_CODE_OFFSET as i32;
+                        let inline_base =
+                            crate::runtime::object_value::OBJECT_INLINE_PROPERTIES_OFFSET as i32;
+                        let num_properties = instr.get_raw_operand_unsigned(1) as i32;
+                        let size = inline_base + num_properties * 8;
+                        let undefined_bits = Value::undefined().as_raw_bits() as i64;
+                        dynasm!(ops
+                            ; mov r10, QWORD [r12+table_off]
+                            ; lea r10, [r10+entry_off]
+                            ; mov rax, QWORD key
+                            ; cmp QWORD [r10], rax ; jne =>slow
+                            ; mov rax, QWORD [rcx+closure_slot]
+                            ; mov rax, QWORD [rax+function_off]
+                            ; cmp QWORD [r10+16], rax ; jne =>slow
+                            ; mov rax, QWORD [r12+cx_off]
+                            ; mov rax, QWORD [rax+gc_epoch_off]
+                            ; cmp QWORD [r12+epoch_off], rax ; jne =>slow
+                            ; mov r11, QWORD [r12+cur_off]
+                            ; lea rax, [r11+size]
+                            ; cmp rax, QWORD [r12+limit_off] ; ja =>slow
+                            ; mov QWORD [r12+cur_off], rax
+                            ; mov rax, QWORD [r10+8]
+                            ; mov QWORD [r11], rax
+                            ; mov rax, QWORD [r12+named_off]
+                            ; mov QWORD [r11+named_field], rax
+                            ; mov rax, QWORD [r12+array_off]
+                            ; mov QWORD [r11+array_field], rax
+                            ; mov QWORD [r11+hash_field], 0);
+                        if num_properties > 0 {
+                            dynasm!(ops ; mov rax, QWORD undefined_bits);
+                            for slot in 0..num_properties {
+                                let at = inline_base + slot * 8;
+                                dynasm!(ops ; mov QWORD [r11+at], rax);
+                            }
+                        }
+                        dynasm!(ops
+                            ; mov QWORD [rcx+dest], r11
+                            ; jmp =>labels[&successor_pc]
+                            ; =>slow);
+                    }
                     let successor = instructions.get(index + 1).copied();
                     let can_resume =
                         successor.is_some_and(|(instr, pc, route)| can_resume_at(instr, pc, route));
@@ -8910,6 +9047,7 @@ mod x64 {
                     let call = match route {
                         Route::Call => call_helper as *const () as i64,
                         Route::GeneralCall => jit_bridge::jit_call_bytecode as *const () as i64,
+                        _ if alloc_site => jit_bridge::jit_alloc_bytecode as *const () as i64,
                         _ => jit_bridge::jit_effectful_bytecode as *const () as i64,
                     };
                     dynasm!(ops ; mov r14d, edx);
@@ -8921,8 +9059,15 @@ mod x64 {
                         dynasm!(ops ; mov r9d, JitNamedStoreResume::Ineligible as i32);
                     }
                     dynasm!(ops ; mov rcx, r12 ; mov r8, r13
-                        ; mov DWORD [r8+helper_remaining_offset], edx ; mov edx, pc as i32
-                        );
+                        ; mov DWORD [r8+helper_remaining_offset], edx);
+                    if alloc_site {
+                        // Alloc slow helper takes the packed site key
+                        // (code id << 32 | pc) instead of the bare pc.
+                        let packed = ((id << 32) | pc as u64) as i64;
+                        dynasm!(ops ; mov rdx, QWORD packed);
+                    } else {
+                        dynasm!(ops ; mov edx, pc as i32);
+                    }
                         call_helper!(call);
                         dynasm!(ops
                         ; mov edx, r14d);
@@ -10886,6 +11031,9 @@ mod x64 {
         }
         // The one shared exit sequence: pack the remaining budget above
         // the kind/offset in RAX and return to the bridge.
+        if nonleaf {
+            emit_alloc_release!();
+        }
         dynasm!(ops ; exit: ; shl rdx, BYTE 40 ; or rax, rdx);
         if nonleaf {
             dynasm!(ops ; add rsp, BYTE 40 ; pop r14 ; pop r13 ; pop r12 ; pop rbx);
@@ -10910,7 +11058,9 @@ mod x64 {
                 ; mov rcx, rax ; mov rbx, rax
                 ; mov rdx, QWORD [rsp+32] ; shr rdx, BYTE 40
                 ; jmp QWORD [r13+target]
-                ; direct_link_exit: ; mov rax, QWORD [rsp+32]
+                ; direct_link_exit: ; mov rax, QWORD [rsp+32]);
+            emit_alloc_release!();
+            dynasm!(ops
                 ; add rsp, BYTE 40 ; pop r14 ; pop r13 ; pop r12 ; pop rbx ; ret);
         }
         let mut code = ops.finalize().ok()?;
