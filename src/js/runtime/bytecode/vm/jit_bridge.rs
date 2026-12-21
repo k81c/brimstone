@@ -855,7 +855,8 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_to_string_fast(
 /// Returns None (caller builds a rope) for non-flat, two-byte, or
 /// long operands, and on allocation failure.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-fn jit_short_flat_concat(cx: Context, left: Value, right: Value) -> Option<Value> {
+fn jit_short_flat_concat(vm: &mut VM, left: Value, right: Value) -> Option<Value> {
+    let cx = vm.cx();
     use crate::common::string::StringWidth;
     const MAX_FLAT_CONCAT_LEN: usize = 32;
     let left_flat = left.as_string().as_flat_if_available()?;
@@ -878,11 +879,43 @@ fn jit_short_flat_concat(cx: Context, left: Value, right: Value) -> Option<Value
     for i in 0..right_flat.len() {
         buf[left_flat.len() as usize + i as usize] = right_flat.code_unit_at(i) as u8;
     }
+    // Canonical cache for short results: repeated fresh keys
+    // (`"k" + i` in a loop) return the same flat string, skipping
+    // both the allocation and the hash_code recomputation at the
+    // first Map/Set/property probe. Content-validated, weak
+    // (cleared on GC); string identity is unobservable.
+    let slot = if total <= 16 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325 ^ total as u64;
+        for &byte in &buf[..total] {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        let slot = (hash ^ (hash >> 32)) as usize
+            & (super::jit_state::SHORT_STRING_SLOTS - 1);
+        let entry = vm.jit.short_strings[slot];
+        if entry.len as usize == total
+            && entry.bytes[..total] == buf[..total]
+            && let Some(flat) = entry.flat
+        {
+            return Some(Value::from(flat.as_string()));
+        }
+        Some(slot)
+    } else {
+        None
+    };
     let flat = crate::runtime::string_value::FlatString::from_one_byte_slice(
         cx,
         &buf[..total],
     )
     .ok()?;
+    if let Some(slot) = slot {
+        let mut bytes = [0u8; 16];
+        bytes[..total].copy_from_slice(&buf[..total]);
+        vm.jit.short_strings[slot] = super::jit_state::ShortStringEntry {
+            flat: Some(flat),
+            len: total as u8,
+            bytes,
+        };
+    }
     Some(Value::from(flat.as_string()))
 }
 
@@ -957,7 +990,7 @@ unsafe fn jit_string_add_inner(
         *left_handle.as_value()
     } else if !prefer_rope
         && let Some(flat) =
-            jit_short_flat_concat(cx, *left_handle.as_value(), *right_handle.as_value())
+            jit_short_flat_concat(vm, *left_handle.as_value(), *right_handle.as_value())
     {
         flat
     } else {
@@ -5256,6 +5289,162 @@ unsafe fn jit_execute_call_bytecode<W: Width>(
 }
 
 
+/// Fast path for IteratorNext over intrinsic Map/Set iterators:
+/// advance the iterator state directly (same GcSafeEntriesIter the
+/// builtin uses, so mutation/tombstone semantics match) and write
+/// value/is_done to the frame, avoiding the result-object
+/// allocation and the builtin call frame per step. The entry pair
+/// for KeyAndValue still allocates fresh per spec. Field offsets
+/// mirror the repr(C) extend_object layout (shape/named/array/
+/// hash_code header, then map|set ptr, next index, kind, done);
+/// kind/done bytes are range-checked and the next method identity
+/// is validated, anything else returns 0 for the generic path.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn jit_map_set_iterator_next(
+    vm: &mut VM,
+    iterator_value: Value,
+    next_method: Value,
+    dest_offsets: u64,
+) -> u32 {
+    use crate::runtime::{
+        HeapItemKind,
+        array_object::create_array_from_list,
+        collections::{HashDosResistantHasher, index_map::GcSafeEntriesIter},
+        intrinsics::{
+            map_object::ValueIndexMap,
+            rust_runtime::{RuntimeFunction, is_builtin_function},
+            set_object::ValueIndexSet,
+        },
+        value::ValueCollectionKey,
+    };
+    const DATA_OFFSET: usize = 32;
+    const INDEX_OFFSET: usize = 40;
+    const KIND_OFFSET: usize = 48;
+    const DONE_OFFSET: usize = 49;
+    let iterator = iterator_value.as_object();
+    let is_map = match iterator.shape_ptr().kind() {
+        HeapItemKind::MapIteratorObject => true,
+        HeapItemKind::SetIteratorObject => false,
+        _ => return 0,
+    };
+    let runtime = if is_map {
+        RuntimeFunction::MapIteratorPrototype_next
+    } else {
+        RuntimeFunction::SetIteratorPrototype_next
+    };
+    if !is_builtin_function(next_method, runtime, Some(vm.closure().realm_ptr())) {
+        return 0;
+    }
+    let base = iterator.as_ptr() as *mut u8;
+    let kind = unsafe { *base.add(KIND_OFFSET) };
+    let done_byte = unsafe { *base.add(DONE_OFFSET) };
+    // Map kind: Key=0, Value=1, KeyAndValue=2. Set: Value=0,
+    // KeyAndValue=1.
+    if done_byte > 1 || kind > if is_map { 2 } else { 1 } {
+        return 0;
+    }
+    let cx = vm.cx();
+    let _scope = JitHelperHandleScope::new(cx, std::ptr::null_mut());
+    let iterator_handle = iterator_value.to_handle(cx);
+    let write_result = |vm: &mut VM, value: Value, done: bool| {
+        let fp = vm.fp() as *mut u8;
+        unsafe {
+            *(fp.offset(dest_offsets as u32 as i32 as isize) as *mut Value) = value;
+            *(fp.offset((dest_offsets >> 32) as u32 as i32 as isize) as *mut Value) =
+                Value::bool(done);
+        }
+    };
+    if done_byte != 0 {
+        write_result(vm, Value::undefined(), true);
+        return 1;
+    }
+    let index = unsafe { *(base.add(INDEX_OFFSET) as *const usize) };
+    // Advance via the same iterator the builtin uses. Handles root
+    // the data table and (for the pair allocation) key/value across
+    // any GC; raw iterator fields are re-read through the handle
+    // after allocation, never held across it.
+    let (key_value, value_value, new_data, new_index) = if is_map {
+        let data = unsafe {
+            *(base.add(DATA_OFFSET) as *const HeapPtr<ValueIndexMap>)
+        };
+        let mut iter = GcSafeEntriesIter::<
+            ValueCollectionKey,
+            Value,
+            HashDosResistantHasher,
+        >::from_parts(data.to_handle().cast(), index);
+        let item = iter.next();
+        let (map_handle, new_index) = iter.to_parts();
+        match item {
+            None => (None, None, map_handle.as_ptr().addr(), new_index),
+            Some((key, value)) => (
+                Some(Value::from(key)),
+                Some(value),
+                map_handle.as_ptr().addr(),
+                new_index,
+            ),
+        }
+    } else {
+        let data = unsafe {
+            *(base.add(DATA_OFFSET) as *const HeapPtr<ValueIndexSet>)
+        };
+        let mut iter = GcSafeEntriesIter::<
+            ValueCollectionKey,
+            (),
+            HashDosResistantHasher,
+        >::from_parts(data.to_handle().cast(), index);
+        let item = iter.next();
+        let (set_handle, new_index) = iter.to_parts();
+        match item {
+            None => (None, None, set_handle.as_ptr().addr(), new_index),
+            Some((key, ())) => (
+                Some(Value::from(key)),
+                None,
+                set_handle.as_ptr().addr(),
+                new_index,
+            ),
+        }
+    };
+    let Some(key_value) = key_value else {
+        // Exhausted: mark done like the builtin, store followed
+        // tombstone state, and report done.
+        let base = iterator_handle.as_object().as_ptr() as *mut u8;
+        unsafe {
+            *(base.add(DATA_OFFSET) as *mut usize) = new_data;
+            *(base.add(INDEX_OFFSET) as *mut usize) = new_index;
+            *base.add(DONE_OFFSET) = 1;
+        }
+        write_result(vm, Value::undefined(), true);
+        return 1;
+    };
+    // Root key/value, then store advanced state BEFORE the pair
+    // allocation: the allocation may GC-move the table, and the
+    // iterator field (a GC root) is updated in place, whereas a
+    // raw new_data held across it would go stale. This matches
+    // the builtin, which stores the iterator before allocating
+    // the pair and result object.
+    let key_handle = key_value.to_handle(cx);
+    let second_value = if is_map { value_value.unwrap() } else { key_value };
+    let second_handle = second_value.to_handle(cx);
+    let base = iterator_handle.as_object().as_ptr() as *mut u8;
+    unsafe {
+        *(base.add(DATA_OFFSET) as *mut usize) = new_data;
+        *(base.add(INDEX_OFFSET) as *mut usize) = new_index;
+    }
+    let pair_kind = if is_map { 2 } else { 1 };
+    let result = if kind == pair_kind {
+        match create_array_from_list(cx, &[key_handle, second_handle]) {
+            Ok(pair) => *pair.as_value(),
+            Err(_) => return 0,
+        }
+    } else if is_map && kind == 1 {
+        *second_handle
+    } else {
+        *key_handle
+    };
+    write_result(vm, result, false);
+    1
+}
+
 /// Fast path for IteratorNext over a dense array with the intrinsic
 /// %ArrayIteratorPrototype%.next: writes value/is_done directly,
 /// avoiding the result-object allocation and the builtin call.
@@ -5288,10 +5477,11 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_try_iterator_next(
     if !iterator.is_object() {
         return 0;
     }
-    let iterator = iterator.as_object();
-    if iterator.shape_ptr().kind() != HeapItemKind::ArrayIteratorObject {
-        return 0;
+    let iterator_object = iterator.as_object();
+    if iterator_object.shape_ptr().kind() != HeapItemKind::ArrayIteratorObject {
+        return jit_map_set_iterator_next(vm, iterator, next_method, dest_offsets);
     }
+    let iterator = iterator_object;
     if !is_builtin_function(
         next_method,
         RuntimeFunction::ArrayIteratorPrototype_next,

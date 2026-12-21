@@ -209,6 +209,25 @@ pub(super) struct PlanBuiltinCacheEntry {
     pub(super) runtime_id: u32,
 }
 
+/// Canonical short one-byte string cache entry: content bytes plus
+/// the flat string built for them. Fresh concat keys (`"k" + i`)
+/// otherwise allocate and recompute hash_code on every iteration;
+/// string identity is unobservable, so returning the cached object
+/// for equal content is exact. Weak raw pointer: cleared on GC.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+#[derive(Clone, Copy)]
+pub(super) struct ShortStringEntry {
+    pub(super) flat: Option<HeapPtr<crate::runtime::string_value::FlatString>>,
+    pub(super) len: u8,
+    pub(super) bytes: [u8; 16],
+}
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+impl Default for ShortStringEntry {
+    fn default() -> Self { Self { flat: None, len: 0, bytes: [0; 16] } }
+}
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(super) const SHORT_STRING_SLOTS: usize = 1024;
+
 pub(super) struct JitState {
     /// Snapshot of options.jit_stats at VM creation (the opcode-stats
     /// allocation already depends on it); kept here so entry/exit paths
@@ -306,6 +325,8 @@ pub(super) struct JitState {
     pub(super) strkey_table: Box<[StrKeyEntry; STRKEY_SLOTS]>,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) plan_builtin_cache: [PlanBuiltinCacheEntry; 32],
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) short_strings: Box<[ShortStringEntry; SHORT_STRING_SLOTS]>,
 }
 
 impl JitState {
@@ -392,6 +413,8 @@ impl JitState {
             strkey_table: Box::new([StrKeyEntry::default(); STRKEY_SLOTS]),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             plan_builtin_cache: [PlanBuiltinCacheEntry::default(); 32],
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+            short_strings: Box::new([ShortStringEntry::default(); SHORT_STRING_SLOTS]),
         }
     }
 
@@ -538,6 +561,7 @@ impl JitState {
         self.fusion_sites.clear();
         self.strkey_table.fill(StrKeyEntry::default());
         self.plan_builtin_cache.fill(PlanBuiltinCacheEntry::default());
+        self.short_strings.fill(ShortStringEntry::default());
         self.code_epoch = self.code_epoch.wrapping_add(1);
         self.admission_epoch = self.admission_epoch.wrapping_add(1);
     }

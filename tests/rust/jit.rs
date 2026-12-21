@@ -7392,6 +7392,97 @@ for(let k=0;k<100;k++){
 }
 
 #[test]
+fn map_set_iterator_next_and_canonical_short_strings() {
+    // Map/Set IteratorNext helper fast path (direct state advance,
+    // no result object) and canonical short-string cache for
+    // fresh concat keys. Mutation during iteration, exhausted
+    // iterator reuse, next override, subclass, pair freshness,
+    // and content-equal fresh keys must stay exact.
+    let script = r##"
+function eq(a,b,m){if(!Object.is(a,b))throw Error(m+" "+a+" !== "+b);}
+let out=0;
+for(let k=0;k<200;k++){
+  const m=new Map(); const s=new Set();
+  for(let i=0;i<50;i++){const key="k"+(i%10); m.set(key,(m.get(key)||0)+i); s.add(i%20);}
+  eq(m.size,10,"canonical key size");
+  eq(m.get("k3"),3+13+23+33+43,"canonical key value");
+  let sum=0; for(const [key,v] of m) sum+=v+key.length;
+  let vsum=0; for(const v of m.values()) vsum+=v;
+  let ksum=0; for(const key of m.keys()) ksum+=key.length;
+  let ssum=0; for(const v of s) ssum+=v;
+  let esum=0; for(const [a,b] of s.entries()) esum+=a+b;
+  out+=sum+vsum+ksum+ssum+esum;
+  // Fresh concat strings remain content-equal everywhere.
+  eq(("ab"+"cd")===("abc"+"d"),true,"concat equality");
+  const o={}; o["x"+1]=7; eq(o.x1,7,"canonical prop key");
+}
+// Mutation during for-of: added visited, deleted skipped.
+for(let k=0;k<50;k++){
+  const m=new Map([["a",1],["b",2],["c",3]]);
+  const seen=[];
+  for(const [key] of m){seen.push(key); if(key==="a"){m.set("d",4); m.delete("b");}}
+  eq(seen.join(","),"a,c,d","map iter mutation");
+  const s=new Set([1,2,3]);
+  const sseen=[];
+  for(const v of s){sseen.push(v); if(v===1){s.add(4); s.delete(2);}}
+  eq(sseen.join(","),"1,3,4","set iter mutation");
+  // Resize/tombstone following during iteration.
+  const big=new Map();
+  for(let i=0;i<10;i++)big.set(i,i);
+  let count=0;
+  for(const [key] of big){count++; if(key===0)for(let i=10;i<200;i++)big.set(i,i);}
+  eq(count,200,"iter resize");
+}
+// Exhausted iterator stays done; pair arrays are fresh.
+for(let k=0;k<50;k++){
+  const m=new Map([["a",1]]);
+  const it=m[Symbol.iterator]();
+  const first=it.next();
+  eq(first.done,false,"first done");
+  eq(first.value[0],"a","pair key");
+  first.value[0]="mutated";
+  eq(it.next().done,true,"exhausted");
+  eq(it.next().done,true,"exhausted again");
+  eq([...m][0][0],"a","pair freshness");
+}
+// next override and subclass stay generic-correct.
+for(let k=0;k<50;k++){
+  class MyMap extends Map {}
+  const mm=new MyMap([["a",5]]);
+  let sum=0; for(const v of mm.values())sum+=v;
+  eq(sum,5,"subclass values");
+  const m=new Map([["a",1]]);
+  const proto=Object.getPrototypeOf(m[Symbol.iterator]());
+  const orig=proto.next;
+  proto.next=function(){return {value:["z",9],done:false};};
+  try{
+    const it=m[Symbol.iterator]();
+    // GetIterator fast path revalidates next identity, so the
+    // override is observed either at creation or first step.
+    const r=it.next();
+    eq(r.value[0],"z","next override");
+  } finally { proto.next=orig; }
+  let sum2=0; for(const v of m.values())sum2+=v;
+  eq(sum2,1,"next restored");
+}
+if(out<=0)throw Error("out");
+"##;
+    run(script, false, false);
+    with_test_context(
+        OptionsBuilder::new().jit(true).jit_stats(false),
+        |mut cx| {
+            eval_checked(cx, script);
+        },
+    );
+    with_test_context(
+        OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(true),
+        |mut cx| {
+            eval_checked(cx, script);
+        },
+    );
+}
+
+#[test]
 fn copy_data_properties_and_object_own_fast_paths() {
     // CopyDataProperties fast path (object spread/rest) and
     // Object.values/keys/entries inline cache: getter
