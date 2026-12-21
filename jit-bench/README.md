@@ -32,3 +32,27 @@ relative to themselves and expect the binary at `../target/release/bs`
 relative to this directory; set the `BS` environment variable to use a
 binary built elsewhere. Absolute numbers drift with machine load —
 compare interleaved medians and ratios, not absolutes across sessions.
+
+## Persistent cache
+
+The VM already shares compiled bodies in memory. Disk reuse is opt-in.
+Set `BRIMSTONE_JIT_CACHE_DIR` to a private, trusted directory for repeated
+launches of the same build and workload. The cache contains native code.
+Anyone able to write there can supply executable instructions. Use a fresh
+directory for a new build. Unset the variable to measure default startup.
+
+From this directory, run `python cache_compare.py --verify` to check
+cross-process hits, different number constants, and a truncated record.
+Run `python cache_compare.py micro/shortloop.js` to compare disabled, first
+write, and reuse wall times. Each pair uses a new temporary directory.
+Extra scripts must have deterministic stdout. Diagnostics run separately
+with `BRIMSTONE_JIT_TIMING=1`; `jit-cache-hit` reports successfully published
+hits and `jit-timing` reports fresh generation.
+
+Only plan-free bodies with known helper relocations are eligible. The key
+depends on compilation order, bytecode, relevant constants, flags and the
+executable's size and modification time. Older keys and per-function files
+are ignored. Each process indexes the append-only container once. A partial
+tail leaves complete records readable and disables further appends in that
+process. The 64 MiB limit is checked against the process's local snapshot.
+There is no cross-process eviction or compaction.

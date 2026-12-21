@@ -1959,354 +1959,7 @@ mod x64 {
     // calls and described by the registered unwind record. Leaf tiers do not
     // adjust RSP. Emitter branches must preserve this contract across exits.
 
-    /// Persistent code cache (opt-in via BRIMSTONE_JIT_CACHE=1 or
-    /// BRIMSTONE_JIT_CACHE_DIR=<dir>). Generated code depends only on
-    /// the bytecode and compile conditions -- shapes and guards live
-    /// in the IC data table, constants are reached by index through
-    /// the frame -- so it can be cached on disk without interpreter
-    /// changes, unlike feedback-dependent optimizing code. The only
-    /// absolute values in the code are helper addresses, recorded as
-    /// relocations and rewritten for the current process on load.
-    /// The code id is part of the key because IC keys/slots embed
-    /// it; a different compile order simply misses and recompiles.
-    /// Files live in a per-user directory (0700/0600 on Unix), are
-    /// hash-checked and bounds-checked on load, and any failure
-    /// falls back to ordinary compilation. This is a corruption
-    /// check, not a signature: like Wasmtime's cache, write access
-    /// to the directory is code execution, so it stays opt-in.
-    mod persistent_cache {
-        use super::EntrySite;
-
-        pub struct Cached {
-            pub code: Vec<u8>,
-            pub relocations: Vec<(u32, u32)>,
-            pub continuations: Vec<(usize, usize)>,
-            pub direct_continuations: Vec<(usize, usize)>,
-            pub entries: Vec<EntrySite>,
-            pub entry_is_function: bool,
-            pub accepts_links: bool,
-            pub patch_sites: Vec<(usize, u32, u32, u32, u32, u32)>,
-        }
-
-        fn fnv(bytes: &[u8], mut hash: u64) -> u64 {
-            for &byte in bytes {
-                hash ^= u64::from(byte);
-                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-            }
-            hash
-        }
-
-        pub fn hash_parts(parts: &[&[u8]]) -> u64 {
-            let mut hash = 0xcbf2_9ce4_8422_2325u64;
-            for part in parts {
-                hash = fnv(&(part.len() as u64).to_le_bytes(), hash);
-                hash = fnv(part, hash);
-            }
-            hash
-        }
-
-        fn dir() -> Option<std::path::PathBuf> {
-            static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> =
-                std::sync::OnceLock::new();
-            DIR.get_or_init(|| {
-                if let Some(dir) = std::env::var_os("BRIMSTONE_JIT_CACHE_DIR") {
-                    return Some(std::path::PathBuf::from(dir));
-                }
-                if std::env::var_os("BRIMSTONE_JIT_CACHE").is_some_and(|v| v != "0") {
-                    let home = std::env::var_os("HOME")?;
-                    return Some(
-                        std::path::PathBuf::from(home).join(".cache/brimstone-jit"),
-                    );
-                }
-                None
-            })
-            .clone()
-        }
-
-        pub fn enabled() -> bool {
-            dir().is_some()
-        }
-
-        fn path(key: u64) -> Option<std::path::PathBuf> {
-            Some(dir()?.join(format!("{key:016x}.jitcache")))
-        }
-
-        struct Writer(Vec<u8>);
-        impl Writer {
-            fn u32(&mut self, value: u32) {
-                self.0.extend_from_slice(&value.to_le_bytes());
-            }
-            fn u64(&mut self, value: u64) {
-                self.0.extend_from_slice(&value.to_le_bytes());
-            }
-            fn pairs(&mut self, pairs: &[(usize, usize)]) {
-                self.u32(pairs.len() as u32);
-                for &(a, b) in pairs {
-                    self.u64(a as u64);
-                    self.u64(b as u64);
-                }
-            }
-        }
-
-        struct Reader<'a> {
-            bytes: &'a [u8],
-            pos: usize,
-        }
-        impl Reader<'_> {
-            fn take(&mut self, len: usize) -> Option<&[u8]> {
-                let slice = self.bytes.get(self.pos..self.pos + len)?;
-                self.pos += len;
-                Some(slice)
-            }
-            fn u32(&mut self) -> Option<u32> {
-                Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
-            }
-            fn u64(&mut self) -> Option<u64> {
-                Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
-            }
-            fn pairs(&mut self) -> Option<Vec<(usize, usize)>> {
-                let count = self.u32()? as usize;
-                if count > 8192 {
-                    return None;
-                }
-                let mut pairs = Vec::with_capacity(count);
-                for _ in 0..count {
-                    pairs.push((self.u64()? as usize, self.u64()? as usize));
-                }
-                Some(pairs)
-            }
-        }
-
-        // Batched container: one append-only file of records in
-        // the same format as the legacy per-function files. The
-        // index is built by scanning headers once per process;
-        // payloads are hash-checked on load exactly as before.
-        // A torn or invalid tail (concurrent append, crash) ends
-        // the scan and is ignored.
-        struct Container {
-            bytes: Vec<u8>,
-            index: std::collections::HashMap<u64, (usize, usize)>,
-        }
-
-        fn container() -> Option<&'static std::sync::Mutex<Container>> {
-            static CONTAINER: std::sync::OnceLock<Option<std::sync::Mutex<Container>>> =
-                std::sync::OnceLock::new();
-            CONTAINER
-                .get_or_init(|| {
-                    let path = dir()?.join("container.jitcache");
-                    let bytes = std::fs::read(&path).unwrap_or_default();
-                    if bytes.len() > 64 << 20 {
-                        return Some(std::sync::Mutex::new(Container {
-                            bytes: Vec::new(),
-                            index: Default::default(),
-                        }));
-                    }
-                    let mut index = std::collections::HashMap::new();
-                    let mut pos = 0usize;
-                    while pos + 32 <= bytes.len() {
-                        if &bytes[pos..pos + 8] != b"BSJIT001" {
-                            break;
-                        }
-                        let key = u64::from_le_bytes(
-                            bytes[pos + 8..pos + 16].try_into().ok()?,
-                        );
-                        let payload_len = u64::from_le_bytes(
-                            bytes[pos + 16..pos + 24].try_into().ok()?,
-                        ) as usize;
-                        if payload_len > 1 << 20
-                            || pos + 32 + payload_len > bytes.len()
-                        {
-                            break;
-                        }
-                        index.insert(key, (pos, 32 + payload_len));
-                        pos += 32 + payload_len;
-                    }
-                    Some(std::sync::Mutex::new(Container { bytes, index }))
-                })
-                .as_ref()
-        }
-
-        fn parse_record(bytes: &[u8], key: u64) -> Option<Cached> {
-            if bytes.len() > (1 << 20) + 32 {
-                return None;
-            }
-            let mut reader = Reader { bytes, pos: 0 };
-            if reader.take(8)? != b"BSJIT001" || reader.u64()? != key {
-                return None;
-            }
-            let payload_len = reader.u64()? as usize;
-            let payload_hash = reader.u64()?;
-            let payload = reader.take(payload_len)?.to_vec();
-            if reader.pos != bytes.len() || hash_parts(&[&payload]) != payload_hash {
-                return None;
-            }
-            let mut reader = Reader { bytes: &payload, pos: 0 };
-            let code_len = reader.u32()? as usize;
-            if code_len == 0 || code_len > 256 * 1024 {
-                return None;
-            }
-            let code = reader.take(code_len)?.to_vec();
-            let relocation_count = reader.u32()? as usize;
-            if relocation_count > 4096 {
-                return None;
-            }
-            let mut relocations = Vec::with_capacity(relocation_count);
-            for _ in 0..relocation_count {
-                let offset = reader.u32()?;
-                let identity = reader.u32()?;
-                if offset as usize + 8 > code_len {
-                    return None;
-                }
-                relocations.push((offset, identity));
-            }
-            let continuations = reader.pairs()?;
-            let direct_continuations = reader.pairs()?;
-            let entry_count = reader.u32()? as usize;
-            if entry_count > 8192 {
-                return None;
-            }
-            let mut entries = Vec::with_capacity(entry_count);
-            for _ in 0..entry_count {
-                let pc = reader.u64()? as usize;
-                let is_function = reader.u32()? != 0;
-                let offset = reader.u64()? as usize;
-                if offset >= code_len {
-                    return None;
-                }
-                entries.push(EntrySite::new(pc, is_function, offset));
-            }
-            let entry_is_function = reader.u32()? != 0;
-            let accepts_links = reader.u32()? != 0;
-            // Optional trailing patch sites (older records lack them).
-            let mut patch_sites = Vec::new();
-            if reader.pos < payload.len() {
-                let count = reader.u32()? as usize;
-                if count > 8192 {
-                    return None;
-                }
-                for _ in 0..count {
-                    let site_pc = reader.u64()? as usize;
-                    let shape_off = reader.u32()?;
-                    let disp_off = reader.u32()?;
-                    let jne1 = reader.u32()?;
-                    let jne2 = reader.u32()?;
-                    let ic_entry = reader.u32()?;
-                    if shape_off as usize + 8 > code_len
-                        || (disp_off != 0 && disp_off as usize + 4 > code_len)
-                        || jne1 as usize + 4 > code_len
-                        || jne2 as usize + 4 > code_len
-                        || ic_entry as usize >= code_len
-                    {
-                        return None;
-                    }
-                    patch_sites.push((site_pc, shape_off, disp_off, jne1, jne2, ic_entry));
-                }
-            }
-            if reader.pos != payload.len() {
-                return None;
-            }
-            Some(Cached {
-                code,
-                relocations,
-                continuations,
-                direct_continuations,
-                entries,
-                entry_is_function,
-                accepts_links,
-                patch_sites,
-            })
-        }
-
-        pub fn load(key: u64) -> Option<Cached> {
-            if let Some(container) = container() {
-                let record = {
-                    let container = container.lock().ok()?;
-                    let &(offset, len) = container.index.get(&key)?;
-                    container.bytes.get(offset..offset + len)?.to_vec()
-                };
-                if let Some(cached) = parse_record(&record, key) {
-                    return Some(cached);
-                }
-            }
-            // Legacy per-function file fallback.
-            let bytes = std::fs::read(path(key)?).ok()?;
-            parse_record(&bytes, key)
-        }
-
-        pub fn store(key: u64, cached: &Cached) {
-            let Some(dir) = dir() else { return };
-            let mut payload = Writer(Vec::new());
-            payload.u32(cached.code.len() as u32);
-            payload.0.extend_from_slice(&cached.code);
-            payload.u32(cached.relocations.len() as u32);
-            for &(offset, identity) in &cached.relocations {
-                payload.u32(offset);
-                payload.u32(identity);
-            }
-            payload.pairs(&cached.continuations);
-            payload.pairs(&cached.direct_continuations);
-            payload.u32(cached.entries.len() as u32);
-            for entry in &cached.entries {
-                payload.u64(entry.pc as u64);
-                payload.u32(u32::from(entry.is_function));
-                payload.u64(entry.offset as u64);
-            }
-            payload.u32(u32::from(cached.entry_is_function));
-            payload.u32(u32::from(cached.accepts_links));
-            payload.u32(cached.patch_sites.len() as u32);
-            for &(site_pc, shape_off, disp_off, jne1, jne2, ic_entry) in
-                &cached.patch_sites
-            {
-                payload.u64(site_pc as u64);
-                payload.u32(shape_off);
-                payload.u32(disp_off);
-                payload.u32(jne1);
-                payload.u32(jne2);
-                payload.u32(ic_entry);
-            }
-            let mut out = Writer(Vec::new());
-            out.0.extend_from_slice(b"BSJIT001");
-            out.u64(key);
-            out.u64(payload.0.len() as u64);
-            out.u64(hash_parts(&[&payload.0]));
-            out.0.extend_from_slice(&payload.0);
-            if std::fs::create_dir_all(&dir).is_err() {
-                return;
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ =
-                    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-            }
-            let Some(container) = container() else { return };
-            let Ok(mut container) = container.lock() else { return };
-            if container.index.contains_key(&key)
-                || container.bytes.len() + out.0.len() > 64 << 20
-            {
-                return;
-            }
-            use std::io::Write;
-            let path = dir.join("container.jitcache");
-            let mut options = std::fs::OpenOptions::new();
-            options.create(true).append(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let Ok(mut file) = options.open(&path) else { return };
-            // Single append write: concurrent processes may
-            // interleave only at record granularity on POSIX
-            // O_APPEND, and a torn tail is ignored on scan.
-            if file.write_all(&out.0).is_err() {
-                return;
-            }
-            let offset = container.bytes.len();
-            container.bytes.extend_from_slice(&out.0);
-            container.index.insert(key, (offset, out.0.len()));
-        }
-    }
+    mod persistent_cache;
 
     // ---- Speculative small-callee inlining (call boundary A+B+C) ----
     //
@@ -5728,19 +5381,8 @@ mod x64 {
             return None;
         }
         let instructions: Vec<_> = InstructionIterator::new(bytes)
+            .take(4097)
             .map(|(instr, pc)| (instr, pc, route(instr, tier, pc, allowed_call_pc)))
-            .collect();
-        let seeds: Vec<(usize, usize, bool)> = instructions
-            .iter()
-            .filter_map(|(instr, pc, _)| match instr.opcode() {
-                OpCode::GetNamedProperty => {
-                    Some((*pc, instr.get_raw_operand_unsigned(3) as usize, false))
-                }
-                OpCode::SetNamedProperty | OpCode::DefineNamedProperty => {
-                    Some((*pc, instr.get_raw_operand_unsigned(3) as usize, true))
-                }
-                _ => None,
-            })
             .collect();
         if instructions.len() > 4096 {
             return None;
@@ -5861,14 +5503,49 @@ mod x64 {
         if !eligible {
             return None;
         }
+        let seeds: Vec<(usize, usize, bool)> = instructions
+            .iter()
+            .filter_map(|(instr, pc, _)| match instr.opcode() {
+                OpCode::GetNamedProperty => {
+                    Some((*pc, instr.get_raw_operand_unsigned(3) as usize, false))
+                }
+                OpCode::SetNamedProperty | OpCode::DefineNamedProperty => {
+                    Some((*pc, instr.get_raw_operand_unsigned(3) as usize, true))
+                }
+                _ => None,
+            })
+            .collect();
         // All label relocations below are PC-relative jumps within this buffer;
         // no relocation depends on the eventual mapped address. This permits
         // resolving into a Vec at base zero before allocating executable memory.
         let has_helper = instructions.iter().any(|(_, _, route)| route.uses_helper());
         let nonleaf = direct_gc || has_helper || collect_stats || direct_link;
-        // Persistent cache: helper identity is the position in this
-        // list, constructed identically on store and load.
-        let helper_identities: [i64; 30] = [
+        // No key construction or executable metadata lookup on the default path.
+        // Inline and fusion plans embed process-local addresses.
+        let cache_key = if inline_plans.is_empty()
+            && fusion_plans.is_empty()
+            && call_site.is_none()
+            && persistent_cache::enabled()
+        {
+            let flags = [
+                entry as u64,
+                u64::from(is_function),
+                tier.map_or(0, |tier| tier as u64 + 1),
+                u64::from(collect_stats),
+                u64::from(direct_gc),
+                u64::from(resume_named_store),
+                u64::from(combined_named_store),
+                id,
+                u64::from(direct_link),
+                u64::from(link_short_functions),
+                codegen as u64,
+            ];
+            persistent_cache::key(function, &instructions, &flags)
+        } else {
+            None
+        };
+        // Helper identities are indices into this list on both store and load.
+        let helper_identities = || [
             read_helper as *const () as i64,
             index_helper as *const () as i64,
             scope_helper as *const () as i64,
@@ -5900,56 +5577,10 @@ mod x64 {
             jit_bridge::jit_string_add as *const () as i64,
             jit_bridge::jit_string_add_chain as *const () as i64,
         ];
-        let cache_key = {
-            static EXE: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
-            let exe = *EXE.get_or_init(|| {
-                std::env::current_exe()
-                    .ok()
-                    .and_then(|path| std::fs::metadata(path).ok())
-                    .map(|meta| {
-                        let modified = meta
-                            .modified()
-                            .ok()
-                            .and_then(|time| {
-                                time.duration_since(std::time::UNIX_EPOCH).ok()
-                            })
-                            .map(|duration| duration.as_secs())
-                            .unwrap_or(0);
-                        (meta.len(), modified)
-                    })
-                    .unwrap_or((0, 0))
-            });
-            let flags = [
-                entry as u64,
-                u64::from(is_function),
-                tier.map_or(0, |tier| tier as u64 + 1),
-                u64::from(collect_stats),
-                u64::from(direct_gc),
-                u64::from(resume_named_store),
-                u64::from(combined_named_store),
-                id,
-                u64::from(direct_link),
-                u64::from(link_short_functions),
-                codegen as u64,
-                exe.0,
-                exe.1,
-            ];
-            let mut flag_bytes = Vec::new();
-            for flag in flags {
-                flag_bytes.extend_from_slice(&flag.to_le_bytes());
-            }
-            persistent_cache::hash_parts(&[
-                env!("CARGO_PKG_VERSION").as_bytes(),
-                bytes,
-                &flag_bytes,
-            ])
-        };
-        // Bodies with inline plans embed closure addresses; they
-        // must never round-trip through the persistent cache.
-        if inline_plans.is_empty()
-            && fusion_plans.is_empty()
-            && let Some(mut cached) = persistent_cache::load(cache_key)
+        if let Some(key) = cache_key
+            && let Some(mut cached) = persistent_cache::load(key)
         {
+            let helper_identities = helper_identities();
             let mut relocatable = true;
             for &(offset, identity) in &cached.relocations {
                 match helper_identities.get(identity as usize) {
@@ -5973,8 +5604,11 @@ mod x64 {
                     code.entries = cached.entries;
                     code.entry_is_function = cached.entry_is_function;
                     code.accepts_links = cached.accepts_links;
-                    code.seeds = seeds.clone();
-                    code.patch_sites = cached.patch_sites.clone();
+                    code.seeds = seeds;
+                    code.patch_sites = cached.patch_sites;
+                    if timing.is_some() {
+                        eprintln!("jit-cache-hit id={id}");
+                    }
                     code
                 });
             }
@@ -10266,10 +9900,8 @@ mod x64 {
         }
         // Store for the persistent cache before publishing consumes
         // the code bytes. Unknown helper addresses skip the store.
-        let cache_store = if persistent_cache::enabled()
-            && inline_plans.is_empty()
-            && fusion_plans.is_empty()
-        {
+        let cache_store = if cache_key.is_some() {
+            let helper_identities = helper_identities();
             let mut mapped: Vec<(u32, u32)> = Vec::with_capacity(relocations.len());
             let mut known = true;
             for &(offset, addr) in &relocations {
@@ -10309,9 +9941,9 @@ mod x64 {
                 code
             });
         if result.is_some()
-            && let Some(cached) = &cache_store
+            && let (Some(key), Some(cached)) = (cache_key, &cache_store)
         {
-            persistent_cache::store(cache_key, cached);
+            persistent_cache::store(key, cached);
         }
         if let (Some(generated), Some(published)) = (generated, published) {
             eprintln!(
