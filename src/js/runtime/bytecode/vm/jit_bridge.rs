@@ -2730,7 +2730,8 @@ fn fusion_plan_for(
     // (undefined receiver; sloppy boxing is not reproduced).
     // Stub plans have no VM pointer, so string-method and
     // builtin-call ops (helper calls) are excluded there.
-    if (plan.has_scope_store && !stub_driver)
+    if plan.has_recursive_call
+        || (plan.has_scope_store && !stub_driver)
         || !plan.this_prop_names.is_empty()
         || (method.is_stub_driver()
             && (plan.string_methods != 0 || plan.has_builtin_call || plan.partial))
@@ -2899,6 +2900,26 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
     match vm.jit.inline_sites.get_mut(&key) {
         Some(site) if site.closure == closure_addr => {
             site.count = site.count.saturating_add(1);
+            if site.mature
+                && site
+                    .plan
+                    .as_ref()
+                    .is_some_and(|plan| plan.has_recursive_call)
+            {
+                // Mature recursive plan missed again (mutual
+                // recursion identity, persistent type/shape
+                // change): drop it after a long streak so the
+                // site stops paying plan-entry overhead. The
+                // site stays mature-planless; analysis is not
+                // repeated.
+                site.miss_streak = site.miss_streak.saturating_add(1);
+                if site.miss_streak >= 512
+                    && vm.jit.inline_invalidations < 32
+                {
+                    site.plan = None;
+                    just_matured = true;
+                }
+            }
             if !site.mature
                 && site.plan.is_some()
                 && site.count >= 8
@@ -2916,6 +2937,7 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
             }
             site.closure = closure_addr;
             site.count = 1;
+            site.miss_streak = 0;
             site.plan = super::super::jit::analyze_inline(closure, argc, with_receiver)
                 .map(std::rc::Rc::new);
         }
@@ -2932,6 +2954,7 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
                     count: 1,
                     plan,
                     mature: false,
+                    miss_streak: 0,
                 },
             );
         }
@@ -2971,16 +2994,21 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
                 if def.attributes.is_accessor() {
                     continue;
                 }
-                let CachedPropertyLocation::Inline { byte_offset } =
-                    ObjectValue::cached_location(def.location)
-                else {
-                    continue;
+                // External locations encode as -8-byte_offset
+                // (see GetArgProp emission).
+                let disp = match ObjectValue::cached_location(def.location) {
+                    CachedPropertyLocation::Inline { byte_offset } => {
+                        i32::from(byte_offset)
+                    }
+                    CachedPropertyLocation::External { byte_offset } => {
+                        -8 - i32::from(byte_offset)
+                    }
                 };
                 vm.jit.code.patch_guard_key(
                     code_id,
                     offset as usize + ((prop + 1) << 32),
                     shape.as_ptr().addr(),
-                    i32::from(byte_offset),
+                    disp,
                 );
                 break;
             }
@@ -4145,6 +4173,90 @@ fn fusion_resume(
     outcome.status()
 }
 
+/// Plan global load: read the callee function's own
+/// GlobalProperty cache (the caller frame's caches are a
+/// different function's). Returns value bits, or 0 to miss
+/// (cache unfilled/accessor/unresolved: the whole call
+/// re-executes generically and fills it). No allocation, so
+/// the returned bits cannot go stale before the store.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_load_global(
+    _vm: *mut VM,
+    function_addr: usize,
+    cache_index: u32,
+) -> u64 {
+    let function = HeapPtr::<BytecodeFunction>::from_ptr(
+        function_addr as *mut BytecodeFunction,
+    );
+    let Some(caches) = function.caches_ptr() else {
+        return 0;
+    };
+    if cache_index as usize >= caches.len() {
+        return 0;
+    }
+    if let Cache::GlobalProperty(cache) = caches.get(cache_index as usize)
+        && let GlobalPropertyCacheResult::Data(property) = cache.try_match_load()
+    {
+        return property.value().as_raw_bits();
+    }
+    0
+}
+
+/// Recursive-plan budget refill: like the fusion refill, but
+/// the native stack holds unrooted spill copies, so any
+/// collection (GC stress, or an epoch change across the poll)
+/// returns 0 and the pure plan miss-unwinds to re-execute the
+/// whole call generically. Termination also returns 0: the
+/// interpreter re-execution polls and throws. Returns the new
+/// remaining budget (> 0) or 0 to miss.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_recursive_refill(
+    vm: *mut VM,
+    offset: u32,
+    result: *mut JitHelperResult,
+    _remaining: u32,
+) -> i32 {
+    let _scope = JitHelperHandleScope::new(unsafe { &*vm }.cx(), result);
+    let vm = unsafe { &mut *vm };
+    let result = unsafe { &mut *result };
+    let epoch = vm.jit.code_epoch;
+    let remaining = result.helper_remaining.min(result.segment.budget);
+    let completed = result.segment.budget - remaining;
+    vm.instructions_since_safepoint += u64::from(completed - result.accounted);
+    result.accounted = completed;
+    if vm.control.requires_poll() {
+        let steps = vm.instructions_since_safepoint;
+        if vm.safepoint(steps).is_err() {
+            return 0;
+        }
+        vm.instructions_since_safepoint = 0;
+    } else if vm.instructions_since_safepoint >= DEFAULT_SAFEPOINT_INTERVAL {
+        vm.instructions_since_safepoint %= DEFAULT_SAFEPOINT_INTERVAL;
+    }
+    if vm.jit.gc_stress || vm.jit.direct_gc_stress {
+        let cx = vm.cx();
+        let function = vm.stack_frame().closure().function_ptr();
+        vm.publish_pc(unsafe { function.bytecode().as_ptr().add(offset as usize) });
+        crate::runtime::gc::Heap::run_gc(cx, crate::runtime::gc::GcType::Normal);
+        vm.jit.stats.gc_safepoints += 1;
+        return 0;
+    }
+    if vm.jit.code_epoch != epoch {
+        return 0;
+    }
+    let target = if vm.control.requires_poll() {
+        (DEFAULT_SAFEPOINT_INTERVAL - 1) as u32
+    } else {
+        super::super::jit::BUDGET
+    };
+    if remaining >= target {
+        return 0;
+    }
+    result.segment.budget += target - remaining;
+    vm.jit.stats.fusion_budget_refills += 1;
+    target as i32
+}
+
 /// Fusion budget refill safepoint: the driver loop exhausted its
 /// segment budget charging an iteration. Account the work so far,
 /// poll execution control (stop/deadline/dispatch budget), and
@@ -4485,15 +4597,20 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_sort(
                                 if def.attributes.is_accessor() {
                                     continue;
                                 }
-                                let CachedPropertyLocation::Inline { byte_offset } =
-                                    ObjectValue::cached_location(def.location)
-                                else {
-                                    continue;
+                                let disp = match ObjectValue::cached_location(
+                                    def.location,
+                                ) {
+                                    CachedPropertyLocation::Inline {
+                                        byte_offset,
+                                    } => i32::from(byte_offset),
+                                    CachedPropertyLocation::External {
+                                        byte_offset,
+                                    } => -8 - i32::from(byte_offset),
                                 };
                                 stub.patch_guard_key(
                                     (prop + 1) << 32,
                                     shape.as_ptr().addr(),
-                                    i32::from(byte_offset),
+                                    disp,
                                 );
                                 break;
                             }

@@ -145,6 +145,10 @@ pub(super) struct InlineSite {
     pub(super) count: u32,
     pub(super) plan: Option<std::rc::Rc<super::super::jit::InlinePlan>>,
     pub(super) mature: bool,
+    /// Helper calls at a mature recursive-plan site: the plan
+    /// missed (e.g. mutual recursion identity guard). Too
+    /// many and the plan is dropped for good.
+    pub(super) miss_streak: u32,
 }
 
 /// Callback fusion site state, keyed like InlineSite. `plan: None`

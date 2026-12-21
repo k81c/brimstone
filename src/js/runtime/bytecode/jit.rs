@@ -2414,6 +2414,23 @@ mod x64 {
             arg1: InlineLoc,
         },
         LoadScope { dest: InlineLoc, index: u32, depth: u32 },
+        /// Global property load through the callee function's
+        /// own cache (helper-validated; miss re-executes).
+        LoadGlobal { dest: InlineLoc, cache_index: u32 },
+        /// Self-recursive call: the callee value (loaded from
+        /// scope/global/Func) is identity-guarded against the
+        /// plan function and the plan body re-enters natively
+        /// with a fresh spill frame. Only in side-effect-free
+        /// plans: any miss (identity, type, depth, budget
+        /// refill GC/epoch) unwinds to the outermost plan,
+        /// whose miss re-executes the whole call generically.
+        RecursiveCall {
+            dest: InlineLoc,
+            callee: InlineLoc,
+            arg0: InlineLoc,
+            arg1: InlineLoc,
+            argc: u32,
+        },
         StoreScope { src: InlineLoc, index: u32, depth: u32 },
         CheckTdz { src: InlineLoc },
         Ret { src: InlineLoc },
@@ -2485,6 +2502,10 @@ mod x64 {
         /// Plan contains a BuiltinCall (excluded from sort
         /// comparator stubs, which have no VM pointer).
         pub has_builtin_call: bool,
+        /// Plan contains a RecursiveCall (pure body; excluded
+        /// from fusion/stub drivers, which have no segment
+        /// budget/refill contract).
+        pub has_recursive_call: bool,
         pub uses_this: bool,
         pub is_strict: bool,
     }
@@ -2792,6 +2813,12 @@ mod x64 {
         // plan: a later miss would re-execute it, so no
         // miss-capable op may follow.
         let mut seen_nonidempotent = false;
+        // Registers holding a callee loaded from scope/global/
+        // Func: candidates for a self-recursive call (the
+        // identity guard at emission decides). Cleared when
+        // the register is rewritten by anything else.
+        let mut callee_regs: HashMap<isize, Option<u64>> = Default::default();
+        let mut seen_recursive = false;
         // Pending builtin method fetch: GetNamedProperty seen,
         // matching CallWithReceiver ahead at `call_index`.
         struct PendingBuiltin {
@@ -2926,6 +2953,49 @@ mod x64 {
                     src: InlineLoc::Spill(0),
                 });
                 continue;
+            }
+            // Callee provenance: only scope/global/Func loads
+            // (and moves of them) keep a register eligible as
+            // a recursive-call callee.
+            match op {
+                OpCode::LoadFromScope => {
+                    callee_regs.insert(instr.get_raw_operand_signed(0), None);
+                }
+                OpCode::LoadGlobal | OpCode::LoadGlobalOrUnresolved => {
+                    // Global callee name bits: a recursive
+                    // candidate only when it matches the
+                    // function name (mutual recursion through
+                    // globals stays partial).
+                    let name_bits = function
+                        .constant_table_ptr()
+                        .map(|table| {
+                            table
+                                .get_constant(instr.get_raw_operand_unsigned(1))
+                                .as_raw_bits()
+                        });
+                    callee_regs.insert(instr.get_raw_operand_signed(0), name_bits);
+                }
+                OpCode::Mov => {
+                    let dest_signed = instr.get_raw_operand_signed(0);
+                    let src_signed = instr.get_raw_operand_signed(1);
+                    if src_signed == 6 {
+                        callee_regs.insert(dest_signed, None);
+                    } else if let Some(name) = callee_regs.get(&src_signed).copied() {
+                        callee_regs.insert(dest_signed, name);
+                    } else {
+                        callee_regs.remove(&dest_signed);
+                    }
+                }
+                OpCode::CheckTdz | OpCode::Jump | OpCode::JumpTrue
+                | OpCode::JumpFalse | OpCode::JumpToBooleanTrue
+                | OpCode::JumpToBooleanFalse | OpCode::Ret
+                | OpCode::SetNamedProperty | OpCode::StoreToScope
+                | OpCode::Call | OpCode::CallWithReceiver => {}
+                _ => {
+                    if instr.num_operands() > 0 {
+                        callee_regs.remove(&instr.get_raw_operand_signed(0));
+                    }
+                }
             }
             match op {
                 OpCode::Mov => instrs.push(InlineInstr::Mov {
@@ -3674,6 +3744,111 @@ mod x64 {
                         arg1,
                     });
                 }
+                OpCode::LoadGlobal | OpCode::LoadGlobalOrUnresolved => {
+                    let cache_index =
+                        u32::try_from(instr.get_raw_operand_unsigned(2)).ok()?;
+                    instrs.push(InlineInstr::LoadGlobal {
+                        dest: reg(0, true)?,
+                        cache_index,
+                    });
+                }
+                OpCode::Call => {
+                    // Self-recursive call candidate: plain call,
+                    // same argc as the plan site (so Arg locs
+                    // line up in the inner frame), callee loaded
+                    // from scope/global/Func, no side effect or
+                    // non-idempotent op before it. The emission
+                    // identity guard misses to the helper when
+                    // the callee is not this function.
+                    let call_argc = instr.get_raw_operand_unsigned(3);
+                    let callee_signed = instr.get_raw_operand_signed(1);
+                    if pending_builtin.is_some()
+                        || with_receiver
+                        || seen_side_effect
+                        || seen_nonidempotent
+                        || call_argc != argc
+                        || call_argc > 2
+                        || !(callee_signed == 6
+                            || callee_regs.get(&callee_signed).is_some_and(
+                                |name| match name {
+                                    None => true,
+                                    Some(bits) => {
+                                        let name = Value::from_raw_bits(*bits);
+                                        name.is_string()
+                                            && function.name().is_some_and(
+                                                |fname| {
+                                                    fname.as_flat_if_available()
+                                                        .zip(
+                                                            name.as_string()
+                                                                .as_flat_if_available(),
+                                                        )
+                                                        .is_some_and(|(a, b)| {
+                                                            a.len() == b.len()
+                                                                && (0..a.len()).all(
+                                                                    |i| {
+                                                                        a.code_unit_at(i)
+                                                                            == b.code_unit_at(i)
+                                                                    },
+                                                                )
+                                                        })
+                                                },
+                                            )
+                                    }
+                                },
+                            ))
+                    {
+                        // Not a recursive candidate: partial
+                        // inlining bails here, as before.
+                        if seen_side_effect || !seen_conditional {
+                            return None;
+                        }
+                        partial = true;
+                        instrs.push(InlineInstr::Bail);
+                        continue;
+                    }
+                    let argv_signed = instr.get_raw_operand_signed(2);
+                    let arg_loc = |i: usize| -> Option<InlineLoc> {
+                        if i >= call_argc {
+                            return Some(InlineLoc::Const(
+                                Value::undefined().as_raw_bits() as i64,
+                            ));
+                        }
+                        let signed = argv_signed - i as isize;
+                        if signed < 0 {
+                            ((-1 - signed) < num_locals as isize)
+                                .then_some(InlineLoc::Spill((-1 - signed) as u32))
+                        } else if signed >= 9 {
+                            ((signed - 9) < argc as isize)
+                                .then_some(InlineLoc::Arg((signed - 9) as u32))
+                        } else {
+                            None
+                        }
+                    };
+                    let dest = reg(0, true);
+                    let callee = loc(callee_signed, false);
+                    let (arg0, arg1) = (arg_loc(0), arg_loc(1));
+                    let (Some(dest), Some(callee), Some(arg0), Some(arg1)) =
+                        (dest, callee, arg0, arg1)
+                    else {
+                        if seen_side_effect || !seen_conditional {
+                            return None;
+                        }
+                        partial = true;
+                        instrs.push(InlineInstr::Bail);
+                        continue;
+                    };
+                    if !matches!(dest, InlineLoc::Spill(_) | InlineLoc::Arg(_)) {
+                        return None;
+                    }
+                    seen_recursive = true;
+                    instrs.push(InlineInstr::RecursiveCall {
+                        dest,
+                        callee,
+                        arg0,
+                        arg1,
+                        argc: call_argc as u32,
+                    });
+                }
                 OpCode::Ret => {
                     if pending_builtin.is_some() {
                         return None;
@@ -3700,6 +3875,22 @@ mod x64 {
             }
         }
         if !seen_ret || (partial && seen_side_effect) || pending_builtin.is_some() {
+            return None;
+        }
+        // Recursive plans re-execute the whole call on any
+        // miss, so the body must be observably pure: no
+        // stores, builtin/string-method calls, this-props, or
+        // partial bail. Arg-prop reads and scope loads are
+        // pure behind their guards.
+        if seen_recursive
+            && (partial
+                || seen_side_effect
+                || has_scope_store
+                || has_builtin_call
+                || string_methods != 0
+                || !this_prop_names.is_empty()
+                || with_receiver)
+        {
             return None;
         }
         // A builtin call on `this` itself could observe a
@@ -3747,7 +3938,7 @@ mod x64 {
             // Spill layout: locals, missing-arg writes
             // (num_locals..+8), receiver (num_locals+8),
             // deferred this-store snapshots (num_locals+9..+13).
-            num_spill: num_locals + 13,
+            num_spill: num_locals + 13 + if seen_recursive { 3 } else { 0 },
             this_prop_names,
             this_prop_set_mask,
             arg_prop_names,
@@ -3756,6 +3947,7 @@ mod x64 {
             has_scope_store,
             string_methods,
             has_builtin_call,
+            has_recursive_call: seen_recursive,
             uses_this,
             is_strict: function.is_strict(),
         })
@@ -3795,6 +3987,47 @@ mod x64 {
         let spill = ((plan.num_spill * 8 + 15) / 16 * 16) as i32;
         let miss = ops.new_dynamic_label();
         let labels: Vec<_> = plan.instrs.iter().map(|_| ops.new_dynamic_label()).collect();
+        // Recursive plans re-enter this emission natively. The
+        // outermost entry pushes a zero marker (plus padding,
+        // keeping helper-call alignment); a recursive call
+        // pushes its return address in the marker slot. Ret
+        // and miss pop the marker: zero means outermost
+        // (successor / fall through to the ordinary call),
+        // nonzero is the return address, with miss writing an
+        // empty sentinel to the inner dest slot first. Extra
+        // spill slots (last three) hold VM ptr, result ptr,
+        // and recursion depth for the budget refill helper.
+        let recursive = plan.has_recursive_call;
+        let entry_label = ops.new_dynamic_label();
+        let after_label = ops.new_dynamic_label();
+        let (frame_lo, frame_hi) = if recursive {
+            match (dest_off, argv_off) {
+                (InlineAddr::Frame(dest), InlineAddr::Frame(argv)) => {
+                    let lo = function_off.min(argv - 8).min(dest);
+                    let hi = (function_off + 8).max(argv + 8).max(dest + 8);
+                    (lo, hi)
+                }
+                _ => (0, 0),
+            }
+        } else {
+            (0, 0)
+        };
+        if recursive
+            && (vm_off.is_none()
+                || matches!(dest_off, InlineAddr::Stack(_))
+                || matches!(argv_off, InlineAddr::Stack(_)))
+        {
+            // No segment budget/refill contract (stub/fusion
+            // drivers exclude recursive plans at recording;
+            // this is the defensive path).
+            dynasm!(ops ; jmp =>after_label);
+        }
+        if recursive {
+            dynasm!(ops
+                ; sub rsp, 16
+                ; mov QWORD [rsp], BYTE 0
+                ; =>entry_label);
+        }
         dynasm!(ops ; sub rsp, spill ; cmp edx, BYTE 16 ; jl =>miss);
         // Function identity guard. ClosureObject layout:
         // shape/named/array/hash (32), function (32), scope (40).
@@ -3810,9 +4043,35 @@ mod x64 {
         if plan.uses_scope {
             dynasm!(ops ; mov r11, QWORD [rax+40]);
         }
+        let vm_slot = ((plan.num_spill - 3) * 8) as i32;
+        let result_slot = ((plan.num_spill - 2) * 8) as i32;
+        let depth_slot = ((plan.num_spill - 1) * 8) as i32;
+        if recursive {
+            let vm_off = vm_off.expect("recursive plan needs vm_off");
+            let inner = ops.new_dynamic_label();
+            let done = ops.new_dynamic_label();
+            dynasm!(ops
+                ; cmp QWORD [rsp+spill], BYTE 0
+                ; jne =>inner
+                ; mov rax, QWORD [rsp+spill+16+vm_off]
+                ; mov QWORD [rsp+vm_slot], rax
+                ; mov rax, QWORD [rsp+spill+16+vm_off+24]
+                ; mov QWORD [rsp+result_slot], rax
+                ; mov QWORD [rsp+depth_slot], BYTE 0
+                ; jmp =>done
+                ; =>inner
+                ; mov rax, QWORD [rcx+frame_hi]
+                ; mov QWORD [rsp+vm_slot], rax
+                ; mov rax, QWORD [rcx+frame_hi+8]
+                ; mov QWORD [rsp+result_slot], rax
+                ; mov rax, QWORD [rcx+frame_hi+16]
+                ; mov QWORD [rsp+depth_slot], rax
+                ; =>done);
+        }
         // Receiver spill slot / deferred snapshot slots (see
         // analyze_inline spill layout).
-        let receiver_slot = ((plan.num_spill - 5) * 8) as i32;
+        let receiver_slot =
+            ((plan.num_spill - if recursive { 8 } else { 5 }) * 8) as i32;
         if !plan.this_prop_names.is_empty() {
             // One entry shape guard covers every this-prop
             // access: nothing in a plan can change the receiver
@@ -4039,6 +4298,8 @@ mod x64 {
                 | InlineInstr::GetArgLength { dest, .. }
                 | InlineInstr::StringMethod { dest, .. }
                 | InlineInstr::BuiltinCall { dest, .. }
+                | InlineInstr::LoadGlobal { dest, .. }
+                | InlineInstr::RecursiveCall { dest, .. }
                 | InlineInstr::LoadScope { dest, .. } => {
                     // Operand facts are read before this in arms
                     // that need them via l_known/r_known snapshots;
@@ -4416,9 +4677,23 @@ mod x64 {
                         ; mov r9, QWORD [rax]
                         ; mov r10, QWORD 0);
                     let shape_off = (ops.offset().0 - 8) as u32;
+                    // Disp hole: inline byte offset (>= 0), or
+                    // external named-properties offset encoded
+                    // as -8-byte_offset (patched by the bridge).
+                    let external = ops.new_dynamic_label();
+                    let done = ops.new_dynamic_label();
                     dynasm!(ops ; cmp r9, r10 ; jne =>miss
-                        ; mov rax, QWORD [rax+256]);
+                        ; mov r10d, 256);
                     let disp_off = (ops.offset().0 - 4) as u32;
+                    dynasm!(ops
+                        ; test r10d, r10d ; js =>external
+                        ; mov rax, QWORD [rax+r10]
+                        ; jmp =>done
+                        ; =>external
+                        ; neg r10d ; sub r10d, 8
+                        ; mov rax, QWORD [rax+8]
+                        ; mov rax, QWORD [rax+r10]
+                        ; =>done);
                     patch_sites.push((
                         pc + ((prop as usize + 1) << 32),
                         shape_off,
@@ -4605,7 +4880,7 @@ mod x64 {
                         if !deferred_props.contains(&prop) {
                             deferred_props.push(prop);
                         }
-                        let snapshot = ((plan.num_spill - 4 + prop) * 8) as i32;
+                        let snapshot = ((plan.num_spill - if recursive { 7 } else { 4 } + prop) * 8) as i32;
                         dynasm!(ops ; mov QWORD [rsp+snapshot], rax);
                     } else {
                         dynasm!(ops
@@ -4678,7 +4953,7 @@ mod x64 {
                     // the plan can change the shape, so these
                     // stores cannot miss.
                     for &prop in &deferred_props.clone() {
-                        let snapshot = ((plan.num_spill - 4 + prop) * 8) as i32;
+                        let snapshot = ((plan.num_spill - if recursive { 7 } else { 4 } + prop) * 8) as i32;
                         dynasm!(ops
                             ; mov r10, QWORD [rsp+receiver_slot]
                             ; mov rax, QWORD [rsp+snapshot]
@@ -4727,7 +5002,178 @@ mod x64 {
                             dynasm!(ops ; mov QWORD [rsp+off], rax)
                         }
                     }
-                    dynasm!(ops ; add rsp, spill ; jmp =>successor);
+                    if recursive {
+                        dynasm!(ops
+                            ; add rsp, spill
+                            ; pop rax
+                            ; add rsp, 8
+                            ; test rax, rax
+                            ; jz =>successor
+                            ; jmp rax);
+                    } else {
+                        dynasm!(ops ; add rsp, spill ; jmp =>successor);
+                    }
+                }
+                InlineInstr::LoadGlobal { dest, cache_index } => {
+                    let helper = jit_bridge::jit_plan_load_global as *const () as i64;
+                    let function = plan.function as i64;
+                    dynasm!(ops
+                        ; sub rsp, 64
+                        ; mov QWORD [rsp+32], rcx
+                        ; mov DWORD [rsp+40], edx
+                        ; mov QWORD [rsp+48], r11);
+                    if recursive {
+                        dynasm!(ops ; mov rcx, QWORD [rsp+64+vm_slot]);
+                    } else if let Some(vm_off) = vm_off {
+                        let slot = vm_off + spill + 64;
+                        dynasm!(ops ; mov rcx, QWORD [rsp+slot]);
+                    } else {
+                        dynasm!(ops ; add rsp, 64 ; jmp =>miss);
+                        continue;
+                    }
+                    dynasm!(ops
+                        ; mov rdx, QWORD function
+                        ; mov r8d, cache_index as i32
+                        ; mov rax, QWORD helper
+                        ; call rax
+                        ; mov rcx, QWORD [rsp+32]
+                        ; mov edx, DWORD [rsp+40]
+                        ; mov r11, QWORD [rsp+48]
+                        ; add rsp, 64
+                        ; test rax, rax ; jz =>miss);
+                    store_loc!(dest, rax);
+                }
+                InlineInstr::RecursiveCall { dest, callee, arg0, arg1, argc } => {
+                    let charge = (plan.instrs.len().max(8)) as i32;
+                    let call_start = ops.new_dynamic_label();
+                    let refill = ops.new_dynamic_label();
+                    let empty_bits = Value::empty().as_raw_bits() as i64;
+                    let buf_size = ((frame_hi - frame_lo + 40 + 15) / 16 * 16) as i32;
+                    // Canonicalize delayed-double args before they
+                    // escape into the inner frame (scratch rax/r8;
+                    // callee is parked in the receiver spill slot,
+                    // unused by pure recursive plans).
+                    macro_rules! canonicalize_reg {
+                        ($reg:ident) => {{
+                            let nan_store = ops.new_dynamic_label();
+                            let double_store = ops.new_dynamic_label();
+                            let smi_store = ops.new_dynamic_label();
+                            let done = ops.new_dynamic_label();
+                            let nan_bits =
+                                Value::number(f64::NAN).as_raw_bits() as i64;
+                            dynasm!(ops
+                                ; movq xmm0, $reg
+                                ; pcmpeqd xmm2, xmm2 ; xorpd xmm0, xmm2
+                                ; ucomisd xmm0, xmm0 ; jp =>nan_store
+                                ; cvttsd2si r8, xmm0
+                                ; cmp r8, 2147483647 ; jg =>double_store
+                                ; cmp r8, -2147483648 ; jl =>double_store
+                                ; cvtsi2sd xmm1, r8 ; ucomisd xmm0, xmm1
+                                ; jne =>double_store
+                                ; test r8, r8 ; jnz =>smi_store
+                                ; movq $reg, xmm0 ; test $reg, $reg
+                                ; js =>double_store
+                                ; =>smi_store ; mov r8d, r8d
+                                ; mov $reg, QWORD tag ; or $reg, r8
+                                ; jmp =>done
+                                ; =>nan_store ; mov $reg, QWORD nan_bits
+                                ; jmp =>done
+                                ; =>double_store ; movq $reg, xmm0
+                                ; not $reg
+                                ; =>done);
+                        }};
+                    }
+                    dynasm!(ops ; =>call_start
+                        ; cmp edx, charge + 16 ; jl =>refill
+                        ; mov rax, QWORD [rsp+depth_slot]
+                        ; cmp rax, 1024 ; jae =>miss);
+                    load_loc!(callee, rax);
+                    dynasm!(ops
+                        ; mov r9, rax ; shr r9, BYTE 48
+                        ; test r9d, r9d ; jnz =>miss
+                        ; mov r9, QWORD [rax+32]
+                        ; mov r10, QWORD function
+                        ; cmp r9, r10 ; jne =>miss
+                        ; mov QWORD [rsp+receiver_slot], rax);
+                    load_loc!(arg0, r9);
+                    if known_double.contains(&arg0) {
+                        canonicalize_reg!(r9);
+                    }
+                    load_loc!(arg1, r10);
+                    if known_double.contains(&arg1) {
+                        canonicalize_reg!(r10);
+                    }
+                    let fn_buf = function_off - frame_lo;
+                    let argv_buf = match argv_off {
+                        InlineAddr::Frame(base) => base - frame_lo,
+                        InlineAddr::Stack(_) => 0,
+                    };
+                    let dest_buf = match dest_off {
+                        InlineAddr::Frame(off) => off - frame_lo,
+                        InlineAddr::Stack(_) => 0,
+                    };
+                    dynasm!(ops
+                        ; sub rsp, buf_size
+                        ; mov rax, QWORD [rsp+buf_size+receiver_slot]
+                        ; mov QWORD [rsp+fn_buf], rax
+                        ; mov QWORD [rsp+argv_buf], r9
+                        ; mov QWORD [rsp+argv_buf-8], r10
+                        ; mov rax, QWORD [rsp+buf_size+vm_slot]
+                        ; mov QWORD [rsp+frame_hi-frame_lo], rax
+                        ; mov rax, QWORD [rsp+buf_size+result_slot]
+                        ; mov QWORD [rsp+frame_hi-frame_lo+8], rax
+                        ; mov rax, QWORD [rsp+buf_size+depth_slot]
+                        ; inc rax
+                        ; mov QWORD [rsp+frame_hi-frame_lo+16], rax
+                        ; mov QWORD [rsp+frame_hi-frame_lo+24], rcx
+                        ; mov QWORD [rsp+frame_hi-frame_lo+32], r11
+                        ; lea rcx, [rsp-frame_lo]
+                        ; sub edx, charge
+                        ; sub rsp, 8
+                        ; call =>entry_label
+                        ; mov rcx, QWORD [rsp+frame_hi-frame_lo+24]
+                        ; mov r11, QWORD [rsp+frame_hi-frame_lo+32]
+                        ; mov rax, QWORD [rsp+dest_buf]
+                        ; mov r9, QWORD empty_bits
+                        ; cmp rax, r9
+                        ; je >rec_miss
+                        ; add rsp, buf_size);
+                    store_loc!(dest, rax);
+                    let after = ops.new_dynamic_label();
+                    dynasm!(ops ; jmp =>after
+                        ; rec_miss:
+                        ; add rsp, buf_size
+                        ; jmp =>miss
+                        ; =>refill);
+                    let refill_helper =
+                        jit_bridge::jit_recursive_refill as *const () as i64;
+                    let helper_remaining =
+                        jit_bridge::helper_remaining_offset();
+                    dynasm!(ops
+                        ; sub rsp, 64
+                        ; mov QWORD [rsp+32], rcx
+                        ; mov DWORD [rsp+40], edx
+                        ; mov QWORD [rsp+48], r11
+                        ; mov eax, edx
+                        ; test eax, eax ; jns >refill_rem
+                        ; xor eax, eax
+                        ; refill_rem:
+                        ; mov rcx, QWORD [rsp+64+vm_slot]
+                        ; mov edx, pc as i32
+                        ; mov r8, QWORD [rsp+64+result_slot]
+                        ; mov DWORD [r8+helper_remaining], eax
+                        ; mov r9d, eax
+                        ; mov rax, QWORD refill_helper
+                        ; call rax
+                        ; mov rcx, QWORD [rsp+32]
+                        ; mov edx, DWORD [rsp+40]
+                        ; mov r11, QWORD [rsp+48]
+                        ; add rsp, 64
+                        ; test eax, eax ; jle =>miss
+                        ; mov edx, eax
+                        ; jmp =>call_start
+                        ; =>after);
+                    let _ = argc;
                 }
                 InlineInstr::Bail => {
                     dynasm!(ops ; jmp =>miss);
@@ -4735,6 +5181,22 @@ mod x64 {
             }
         }
         dynasm!(ops ; =>miss ; add rsp, spill);
+        if recursive {
+            let empty_bits = Value::empty().as_raw_bits() as i64;
+            let dest = match dest_off {
+                InlineAddr::Frame(off) => off,
+                InlineAddr::Stack(_) => 0,
+            };
+            dynasm!(ops
+                ; pop rax
+                ; add rsp, 8
+                ; test rax, rax
+                ; jz =>after_label
+                ; mov r9, QWORD empty_bits
+                ; mov QWORD [rcx+dest], r9
+                ; jmp rax);
+        }
+        dynasm!(ops ; =>after_label);
     }
 
     /// Emit the callback fusion loop driver at a call site.
@@ -5361,11 +5823,29 @@ mod x64 {
             }
             Prefix::Long
         };
+        // Short conditional+call bodies (recursive shape: fib,
+        // tree sum, tail) compile even without direct linking:
+        // the segment is short and mostly backoff-suppressed,
+        // but its call sites record inline plans, and a
+        // self-recursive plan then executes the whole call
+        // tree natively from the matured site. Plain short
+        // wrappers stay rejected (segment entry cannot pay).
+        let recursive_shape = instructions.iter().any(|(instr, _, _)| {
+            matches!(
+                instr.opcode(),
+                OpCode::JumpTrue
+                    | OpCode::JumpFalse
+                    | OpCode::JumpToBooleanTrue
+                    | OpCode::JumpToBooleanFalse
+            )
+        }) && (0..instructions.len()).any(|i| ordinary_call(i));
         let function_entry = tier.is_none()
             && instructions.first().is_some_and(|(_, pc, _)| *pc == 0)
             && match prefix(0) {
                 Prefix::Long => true,
-                Prefix::Linkable => direct_link && link_short_functions,
+                Prefix::Linkable => {
+                    (direct_link && link_short_functions) || recursive_shape
+                }
                 Prefix::Reject => false,
             };
         let eligible = if is_function {

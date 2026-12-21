@@ -7611,3 +7611,69 @@ fn raw_value_across_allocation_regression() {
         },
     );
 }
+
+#[test]
+fn recursive_inline_plan() {
+    // Self-recursive pure plans re-enter natively (fib/tail/
+    // tree-sum shapes); any miss unwinds to re-execute the
+    // whole call generically, so identity changes, type
+    // changes, getter throws, and deep-recursion RangeError
+    // keep interpreter semantics. Mutual recursion misses the
+    // identity guard and the plan is eventually dropped.
+    let script = r##"
+        function check(name, cond) { if (!cond) throw Error("FAIL " + name); }
+        function eq(actual, expected, name) {
+            check(name + " got " + actual, Object.is(actual, expected) || actual === expected);
+        }
+        function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
+        for (let k = 0; k < 50; k++) eq(fib(20), 6765, "fib");
+        eq(fib(10.5), fib(10.5), "fib double");
+        eq(fib(-3), -3, "fib negative");
+        function build(d, v) {
+            if (d === 0) return { v, left: null, right: null };
+            return { v, left: build(d - 1, v * 2 + 1), right: build(d - 1, v * 2 + 2) };
+        }
+        function sum(node) {
+            if (node === null) return 0;
+            return node.v + sum(node.left) + sum(node.right);
+        }
+        const root = build(12, 1);
+        let expected = 0;
+        for (let k = 0; k < 50; k++) expected = sum(root);
+        eq(expected, sum(root), "tree sum stable");
+        eq(sum(null), 0, "sum null");
+        eq(sum({ v: 1, left: { v: 2, left: null, right: null }, right: null }), 3,
+           "sum other shape");
+        function tail(n, acc) { return n === 0 ? acc : tail(n - 1, acc + n); }
+        for (let k = 0; k < 50; k++) eq(tail(1000, 0), 500500, "tail");
+        function isEven(n) { return n === 0 ? true : isOdd(n - 1); }
+        function isOdd(n) { return n === 0 ? false : isEven(n - 1); }
+        for (let k = 0; k < 600; k++) eq(isEven(100), true, "mutual");
+        // Global identity change is observed by recursive calls.
+        const origFib = fib;
+        fib = function (n) { return 42; };
+        eq(origFib(10), 84, "reassigned global");
+        fib = origFib;
+        eq(fib(15), 610, "restored global");
+        // Deep recursion throws RangeError, never crashes.
+        let threw = false;
+        try { tail(1000000, 0); } catch (e) { threw = e instanceof RangeError; }
+        check("deep recursion throws", threw);
+        // Getter introduced after warmup throws with identity.
+        function walk(n) { if (n === null) return 0; return n.v + walk(n.left); }
+        const w = { v: 1, left: { v: 2, left: null } };
+        for (let k = 0; k < 50; k++) eq(walk(w), 3, "walk");
+        const sentinel = new Error("boom");
+        Object.defineProperty(w, "v", { get() { throw sentinel; } });
+        let caught = null;
+        try { walk(w); } catch (e) { caught = e; }
+        check("getter throw identity", caught === sentinel);
+    "##;
+    run(script, false, false);
+    with_test_context(
+        OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(true),
+        |mut cx| {
+            eval_checked(cx, script);
+        },
+    );
+}

@@ -27,14 +27,15 @@ pub(super) struct Dispatch {
     candidate: Option<Candidate>,
     allow_calls: bool,
     enabled: bool,
-    /// Last callee closure and its stable admission verdict (-1 suppress,
-    /// 1 ready, -2 cooling down with the remaining count, 0 none). Call
-    /// loops and recursion hit the same closure every iteration; counting
-    /// verdicts are not cached because they must advance per call, while
-    /// a cooldown countdown is cached and advanced locally. A stale
-    /// verdict after GC or address reuse can only delay or hasten
-    /// compilation, never admit wrongly: try_jit revalidates the body.
-    last_callee: (usize, i8, u64, u32),
+    /// Last callee closures and their stable admission verdicts (-1
+    /// suppress, 1 ready, -2 cooling down with the remaining count, 0
+    /// none). Two ways: call loops and self-recursion hit one closure,
+    /// mutual recursion alternates two. Counting verdicts are not
+    /// cached because they must advance per call, while a cooldown
+    /// countdown is cached and advanced locally. A stale verdict after
+    /// GC or address reuse can only delay or hasten compilation, never
+    /// admit wrongly: try_jit revalidates the body.
+    last_callee: [(usize, i8, u64, u32); 2],
     /// Last OSR loop head cooling down: (base, offset, epoch, remaining).
     /// The countdown advances locally and syncs back to the admission
     /// mirror every 32 suppressions, so dropping this dispatch mid-
@@ -53,7 +54,7 @@ impl Dispatch {
             && vm.jit.effectful_depth == 0
             && vm.jit.named_store_helper_depth == 0
             && vm.jit.method_call_depth == 0;
-        Self { candidate: None, allow_calls, enabled: vm.cx().options.jit, last_callee: (0, 0, 0, 0), last_branch: (0, 0, 0, 0), last_closure: (0, 0, 0, 0) }
+        Self { candidate: None, allow_calls, enabled: vm.cx().options.jit, last_callee: [(0, 0, 0, 0); 2], last_branch: (0, 0, 0, 0), last_closure: (0, 0, 0, 0) }
     }
 
     #[inline(always)]
@@ -141,6 +142,18 @@ impl Dispatch {
     /// Both ordinary Call paths reach here only after the VM has pushed a JS
     /// frame and initialized the receiver, arguments and local registers.
     #[inline(always)]
+    fn cache_callee(&mut self, addr: usize, verdict: i8, epoch: u64, remaining: u32) {
+        if self.last_callee[0].0 == addr {
+            self.last_callee[0] = (addr, verdict, epoch, remaining);
+        } else if self.last_callee[1].0 == addr {
+            self.last_callee[1] = (addr, verdict, epoch, remaining);
+        } else {
+            self.last_callee[1] = self.last_callee[0];
+            self.last_callee[0] = (addr, verdict, epoch, remaining);
+        }
+    }
+
+    #[inline(always)]
     pub(super) fn on_call(&mut self, vm: &VM) {
         self.on_call_with_link(vm, false);
     }
@@ -151,15 +164,20 @@ impl Dispatch {
             return;
         }
         let closure = vm.stack_frame().closure();
-        if self.last_callee.0 == closure.as_ptr().addr()
-            && self.last_callee.2 == vm.jit.admission_epoch
+        let slot = if self.last_callee[0].0 == closure.as_ptr().addr() {
+            0
+        } else {
+            1
+        };
+        if self.last_callee[slot].0 == closure.as_ptr().addr()
+            && self.last_callee[slot].2 == vm.jit.admission_epoch
             && !hot_link
         {
-            match self.last_callee.1 {
+            match self.last_callee[slot].1 {
                 -1 => return,
                 -2 => {
-                    if self.last_callee.3 > 0 {
-                        self.last_callee.3 -= 1;
+                    if self.last_callee[slot].3 > 0 {
+                        self.last_callee[slot].3 -= 1;
                         vm.jit
                             .suppressed_pending
                             .set(vm.jit.suppressed_pending.get() + 1);
@@ -173,7 +191,7 @@ impl Dispatch {
                         super::jit_state::ADMISSION_READY,
                         0,
                     );
-                    self.last_callee.1 = 1;
+                    self.last_callee[slot].1 = 1;
                     self.candidate = Some(Candidate::Enter(
                         JitEntryOrigin::Function,
                         hot_link,
@@ -213,7 +231,7 @@ impl Dispatch {
         ) {
             Admission::Proceed(ready) => {
                 if ready {
-                    self.last_callee = (closure.as_ptr().addr(), 1, vm.jit.admission_epoch, 0);
+                    self.cache_callee(closure.as_ptr().addr(), 1, vm.jit.admission_epoch, 0);
                 }
                 Some(Candidate::Enter(
                     JitEntryOrigin::Function,
@@ -229,12 +247,12 @@ impl Dispatch {
             Admission::SuppressCounting => None,
             Admission::Suppress => {
                 if !vm.jit.auto_link {
-                    self.last_callee = (closure.as_ptr().addr(), -1, vm.jit.admission_epoch, 0);
+                    self.cache_callee(closure.as_ptr().addr(), -1, vm.jit.admission_epoch, 0);
                 }
                 None
             }
             Admission::SuppressCooldown(remaining) => {
-                self.last_callee = (closure.as_ptr().addr(), -2, vm.jit.admission_epoch, remaining);
+                self.cache_callee(closure.as_ptr().addr(), -2, vm.jit.admission_epoch, remaining);
                 vm.jit
                     .suppressed_pending
                     .set(vm.jit.suppressed_pending.get() + 1);
@@ -294,7 +312,8 @@ impl Dispatch {
         if result.is_none() && origin == JitEntryOrigin::Function {
             // Suppressed (cooldown) or not compiled: do not keep serving
             // the cached ready verdict past the cooldown mirror.
-            self.last_callee.1 = 0;
+            self.last_callee[0].1 = 0;
+            self.last_callee[1].1 = 0;
         }
         Some(result?.map(|outcome| self.after_exit(vm, outcome)))
     }
