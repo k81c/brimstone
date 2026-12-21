@@ -3185,6 +3185,7 @@ fn named_store_resume_uses_after_pc_when_successful_setter_collects() {
 #[test]
 fn named_store_resume_is_invalidated_by_nested_jit_cache_eviction() {
     // Exceed even the largest experimental cache capacity during one setter.
+    // Each worker must cross even the raised OSR threshold during a burst.
     const WORKERS: u64 = 769;
     let mut script = String::from(
         r#"
@@ -3200,7 +3201,7 @@ fn named_store_resume_is_invalidated_by_nested_jit_cache_eviction() {
     );
     for index in 0..WORKERS {
         script.push_str(&format!(
-            "function worker{index}() {{ let sum = 0; for (let i = 0; i < 100; i++) sum += i; return sum; }}\n"
+            "function worker{index}() {{ let sum = 0; for (let i = 0; i < 256; i++) sum += i; return sum; }}\n"
         ));
     }
     script.push_str(
@@ -3213,7 +3214,7 @@ fn named_store_resume_is_invalidated_by_nested_jit_cache_eviction() {
     );
     for index in 0..WORKERS {
         script.push_str(&format!(
-            "            if (worker{index}() !== 4950) throw Error('nested loop {index}');\n"
+            "            if (worker{index}() !== 32640) throw Error('nested loop {index}');\n"
         ));
     }
     script.push_str(
@@ -7884,5 +7885,29 @@ fn builtin_plan_get_does_not_pop_array() {
                 throw Error("array changed");
             "#,
         );
+    });
+}
+
+#[test]
+fn short_osr_burst_defers_new_bodies_and_recovers() {
+    with_test_context(OptionsBuilder::new().jit(true).jit_stats(false), |mut cx| {
+        // No outer loop. Each function is new and can only enter via OSR.
+        let once = r#"
+            if (new Function("let s=0;for(let i=0;i<50;i++)s+=i;return s;")() !== 1225)
+                throw Error("short loop");
+        "#;
+        eval_checked(cx, &once.repeat(48));
+        let burst = cx.vm().jit_stats().compilations;
+        assert!((1..48).contains(&burst), "compiled {burst} short bodies");
+
+        // A long first slice pays for itself and restores normal admission.
+        eval_checked(cx, r#"
+            if (new Function("let s=0;for(let i=0;i<10000;i++)s+=i;return s;")() !== 49995000)
+                throw Error("long loop");
+        "#);
+        let after_long = cx.vm().jit_stats().compilations;
+        assert!(after_long > burst);
+        eval_checked(cx, once);
+        assert!(cx.vm().jit_stats().compilations > after_long);
     });
 }

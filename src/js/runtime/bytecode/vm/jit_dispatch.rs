@@ -121,7 +121,8 @@ impl Dispatch {
             ));
             return;
         }
-        self.candidate = match vm.jit.admission_check(base, offset as u32, 32, false) {
+        let threshold = vm.jit.osr_threshold();
+        self.candidate = match vm.jit.admission_check(base, offset as u32, threshold, false) {
             Admission::Proceed(ready) => {
                 Some(Candidate::Enter(JitEntryOrigin::Osr, false, Some((ready, false))))
             }

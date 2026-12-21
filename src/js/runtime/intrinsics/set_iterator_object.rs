@@ -33,10 +33,16 @@ extend_object! {
     }
 }
 
+#[repr(u8)]
 pub enum SetIteratorKind {
     Value,
     KeyAndValue,
 }
+
+pub const SET_ITERATOR_DATA_OFFSET: usize = std::mem::offset_of!(SetIteratorObject, set);
+pub const SET_ITERATOR_INDEX_OFFSET: usize = std::mem::offset_of!(SetIteratorObject, next_entry_index);
+pub const SET_ITERATOR_KIND_OFFSET: usize = std::mem::offset_of!(SetIteratorObject, kind);
+pub const SET_ITERATOR_DONE_OFFSET: usize = std::mem::offset_of!(SetIteratorObject, is_done);
 
 type GcSafeSetEntriesIter = GcSafeEntriesIter<ValueCollectionKey, (), HashDosResistantHasher>;
 

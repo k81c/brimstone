@@ -55,6 +55,8 @@ impl AdmissionSlot {
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) const ADMISSION_COUNTING: u8 = 1;
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+const OSR_THRESHOLD: u32 = 32;
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) const ADMISSION_REJECTED: u8 = 2;
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) const ADMISSION_READY: u8 = 3;
@@ -280,6 +282,8 @@ pub(super) struct JitState {
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) function_threshold: u32,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    short_osr_streak: u8,
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) function_cached_only: bool,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) direct_link: bool,
@@ -381,6 +385,8 @@ impl JitState {
                 .unwrap_or(64)
                 .min(u32::MAX - 1),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+            short_osr_streak: 0,
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             function_cached_only: std::env::var("BRIMSTONE_JIT_FUNCTION_CACHED_ONLY")
                 .is_ok_and(|value| value == "1"),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -416,6 +422,24 @@ impl JitState {
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             short_strings: Box::new([ShortStringEntry::default(); SHORT_STRING_SLOTS]),
         }
+    }
+
+    // A stream of short-lived functions can compile a whole body for
+    // just a few iterations. Delay new OSR sites during such a burst.
+    // Ready entries and function admission are independent of this count.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    #[inline]
+    pub(super) fn osr_threshold(&self) -> u32 {
+        if self.short_osr_streak >= 8 { 4 * OSR_THRESHOLD } else { OSR_THRESHOLD }
+    }
+
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) fn observe_osr_start(&mut self, short_return: bool) {
+        self.short_osr_streak = if short_return {
+            self.short_osr_streak.saturating_add(1)
+        } else {
+            0
+        };
     }
 
     // Remember rejections until GC or the bounded warmup table is cleared.
@@ -545,6 +569,7 @@ impl JitState {
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     #[inline(always)]
     pub(super) fn invalidate_for_gc(&mut self) {
+        self.short_osr_streak = 0;
         self.code.clear(&mut self.stats);
         self.hot.clear();
         self.function_hot.clear();
