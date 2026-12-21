@@ -67,6 +67,8 @@ pub enum GcType {
     Normal,
     /// Grow the heap during this GC. Optionally specify an allocation size that must be supported.
     Grow { alloc_size: Option<usize> },
+    /// Shrink the heap by half during this GC, down to the minimum heap size.
+    Shrink,
 }
 
 impl GarbageCollector {
@@ -131,6 +133,15 @@ impl GarbageCollector {
             }
         }
 
+        // Live-set size for the grow/shrink policy: bytes copied into the destination
+        // semispace, relative to that semispace's size.
+        let dest_bounds = match &new_heap {
+            None => cx.heap.next_heap_bounds(),
+            Some(new_heap) => new_heap.current_heap_bounds(),
+        };
+        let live_bytes = gc.alloc_ptr as usize - dest_bounds.start as usize;
+        let semispace_bytes = dest_bounds.end as usize - dest_bounds.start as usize;
+
         match new_heap {
             // Normal GCs can simply swap the semispaces in the heap
             None => cx.heap.swap_heaps(gc.alloc_ptr),
@@ -140,18 +151,26 @@ impl GarbageCollector {
                 cx.heap = new_heap;
             }
         }
+
+        cx.heap.record_gc_occupancy(live_bytes, semispace_bytes);
     }
 
     /// Whether this is a resizing GC.
     pub fn is_resizing(&self) -> bool {
-        matches!(self.type_, GcType::Grow { .. })
+        matches!(self.type_, GcType::Grow { .. } | GcType::Shrink)
     }
 
     /// Calculate the new heap size if this should be a resizing GC. Otherwise return None.
     fn calculate_new_heap_size(cx: Context, type_: &GcType) -> Option<usize> {
         if let GcType::Grow { alloc_size } = &type_ {
-            // Double the size of the heap by default
-            let mut new_heap_size = cx.heap.heap_size() * 2;
+            // Grow by the growth factor (default: double), rounded up to a whole megabyte.
+            let factor_percent = gc_growth_factor_percent();
+            let mut new_heap_size = cx.heap.heap_size() * factor_percent / 100;
+            new_heap_size =
+                new_heap_size.next_multiple_of(crate::common::constants::MEGABYTE_BYTES);
+            if new_heap_size <= cx.heap.heap_size() {
+                new_heap_size = cx.heap.heap_size() + crate::common::constants::MEGABYTE_BYTES;
+            }
 
             if let Some(alloc_size) = alloc_size {
                 if alloc_size * 2 > cx.heap.heap_size() {
@@ -162,6 +181,10 @@ impl GarbageCollector {
             new_heap_size = new_heap_size.min(cx.options.max_heap_size);
 
             Some(new_heap_size)
+        } else if matches!(type_, GcType::Shrink) {
+            // Halve the heap, but not below the minimum heap size. The caller has already
+            // checked that the live set fits the shrunken semispace with headroom.
+            Some((cx.heap.heap_size() / 2).max(cx.options.min_heap_size))
         } else {
             None
         }
@@ -950,4 +973,19 @@ fn decode_forwarding_pointer(shape: HeapPtr<Shape>) -> Option<HeapPtr<AnyHeapIte
 fn encode_forwarding_pointer(heap_ptr: HeapPtr<AnyHeapItem>) -> HeapPtr<Shape> {
     let ptr_bits = heap_ptr.as_ptr() as usize;
     HeapPtr::from_ptr((ptr_bits | FORWARDING_POINTER_TAG) as *mut Shape)
+}
+
+/// Heap growth factor in percent (200 = double on each grow).
+const GC_GROWTH_FACTOR_PERCENT: usize = 200;
+
+fn gc_growth_factor_percent() -> usize {
+    use std::sync::OnceLock;
+    static PERCENT: OnceLock<usize> = OnceLock::new();
+    *PERCENT.get_or_init(|| {
+        std::env::var("BRIMSTONE_GC_GROW_FACTOR_PCT")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(GC_GROWTH_FACTOR_PERCENT)
+            .clamp(101, 400)
+    })
 }

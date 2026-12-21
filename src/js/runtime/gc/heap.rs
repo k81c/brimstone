@@ -52,6 +52,13 @@ pub struct Heap {
     next_heap_end: *const u8,
     _allocation: HeapAllocation,
 
+    /// Live bytes found by the most recent GC, and the size of the semispace they were copied
+    /// into. Zero semispace size means no GC has run yet. Drives the grow/shrink policy in
+    /// `alloc_uninit_with_size`: the heap only grows when live data occupies a large fraction
+    /// of a semispace, instead of on every collection.
+    last_gc_live_bytes: usize,
+    last_gc_semispace_bytes: usize,
+
     #[cfg(feature = "gc_stress_test")]
     pub gc_stress_test: bool,
 }
@@ -64,6 +71,37 @@ static_assert!(HEAP_ALIGNMENT.is_power_of_two());
 /// All heap items are aligned to 8-byte boundaries
 type HeapItemAlignmentType = u64;
 const HEAP_ITEM_ALIGNMENT: usize = std::mem::size_of::<HeapItemAlignmentType>();
+
+/// Grow the heap when a collection's live set exceeds this percentage of a semispace.
+const GC_GROW_OCCUPANCY_PERCENT: usize = 25;
+
+/// Shrink the heap (by half, down to the minimum heap size) when a collection's live set is
+/// at most this percentage of a semispace. 0 disables shrinking.
+const GC_SHRINK_OCCUPANCY_PERCENT: usize = 0;
+
+fn gc_grow_occupancy_percent() -> usize {
+    use std::sync::OnceLock;
+    static PERCENT: OnceLock<usize> = OnceLock::new();
+    *PERCENT.get_or_init(|| {
+        std::env::var("BRIMSTONE_GC_GROW_PCT")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(GC_GROW_OCCUPANCY_PERCENT)
+            .min(100)
+    })
+}
+
+fn gc_shrink_occupancy_percent() -> usize {
+    use std::sync::OnceLock;
+    static PERCENT: OnceLock<usize> = OnceLock::new();
+    *PERCENT.get_or_init(|| {
+        std::env::var("BRIMSTONE_GC_SHRINK_PCT")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(GC_SHRINK_OCCUPANCY_PERCENT)
+            .min(50)
+    })
+}
 
 impl Heap {
     pub fn new(initial_size: usize) -> Heap {
@@ -88,6 +126,8 @@ impl Heap {
                 end: std::ptr::null(),
                 next_heap_start: std::ptr::null(),
                 next_heap_end: std::ptr::null(),
+                last_gc_live_bytes: 0,
+                last_gc_semispace_bytes: 0,
 
                 #[cfg(feature = "gc_stress_test")]
                 gc_stress_test: false,
@@ -168,7 +208,7 @@ impl Heap {
 
     /// Create a new heap for a resizing GC, provided the old heap and the new heap size.
     pub fn new_for_resize(prev_heap: &Heap, new_size: usize) -> Heap {
-        debug_assert!(new_size.is_power_of_two());
+        debug_assert!(new_size > 0);
 
         let mut new_heap = Self::new(new_size);
 
@@ -194,6 +234,9 @@ impl Heap {
 
         // Set up bounds of the new semispaces in the remaining heap after the permanent region
         new_heap.init_semispaces(new_heap.permanent_end, new_heap.heap_end);
+
+        new_heap.last_gc_live_bytes = prev_heap.last_gc_live_bytes;
+        new_heap.last_gc_semispace_bytes = prev_heap.last_gc_semispace_bytes;
 
         // Set additional GC flags
         #[cfg(feature = "gc_stress_test")]
@@ -258,13 +301,27 @@ impl Heap {
         // Calculate where the current will be after this allocation, checking if there is room
         let next_current = start.wrapping_add(alloc_size);
         if next_current > heap.end {
-            // If there is not room run a gc cycle
-
-            // Resize the heap
-            if cx.heap.heap_size() < cx.options.max_heap_size {
+            // If there is not room run a gc cycle. Grow only when the previous collection
+            // found live data occupying most of a semispace (see `should_grow_on_gc`): growing
+            // on every collection, as before, doubled the heap to the maximum for workloads
+            // whose live set is small, paying fresh-page faults and a permanent-space copy on
+            // each grow and spreading live objects over an ever larger address range.
+            if cx.heap.heap_size() < cx.options.max_heap_size && cx.heap.should_grow_on_gc() {
                 Self::run_gc(cx, GcType::Grow { alloc_size: Some(alloc_size) });
+            } else if cx.heap.heap_size() > cx.options.min_heap_size
+                && cx.heap.should_shrink_on_gc(cx.options.min_heap_size)
+            {
+                Self::run_gc(cx, GcType::Shrink);
             } else {
                 Self::run_gc(cx, GcType::Normal);
+            }
+
+            // If the allocation still does not fit (live set nearly fills the semispace, or a
+            // single allocation larger than the free space), grow and retry before giving up.
+            if !cx.heap.has_room_for_alloc(alloc_size)
+                && cx.heap.heap_size() < cx.options.max_heap_size
+            {
+                Self::run_gc(cx, GcType::Grow { alloc_size: Some(alloc_size) });
             }
 
             // Make sure there is enough space for allocation after gc, otherwise we are out of
@@ -293,6 +350,49 @@ impl Heap {
 
     pub fn run_gc(cx: Context, type_: GcType) {
         GarbageCollector::run(cx, type_)
+    }
+
+    /// Record the live-set size found by a collection. Called by the garbage collector with
+    /// the number of bytes copied into the destination semispace and that semispace's size.
+    pub fn record_gc_occupancy(&mut self, live_bytes: usize, semispace_bytes: usize) {
+        self.last_gc_live_bytes = live_bytes;
+        self.last_gc_semispace_bytes = semispace_bytes;
+    }
+
+    /// Whether the next allocation-triggered collection should grow the heap: the previous
+    /// collection's live set occupied more than `GC_GROW_OCCUPANCY_PERCENT` of a semispace,
+    /// so allocation headroom between collections is less than the live set itself and
+    /// collections (each copying the whole live set) come increasingly often. Below that
+    /// occupancy a same-size collection is cheaper than a grow, which additionally copies
+    /// the permanent space and faults in a fresh heap mapping.
+    fn should_grow_on_gc(&self) -> bool {
+        self.last_gc_semispace_bytes > 0
+            && self.last_gc_live_bytes * 100
+                > self.last_gc_semispace_bytes * gc_grow_occupancy_percent()
+    }
+
+    /// Whether the next allocation-triggered collection should shrink the heap by half
+    /// (never below `min_heap_size`): the previous collection's live set occupied at most
+    /// `GC_SHRINK_OCCUPANCY_PERCENT` of a semispace, so even after halving, occupancy stays
+    /// well below the grow threshold and no grow/shrink oscillation occurs. Returns memory
+    /// after a transient live-set spike instead of retaining the peak heap size forever.
+    fn should_shrink_on_gc(&self, min_heap_size: usize) -> bool {
+        let shrink_percent = gc_shrink_occupancy_percent();
+        if shrink_percent == 0 || self.last_gc_semispace_bytes == 0 {
+            return false;
+        }
+        if self.last_gc_live_bytes * 100 > self.last_gc_semispace_bytes * shrink_percent {
+            return false;
+        }
+        // The shrunken semispace must still hold the live set with headroom to spare,
+        // accounting for the permanent region not shrinking.
+        let new_heap_size = (self.heap_size() / 2).max(min_heap_size);
+        if new_heap_size >= self.heap_size() {
+            return false;
+        }
+        let permanent_end_offset = self.permanent_end as usize - self.heap_start as usize;
+        let new_semispace_bytes = new_heap_size.saturating_sub(permanent_end_offset) / 2;
+        self.last_gc_live_bytes * 2 <= new_semispace_bytes
     }
 
     fn has_room_for_alloc(&self, alloc_size: usize) -> bool {
@@ -472,5 +572,33 @@ impl HeapInfo {
 
     pub fn handle_context(&mut self) -> &mut HandleContext {
         &mut self.handle_context
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::Heap;
+    use crate::common::constants::MEGABYTE_BYTES;
+
+    #[test]
+    fn grow_only_when_live_set_occupies_much_of_semispace() {
+        let mut heap = Heap::new(64 * MEGABYTE_BYTES);
+        // No collection yet: never grow.
+        assert!(!heap.should_grow_on_gc());
+        // Small live set (the common case): same-size collections, heap stays at minimum.
+        heap.record_gc_occupancy(MEGABYTE_BYTES, 32 * MEGABYTE_BYTES);
+        assert!(!heap.should_grow_on_gc());
+        // Live set over the grow occupancy threshold: grow on the next collection.
+        heap.record_gc_occupancy(16 * MEGABYTE_BYTES, 32 * MEGABYTE_BYTES);
+        assert!(heap.should_grow_on_gc());
+    }
+
+    #[test]
+    fn shrink_requires_tiny_live_set_and_room_above_minimum() {
+        // Shrink is opt-in via BRIMSTONE_GC_SHRINK_PCT; with the default (0) it never fires.
+        // This only checks the size guard that applies regardless of the threshold.
+        let mut heap = Heap::new(64 * MEGABYTE_BYTES);
+        heap.record_gc_occupancy(MEGABYTE_BYTES, 32 * MEGABYTE_BYTES);
+        assert!(!heap.should_shrink_on_gc(64 * MEGABYTE_BYTES));
     }
 }

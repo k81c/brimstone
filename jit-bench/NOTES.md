@@ -1546,3 +1546,76 @@ steps, fresh-key canonical-cache lookup, iterator result allocation;
 inline probe loop in generated code (survey item 7 third leg) not done,
 helper boundary remains; header grew 16B per index map (seed + cached
 hash) and 8B per hash map.
+
+## Round A4 integrated: heap sizing/GC policy sweep + PGO (2026-12-22, local unpushed)
+
+Survey item 11 cheap experiment first. Finding: allocation-triggered GC
+*always* grew the heap (doubling, 64MB default min -> 1GB max) whenever
+heap_size < max, regardless of live set. Flag sweep (jit, median of 3
+interleaved): realworld TOTAL default 1779 vs 64/64MB cap 1511 vs
+128/128 1499 vs 32/32 2315 (closureHandlers 225 vs 45: GC frequency ->
+JIT invalidation) vs 16/128 1552; templateLiteral 177 -> 100 and
+callbackPipeline 108 -> 74 capped at 64MB; bench TOTAL 415 -> 396.
+Peak RSS realworld 219MB default vs 76MB capped; empty-script startup
+3.3ms at 16/64/128MB min (mmap untouched), so min size is not a startup
+lever. Collection trigger is already "semispace full"; earlier triggers
+only add copying + JIT invalidation, so trigger policy is unchanged.
+
+Implemented (VM change, upstream-shaped): occupancy-based growth. The
+collector records live bytes copied into the destination semispace;
+the next allocation-triggered collection grows (x2, env-tunable factor)
+only if live occupancy exceeded 25% of a semispace, otherwise it is a
+same-size semispace swap. If an allocation still does not fit after a
+collection (nearly-full live set or one huge allocation), it grows and
+retries before OOM, preserving the old reach-the-max behavior for
+genuinely large live sets. Threshold sweep 10/25/35/50/70/90/100%:
+realworld/bench flat 25-100% (live set <10% of semispace there, heap
+never grows), but a retaining-live-set micro (0.2M/0.6M/1.5M objects +
+churn) degrades sharply >=50% (retain-phase copying) and at 10%
+(final heap oversized, churn slow); 25% was best overall. Growth
+factor 150% saved ~15% peak RSS on live-set micros at ~5% time, 125%
+was clearly worse; kept 200% (power-of-two heap sizes preserved).
+Trend-based early growth (live set +50% between collections) measured
+no better and was removed. Shrink (halve when occupancy <=12%, floor
+min heap) is implemented but opt-in only
+(BRIMSTONE_GC_SHRINK_PCT, default 0): spike-then-churn churn time got
+~10% worse and peak RSS is unchanged by construction; it only returns
+memory after a transient spike, at a copying/page-fault cost.
+Env tuning knobs (read once, clamped): BRIMSTONE_GC_GROW_PCT (25),
+BRIMSTONE_GC_GROW_FACTOR_PCT (200), BRIMSTONE_GC_SHRINK_PCT (0).
+
+Numbers (median of 5 interleaved A/B vs parent 73ea069d binary,
+checksums match): realworld jit TOTAL 1800 -> 1537 (-15%),
+templateLiteral 197 -> 105, callbackPipeline 126 -> 87; realworld
+interp 4939 -> 4453 (-10%, --jit-off improves too); bench jit 406 ->
+394, objectAlloc 47 -> 36; retaining-live micro total 2098 -> 1995
+(retain 1.5M slower 666 -> 955, churn after retain 560 -> 181);
+steady 600k-live churn 990 -> 943. Peak RSS realworld jit 219 ->
+76MB, bench 75 -> 74MB; startup empty 3.18 -> 3.14ms jit. This is
+the in-suite heap/GC effect behind template/callback sub-parity,
+mostly removed without generational GC; item 11 nursery is not
+justified by pause data yet (remaining GC cost is live-set copying
+at high occupancy, where growth now triggers).
+
+PGO (survey addendum freebie): jit-bench/pgo_build.sh does
+profile-generate build, trains bench+realworld interp+jit x3 plus
+empty-script startup, merges with llvm-profdata (must match rustc
+LLVM major; here rustc LLVM 23.1.5 vs llvm-profdata-23), profile-use
+rebuild. Profile data/target dirs stay under target/pgo, uncommitted.
+A/B vs the non-PGO binary of the same tree (median of 5 interleaved
+jit, 3 interp, checksums match): realworld jit 1531 -> 1269 (-17%),
+templateLiteral 106 -> 89, callbackPipeline 79 -> 57; bench jit
+392 -> 384; realworld interp 4413 -> 3374 (-24%); bench interp
+1954 -> 1568 (-20%); untrained retaining-live micro 2235 -> 1777,
+steady churn 970 -> 787 (generalizes, not just training shapes);
+startup empty jit 3.25 -> 3.15ms; binary 11.3 -> 12.2MB. Caveat:
+trained on the same bench/realworld suites used for the headline
+numbers, so interp/jit suite gains are an upper bound; the untrained
+micros suggest most of it is real (dispatch/branch layout). PGO is a
+release-packaging choice, not a code change: no profile data in repo.
+
+Tests: 119/119 JIT integration + 22/22 core JIT unit + 2/2 new heap
+policy unit tests; gc_correct micro (retain 800k, 2M array, 5MB
+string, drop + churn) interp/jit/shrink-opt-in/PGO/--jit-gc-stress
+all ok, 4MB heap OOMs cleanly as before; mapset_fusion/template
+correct micros under --jit-gc-stress ok.
