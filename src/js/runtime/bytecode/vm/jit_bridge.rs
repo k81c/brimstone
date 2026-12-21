@@ -6996,16 +6996,35 @@ fn jit_map_set_iterator_next(
         array_object::create_array_from_list,
         collections::{HashDosResistantHasher, index_map::GcSafeEntriesIter},
         intrinsics::{
+            map_iterator_object::{
+                MapIteratorKind, MAP_ITERATOR_DATA_OFFSET, MAP_ITERATOR_DONE_OFFSET,
+                MAP_ITERATOR_INDEX_OFFSET, MAP_ITERATOR_KIND_OFFSET,
+            },
             map_object::ValueIndexMap,
             rust_runtime::{RuntimeFunction, is_builtin_function},
+            set_iterator_object::{
+                SetIteratorKind, SET_ITERATOR_DATA_OFFSET, SET_ITERATOR_DONE_OFFSET,
+                SET_ITERATOR_INDEX_OFFSET, SET_ITERATOR_KIND_OFFSET,
+            },
             set_object::ValueIndexSet,
         },
         value::ValueCollectionKey,
     };
-    const DATA_OFFSET: usize = 32;
-    const INDEX_OFFSET: usize = 40;
-    const KIND_OFFSET: usize = 48;
-    const DONE_OFFSET: usize = 49;
+    const DATA_OFFSET: usize = MAP_ITERATOR_DATA_OFFSET;
+    const INDEX_OFFSET: usize = MAP_ITERATOR_INDEX_OFFSET;
+    const KIND_OFFSET: usize = MAP_ITERATOR_KIND_OFFSET;
+    const DONE_OFFSET: usize = MAP_ITERATOR_DONE_OFFSET;
+    const _: () = {
+        assert!(DATA_OFFSET == SET_ITERATOR_DATA_OFFSET);
+        assert!(INDEX_OFFSET == SET_ITERATOR_INDEX_OFFSET);
+        assert!(KIND_OFFSET == SET_ITERATOR_KIND_OFFSET);
+        assert!(DONE_OFFSET == SET_ITERATOR_DONE_OFFSET);
+        assert!(MapIteratorKind::Key as u8 == 0);
+        assert!(MapIteratorKind::Value as u8 == 1);
+        assert!(MapIteratorKind::KeyAndValue as u8 == 2);
+        assert!(SetIteratorKind::Value as u8 == 0);
+        assert!(SetIteratorKind::KeyAndValue as u8 == 1);
+    };
     let iterator = iterator_value.as_object();
     let is_map = match iterator.shape_ptr().kind() {
         HeapItemKind::MapIteratorObject => true,
@@ -7023,9 +7042,12 @@ fn jit_map_set_iterator_next(
     let base = iterator.as_ptr() as *mut u8;
     let kind = unsafe { *base.add(KIND_OFFSET) };
     let done_byte = unsafe { *base.add(DONE_OFFSET) };
-    // Map kind: Key=0, Value=1, KeyAndValue=2. Set: Value=0,
-    // KeyAndValue=1.
-    if done_byte > 1 || kind > if is_map { 2 } else { 1 } {
+    let pair_kind = if is_map {
+        MapIteratorKind::KeyAndValue as u8
+    } else {
+        SetIteratorKind::KeyAndValue as u8
+    };
+    if done_byte > 1 || kind > pair_kind {
         return 0;
     }
     let cx = vm.cx();
@@ -7116,13 +7138,12 @@ fn jit_map_set_iterator_next(
         *(base.add(DATA_OFFSET) as *mut usize) = new_data;
         *(base.add(INDEX_OFFSET) as *mut usize) = new_index;
     }
-    let pair_kind = if is_map { 2 } else { 1 };
     let result = if kind == pair_kind {
         match create_array_from_list(cx, &[key_handle, second_handle]) {
             Ok(pair) => *pair.as_value(),
             Err(_) => return 0,
         }
-    } else if is_map && kind == 1 {
+    } else if is_map && kind == MapIteratorKind::Value as u8 {
         *second_handle
     } else {
         *key_handle
@@ -10422,6 +10443,7 @@ impl VM {
             }
         }
         let mut first_entry_start = None;
+        let mut new_osr = false;
         let function = self.stack_frame().closure().function_ptr();
         let bytes = function.bytecode();
         let base = bytes.as_ptr() as usize;
@@ -10933,6 +10955,7 @@ impl VM {
                     self.jit.next_code_id = self.jit.next_code_id.saturating_add(1);
                     self.jit.stats.compilations += 1;
                     self.jit.stats.function_compilations += u64::from(is_function);
+                    new_osr = !is_function;
                 }
                 let entry = match self.jit.code.enter_site(
                     base,
@@ -11021,6 +11044,13 @@ impl VM {
             // No chained activation can still execute or return
             // into a retired callee body.
             self.jit.call_graveyard.clear();
+        }
+        if new_osr && helper_result.code_epoch == self.jit.code_epoch {
+            let exit = super::super::jit::decode_jit_exit(result, helper_result.segment.budget);
+            self.jit.observe_osr_start(
+                exit.kind == super::super::jit::JitExitKind::Return
+                    && exit.completed.is_some_and(|n| n <= 512),
+            );
         }
         if let (Some(setup), Some(run)) = (first_entry_setup, first_entry_run) {
             eprintln!(

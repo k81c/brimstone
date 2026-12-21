@@ -55,6 +55,7 @@ impl AdmissionSlot {
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) const ADMISSION_COUNTING: u8 = 1;
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) const ADMISSION_REJECTED: u8 = 2;
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) const ADMISSION_READY: u8 = 3;
@@ -488,6 +489,8 @@ pub(super) struct JitState {
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) interp_tick_last: u64,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    short_osr_streak: u8,
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) function_cached_only: bool,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) direct_link: bool,
@@ -642,6 +645,8 @@ impl JitState {
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             interp_tick_last: 0,
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+            short_osr_streak: 0,
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             function_cached_only: std::env::var("BRIMSTONE_JIT_FUNCTION_CACHED_ONLY")
                 .is_ok_and(|value| value == "1"),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -697,6 +702,18 @@ impl JitState {
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             short_strings: vec![ShortStringEntry::default(); SHORT_STRING_SLOTS].into_boxed_slice(),
         }
+    }
+
+    // A stream of short-lived functions can compile a whole body for
+    // just a few iterations. Delay new OSR sites during such a burst.
+    // Ready entries and function admission are independent of this count.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) fn observe_osr_start(&mut self, short_return: bool) {
+        self.short_osr_streak = if short_return {
+            self.short_osr_streak.saturating_add(1)
+        } else {
+            0
+        };
     }
 
     // Remember rejections until the function dies or the bounded
@@ -927,12 +944,15 @@ impl JitState {
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) fn osr_admission_threshold(&self, loop_body_bytes: usize) -> u32 {
         let work_per_backedge = (loop_body_bytes / 5).clamp(4, 512) as u32;
-        let threshold = (1_024 / work_per_backedge).clamp(16, 32);
+        let mut threshold = (1_024 / work_per_backedge).clamp(16, 32);
         if self.compile_credit == 0 {
-            threshold * 2
-        } else {
-            threshold
+            threshold *= 2;
         }
+        // Burst of short OSR bodies (perf 987c2ced): defer new sites.
+        if self.short_osr_streak >= 8 {
+            threshold *= 4;
+        }
+        threshold
     }
 
     /// Spend one compile credit; called on every compilation
@@ -1282,6 +1302,7 @@ impl JitState {
     /// BRIMSTONE_JIT_GC_SURVIVE=0 for A/B measurement.
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     fn invalidate_for_gc(&mut self) {
+        self.short_osr_streak = 0;
         self.code.clear(&mut self.stats);
         self.hot.clear();
         self.function_hot.clear();
