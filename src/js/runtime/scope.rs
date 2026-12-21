@@ -117,8 +117,31 @@ impl Scope {
 
     const SLOTS_OFFSET: usize = std::mem::offset_of!(Scope, slots);
 
-    fn calculate_size_in_bytes(num_slots: usize) -> usize {
+    pub(crate) fn calculate_size_in_bytes(num_slots: usize) -> usize {
         Self::SLOTS_OFFSET + InlineArray::<Value>::calculate_size_in_bytes(num_slots)
+    }
+
+    #[inline]
+    pub fn num_slots(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Initialize a freshly allocated scope. No allocation; the caller
+    /// re-reads parent/scope_names from rooted locations after allocating,
+    /// so no handles are needed on the push-scope fast path.
+    pub fn init_raw(
+        &mut self,
+        cx: Context,
+        kind: ScopeKind,
+        parent: HeapPtr<Scope>,
+        scope_names: HeapPtr<ScopeNames>,
+    ) {
+        self.shape = cx.shapes.get(HeapItemKind::Scope);
+        self.kind = kind;
+        self.parent = Some(parent);
+        self.scope_names = scope_names;
+        self.object = None;
+        self.slots.init_with(scope_names.len(), Value::undefined());
     }
 
     #[inline]

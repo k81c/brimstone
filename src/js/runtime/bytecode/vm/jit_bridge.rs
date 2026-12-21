@@ -358,7 +358,9 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_get_named_property
     }
     let receiver = receiver.as_object();
     let shape = receiver.shape_ptr();
-    if shape.is_map_mode() || shape.is_prototype_object() {
+    // Lazy closure slots are unfilled; miss to the generic path, which
+    // materializes before reading.
+    if shape.is_map_mode() || shape.is_prototype_object() || shape.has_lazy_properties() {
         return 0;
     }
     let Some(def) = shape.lookup_own_property(key) else {
@@ -418,7 +420,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_set_named_property
     }
     let mut receiver = receiver.as_object();
     let shape = receiver.shape_ptr();
-    if shape.is_map_mode() || shape.is_prototype_object() {
+    if shape.is_map_mode() || shape.is_prototype_object() || shape.has_lazy_properties() {
         return 0;
     }
     let key = PropertyKey::from_raw_value(Value::from_raw_bits(name_bits));
@@ -473,7 +475,7 @@ unsafe extern "win64" fn jit_set_named_property<const POLYMORPHIC: bool>(
     }
     let mut receiver = receiver.as_object();
     let shape = receiver.shape_ptr();
-    if shape.is_map_mode() || shape.is_prototype_object() {
+    if shape.is_map_mode() || shape.is_prototype_object() || shape.has_lazy_properties() {
         return 0;
     }
     // Own store, or a shape transition that needs no allocation. The
@@ -3059,7 +3061,10 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
                     continue;
                 }
                 let shape = operand.as_object().shape_ptr();
-                if shape.is_map_mode() || shape.is_prototype_object() {
+                if shape.is_map_mode()
+                    || shape.is_prototype_object()
+                    || shape.has_lazy_properties()
+                {
                     continue;
                 }
                 let key_prop = PropertyKey::from_raw_value(Value::from_raw_bits(name_bits));
@@ -4664,7 +4669,10 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_sort(
                                 }
                                 let operand_object = operand.as_object();
                                 let shape = operand_object.shape_ptr();
-                                if shape.is_map_mode() || shape.is_prototype_object() {
+                                if shape.is_map_mode()
+                                    || shape.is_prototype_object()
+                                    || shape.has_lazy_properties()
+                                {
                                     continue;
                                 }
                                 let key = PropertyKey::from_raw_value(
@@ -7659,11 +7667,12 @@ fn jit_split_op(
         } else if start == 0 && end == text_len {
             *text.as_value()
         } else if text.width() == StringWidth::OneByte {
-            // Re-derive the slice each iteration: the previous
-            // substring allocation may have moved the text.
-            let slice = &text.as_one_byte_slice()[start as usize..end as usize];
-            let substring = FlatString::from_one_byte_slice(cx, slice).ok()?;
-            Value::from(substring.as_string())
+            // Go through the rooted text handle: borrowing a slice
+            // of the text across the substring allocation is unsafe
+            // because that allocation may GC and move the text,
+            // leaving the slice pointing into the old semispace.
+            let substring = text.substring(cx, start, end).ok()?;
+            *substring.as_value()
         } else {
             let substring = text.substring(cx, start, end).ok()?;
             *substring.as_value()

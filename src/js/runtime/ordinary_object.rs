@@ -225,7 +225,7 @@ pub fn ordinary_define_own_property(
 }
 
 /// Specialized CreateDataProperty for an ordinary object.
-fn ordinary_create_data_property(
+pub fn ordinary_create_data_property(
     cx: Context,
     mut object: Handle<ObjectValue>,
     key: Handle<PropertyKey>,

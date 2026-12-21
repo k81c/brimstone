@@ -7,7 +7,8 @@ use crate::{
     extend_object, must_a,
     parser::loc::Pos,
     runtime::{
-        Context, Handle, HeapItemKind, HeapPtr, PropertyDescriptor, Realm, Value,
+        Context, EvalResult, Handle, HeapItemKind, HeapPtr, PropertyDescriptor, PropertyKey,
+        Realm, Value,
         abstract_operations::define_property_or_throw,
         alloc_error::AllocResult,
         bytecode::{
@@ -15,7 +16,7 @@ use crate::{
             exception_handlers::ExceptionHandlers, graphviz::bytecode_function_to_dot_graph,
             instruction::debug_format_instructions, source_map::BytecodeSourceMap,
         },
-        collections::{InlineArray, array::ByteArray},
+        collections::{InlineArray, VecInstance, array::ByteArray},
         common_shapes::CommonShape,
         debug_print::{DebugPrint, DebugPrintMode, DebugPrinter},
         function::{set_function_length, set_simple_function_name},
@@ -25,11 +26,17 @@ use crate::{
             async_generator_prototype::AsyncGeneratorPrototype,
             generator_prototype::GeneratorPrototype, rust_runtime::RuntimeFunctionId,
         },
-        object_value::ObjectValue,
-        ordinary_object::ObjectBuilder,
+        object_value::{ObjectValue, VirtualObject},
+        rust_vtables::extract_virtual_object_vtable,
+        ordinary_object::{
+            ObjectBuilder, OrdinaryObject, init_object_fields, ordinary_create_data_property, ordinary_define_own_property,
+            ordinary_delete, ordinary_get, ordinary_get_own_property, ordinary_has_property,
+            ordinary_own_property_keys, ordinary_set,
+        },
         property::{Property, PropertyFlags},
         scope::Scope,
-        shape::Shape,
+        shape::{Shape, TransitionResult},
+        transitions::PropertyLocation,
         source_file::SourceFile,
         string_value::StringValue,
     },
@@ -75,20 +82,9 @@ impl ClosureObject {
             CommonShape::Closure
         };
 
-        let closure = Self::new_with_common_shape(cx, function, scope, shape, realm)?;
-
-        let (length, name) = Self::create_common_properties(cx, function)?;
-
-        if is_constructor {
-            let prototype = Self::new_constructor_prototype_property_object(cx, closure, realm)?;
-            closure
-                .as_object()
-                .init_inline_properties(&[length, name, prototype.as_value()]);
-        } else {
-            closure.as_object().init_inline_properties(&[length, name]);
-        }
-
-        Ok(closure)
+        // length/name/prototype are declared by the common shape at external
+        // locations but materialized lazily on first property access.
+        Self::new_with_common_shape(cx, function, scope, shape, realm)
     }
 
     pub fn new_async(
@@ -97,13 +93,7 @@ impl ClosureObject {
         scope: Handle<Scope>,
         realm: Handle<Realm>,
     ) -> AllocResult<Handle<ClosureObject>> {
-        let closure =
-            Self::new_with_common_shape(cx, function, scope, CommonShape::AsyncClosure, realm)?;
-
-        let (length, name) = Self::create_common_properties(cx, function)?;
-        closure.as_object().init_inline_properties(&[length, name]);
-
-        Ok(closure)
+        Self::new_with_common_shape(cx, function, scope, CommonShape::AsyncClosure, realm)
     }
 
     pub fn new_generator(
@@ -112,16 +102,7 @@ impl ClosureObject {
         scope: Handle<Scope>,
         realm: Handle<Realm>,
     ) -> AllocResult<Handle<ClosureObject>> {
-        let closure =
-            Self::new_with_common_shape(cx, function, scope, CommonShape::GeneratorClosure, realm)?;
-
-        let (length, name) = Self::create_common_properties(cx, function)?;
-        let prototype = GeneratorPrototype::new_prototype_property_object(cx, realm)?.as_value();
-        closure
-            .as_object()
-            .init_inline_properties(&[length, name, prototype]);
-
-        Ok(closure)
+        Self::new_with_common_shape(cx, function, scope, CommonShape::GeneratorClosure, realm)
     }
 
     pub fn new_async_generator(
@@ -130,22 +111,13 @@ impl ClosureObject {
         scope: Handle<Scope>,
         realm: Handle<Realm>,
     ) -> AllocResult<Handle<ClosureObject>> {
-        let closure = Self::new_with_common_shape(
+        Self::new_with_common_shape(
             cx,
             function,
             scope,
             CommonShape::AsyncGeneratorClosure,
             realm,
-        )?;
-
-        let (length, name) = Self::create_common_properties(cx, function)?;
-        let prototype =
-            AsyncGeneratorPrototype::new_prototype_property_object(cx, realm)?.as_value();
-        closure
-            .as_object()
-            .init_inline_properties(&[length, name, prototype]);
-
-        Ok(closure)
+        )
     }
 
     pub fn new_with_proto(
@@ -186,6 +158,36 @@ impl ClosureObject {
         Ok(object.to_handle())
     }
 
+    /// The common shape for a closure of this function, by its flags.
+    pub fn common_shape_for(function: HeapPtr<BytecodeFunction>) -> CommonShape {
+        if function.is_generator() && function.is_async() {
+            CommonShape::AsyncGeneratorClosure
+        } else if function.is_generator() {
+            CommonShape::GeneratorClosure
+        } else if function.is_async() {
+            CommonShape::AsyncClosure
+        } else if function.is_constructor() {
+            CommonShape::ConstructorClosure
+        } else {
+            CommonShape::Closure
+        }
+    }
+
+    /// Initialize a freshly allocated lazy closure. No allocation; the
+    /// caller re-reads function/scope/shape from rooted locations after
+    /// allocating, so no handles are needed on the creation fast path.
+    pub fn init_lazy(
+        &mut self,
+        cx: Context,
+        shape: HeapPtr<Shape>,
+        function: HeapPtr<BytecodeFunction>,
+        scope: HeapPtr<Scope>,
+    ) {
+        init_object_fields(cx, HeapPtr::from_ptr(self as *mut Self).cast(), shape);
+        self.function = function;
+        self.scope = scope;
+    }
+
     pub fn init_extra_fields(
         &mut self,
         function: HeapPtr<BytecodeFunction>,
@@ -223,23 +225,6 @@ impl ClosureObject {
     #[inline]
     pub fn realm(&self) -> Handle<Realm> {
         self.function_ptr().realm()
-    }
-
-    /// Create the values stored for the `name` and `length` properties common to all functions.
-    fn create_common_properties(
-        cx: Context,
-        function: Handle<BytecodeFunction>,
-    ) -> AllocResult<(Handle<Value>, Handle<Value>)> {
-        let length = cx.number(function.function_length());
-
-        // Default to the empty string if a name was not provided
-        let name = if let Some(name) = function.name {
-            name.to_handle()
-        } else {
-            cx.names.empty_string().as_string()
-        };
-
-        Ok((length, name.into()))
     }
 
     /// Each constructor function has a `prototype` property with an object that points back to the
@@ -304,6 +289,295 @@ impl Handle<ClosureObject> {
     ) -> AllocResult<()> {
         let property = Property::data(name.into(), PropertyFlags::empty().configurable());
         self.as_object().set_property(cx, cx.names.name(), property)
+    }
+}
+
+impl Handle<ClosureObject> {
+    /// Whether this closure's shape declares lazy properties that have not
+    /// been materialized into external storage yet.
+    #[inline]
+    pub fn has_lazy_properties(&self) -> bool {
+        self.shape_ptr().has_lazy_properties()
+    }
+
+    /// Materialize the lazy `length`/`name`/`prototype` properties declared
+    /// by this closure's common shape into the named properties array, then
+    /// transition to the equivalent non-lazy shape. No-op if already
+    /// materialized.
+    ///
+    /// Semantics are exactly as if the properties had been defined at
+    /// creation: the shape already declares them (in creation order, with
+    /// their attributes), so own-key order, descriptors, configurability,
+    /// and extensibility checks are unchanged. Every path that could read
+    /// the slots, cache their locations, or mutate the property set must
+    /// call this first: the VirtualObject methods below, raw
+    /// set/remove/enter-map-mode in ObjectValue, and the cache/JIT fill
+    /// paths (which instead refuse to cache lazy shapes, so the generic
+    /// path materializes). Slots already holding a non-undefined value are
+    /// kept: a closure built by defining length/name eagerly (builtins,
+    /// class constructors) can land on the same flagged shape with its
+    /// values already stored, since explicit writes materialize first and
+    /// therefore an undefined slot in a flagged shape is always unfilled.
+    pub fn materialize_lazy_properties(&mut self, cx: Context) -> AllocResult<()> {
+        if !self.has_lazy_properties() {
+            return Ok(());
+        }
+
+        // Collect the lazy definitions (key, external index) up front; the
+        // shape may move during allocation but definitions do not change.
+        let shape = self.shape_ptr();
+        debug_assert!(!shape.is_map_mode());
+        let mut lazy_defs: [(PropertyKey, usize); 3] =
+            [(*cx.names.length(), 0); 3];
+        let mut num_lazy_defs = 0;
+        let mut num_external = 0;
+        for def in shape.property_definitions_slice() {
+            if let PropertyLocation::ExternalArray { index } = def.location {
+                num_external = num_external.max(index as usize + 1);
+                if def.key == *cx.names.length()
+                    || def.key == *cx.names.name()
+                    || def.key == *cx.names.prototype()
+                {
+                    lazy_defs[num_lazy_defs] = (def.key, index as usize);
+                    num_lazy_defs += 1;
+                }
+            }
+        }
+
+        // Create the prototype object first if it is still unfilled; it is
+        // the only default value that allocates.
+        let mut prototype_value: Option<Handle<Value>> = None;
+        for &(key, index) in &lazy_defs[..num_lazy_defs] {
+            if key != *cx.names.prototype() || self.external_slot_is_filled(index) {
+                continue;
+            }
+            let function = self.function();
+            let realm = function.realm();
+            let prototype = if function.is_generator() && function.is_async() {
+                AsyncGeneratorPrototype::new_prototype_property_object(cx, realm)?
+            } else if function.is_generator() {
+                GeneratorPrototype::new_prototype_property_object(cx, realm)?
+            } else {
+                debug_assert!(function.is_constructor());
+                ClosureObject::new_constructor_prototype_property_object(cx, *self, realm)?
+            };
+            prototype_value = Some(prototype.as_value());
+        }
+
+        // Grow the named properties array to cover every declared external
+        // location, padding with undefined (unfilled lazy slots and any
+        // locations a bypassing transition may have declared).
+        let mut object = self.as_object().to_handle();
+        if object.named_properties_array().len() < num_external {
+            if object.named_properties_array().len() == 0 {
+                // Common case: one allocation sized for the lazy properties
+                // plus room for a couple of user properties.
+                let capacity = num_external.max(4);
+                let mut array =
+                    crate::runtime::collections::vec::ValueVec::new(cx, capacity)?;
+                array.set_len(num_external);
+                for slot in array.as_mut_slice() {
+                    *slot = Value::undefined();
+                }
+                object.set_named_properties_array(array);
+            } else {
+                while object.named_properties_array().len() < num_external {
+                    object.push_named_array_property(cx, cx.undefined())?;
+                }
+            }
+        }
+
+        // Fill unfilled lazy slots with their creation-time defaults.
+        for &(key, index) in &lazy_defs[..num_lazy_defs] {
+            if self.external_slot_is_filled(index) {
+                continue;
+            }
+            let value = if key == *cx.names.length() {
+                Value::number(self.function_ptr().function_length())
+            } else if key == *cx.names.name() {
+                match self.function().name() {
+                    Some(name) => *name.as_value(),
+                    None => *cx.names.empty_string().as_string().as_value(),
+                }
+            } else {
+                *prototype_value.expect("prototype object created above")
+            };
+            self.as_object().named_properties_array().as_mut_slice()[index] = value;
+        }
+
+        // Values are stored; now clear the lazy flag via shape transition.
+        // If this allocation fails the closure stays flagged with filled
+        // slots and a retry only redoes the transition.
+        let mut shape = self.as_object().shape();
+        match shape.materialize_lazy_properties(cx)? {
+            TransitionResult::Transitioned(new_shape) => {
+                self.as_object().set_shape(new_shape);
+            }
+            TransitionResult::EnterMapMode => {
+                self.as_object().enter_map_mode_raw(cx)?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// The value of a lazy `length`/`name` property without materializing:
+    /// the stored slot if already filled (eagerly-defined builtins can
+    /// share the flagged shape), otherwise the creation-time default.
+    /// Returns None for other keys (including `prototype`, whose identity
+    /// requires materializing) and when not lazy.
+    pub fn lazy_length_or_name_value(
+        &self,
+        cx: Context,
+        key: PropertyKey,
+    ) -> Option<Handle<Value>> {
+        if !self.has_lazy_properties() {
+            return None;
+        }
+        let is_length = key == *cx.names.length();
+        if !is_length && key != *cx.names.name() {
+            return None;
+        }
+        let shape = self.shape_ptr();
+        let def = shape.lookup_own_property(key)?;
+        if let PropertyLocation::ExternalArray { index } = def.location
+            && self.external_slot_is_filled(index as usize)
+        {
+            let value = self.as_object().named_properties_array().as_slice()[index as usize];
+            return Some(value.to_handle(cx));
+        }
+        if is_length {
+            Some(cx.number(self.function_ptr().function_length()))
+        } else {
+            match self.function().name() {
+                Some(name) => Some(name.as_value()),
+                None => Some(cx.names.empty_string().as_string().as_value()),
+            }
+        }
+    }
+
+    fn external_slot_is_filled(&self, index: usize) -> bool {
+        if self.as_object().named_properties_map_opt().is_some() {
+            return false;
+        }
+        let array = self.as_object().named_properties_array();
+        array.len() > index && !array.as_slice()[index].is_undefined()
+    }
+}
+
+/// Materialize lazy closure properties if `object` is a closure whose shape
+/// still declares them. Used by raw ObjectValue mutation paths that bypass
+/// the VirtualObject dispatch.
+pub fn materialize_lazy_closure_properties(
+    cx: Context,
+    object: Handle<ObjectValue>,
+) -> AllocResult<()> {
+    if object.shape_ptr().has_lazy_properties() {
+        debug_assert!(object.is::<ClosureObject>());
+        let mut closure = object.cast::<ClosureObject>();
+        closure.materialize_lazy_properties(cx)?;
+    }
+    Ok(())
+}
+
+impl ClosureObject {
+    pub const VIRTUAL_OBJECT_VTABLE: *const () = extract_virtual_object_vtable::<Self>();
+}
+
+impl VirtualObject for Handle<ClosureObject> {
+    fn as_ordinary_object(&self) -> Handle<OrdinaryObject> {
+        self.cast()
+    }
+
+    // Mutations materialize first, so delete/redefine and non-writable
+    // length/name semantics are exactly the ordinary ones. Pure reads of
+    // length/name/keys synthesize from the shape and BytecodeFunction
+    // without allocating; prototype reads materialize for identity.
+    // Materialization is unobservable (no user code runs) apart from
+    // allocation.
+
+    fn get_own_property(
+        &self,
+        cx: Context,
+        key: Handle<PropertyKey>,
+    ) -> EvalResult<Option<Property>> {
+        // length/name descriptors are synthesized without materializing;
+        // prototype (identity) and all other keys go through materialize
+        // only if the key is a lazy definition.
+        if let Some(value) = self.lazy_length_or_name_value(cx, *key) {
+            let shape = self.shape_ptr();
+            let def = shape.lookup_own_property(*key).unwrap();
+            return Ok(Some(Property::data(value, def.attributes)));
+        }
+        let mut closure = *self;
+        if closure.has_lazy_properties()
+            && closure.shape_ptr().lookup_own_property(*key).is_some()
+        {
+            closure.materialize_lazy_properties(cx)?;
+        }
+        Ok(ordinary_get_own_property(cx, closure.as_object().to_handle(), key))
+    }
+
+    fn define_own_property(
+        &mut self,
+        cx: Context,
+        key: Handle<PropertyKey>,
+        desc: PropertyDescriptor,
+    ) -> EvalResult<bool> {
+        self.materialize_lazy_properties(cx)?;
+        ordinary_define_own_property(cx, self.as_object().to_handle(), key, desc)
+    }
+
+    fn create_data_property(
+        &mut self,
+        cx: Context,
+        key: Handle<PropertyKey>,
+        value: Handle<Value>,
+    ) -> EvalResult<bool> {
+        self.materialize_lazy_properties(cx)?;
+        ordinary_create_data_property(cx, self.as_object().to_handle(), key, value)
+    }
+
+    fn has_property(&self, cx: Context, key: Handle<PropertyKey>) -> EvalResult<bool> {
+        // Shape definitions answer own presence; prototype walk does not
+        // read lazy slots. No materialization needed.
+        ordinary_has_property(cx, self.as_object().to_handle(), key)
+    }
+
+    fn get(
+        &self,
+        cx: Context,
+        key: Handle<PropertyKey>,
+        receiver: Handle<Value>,
+    ) -> EvalResult<Handle<Value>> {
+        if let Some(value) = self.lazy_length_or_name_value(cx, *key) {
+            return Ok(value);
+        }
+        // ordinary_get resolves own properties through get_own_property
+        // above, which materializes only for a lazy prototype read.
+        ordinary_get(cx, self.as_object().to_handle(), key, receiver)
+    }
+
+    fn set(
+        &mut self,
+        cx: Context,
+        key: Handle<PropertyKey>,
+        value: Handle<Value>,
+        receiver: Handle<Value>,
+    ) -> EvalResult<bool> {
+        self.materialize_lazy_properties(cx)?;
+        ordinary_set(cx, self.as_object().to_handle(), key, value, receiver)
+    }
+
+    fn delete(&mut self, cx: Context, key: Handle<PropertyKey>) -> EvalResult<bool> {
+        self.materialize_lazy_properties(cx)?;
+        ordinary_delete(cx, self.as_object().to_handle(), key)
+    }
+
+    fn own_property_keys(&self, cx: Context) -> EvalResult<Vec<Handle<Value>>> {
+        // Keys come from shape definitions and array properties; lazy
+        // values are not read.
+        Ok(ordinary_own_property_keys(cx, self.as_object().to_handle())?)
     }
 }
 
@@ -573,6 +847,11 @@ impl BytecodeFunction {
     #[inline]
     pub fn name(&self) -> Option<Handle<StringValue>> {
         self.name.map(|n| n.to_handle())
+    }
+
+    #[inline]
+    pub fn name_ptr(&self) -> Option<HeapPtr<StringValue>> {
+        self.name
     }
 
     #[inline]

@@ -145,6 +145,12 @@ bitflags! {
         /// Whether this is a shape that will never be seen again, such as a map mode shape for an
         /// object that has moved to a new shape.
         const IS_STALE = 1 << 5;
+        /// The shape declares a closure's `length`/`name`/`prototype`
+        /// properties (at external locations) but their values have not been
+        /// materialized into the named properties array yet. Any path that
+        /// would read those slots, cache their locations, or add/remove
+        /// properties must materialize first (see ClosureObject).
+        const HAS_LAZY_PROPERTIES = 1 << 6;
     }
 }
 
@@ -171,6 +177,10 @@ impl ObjectFlags {
 
     fn set_is_stale(&mut self, is_stale: bool) {
         self.set(ObjectFlags::IS_STALE, is_stale);
+    }
+
+    fn set_has_lazy_properties(&mut self, has_lazy_properties: bool) {
+        self.set(ObjectFlags::HAS_LAZY_PROPERTIES, has_lazy_properties);
     }
 
     fn set_is_registered_prototype_child(&mut self, is_registered: bool) {
@@ -309,6 +319,20 @@ impl Shape {
     #[inline]
     pub fn is_extensible(&self) -> bool {
         self.flags.contains(ObjectFlags::IS_EXTENSIBLE)
+    }
+
+    /// Whether this shape declares lazy closure properties whose values are
+    /// not yet stored in the object's named properties array.
+    #[inline]
+    pub fn has_lazy_properties(&self) -> bool {
+        self.flags.contains(ObjectFlags::HAS_LAZY_PROPERTIES)
+    }
+
+    /// Mark this shape as declaring lazy closure properties. Only used when
+    /// building the common closure shapes; the flag is inherited by
+    /// transitions (set-prototype, prevent-extensions) until materialized.
+    pub fn mark_lazy_properties(&mut self) {
+        self.flags.set_has_lazy_properties(true);
     }
 
     #[inline]
@@ -975,6 +999,51 @@ impl Handle<Shape> {
 
         self.append_generic_transition(cx, stored_transitions, || {
             Transition::new_prevent_extensions(*new_shape)
+        })?;
+
+        Ok(TransitionResult::Transitioned(*new_shape))
+    }
+
+    /// Return the equivalent shape with the lazy-properties flag cleared,
+    /// after the caller has stored the lazy property values. Property
+    /// definitions, prototype, and extensibility are unchanged, so this is
+    /// unobservable except that caches may now key on the new shape.
+    pub fn materialize_lazy_properties(
+        &mut self,
+        cx: Context,
+    ) -> AllocResult<TransitionResult> {
+        debug_assert!(self.has_lazy_properties());
+
+        // Prototype object shapes are mutated in place
+        if self.is_prototype_object {
+            self.flags.set_has_lazy_properties(false);
+            self.invalidate();
+            return Ok(TransitionResult::Transitioned(**self));
+        } else if self.is_map_mode() {
+            let mut new_shape = self.clone_for_map_mode_mutation(cx)?;
+            new_shape.flags.set_has_lazy_properties(false);
+            return Ok(TransitionResult::Transitioned(new_shape));
+        }
+
+        let stored_transitions = self.stored_transitions();
+
+        if let StoredTransitions::Transitions(transitions) = stored_transitions {
+            for transition in transitions.as_slice() {
+                if let TransitionKind::MaterializeLazyProperties = transition.kind() {
+                    return Ok(TransitionResult::Transitioned(transition.next_shape_ptr()));
+                }
+            }
+
+            if transitions.len() >= MAX_TRANSITIONS {
+                return Ok(TransitionResult::EnterMapMode);
+            }
+        }
+
+        let mut new_shape = self.clone_for_transition(cx)?.to_handle();
+        new_shape.flags.set_has_lazy_properties(false);
+
+        self.append_generic_transition(cx, stored_transitions, || {
+            Transition::new_materialize_lazy_properties(*new_shape)
         })?;
 
         Ok(TransitionResult::Transitioned(*new_shape))

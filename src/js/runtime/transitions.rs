@@ -32,6 +32,10 @@ pub enum TransitionKind {
     DefineProperty { key: PropertyKey, attributes: PropertyFlags },
     SetPrototype { prototype: Option<HeapPtr<ObjectValue>> },
     PreventExtensions,
+    /// A closure's lazily-declared `length`/`name`/`prototype` properties were
+    /// materialized into external storage. Definitions are unchanged; only
+    /// the lazy-properties flag is cleared.
+    MaterializeLazyProperties,
 }
 
 #[derive(Clone, Copy)]
@@ -64,6 +68,10 @@ impl Transition {
         Self::new(TransitionKind::PreventExtensions, next_shape)
     }
 
+    pub fn new_materialize_lazy_properties(next_shape: HeapPtr<Shape>) -> Self {
+        Self::new(TransitionKind::MaterializeLazyProperties, next_shape)
+    }
+
     pub fn kind(&self) -> TransitionKind {
         self.kind
     }
@@ -88,7 +96,7 @@ impl Transition {
             TransitionKind::SetPrototype { prototype } => {
                 visitor.visit_weak_pointer_opt(prototype);
             }
-            TransitionKind::PreventExtensions => {}
+            TransitionKind::PreventExtensions | TransitionKind::MaterializeLazyProperties => {}
         }
 
         visitor.visit_weak_pointer(&mut self.next_shape);

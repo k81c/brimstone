@@ -148,7 +148,7 @@ use crate::{
         property::{DEFAULT_ACCESSOR_PROPERTY_FLAGS, Property},
         proxy_object::ProxyObject,
         regexp::compiled_regexp::CompiledRegExp,
-        scope::Scope,
+        scope::{Scope, ScopeKind},
         scope_names::ScopeNames,
         shape::{MAX_ARRAY_PROPERTIES, Shape},
         source_file::SourceFile,
@@ -3579,6 +3579,12 @@ impl VM {
             return None;
         }
 
+        // Lazy closure prototype is not stored yet; the generic receiver
+        // path reads it through [[Get]], materializing first.
+        if shape.has_lazy_properties() {
+            return None;
+        }
+
         // Prototype must be an own data property of new.target
         let cached_location = if shape.is_map_mode() {
             match new_target.map_mode_cached_location(prototype_key) {
@@ -4786,21 +4792,7 @@ impl VM {
         &mut self,
         instr: &NewClosureInstruction<W>,
     ) -> EvalResult<()> {
-        handle_scope_guard!(self.cx());
-
-        let func = self.get_constant(instr.function_index());
-        let func = func.to_handle(self.cx()).cast::<BytecodeFunction>();
-
-        let dest = instr.dest();
-        let scope = self.scope().to_handle();
-        let realm = self.cx().current_realm();
-
-        // Allocates
-        let closure = ClosureObject::new(self.cx(), func, scope, realm)?;
-
-        self.write_register(dest, *closure.as_value());
-
-        Ok(())
+        self.execute_new_closure_common(instr.dest(), instr.function_index())
     }
 
     #[inline(never)]
@@ -4808,21 +4800,7 @@ impl VM {
         &mut self,
         instr: &NewAsyncClosureInstruction<W>,
     ) -> EvalResult<()> {
-        handle_scope_guard!(self.cx());
-
-        let func = self.get_constant(instr.function_index());
-        let func = func.to_handle(self.cx()).cast::<BytecodeFunction>();
-
-        let dest = instr.dest();
-        let scope = self.scope().to_handle();
-        let realm = self.cx().current_realm();
-
-        // Allocates
-        let closure = ClosureObject::new_async(self.cx(), func, scope, realm)?;
-
-        self.write_register(dest, *closure.as_value());
-
-        Ok(())
+        self.execute_new_closure_common(instr.dest(), instr.function_index())
     }
 
     #[inline(never)]
@@ -4830,21 +4808,7 @@ impl VM {
         &mut self,
         instr: &NewGeneratorInstruction<W>,
     ) -> EvalResult<()> {
-        handle_scope_guard!(self.cx());
-
-        let func = self.get_constant(instr.function_index());
-        let func = func.to_handle(self.cx()).cast::<BytecodeFunction>();
-
-        let dest = instr.dest();
-        let scope = self.scope().to_handle();
-        let realm = self.cx().current_realm();
-
-        // Allocates
-        let closure = ClosureObject::new_generator(self.cx(), func, scope, realm)?;
-
-        self.write_register(dest, *closure.as_value());
-
-        Ok(())
+        self.execute_new_closure_common(instr.dest(), instr.function_index())
     }
 
     #[inline(never)]
@@ -4852,20 +4816,60 @@ impl VM {
         &mut self,
         instr: &NewAsyncGeneratorInstruction<W>,
     ) -> EvalResult<()> {
+        self.execute_new_closure_common(instr.dest(), instr.function_index())
+    }
+
+    /// Create a lazy closure: one allocation, no handles on the fast path.
+    /// The function constant, frame scope, and current realm are rooted in
+    /// the frame/constant table, so they are re-read after allocating
+    /// (which may GC and move them) instead of being held in handles.
+    /// length/name/prototype materialize on first property access.
+    #[inline(never)]
+    fn execute_new_closure_common<W: Width>(
+        &mut self,
+        dest: Register<W>,
+        function_index: ConstantIndex<W>,
+    ) -> EvalResult<()> {
+        let func = self
+            .get_constant(function_index)
+            .as_pointer()
+            .cast::<BytecodeFunction>();
+        let common_shape = ClosureObject::common_shape_for(func);
+
+        if let Some(shape) = self.cx().current_realm_ptr().common_shape_ptr(common_shape) {
+            let byte_size = shape.object_byte_size();
+            let mut closure = self
+                .cx()
+                .alloc_uninit_with_size::<ClosureObject>(byte_size)?;
+
+            let func = self
+                .get_constant(function_index)
+                .as_pointer()
+                .cast::<BytecodeFunction>();
+            let shape = self
+                .cx()
+                .current_realm_ptr()
+                .common_shape_ptr(common_shape)
+                .expect("common shape built during realm initialization");
+            closure.init_lazy(self.cx(), shape, func, self.scope());
+            self.write_register(dest, closure.as_value());
+            return Ok(());
+        }
+
+        // Slow path: common shape not built yet for this realm.
         handle_scope_guard!(self.cx());
-
-        let func = self.get_constant(instr.function_index());
-        let func = func.to_handle(self.cx()).cast::<BytecodeFunction>();
-
-        let dest = instr.dest();
+        let func = self
+            .get_constant(function_index)
+            .to_handle(self.cx())
+            .cast::<BytecodeFunction>();
         let scope = self.scope().to_handle();
-        let realm = self.cx().current_realm();
-
-        // Allocates
-        let closure = ClosureObject::new_async_generator(self.cx(), func, scope, realm)?;
-
-        self.write_register(dest, *closure.as_value());
-
+        let mut realm = self.cx().current_realm();
+        let shape = realm.get_common_shape(self.cx(), common_shape)?;
+        let mut closure = self
+            .cx()
+            .alloc_uninit_with_size::<ClosureObject>(shape.object_byte_size())?;
+        closure.init_lazy(self.cx(), *shape, *func, *scope);
+        self.write_register(dest, closure.as_value());
         Ok(())
     }
 
@@ -6128,21 +6132,7 @@ impl VM {
         &mut self,
         instr: &PushLexicalScopeInstruction<W>,
     ) -> EvalResult<()> {
-        handle_scope_guard!(self.cx());
-
-        let scope = self.scope().to_handle();
-        let scope_names = self
-            .get_constant(instr.scope_names_index())
-            .to_handle(self.cx())
-            .cast::<ScopeNames>();
-
-        // Allocates
-        let lexical_scope = Scope::new_lexical(self.cx(), scope, scope_names)?;
-
-        // Write the new scope to the stack
-        *self.stack_frame().scope_mut() = *lexical_scope;
-
-        Ok(())
+        self.execute_push_scope_common(ScopeKind::Lexical, instr.scope_names_index())
     }
 
     #[inline(never)]
@@ -6150,20 +6140,31 @@ impl VM {
         &mut self,
         instr: &PushFunctionScopeInstruction<W>,
     ) -> EvalResult<()> {
-        handle_scope_guard!(self.cx());
+        self.execute_push_scope_common(ScopeKind::Function, instr.scope_names_index())
+    }
 
-        let scope = self.scope().to_handle();
+    /// Push a lexical/function scope with one allocation and no handles:
+    /// parent scope and scope-names constant are rooted in the frame and
+    /// constant table and re-read after allocating (which may GC).
+    #[inline(never)]
+    fn execute_push_scope_common<W: Width>(
+        &mut self,
+        kind: ScopeKind,
+        scope_names_index: ConstantIndex<W>,
+    ) -> EvalResult<()> {
         let scope_names = self
-            .get_constant(instr.scope_names_index())
-            .to_handle(self.cx())
+            .get_constant(scope_names_index)
+            .as_pointer()
             .cast::<ScopeNames>();
+        let size = Scope::calculate_size_in_bytes(scope_names.len());
+        let mut scope = self.cx().alloc_uninit_with_size::<Scope>(size)?;
 
-        // Allocates
-        let function_scope = Scope::new_function(self.cx(), scope, scope_names)?;
-
-        // Write the new scope to the stack
-        *self.stack_frame().scope_mut() = *function_scope;
-
+        let scope_names = self
+            .get_constant(scope_names_index)
+            .as_pointer()
+            .cast::<ScopeNames>();
+        scope.init_raw(self.cx(), kind, self.scope(), scope_names);
+        *self.stack_frame().scope_mut() = scope;
         Ok(())
     }
 
@@ -6202,16 +6203,18 @@ impl VM {
 
     #[inline(never)]
     fn execute_dup_scope<W: Width>(&mut self, _: &DupScopeInstruction<W>) -> EvalResult<()> {
-        handle_scope_guard!(self.cx());
-
-        let scope = self.scope().to_handle();
-
-        // Allocates
-        let dup_scope = scope.duplicate(self.cx())?;
-
-        // Write the new scope to the stack
+        // One allocation, no handles: current scope is rooted in the frame
+        // and re-read after allocating (which may GC and move it).
+        let size = Scope::calculate_size_in_bytes(self.scope().num_slots());
+        let dup_scope = self.cx().alloc_uninit_with_size::<Scope>(size)?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                self.scope().as_ptr() as *const u8,
+                dup_scope.as_ptr() as *mut u8,
+                size,
+            )
+        }
         *self.stack_frame().scope_mut() = dup_scope;
-
         Ok(())
     }
 

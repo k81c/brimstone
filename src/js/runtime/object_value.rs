@@ -9,7 +9,7 @@ use crate::{
         accessor::Accessor,
         alloc_error::AllocResult,
         array_properties::ArrayProperties,
-        bytecode::cache::CachedPropertyLocation,
+        bytecode::{cache::CachedPropertyLocation, function::materialize_lazy_closure_properties},
         collections::{
             BsIndexMapField, BsVec, BsVecField, FastHasher, VecInstance,
             index_map::IndexMapInstance, vec::ValueVec,
@@ -620,6 +620,10 @@ impl Handle<ObjectValue> {
         key: Handle<PropertyKey>,
         property: Property,
     ) -> AllocResult<()> {
+        // Raw writes bypass VirtualObject dispatch; a lazy closure must
+        // materialize before any property is added or overwritten so the
+        // external locations of length/name/prototype stay consistent.
+        materialize_lazy_closure_properties(cx, *self)?;
         match self.named_properties() {
             NamedProperties::Array => {
                 // Add property to the shape which may transition to a new shape
@@ -783,6 +787,22 @@ impl Handle<ObjectValue> {
     ///
     /// Return the new named properties map.
     pub fn enter_map_mode(&mut self, cx: Context) -> AllocResult<Handle<NamedPropertiesMap>> {
+        // Map conversion reads every declared property value, so lazy
+        // closure properties must be stored first. Materialization itself
+        // may enter map mode when its shape transition table is full.
+        materialize_lazy_closure_properties(cx, *self)?;
+        if self.shape.is_map_mode() {
+            return Ok(self.named_properties_map_opt().unwrap().to_handle());
+        }
+        self.enter_map_mode_raw(cx)
+    }
+
+    /// Enter map mode without materializing lazy properties first. Only
+    /// for the materialization path itself, after values are stored.
+    pub(crate) fn enter_map_mode_raw(
+        &mut self,
+        cx: Context,
+    ) -> AllocResult<Handle<NamedPropertiesMap>> {
         debug_assert!(!self.shape.is_map_mode());
 
         // Replace properties array with a map built from the shape's property definitions

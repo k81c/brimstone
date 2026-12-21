@@ -1335,3 +1335,97 @@ Remaining: parse still AST + second materialization walk
 is the next step, needs offset-based lexer for GC safety);
 stringify bail shapes redo generic work (late getter/toJSON);
 map-mode/sparse objects not fast-pathed.
+
+## Round A2 integrated: lazy closure length/name/prototype (2026-12-22, local unpushed)
+
+Profile correction first: callbackPipeline is not 500k closure+scope
+pairs. The captured `v` scope is allocated once per outer call (5000),
+the arrow closure 500k times, and `step`'s parameters are not captured
+so it gets no per-call function scope. closureHandlers is the true
+lexical-scope+closure pair shape (`const factor` per iteration);
+classInstances creates method closures once at class definition, so
+per-instance cost is not closure/scope. Ordinary allocation/handle
+machinery dominates (~75ns/alloc over a loop); the length/name init
+stores themselves are trivial. Value is in shrinking the closure
+(64B -> 48B non-constructor), avoiding the constructor prototype
+object allocation, and avoiding handles.
+
+Combined closure+scope single allocation was rejected as unsafe: an
+interior scope pointer into the closure object breaks copying-GC
+forwarding, and scope sharing/mutation, child-scope parent pointers,
+and frame scope pointers all assume an independently movable scope.
+Narrower wins implemented instead (VM changes, upstream-shaped):
+
+- Lazy length/name/prototype: common closure shapes declare them at
+  external locations 0/1/2 with inline capacity 0 and a new shape flag
+  HAS_LAZY_PROPERTIES, inherited by set-prototype/prevent-extensions
+  transitions. Closure creation stores nothing and allocates no
+  prototype object. Materialization fills the external slots in one
+  named-array allocation, then transitions to the equivalent non-lazy
+  shape (MaterializeLazyProperties transition; prototype-object shapes
+  clear in place + invalidate, map mode clones). Slots already
+  non-undefined are kept, since eagerly-defined builtins/class
+  constructors can land on the same flagged shape.
+- ClosureObject gets its own VirtualObject vtable. Mutations
+  (define/create/set/delete) materialize first, so
+  delete/redefine/configurability/non-writable semantics are exactly
+  ordinary. Pure length/name reads synthesize from the
+  BytecodeFunction (filled-slot aware) without allocating;
+  has/own-keys answer from shape definitions; prototype reads
+  materialize for identity. Raw ObjectValue set/enter-map-mode
+  materialize first (private elements, computed-name inference,
+  direct set_property callers).
+- Cache/JIT guards so unfilled slots are never read or cached:
+  is_cacheable_named_property_receiver and
+  has_exotic_named_property_access refuse lazy shapes; a new
+  ClosureLazy get cache synthesizes length/name mirroring
+  StringLength/ArrayLength (anonymous name uncached); mega get/set
+  miss on lazy shapes; arg-prop guard patching skips lazy shapes;
+  construct-cache prototype lookup misses on lazy shapes. Two further
+  holes found by audit: set/define cache fill must not key on the
+  pre-store lazy old_shape (the store materialized the receiver, so
+  its current shape looks cacheable), and jit_set_named_property must
+  miss on lazy receivers.
+- Raw allocation fast paths: the four execute_new_* unify into one
+  allocation with no handles (function constant, frame scope, and
+  realm are rooted and re-read after allocating); push
+  lexical/function scope likewise; dup-scope is one allocation plus
+  memcpy with the current scope re-read from the frame.
+
+Bug found by the checksum gate, pre-existing and exposed by the heap
+layout shift: stringProcess returned 3879915 instead of 3880000 (one
+charCodeAt term zero; the string was flat, length 5, all zero units).
+jit_split_op borrowed a slice of the text across the substring
+allocation; that allocation can GC and move the text, leaving the
+slice pointing into the old semispace. Fixed by going through the
+rooted text handle's substring, like the two-byte path already did.
+Eager-materialize experiments masked it by shifting GC timing, which
+is why instrumentation of the string creation path was needed.
+
+Numbers (median of 5 interleaved A/B vs parent faed0fdc, alternating
+order, all checksums match including stringProcess 3880000):
+standalone callback interp 110->80, jit 128->96; allocOnly500k
+95->75 / 101->73; allocCall500k 132->121 / 105->71; scopeClosure40k
+15->12 / 13->10; lenName500k 85->42 / 94->48; ctorAlloc500k 82->38 /
+113->41; forLetClosure500k 129->151 / 113->90 (interp regression,
+unexplained, array-push shaped). realworld TOTAL interp 5061->4960,
+jit 1893->1845; callbackPipeline in-suite 119->74 / 159->123;
+closureHandlers 257->254 / 53->47; classInstances 123->126 / 65->65.
+bench TOTAL interp 2049->2069, jit 406->409 (noise); closureLoop
+71->71 / 9->9. --jit-off is the interp column (improves overall).
+Tests: 119/119 JIT integration + 22/22 core JIT unit; new
+tests/integration/language/function/lazy_length_name_prototype.js
+(descriptors/order/delete/redefine/freeze/seal/preventExtensions/
+constructor prototype/generator/async/class/static-private/computed
+name/bound/proto-chain/map-mode/builtins/repeated prototype
+assignment) passes interp/jit/--jit-gc-stress/4MB-heap via an assert
+shim (the integration harness needs a test262 index that is not
+installed here); gc_stress_test feature build passes the lazy test
+and the callback checksum; Windows msvc type-check passes
+(link/runtime unverified).
+Remaining: anonymous-name reads are uncached; touching
+length/name/prototype on every fresh closure pays materialization
+(named-array allocation) instead of the old inline stores, so
+closure-alloc-plus-prototype-read shapes can regress; private-element
+closures materialize on first private set; combined closure+scope
+allocation and small-capture inline slots remain open.

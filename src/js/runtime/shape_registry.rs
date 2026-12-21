@@ -7,6 +7,7 @@ use crate::{
         alloc_error::AllocResult,
         arguments_object::MappedArgumentsObject,
         array_object::ArrayObject,
+        bytecode::function::ClosureObject,
         collections::{BsHashMapField, FastHasher, HashMapInstance, VecInstance},
         gc::{HeapItem, HeapPtr, HeapVisitor, WithHeapItemKind},
         global_object::GlobalObject,
@@ -141,7 +142,7 @@ impl ShapeRegistry {
         ordinary_object_shape!(HeapItemKind::WeakMapObject);
         ordinary_object_shape!(HeapItemKind::FinalizationRegistryObject);
         ordinary_object_shape!(HeapItemKind::PromiseObject);
-        ordinary_object_shape!(HeapItemKind::ClosureObject);
+        exotic_object_shape!(HeapItemKind::ClosureObject, ClosureObject);
         ordinary_object_shape!(HeapItemKind::GeneratorObject);
         ordinary_object_shape!(HeapItemKind::AsyncGeneratorObject);
         register_shape!(

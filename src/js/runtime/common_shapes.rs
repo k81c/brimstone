@@ -248,7 +248,16 @@ impl CommonShapes {
             };
 
         let proto = realm.get_intrinsic(intrinsic_proto);
-        let inline_properties_capacity = properties.len() as u8;
+        // Closure shapes declare length/name/prototype at external locations
+        // with no inline storage: the values are materialized lazily on first
+        // property access (see ClosureObject::materialize_lazy_properties),
+        // so a fresh closure is smaller and allocates no prototype object.
+        let is_closure = kind == HeapItemKind::ClosureObject;
+        let inline_properties_capacity = if is_closure {
+            0
+        } else {
+            properties.len() as u8
+        };
 
         let mut shape = ShapeRegistry::get_root_object_shape(
             cx,
@@ -264,6 +273,10 @@ impl CommonShapes {
 
         debug_assert!(shape.num_properties() as usize == properties.len());
 
+        if is_closure {
+            shape.mark_lazy_properties();
+        }
+
         Ok(shape)
     }
 
@@ -275,6 +288,13 @@ impl CommonShapes {
 }
 
 impl Realm {
+    /// The already-built common shape, if any, without allocating or
+    /// creating a handle. Realm initialization builds all common shapes.
+    #[inline]
+    pub fn common_shape_ptr(&self, common_shape: CommonShape) -> Option<HeapPtr<Shape>> {
+        self.common_shapes.shapes[common_shape as usize]
+    }
+
     #[inline]
     pub fn is_common_shape(&self, shape: HeapPtr<Shape>, common_shape: CommonShape) -> bool {
         self.common_shapes.shapes[common_shape as usize].is_some_and(|s| s.ptr_eq(&shape))

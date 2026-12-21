@@ -3,6 +3,7 @@ use std::sync::LazyLock;
 use crate::runtime::{
     arguments_object::MappedArgumentsObject,
     array_object::ArrayObject,
+    bytecode::function::ClosureObject,
     global_object::GlobalObject,
     intrinsics::typed_array::{
         BigInt64ArrayObject, BigUInt64ArrayObject, Float16ArrayObject, Float32ArrayObject,
@@ -47,6 +48,7 @@ pub enum RustVtable {
     Float64ArrayVirtualObject,
     BigInt64ArrayVirtualObject,
     BigUInt64ArrayVirtualObject,
+    ClosureVirtualObject,
     // Modules
     SourceTextModule,
     SyntheticModule,
@@ -90,6 +92,7 @@ const RUST_VTABLES: [*const (); RustVtable::Last as usize] = [
     Float64ArrayObject::VIRTUAL_OBJECT_VTABLE,
     BigInt64ArrayObject::VIRTUAL_OBJECT_VTABLE,
     BigUInt64ArrayObject::VIRTUAL_OBJECT_VTABLE,
+    ClosureObject::VIRTUAL_OBJECT_VTABLE,
     // Modules
     SourceTextModule::MODULE_VTABLE,
     SyntheticModule::MODULE_VTABLE,

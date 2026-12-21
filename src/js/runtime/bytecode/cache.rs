@@ -5,6 +5,7 @@ use crate::{
         accessor::Accessor,
         alloc_error::AllocResult,
         array_object::ArrayObject,
+        bytecode::function::ClosureObject,
         collections::ArrayInstance,
         gc::{HeapItem, HeapVisitor},
         global_object::GlobalProperty,
@@ -174,6 +175,12 @@ pub enum GetNamedPropertyCache {
     ArrayLength,
     /// Receiver is a string primitive and the property is `length`.
     StringLength,
+    /// Receiver is a closure with lazy properties and the property is
+    /// `length` (is_name false) or `name` (is_name true). The value is
+    /// synthesized from the BytecodeFunction (or the stored slot if an
+    /// eagerly-defined builtin shares the flagged shape), mirroring
+    /// StringLength/ArrayLength, so reading it does not materialize.
+    ClosureLazy { shape: HeapPtr<Shape>, index: u8, is_name: bool },
 }
 
 pub enum GetNamedPropertyCacheResult {
@@ -247,6 +254,28 @@ impl GetNamedPropertyCache {
             Self::StringLength if receiver_shape.kind() == HeapItemKind::StringValue => {
                 GetNamedPropertyCacheResult::Data(Value::number(receiver.as_string().len()))
             }
+            Self::ClosureLazy { shape, index, is_name } if shape.ptr_eq(&receiver_shape) => {
+                let closure = receiver.as_object().cast::<ClosureObject>();
+                let array = closure.as_object().named_properties_array();
+                if array.len() > index as usize
+                    && !array.as_slice()[index as usize].is_undefined()
+                {
+                    GetNamedPropertyCacheResult::Data(array.as_slice()[index as usize])
+                } else if is_name {
+                    match closure.function_ptr().name_ptr() {
+                        Some(name) => GetNamedPropertyCacheResult::Data(name.into()),
+                        // Anonymous name needs the empty-string singleton,
+                        // which try_match cannot reach; fill only caches
+                        // named closures, so this is unreachable in
+                        // practice but must not read an unfilled slot.
+                        None => GetNamedPropertyCacheResult::DifferentShape,
+                    }
+                } else {
+                    GetNamedPropertyCacheResult::Data(Value::number(
+                        closure.function_ptr().function_length(),
+                    ))
+                }
+            }
             _ => GetNamedPropertyCacheResult::DifferentShape,
         }
     }
@@ -275,6 +304,29 @@ impl GetNamedPropertyCache {
 
         if !original_receiver.is_object() {
             return Self::fill_primitive(cx, original_receiver, receiver, key);
+        }
+
+        // Lazy closure length/name: cache the synthesis, not a location.
+        // Anonymous name is not cached (empty-string singleton is not
+        // reachable from try_match); a filled name slot is.
+        if receiver.shape_ptr().has_lazy_properties()
+            && (*key == *cx.names.length() || *key == *cx.names.name())
+            && let Some(def) = receiver.shape_ptr().lookup_own_property(*key)
+            && let PropertyLocation::ExternalArray { index } = def.location
+        {
+            let is_name = *key == *cx.names.name();
+            let closure = receiver.cast::<ClosureObject>();
+            let array = receiver.named_properties_array();
+            let filled = array.len() > index as usize
+                && !array.as_slice()[index as usize].is_undefined();
+            if !is_name || filled || closure.function_ptr().name_ptr().is_some() {
+                return Ok(Some(Self::ClosureLazy {
+                    shape: receiver.shape_ptr(),
+                    index,
+                    is_name,
+                }));
+            }
+            return Ok(None);
         }
 
         if !is_cacheable_named_property_receiver(cx, *receiver, *key) {
@@ -438,9 +490,10 @@ impl GetNamedPropertyCache {
     /// keyed on the receiver's kind.
     pub fn receiver_shape(&self) -> Option<HeapPtr<Shape>> {
         match self {
-            Self::Own { shape, .. } | Self::Proto { shape, .. } | Self::NotFound { shape, .. } => {
-                Some(*shape)
-            }
+            Self::Own { shape, .. }
+            | Self::Proto { shape, .. }
+            | Self::NotFound { shape, .. }
+            | Self::ClosureLazy { shape, .. } => Some(*shape),
             Self::ArrayLength | Self::StringLength => None,
         }
     }
@@ -448,9 +501,10 @@ impl GetNamedPropertyCache {
     /// The receiver shape or key this cache is keyed on.
     fn receiver_key(&self) -> CacheReceiverKey {
         match self {
-            Self::Own { shape, .. } | Self::Proto { shape, .. } | Self::NotFound { shape, .. } => {
-                CacheReceiverKey::Shape(*shape)
-            }
+            Self::Own { shape, .. }
+            | Self::Proto { shape, .. }
+            | Self::NotFound { shape, .. }
+            | Self::ClosureLazy { shape, .. } => CacheReceiverKey::Shape(*shape),
             Self::ArrayLength => CacheReceiverKey::ArrayObject,
             Self::StringLength => CacheReceiverKey::String,
         }
@@ -472,6 +526,9 @@ impl GetNamedPropertyCache {
                 if let Some(guard) = guard {
                     guard.visit_weak_pointers(visitor);
                 }
+            }
+            Self::ClosureLazy { shape, .. } => {
+                visitor.visit_weak_pointer(shape);
             }
             Self::ArrayLength | Self::StringLength => {}
         }
@@ -528,6 +585,11 @@ impl SetNamedPropertyCache {
         mut receiver: HeapPtr<ObjectValue>,
         value: Value,
     ) -> SetNamedPropertyCacheResult {
+        // A lazy closure must materialize before any store; cached
+        // locations keyed on its shape would write unfilled slots.
+        if receiver.shape_ptr().has_lazy_properties() {
+            return SetNamedPropertyCacheResult::DifferentShape;
+        }
         match *self {
             Self::Own { shape, location, is_accessor } if shape.ptr_eq(&receiver.shape_ptr()) => {
                 if is_accessor {
@@ -574,6 +636,13 @@ impl SetNamedPropertyCache {
         key: Handle<PropertyKey>,
         old_shape: Handle<Shape>,
     ) -> AllocResult<Option<Self>> {
+        // The store materialized a lazy closure, so the receiver's
+        // current shape is cacheable but the pre-store shape is not:
+        // an entry keyed on it would store into unfilled slots of the
+        // next lazy closure with that shape.
+        if old_shape.has_lazy_properties() {
+            return Ok(None);
+        }
         if !is_cacheable_named_property_receiver(cx, *receiver, *key) {
             return Ok(None);
         }
@@ -733,6 +802,10 @@ impl SetNamedPropertyCache {
         key: Handle<PropertyKey>,
         old_shape: Handle<Shape>,
     ) -> Option<Self> {
+        // See fill_for_set_named_property: never key on a lazy shape.
+        if old_shape.has_lazy_properties() {
+            return None;
+        }
         if !is_cacheable_named_property_receiver(cx, *receiver, *key) {
             return None;
         }
@@ -864,6 +937,13 @@ fn is_cacheable_named_property_receiver(
         return false;
     }
 
+    // Lazy closure properties are not stored yet; caching their locations
+    // would read unfilled external slots. The generic path materializes
+    // first, after which the (different) materialized shape is cacheable.
+    if receiver.shape_ptr().has_lazy_properties() {
+        return false;
+    }
+
     !has_exotic_named_property_access(cx, receiver, key)
 }
 
@@ -873,6 +953,12 @@ fn has_exotic_named_property_access(
     object: HeapPtr<ObjectValue>,
     key: PropertyKey,
 ) -> bool {
+    if object.shape_ptr().has_lazy_properties() {
+        // As a prototype, a lazy closure's length/name/prototype slots are
+        // unfilled; do not cache locations into them.
+        return true;
+    }
+
     match object.shape_ptr().kind() {
         // Exotic objects with special behavior for named property access
         HeapItemKind::ProxyObject
