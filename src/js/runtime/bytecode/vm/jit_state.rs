@@ -264,6 +264,10 @@ pub(super) struct JitState {
     /// just to account the statistic.
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) suppressed_pending: std::cell::Cell<u64>,
+    /// Function native-entry fast-path hits, accumulated through shared
+    /// references in dispatch; folded into backoff_stats by the accessor.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) native_entry_hits_pending: std::cell::Cell<u64>,
     pub(super) opcode_stats: Option<Box<[super::super::jit::JitOpcodeStats; OpCode::ALL.len()]>>,
     pub(super) exit_profiles: Vec<super::super::jit::JitExitProfile>,
     pub(super) activation_exit_profiles: Vec<super::super::jit::JitActivationExitProfile>,
@@ -370,6 +374,8 @@ impl JitState {
             backoff_stats: Default::default(),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             suppressed_pending: std::cell::Cell::new(0),
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+            native_entry_hits_pending: std::cell::Cell::new(0),
             opcode_stats: stats_enabled.then(|| Box::new([Default::default(); OpCode::ALL.len()])),
             exit_profiles: Vec::new(),
             activation_exit_profiles: Vec::new(),

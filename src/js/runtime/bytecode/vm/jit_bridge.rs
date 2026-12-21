@@ -8418,6 +8418,7 @@ impl VM {
         #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
         {
             stats.suppressed_entries += self.jit.suppressed_pending.get();
+            stats.native_entry_hits += self.jit.native_entry_hits_pending.get();
         }
         stats
     }
@@ -8640,6 +8641,15 @@ impl VM {
                             u32::from(remaining),
                         );
                         self.jit.backoff_stats.suppressed_entries += 1;
+                        if is_function {
+                            // Drop the native entry for the
+                            // cooldown: on_call then suppresses through
+                            // the admission mirror/last-callee countdown
+                            // instead of re-entering try_jit per call.
+                            // Successful re-entry reinstalls it.
+                            let mut function = self.stack_frame().closure().function_ptr();
+                            function.clear_native_entry();
+                        }
                         return None;
                     }
                 };
@@ -8901,6 +8911,15 @@ impl VM {
                             u32::from(remaining),
                         );
                         self.jit.backoff_stats.suppressed_entries += 1;
+                        if is_function {
+                            // Drop the native entry for the
+                            // cooldown: on_call then suppresses through
+                            // the admission mirror/last-callee countdown
+                            // instead of re-entering try_jit per call.
+                            // Successful re-entry reinstalls it.
+                            let mut function = self.stack_frame().closure().function_ptr();
+                            function.clear_native_entry();
+                        }
                         return None;
                     }
                 };
@@ -8908,6 +8927,25 @@ impl VM {
                 entry
             }
         };
+        // Install/refresh the function native-entry cache on a
+        // function-entry segment. Ordinary functions only: a
+        // generator/async closure must never be admitted at PC 0 by the
+        // on_call fast path. The generation is the current code epoch;
+        // any later eviction or GC repair bumps it and the entry
+        // self-invalidates. OSR segments deliberately do not install:
+        // function-entry admission (warmup counting, cached-only
+        // policy) must run first, and the entry then caches its
+        // outcome for later calls.
+        if is_function && !function.is_generator() && !function.is_async() {
+            let mut function = function;
+            let (_, generation) = function.native_entry();
+            if generation != ((self.jit.code_epoch + 1) & 0xffff) {
+                function.set_native_entry(resume_target.addr(), self.jit.code_epoch);
+                if self.jit.stats_enabled {
+                    self.jit.backoff_stats.native_entry_installs += 1;
+                }
+            }
+        }
         let fp = self.fp() as *mut u8;
         // Bytecode is produced by the VM's trusted compiler, which guarantees
         // that register operands address slots in this frame. Native code

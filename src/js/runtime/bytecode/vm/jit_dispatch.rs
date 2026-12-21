@@ -164,6 +164,36 @@ impl Dispatch {
             return;
         }
         let closure = vm.stack_frame().closure();
+        // Native-entry fast path: a resident compiled body for this
+        // closure's function, installed in the current code epoch.
+        // One load replaces the last-callee and admission-table checks
+        // (and works for any number of alternating callees). try_jit
+        // still revalidates through the code cache, so a stale entry
+        // can only waste one lookup; a cooldown verdict there clears
+        // the entry so suppression returns to the admission mirror.
+        // A generation mismatch means the body was evicted or a GC
+        // repair ran since install: clear and fall through to
+        // ordinary admission.
+        if !hot_link {
+            let (target, generation) = closure.function_ptr().native_entry();
+            if target != 0 {
+                if generation == ((vm.jit.code_epoch + 1) & 0xffff) {
+                    if vm.jit.stats_enabled {
+                        vm.jit
+                            .native_entry_hits_pending
+                            .set(vm.jit.native_entry_hits_pending.get() + 1);
+                    }
+                    self.candidate = Some(Candidate::Enter(
+                        JitEntryOrigin::Function,
+                        hot_link,
+                        Some((true, false)),
+                    ));
+                    return;
+                }
+                let mut stale = closure.function_ptr();
+                stale.clear_native_entry();
+            }
+        }
         let slot = if self.last_callee[0].0 == closure.as_ptr().addr() {
             0
         } else {

@@ -1744,3 +1744,61 @@ bench/realworld checksums ok under --jit-gc-stress and
 --jit-direct-gc-stress; codegen a/b/c smoke ok; persistent cache
 store+load ok; Windows msvc type-check passes incl. tests
 (link/runtime unverified).
+
+### B2 slice 2: function native-entry cache (2026-12-22)
+
+BytecodeFunction gains a packed u64 native_entry: low 48 bits the
+compiled body's function-entry target, high 16 bits (code epoch+1)
+at install (biased so a zeroed function never looks installed in
+epoch 0). It is not a GC pointer: every eviction/GC-repair path
+bumps the code epoch (B1 weak-table repair, invalidate_for_gc,
+cache-victim insert, evict_caller_for_plan), so stale entries
+self-invalidate by generation mismatch and are cleared when next
+observed; try_jit revalidates through the code cache before
+executing, so the entry is an admission hint, never a bare jump
+target, and generation wrap/arena reuse cannot admit wrongly.
+Installed on function-entry segments in try_jit (ordinary functions
+only; generator/async excluded so they can never be admitted at
+PC 0) and on successful direct-link resolution. OSR segments
+deliberately do not install: function-entry admission (warmup
+counting, cached-only policy) runs first and the entry caches its
+outcome (installing from OSR broke two admission-policy tests).
+Consumed in Dispatch::on_call_with_link when not hot-linked: a
+generation-fresh entry admits immediately, replacing the last-callee
+and admission-table checks for any number of alternating callees. A
+cooldown verdict in try_jit clears the entry, so suppression
+returns to the admission mirror/last-callee countdown instead of
+re-entering try_jit per call (without this, short recursive callees
+regressed: tree 194->224, mutual 81->115).
+
+Placement deviation from the slice brief (closure field): the entry
+lives on the shared BytecodeFunction template, as the survey item
+allowed (closure/BytecodeFunction). Growing ClosureObject 48->56
+bytes regressed arrayMap in-suite 13->17-19ms consistently even
+with consumption or install disabled in controlled experiments
+(closure-size/heap-layout cost), and callbackPipeline +2ms even
+interp-only; the template placement keeps closures at 48 bytes and
+one entry serves every closure instance (fresh closures hit
+immediately). Proof the path runs: --jit-stats on an 8-way
+alternating resident-callee micro shows installs 1, hits 419936;
+bench stats installs/hits are nonzero with linked_calls 0.
+
+Numbers (median of 7 interleaved, non-PGO, checksums match):
+vs slice-1 pinned binary bench TOTAL 392 -> 393 (+0.3%, noise;
+callLoop 14->13, arrayMap 13->14), realworld TOTAL 1472 -> 1451
+(-1.4%; callbackPipeline 77->75, treeTraversal 193->188,
+numberFormat 116->110). Combined B2 vs parent 828ed0e3: bench
+392 -> 393 (+0.3%), realworld 1478 -> 1450 (-1.9%;
+callbackPipeline 75->73, fib/callLoop/methodCall/closureLoop flat
+within 1ms, mutual micro flat ~81). Direct-link auto vs pinned:
+bench +0.5%, realworld -1.8%, callbackPipeline flat 97.
+
+Tests: 120/120 JIT integration + 23/23 core JIT unit; new
+jit-bench/micro/native_entry_correct.js (8 alternating callees, 64
+closure instances, GC churn/reinstall, cooldown recovery,
+constructor/generator/async/method/bound) ok on parent and current
+binaries, under --jit-gc-stress, direct-link auto + gc-stress, and
+4MB heap; all *_correct micros ok under --jit-gc-stress;
+bench/realworld checksums match under --jit-gc-stress and
+--jit-direct-gc-stress; Windows msvc type-check passes incl. tests
+(link/runtime unverified).

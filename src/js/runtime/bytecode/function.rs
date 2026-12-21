@@ -649,6 +649,22 @@ pub struct BytecodeFunction {
     /// This function may be a stub function back into the Rust runtime. If this is set then this
     /// function has an empty bytecode array and default values for many other fields.
     runtime_function_id: Option<RuntimeFunctionId>,
+    /// JIT native-entry cache, packed: low 48 bits are the compiled
+    /// body's function-entry target address (0 = none), high 16 bits
+    /// the low bits of (code epoch + 1) at install time, biased so a
+    /// freshly allocated function (all zero) never looks installed in
+    /// epoch 0. Not a GC pointer: the target is executable-arena
+    /// memory, and every eviction/GC-repair path bumps the code epoch,
+    /// so a stale entry self-invalidates by generation mismatch and is
+    /// cleared when next observed. Consumers must still revalidate
+    /// through the code cache before executing (the entry is an
+    /// admission hint, never a jump target by itself), so generation
+    /// wrap or arena address reuse cannot admit wrongly. It lives on
+    /// the shared function template rather than each closure: growing
+    /// ClosureObject 48->56 bytes measurably regressed closure-heavy
+    /// kernels (arrayMap in-suite +30%), and one entry serves every
+    /// closure instance of the function.
+    native_entry: u64,
     /// Inlined bytecode array for the function.
     bytecode: InlineArray<u8>,
 }
@@ -702,6 +718,7 @@ impl BytecodeFunction {
         object.source_file = Some(*source_file);
         object.source_map = Some(*source_map);
         object.runtime_function_id = None;
+        object.native_entry = 0;
         object.bytecode.init_from_slice(&bytecode);
 
         Ok(object.to_handle())
@@ -746,6 +763,7 @@ impl BytecodeFunction {
         object.source_file = None;
         object.source_map = None;
         object.runtime_function_id = Some(runtime_func_id);
+        object.native_entry = 0;
         object.bytecode.init_from_slice(&[]);
 
         Ok(object.to_handle())
@@ -762,6 +780,28 @@ impl BytecodeFunction {
 
     fn calculate_size_in_bytes(bytecode_len: usize) -> usize {
         Self::BYTECODE_BYTE_OFFSET + InlineArray::<u8>::calculate_size_in_bytes(bytecode_len)
+    }
+
+    /// The cached JIT function-entry target and its install generation
+    /// (low 16 bits of code epoch + 1), or (0, 0) when none is cached.
+    #[inline]
+    pub fn native_entry(&self) -> (usize, u64) {
+        (
+            (self.native_entry & 0xffff_ffff_ffff) as usize,
+            self.native_entry >> 48,
+        )
+    }
+
+    #[inline]
+    pub fn set_native_entry(&mut self, target: usize, generation: u64) {
+        debug_assert!(target >> 48 == 0, "native entry target must fit 48 bits");
+        self.native_entry =
+            (target as u64 & 0xffff_ffff_ffff) | (((generation + 1) & 0xffff) << 48);
+    }
+
+    #[inline]
+    pub fn clear_native_entry(&mut self) {
+        self.native_entry = 0;
     }
 
     #[inline]

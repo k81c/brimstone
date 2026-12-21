@@ -164,6 +164,9 @@ pub struct JitMethodCallProfile {
 pub struct JitBackoffStats {
     pub physical_entries: u64,
     pub linked_calls: u64,
+    /// Function native-entry cache installs and on_call fast-path hits.
+    pub native_entry_installs: u64,
+    pub native_entry_hits: u64,
     pub link_call_cache_hits: u64,
     pub linked_returns: u64,
     pub native_get_named_property_hits: u64,

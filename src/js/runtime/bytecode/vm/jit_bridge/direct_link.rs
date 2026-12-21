@@ -130,6 +130,14 @@ fn resolve(vm: &mut VM, result: &mut JitHelperResult, packed: u64) -> Option<Jit
         };
         vm.jit.backoff_stats.link_call_cache_hits += u64::from(hit);
         vm.jit.backoff_stats.retries += u64::from(retry);
+        // Refresh the callee function's native-entry cache so a later
+        // ordinary (unlinked) call is admitted by one load. Generation
+        // is the code epoch the link validated under.
+        let mut callee = frame.closure().function_ptr();
+        callee.set_native_entry(target.addr(), result.code_epoch);
+        if vm.jit.stats_enabled {
+            vm.jit.backoff_stats.native_entry_installs += 1;
+        }
         Some(
             NativeSegment {
                 code,
