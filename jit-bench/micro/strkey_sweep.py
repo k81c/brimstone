@@ -1,11 +1,13 @@
 import subprocess, statistics, os, re
-BS=os.path.expanduser("~/workspace/brimstone-jit/target/release/bs")
+from pathlib import Path
+_HERE=Path(__file__).resolve().parent
+BS=os.environ.get("BS", str(_HERE.parent.parent / "target" / "release" / "bs"))
 files=["strkey_get","strkey_get_prekey","strkey_set_exist","closure_handlers"]
 res={(f,v):[] for f in files for v in ["interp","jit"]}
 for r in range(3):
   for f in files:
     for v,args in [("interp",[]),("jit",["--jit"])]:
-      out=subprocess.run([BS]+args+[os.path.expanduser(f"~/workspace/jit-bench/micro/{f}.js")],capture_output=True,text=True)
+      out=subprocess.run([BS]+args+[str(_HERE / f"{f}.js")],capture_output=True,text=True)
       assert out.returncode==0,out.stderr
       nums=out.stdout.split()
       if len(nums)>1: res[(f,v)].append(float(nums[1]))

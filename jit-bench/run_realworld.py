@@ -1,6 +1,8 @@
 import subprocess, statistics, os, re
-BS=os.path.expanduser("~/workspace/brimstone-jit/target/release/bs")
-RW=os.path.expanduser("~/workspace/jit-bench/realworld.js")
+from pathlib import Path
+_HERE=Path(__file__).resolve().parent
+BS=os.environ.get("BS", str(_HERE.parent / "target" / "release" / "bs"))
+RW=str(_HERE / "realworld.js")
 data={}
 for r in range(3):
   for variant,args in [("interp",[]),("jit",["--jit"])]:

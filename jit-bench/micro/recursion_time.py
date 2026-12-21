@@ -1,5 +1,7 @@
 import subprocess,os,statistics,sys
-BS=os.path.expanduser("~/workspace/brimstone-jit/target/release/bs")
+from pathlib import Path
+_HERE=Path(__file__).resolve().parent
+BS=os.environ.get("BS", str(_HERE.parent.parent / "target" / "release" / "bs"))
 scripts=sys.argv[1:]
 variants=[("interp",[],{}),("jit",["--jit"],{}),("link",["--jit"],{"BRIMSTONE_JIT_DIRECT_LINK":"1"}),("wide",["--jit"],{"BRIMSTONE_JIT_DIRECT_LINK":"wide"}),("auto",["--jit"],{"BRIMSTONE_JIT_DIRECT_LINK":"auto"})]
 import time

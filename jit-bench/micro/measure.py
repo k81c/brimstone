@@ -2,7 +2,9 @@
 """Interleaved median measurement: measure.py <script> [runs] [keys...]
 Runs interp and jit alternately, prints median ms per kernel + checksum check."""
 import os, subprocess, sys, statistics
-BS = os.path.expanduser("~/workspace/brimstone-jit/target/release/bs")
+from pathlib import Path
+_HERE=Path(__file__).resolve().parent
+BS = os.environ.get("BS", str(_HERE.parent.parent / "target" / "release" / "bs"))
 script = sys.argv[1]
 runs = int(sys.argv[2]) if len(sys.argv) > 2 else 5
 keys = sys.argv[3:]

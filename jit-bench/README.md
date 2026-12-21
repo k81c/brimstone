@@ -27,7 +27,8 @@ python3 run_realworld.py
 ../target/release/bs --jit micro/<name>.js
 ```
 
-`run.py` / `run_realworld.py` expect the binary at
-`~/workspace/brimstone-jit/target/release/bs`; adjust the path if the
-checkout lives elsewhere. Absolute numbers drift with machine load —
+`run.py` / `run_realworld.py` resolve `bench.js` / `realworld.js`
+relative to themselves and expect the binary at `../target/release/bs`
+relative to this directory; set the `BS` environment variable to use a
+binary built elsewhere. Absolute numbers drift with machine load —
 compare interleaved medians and ratios, not absolutes across sessions.
