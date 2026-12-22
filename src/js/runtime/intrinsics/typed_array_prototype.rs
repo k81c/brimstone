@@ -1274,6 +1274,14 @@ impl TypedArrayPrototype {
         let object = typed_array.into_object_value();
         let length = typed_array_length(&typed_array_record) as u64;
 
+        // Raw-slice fast path for the default comparator.
+        if compare_function_arg.is_undefined()
+            && let Some(raw_len) = typed_array_raw_sort_len(typed_array)
+        {
+            sort_typed_array_raw(typed_array, raw_len);
+            return Ok(object.as_value());
+        }
+
         let sorted_values = sort_indexed_properties::<INCLUDE_HOLES, TYPED_ARRAY>(
             cx,
             object,
@@ -1464,6 +1472,29 @@ impl TypedArrayPrototype {
         let length = typed_array_length(&typed_array_record) as u64;
 
         let sorted_array = typed_array_create_same_type(cx, typed_array, length, "toSorted")?;
+
+        // Raw-slice fast path for the default comparator: copy the
+        // source bytes into the fresh destination and sort in place.
+        if compare_function_arg.is_undefined()
+            && let Some(raw_len) = typed_array_raw_sort_len(typed_array)
+        {
+            let mut dest = sorted_array.as_typed_array();
+            if dest.kind() == typed_array.kind()
+                && typed_array_raw_sort_len(dest) == Some(raw_len)
+            {
+                let byte_len = raw_len * typed_array.element_size();
+                let src_ptr = typed_array.data().as_ptr();
+                let dest_ptr = dest.data_mut().as_mut_ptr();
+                // SAFETY: dest is a freshly created typed array with
+                // its own buffer, distinct from the source buffer;
+                // both slices are at least byte_len long by the
+                // eligibility checks above. copy (memmove) is used
+                // regardless, so even aliasing would be sound.
+                unsafe { std::ptr::copy(src_ptr, dest_ptr, byte_len) };
+                sort_typed_array_raw(dest, raw_len);
+                return Ok(sorted_array.as_value());
+            }
+        }
 
         let sorted_values = sort_indexed_properties::<INCLUDE_HOLES, TYPED_ARRAY>(
             cx,
@@ -1904,6 +1935,278 @@ pub fn is_typed_array_out_of_bounds(
 /// CompareTypedArrayElements (https://tc39.es/ecma262/#sec-comparetypedarrayelements)
 ///
 /// Will only be called on numbers and BigInts.
+/// Raw-slice default sort for TypedArrays (final round).
+///
+/// The legacy path materializes every element as a `Value` handle and
+/// merge-sorts with a per-comparison callback, then writes back through
+/// generic `set`. With no comparator there is no user code involved, so
+/// the elements can be sorted directly in the backing buffer:
+///
+/// - 8-bit kinds: counting sort in place.
+/// - 16-bit integer kinds: counting sort for large inputs, otherwise
+///   2-pass LSD radix on sign-flipped keys.
+/// - 32/64-bit integer and BigInt kinds: LSD radix (8-bit digits) on
+///   sign-flipped keys; `sort_unstable` for small inputs where radix
+///   passes + aux allocation would dominate.
+/// - Float kinds: total-order key transform (sign-bit flip) with all
+///   NaNs mapped to the maximum key, sorting (key, original bits)
+///   pairs with a stable radix/insertion sort so NaN payloads and
+///   their relative order are preserved exactly, -0 sorts before +0,
+///   and NaN sorts after +Infinity, matching
+///   CompareTypedArrayElements.
+///
+/// Bails to the legacy path when a comparator is present, the buffer
+/// is detached, resizable/growable (non-fixed-length buffer or AUTO
+/// length), or the viewed buffer is not a plain ArrayBuffer (e.g. a
+/// SharedArrayBuffer, should one appear). No allocation on the JS heap
+/// and no user code runs, so detach/resize cannot interleave.
+fn typed_array_raw_sort_len(typed_array: DynTypedArray) -> Option<usize> {
+    let buffer = typed_array.viewed_array_buffer_ptr();
+    if buffer.is_detached() || !buffer.is_fixed_length() {
+        return None;
+    }
+    if buffer.shape_ptr().kind() != crate::runtime::HeapItemKind::ArrayBufferObject {
+        return None;
+    }
+    typed_array.array_length()
+}
+
+fn sort_typed_array_raw(mut typed_array: DynTypedArray, len: usize) {
+    if len < 2 {
+        return;
+    }
+    let element_size = typed_array.element_size();
+    let kind = typed_array.kind();
+    let data = &mut typed_array.data_mut()[..len * element_size];
+    match kind {
+        TypedArrayKind::UInt8 | TypedArrayKind::UInt8Clamped => counting_sort_u8(data, false),
+        TypedArrayKind::Int8 => counting_sort_u8(data, true),
+        TypedArrayKind::UInt16 => sort_int16_raw(data, false),
+        TypedArrayKind::Int16 => sort_int16_raw(data, true),
+        TypedArrayKind::Float16 => sort_float_raw::<u16>(data, float_key_u16),
+        TypedArrayKind::UInt32 => sort_int_raw::<u32>(data, 0),
+        TypedArrayKind::Int32 => sort_int_raw::<u32>(data, 0x8000_0000),
+        TypedArrayKind::Float32 => sort_float_raw::<u32>(data, float_key_u32),
+        TypedArrayKind::BigUInt64 => sort_int_raw::<u64>(data, 0),
+        TypedArrayKind::BigInt64 => {
+            sort_int_raw::<u64>(data, 0x8000_0000_0000_0000)
+        }
+        TypedArrayKind::Float64 => sort_float_raw::<u64>(data, float_key_u64),
+    }
+}
+
+fn counting_sort_u8(data: &mut [u8], signed: bool) {
+    let mut counts = [0usize; 256];
+    for &byte in data.iter() {
+        counts[byte as usize] += 1;
+    }
+    let mut pos = 0;
+    for order in 0..256usize {
+        let byte = if signed {
+            (order as u8) ^ 0x80
+        } else {
+            order as u8
+        };
+        let count = counts[byte as usize];
+        data[pos..pos + count].fill(byte);
+        pos += count;
+    }
+}
+
+fn sort_int16_raw(data: &mut [u8], signed: bool) {
+    let len = data.len() / 2;
+    let sign_mask: u16 = if signed { 0x8000 } else { 0 };
+    if len >= 16384 {
+        // Counting sort: 64Ki counters, rewrite in key order.
+        let mut counts = vec![0usize; 65536];
+        for i in 0..len {
+            let bits = read_unaligned::<u16>(data, i);
+            counts[(bits ^ sign_mask) as usize] += 1;
+        }
+        let mut pos = 0;
+        for (key, &count) in counts.iter().enumerate() {
+            let bits = (key as u16) ^ sign_mask;
+            for _ in 0..count {
+                write_unaligned::<u16>(data, pos, bits);
+                pos += 1;
+            }
+        }
+        return;
+    }
+    sort_int_raw::<u16>(data, sign_mask);
+}
+
+/// Sort integer elements whose order is the unsigned order of
+/// `bits ^ sign_mask` (sign_mask is the sign bit for signed kinds,
+/// zero for unsigned).
+fn sort_int_raw<T>(data: &mut [u8], sign_mask: T)
+where
+    T: Copy + Ord + RadixKey + std::ops::BitXor<Output = T>,
+{
+    let len = data.len() / size_of::<T>();
+    let mut keys: Vec<T> = Vec::with_capacity(len);
+    for i in 0..len {
+        keys.push(read_unaligned::<T>(data, i) ^ sign_mask);
+    }
+    if len <= 128 {
+        keys.sort_unstable();
+    } else {
+        T::radix_sort(&mut keys);
+    }
+    for (i, key) in keys.into_iter().enumerate() {
+        write_unaligned::<T>(data, i, key ^ sign_mask);
+    }
+}
+
+/// Sort float elements by total-order key, preserving original bits
+/// (NaN payloads) and the relative order of equal keys (NaNs).
+fn sort_float_raw<T>(data: &mut [u8], key_of: fn(T) -> T)
+where
+    T: Copy + Ord + RadixKey,
+{
+    let len = data.len() / size_of::<T>();
+    let mut pairs: Vec<(T, T)> = Vec::with_capacity(len);
+    for i in 0..len {
+        let bits = read_unaligned::<T>(data, i);
+        pairs.push((key_of(bits), bits));
+    }
+    if len <= 128 {
+        // Stable insertion sort.
+        for i in 1..len {
+            let mut j = i;
+            while j > 0 && pairs[j - 1].0 > pairs[j].0 {
+                pairs.swap(j - 1, j);
+                j -= 1;
+            }
+        }
+    } else {
+        T::radix_sort_pairs(&mut pairs);
+    }
+    for (i, (_, bits)) in pairs.into_iter().enumerate() {
+        write_unaligned::<T>(data, i, bits);
+    }
+}
+
+fn float_key_u16(bits: u16) -> u16 {
+    // Exponent all ones and nonzero mantissa: NaN (any sign/payload).
+    if bits & 0x7c00 == 0x7c00 && bits & 0x03ff != 0 {
+        return u16::MAX;
+    }
+    if bits & 0x8000 != 0 {
+        !bits
+    } else {
+        bits | 0x8000
+    }
+}
+
+fn float_key_u32(bits: u32) -> u32 {
+    if bits & 0x7f80_0000 == 0x7f80_0000 && bits & 0x007f_ffff != 0 {
+        return u32::MAX;
+    }
+    if bits & 0x8000_0000 != 0 {
+        !bits
+    } else {
+        bits | 0x8000_0000
+    }
+}
+
+fn float_key_u64(bits: u64) -> u64 {
+    if bits & 0x7ff0_0000_0000_0000 == 0x7ff0_0000_0000_0000
+        && bits & 0x000f_ffff_ffff_ffff != 0
+    {
+        return u64::MAX;
+    }
+    if bits & 0x8000_0000_0000_0000 != 0 {
+        !bits
+    } else {
+        bits | 0x8000_0000_0000_0000
+    }
+}
+
+fn read_unaligned<T: Copy>(data: &[u8], index: usize) -> T {
+    // Elements are stored in native endian (see write_element in
+    // typed_array_object.rs), possibly at unaligned byte offsets.
+    unsafe {
+        data.as_ptr()
+            .add(index * size_of::<T>())
+            .cast::<T>()
+            .read_unaligned()
+    }
+}
+
+fn write_unaligned<T: Copy>(data: &mut [u8], index: usize, value: T) {
+    unsafe {
+        data.as_mut_ptr()
+            .add(index * size_of::<T>())
+            .cast::<T>()
+            .write_unaligned(value)
+    }
+}
+
+/// LSD radix sort (8-bit digits, stable) for unsigned key types.
+trait RadixKey: Copy {
+    fn radix_sort(keys: &mut Vec<Self>);
+    fn radix_sort_pairs(pairs: &mut Vec<(Self, Self)>);
+}
+
+macro_rules! impl_radix_key {
+    ($t:ty) => {
+        impl RadixKey for $t {
+            fn radix_sort(keys: &mut Vec<$t>) {
+                let len = keys.len();
+                let mut aux = vec![0 as $t; len];
+                for pass in 0..size_of::<$t>() {
+                    let shift = pass * 8;
+                    let mut counts = [0usize; 256];
+                    for &key in keys.iter() {
+                        counts[((key >> shift) & 0xff) as usize] += 1;
+                    }
+                    let mut offsets = [0usize; 256];
+                    let mut sum = 0;
+                    for i in 0..256 {
+                        offsets[i] = sum;
+                        sum += counts[i];
+                    }
+                    for &key in keys.iter() {
+                        let digit = ((key >> shift) & 0xff) as usize;
+                        aux[offsets[digit]] = key;
+                        offsets[digit] += 1;
+                    }
+                    std::mem::swap(keys, &mut aux);
+                }
+            }
+
+            fn radix_sort_pairs(pairs: &mut Vec<($t, $t)>) {
+                let len = pairs.len();
+                let mut aux = vec![(0 as $t, 0 as $t); len];
+                for pass in 0..size_of::<$t>() {
+                    let shift = pass * 8;
+                    let mut counts = [0usize; 256];
+                    for &(key, _) in pairs.iter() {
+                        counts[((key >> shift) & 0xff) as usize] += 1;
+                    }
+                    let mut offsets = [0usize; 256];
+                    let mut sum = 0;
+                    for i in 0..256 {
+                        offsets[i] = sum;
+                        sum += counts[i];
+                    }
+                    for &pair in pairs.iter() {
+                        let digit = ((pair.0 >> shift) & 0xff) as usize;
+                        aux[offsets[digit]] = pair;
+                        offsets[digit] += 1;
+                    }
+                    std::mem::swap(pairs, &mut aux);
+                }
+            }
+        }
+    };
+}
+
+impl_radix_key!(u16);
+impl_radix_key!(u32);
+impl_radix_key!(u64);
+
 pub fn compare_typed_array_elements(
     cx: Context,
     v1: Handle<Value>,
