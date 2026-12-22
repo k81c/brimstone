@@ -2080,3 +2080,79 @@ Remaining: lazy frame materialization, tail-call frame reuse,
 construct chaining, multi-entry polymorphic chain slots (today
 tombstoned), nested (helper-depth) callback entry, exception/
 generator resume entry, getter/forEach micro regression.
+
+## Round C3 integrated: register cache generalization (2026-12-22, local unpushed)
+
+Survey item 6 implemented. One loop per body (innermost qualifying
+backedge, body 2..=64 instructions, no entry/OSR/outside jump into
+the interior) keeps loop-carried slots in registers behind an entry
+guard at the head that backedges and internal continue edges skip
+(head budget charge moved onto the fused relational / plain jump /
+branch charge stub): SMI payloads and read-only pointers in
+RSI/RDI/RBP/R15/R11, doubles in XMM3/XMM4 (further double
+candidates stay slot-based behind the same guard), and a dense
+length+elements hoist (both sites on one read-only object slot;
+guard checks array kind, dense props kind, length <= i32::MAX;
+element site bounds/hole-checks and exits the segment on miss).
+Frame slots stay authoritative: cached writes write through, so
+exits, helpers, GC rooting, and the interpreter always see exact
+values; cold helper resumes inside the body reload and revalidate
+every cache register from its slot (helper JS mutation, mapped
+arguments, array grow/shrink/hole/map-mode change, GC movement),
+exiting at the successor on failure. Delayed double
+canonicalization escapes are unchanged (hoist sites are not
+escapes: no helper/JS, no slot observation); numeric miss resume
+stays excluded inside the loop. Body whitelist is the
+helper-free-hot-path routes (Mov/Immediate/Literal/bitwise/IncDec/
+AddSub/Mul/Relational/Compare/StrictCompare/LogNot/Branch/Jump/
+CheckEmpty/Div/Rem/LoadConstant/dense length+element); calls,
+stores, and generic property access disqualify. Emission inside
+the body is manual (Codegen::A) so stencils cannot clobber R11.
+The pinned prologue now also saves RBP/RSI/RDI/R15 (104-byte
+frame, unwind info and persistent-cache ABI version 6 updated;
+BRIMSTONE_JIT_REGCACHE=0 kill switch, in the cache key).
+Classification: SMI candidates need SMI-only writes and no
+double-operand numeric write; double candidates need every
+numeric write to take the double path in emission (simulated
+double/number/const facts, incl. the new number_known temp fact
+and fact-preserving LoadConstant/LoadFromScope); ambiguous
+accumulators prefer SMI only with integer-domain evidence
+(bitwise/rem/strict-compare/length/element operand, IncDec),
+else double. Block-local facts: dense length register, element
+bits in R8 for the immediate consumer, Rem payload in R9D, and
+literal bits for strict/loose literal compares. Guard failure
+exits the segment at the head (previous SMI-contract/double-loop
+precedent): an accumulator crossing SMI->double, a double-entry
+accumulator with integer evidence, or a non-dense array therefore
+degrades to interpreter execution of that loop, correct but slow;
+this is the main known risk.
+
+Numbers (interleaved A/B vs parent 581c6f28 binary, non-PGO,
+5 rounds, checksums match): bench TOTAL jit best 356 -> 276,
+median 359 -> 278 (-22%); arraySum 31 -> 11, doubleMath 53 -> 30,
+intLoop 27 -> 21, compareLoop 37 -> 21, bitwise 25 -> 15,
+nestedLoop 13 -> 8; fib 12-13 -> 14 and propRead 20 -> 21
+(+1ms, wider prologue), rest flat. Realworld TOTAL noisy:
+best 1164 -> 1175 / median 1582 -> 1413 in the same session
+(earlier 3-round run best 1178 -> 1155); treeTraversal,
+numberFormat, callbackPipeline improve, mapSetOps +3% best,
+rest within noise. Prologue-only change measured bench TOTAL
+flat (352) before the cache landed.
+
+Tests: 124/124 JIT integration + 24/24 core JIT unit.
+micro/regcache_correct.js (multi-slot SMI, SMI->double crossing,
+induction near i32 max, guard-fail bounds, string accumulator,
+double/-0/NaN, dense holes/double elements/getter, valueOf
+length mutation and growth during cold resume, arguments
+aliasing, pointer strict-compare, compareLoop shape, bitwise,
+nested, continue/break, GC churn) ok interp/jit/GC-stress/
+direct-GC-stress/4MB heap/kill-switch; all 27 *_correct micros
+ok under --jit, --jit-gc-stress, --jit-direct-gc-stress.
+Windows msvc type-check passes incl. tests (link/runtime
+unverified).
+
+Remaining: length-only/element-only hoist, block-local cache
+beyond the current facts, call/store loops, guard-fail
+degradation for type-crossing accumulators (recompile without
+the cache on repeated guard exits), second cache loop per body,
+fib/propRead prologue cost.
