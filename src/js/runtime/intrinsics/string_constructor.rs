@@ -161,7 +161,13 @@ impl StringConstructor {
             return Ok(cx.names.empty_string().as_string().as_value());
         }
 
-        let mut result = cx.names.empty_string.as_string().to_handle();
+        // Segmented builder: collect literals/substitutions in
+        // spec order (getters/ToString may run user code), with
+        // the running-length check preserving RangeError timing,
+        // then build one flat string. Each segment is rooted in
+        // its own handle slot.
+        let mut segments: Vec<Handle<StringValue>> = Vec::new();
+        let mut total: u64 = 0;
         let mut next_index = 0;
 
         // Key is shared between iterations
@@ -172,18 +178,24 @@ impl StringConstructor {
 
             let next_literal_value = get(cx, literals, key)?;
             let next_literal_string = to_string(cx, next_literal_value)?;
-
-            result = StringValue::concat(cx, result, next_literal_string)?;
+            total = total.saturating_add(u64::from(next_literal_string.len()));
+            if total > u64::from(crate::common::constants::MAX_STRING_LENGTH) {
+                return crate::runtime::string_value::string_exceeds_max_length_error(cx);
+            }
+            segments.push((*next_literal_string).to_handle());
 
             if next_index + 1 == literal_count {
-                return Ok(result.as_value());
+                return Ok(StringValue::concat_all(cx, &segments)?.as_value());
             }
 
             if next_index < substitution_count as u64 {
                 let substitution_arg = arguments.get(cx, next_index as usize + 1);
                 let next_substitution = to_string(cx, substitution_arg)?;
-
-                result = StringValue::concat(cx, result, next_substitution)?;
+                total = total.saturating_add(u64::from(next_substitution.len()));
+                if total > u64::from(crate::common::constants::MAX_STRING_LENGTH) {
+                    return crate::runtime::string_value::string_exceeds_max_length_error(cx);
+                }
+                segments.push((*next_substitution).to_handle());
             }
 
             next_index += 1;

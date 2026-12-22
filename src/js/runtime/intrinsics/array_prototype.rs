@@ -809,14 +809,32 @@ impl ArrayPrototype {
             }
         }
 
-        let mut joined = cx.names.empty_string().as_string();
+        // Segmented builder: collect element strings in spec
+        // order (getters/ToString may run user code and mutate
+        // the array), checking the running length so the
+        // maximum-length RangeError fires at the same point the
+        // incremental concat would have thrown, then build one
+        // flat string instead of a rope chain.
+        let mut segments: Vec<Handle<StringValue>> = Vec::new();
+        let mut total: u64 = 0;
+        let push_segment = |segments: &mut Vec<Handle<StringValue>>,
+                                total: &mut u64,
+                                segment: Handle<StringValue>|
+         -> EvalResult<()> {
+            *total = total.saturating_add(u64::from(segment.len()));
+            if *total > u64::from(crate::common::constants::MAX_STRING_LENGTH) {
+                return crate::runtime::string_value::string_exceeds_max_length_error(cx);
+            }
+            segments.push(segment);
+            Ok(())
+        };
 
         // Property key is shared between iterations
         let mut key = PropertyKey::uninit().to_handle(cx);
 
         for i in 0..length {
             if i > 0 {
-                joined = StringValue::concat(cx, joined, separator)?;
+                push_segment(&mut segments, &mut total, separator)?;
             }
 
             key.replace(PropertyKey::from_u64(cx, i)?);
@@ -824,11 +842,11 @@ impl ArrayPrototype {
 
             if !element.is_nullish() {
                 let next = to_string(cx, element)?;
-                joined = StringValue::concat(cx, joined, next)?;
+                push_segment(&mut segments, &mut total, next)?;
             }
         }
 
-        Ok(joined.as_value())
+        Ok(StringValue::concat_all(cx, &segments)?.as_value())
     }}
 
     runtime_fn! {

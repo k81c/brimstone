@@ -245,7 +245,6 @@ impl RegExpPrototype {
                     let match_bounds = match_.full_capture();
                     string_value
                         .substring(cx, match_bounds.start, match_bounds.end)?
-                        .as_string()
                 }
                 ExecResult::Object(exec_result) => {
                     let zero_key = PropertyKey::array_index_handle(cx, 0)?;
@@ -419,8 +418,7 @@ impl RegExpPrototype {
             // Add unchanged part between matches, then replacement for match
             if matched_position >= next_source_position {
                 let unchanged_part = target_string
-                    .substring(cx, next_source_position, matched_position)?
-                    .as_string();
+                    .substring(cx, next_source_position, matched_position)?;
 
                 string_parts.push(unchanged_part);
                 string_parts.push(replacement_string);
@@ -432,8 +430,7 @@ impl RegExpPrototype {
         // Add remaining portion of string
         if next_source_position < target_string.len() {
             let remaining_string = target_string
-                .substring(cx, next_source_position, target_string.len())?
-                .as_string();
+                .substring(cx, next_source_position, target_string.len())?;
             string_parts.push(remaining_string);
         }
 
@@ -614,7 +611,7 @@ impl RegExpPrototype {
             }
 
             // Add portion of the string since the last match to the result array
-            let match_slice = string_value.substring(cx, p, q)?.as_string();
+            let match_slice = string_value.substring(cx, p, q)?;
 
             key.replace(PropertyKey::array_index(cx, array_length)?);
             create_data_property_or_throw(cx, result_array, key, match_slice.into())?;
@@ -649,7 +646,6 @@ impl RegExpPrototype {
                             None => cx.undefined(),
                             Some(capture) => string_value
                                 .substring(cx, capture.start, capture.end)?
-                                .as_string()
                                 .into(),
                         };
 
@@ -673,7 +669,7 @@ impl RegExpPrototype {
         }
 
         // Add remaining portion of the original string to the result array
-        let remaining_string = string_value.substring(cx, p, size)?.as_string();
+        let remaining_string = string_value.substring(cx, p, size)?;
         key.replace(PropertyKey::array_index(cx, array_length)?);
         create_data_property_or_throw(cx, result_array, key, remaining_string.into())?;
 
@@ -924,8 +920,7 @@ fn replacement_for_raw_match(
 
     // Extract the matched string
     let matched_string = target_string
-        .substring(cx, full_capture.start, full_capture.end)?
-        .as_string();
+        .substring(cx, full_capture.start, full_capture.end)?;
 
     // Extract the position of the matched string
     let matched_position = full_capture.start;
@@ -944,7 +939,6 @@ fn replacement_for_raw_match(
                     None => cx.undefined(),
                     Some(capture) => target_string
                         .substring(cx, capture.start, capture.end)?
-                        .as_string()
                         .into(),
                 };
                 replacer_args.push(capture_value);
@@ -975,8 +969,7 @@ fn replacement_for_raw_match(
                     {
                         Some(
                             target_string
-                                .substring(cx, capture.start, capture.end)?
-                                .as_string(),
+                                .substring(cx, capture.start, capture.end)?,
                         )
                     }
                     _ => None,
@@ -1306,7 +1299,6 @@ fn build_match_object(
         let captured_value = if let Some(capture) = capture {
             string_value
                 .substring(cx, capture.start, capture.end)?
-                .as_string()
                 .into()
         } else {
             cx.undefined()

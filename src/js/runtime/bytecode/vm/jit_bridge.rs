@@ -1445,11 +1445,23 @@ unsafe extern "win64" fn jit_get_index_or_string<const STATS: bool, const STRING
         let string = receiver.as_string();
         let index = key_value.as_smi();
         if index >= 0 && (index as u32) < string.len() {
-            if let Some(flat) = string.as_flat_if_available() {
+            // Flat and sliced strings read in O(1); concat ropes
+            // miss (small ropes flatten on charCodeAt access and
+            // then qualify through forwarding).
+            let unit = if let Some(flat) = string.as_flat_if_available() {
+                Some(flat.code_unit_at(index as u32))
+            } else if string.as_sliced_opt().is_some() {
+                Some(crate::runtime::string_value::string_code_unit_at(
+                    string,
+                    index as u32,
+                ))
+            } else {
+                None
+            };
+            if let Some(unit) = unit {
                 let value = if string.len() == 1 {
                     Some(receiver)
                 } else {
-                    let unit = flat.code_unit_at(index as u32);
                     state
                         .jit
                         .string_units
@@ -2059,13 +2071,10 @@ unsafe extern "win64" fn jit_strict_compare(vm: *mut VM, dest: i32, operands: u6
         false
     } else {
         if left.as_raw_bits() != right.as_raw_bits() {
-            // Comparing distinct BigInts through the shared routine copies
-            // their digits. String comparisons there require flat inputs.
-            if (left.is_bigint() && right.is_bigint())
-                || (left.is_string()
-                    && right.is_string()
-                    && (!left.as_string().is_flat() || !right.as_string().is_flat()))
-            {
+            // Comparing distinct BigInts through the shared routine
+            // copies their digits. Strings compare through the
+            // concat/sliced accessor without flattening.
+            if left.is_bigint() && right.is_bigint() {
                 return 0;
             }
         }
@@ -7132,38 +7141,54 @@ fn jit_string_literal_execute(
             } else if text_flat.width() == StringWidth::OneByte
                 && replacement_flat.width() == StringWidth::OneByte
             {
-                let text = text_flat.as_one_byte_slice();
-                let replacement = replacement_flat.as_one_byte_slice();
-                let mut buf: Vec<u8> = Vec::with_capacity(
-                    text_len + positions.len() * replacement.len(),
-                );
-                let mut last = 0;
-                for &pos in &positions {
-                    buf.extend_from_slice(&text[last..pos]);
-                    buf.extend_from_slice(replacement);
-                    last = pos + pat_len;
-                }
-                buf.extend_from_slice(&text[last..]);
-                FlatString::from_one_byte_slice(cx, &buf)
-                    .ok()
-                    .map(|flat| Value::from(flat.as_string()))?
+                // Segmented builder: fill the result in place;
+                // source handles are re-derived after allocation.
+                let result_len =
+                    text_len - positions.len() * pat_len
+                        + positions.len() * replacement_flat.len() as usize;
+                FlatString::build_one_byte(cx, result_len as u32, |dest| {
+                    let text = text_flat.as_one_byte_slice();
+                    let replacement = replacement_flat.as_one_byte_slice();
+                    let mut index = 0usize;
+                    let mut last = 0usize;
+                    for &pos in &positions {
+                        dest[index..index + (pos - last)]
+                            .copy_from_slice(&text[last..pos]);
+                        index += pos - last;
+                        dest[index..index + replacement.len()]
+                            .copy_from_slice(replacement);
+                        index += replacement.len();
+                        last = pos + pat_len;
+                    }
+                    dest[index..].copy_from_slice(&text[last..]);
+                })
+                .ok()
+                .map(|flat| *flat.as_value())?
             } else {
-                let replacement: Vec<u16> = (0..replacement_flat.len())
-                    .map(|i| replacement_flat.code_unit_at(i))
-                    .collect();
-                let mut buf: Vec<u16> =
-                    Vec::with_capacity(text_len + positions.len() * replacement.len());
-                let mut last = 0;
-                for &pos in &positions {
-                    buf.extend((last..pos).map(|i| text_flat.code_unit_at(i as u32)));
-                    buf.extend_from_slice(&replacement);
-                    last = pos + pat_len;
-                }
-                buf.extend((last..text_len).map(|i| text_flat.code_unit_at(i as u32)));
-                let code_points: Vec<u32> = buf.iter().map(|&unit| unit as u32).collect();
-                FlatString::from_code_points(cx, &code_points)
-                    .ok()
-                    .map(|flat| *flat.as_value())?
+                let result_len =
+                    text_len - positions.len() * pat_len
+                        + positions.len() * replacement_flat.len() as usize;
+                FlatString::build_two_byte(cx, result_len as u32, |dest| {
+                    let mut index = 0usize;
+                    let mut last = 0usize;
+                    for &pos in &positions {
+                        for i in last..pos {
+                            dest[index] = text_flat.code_unit_at(i as u32);
+                            index += 1;
+                        }
+                        for i in 0..replacement_flat.len() {
+                            dest[index] = replacement_flat.code_unit_at(i);
+                            index += 1;
+                        }
+                        last = pos + pat_len;
+                    }
+                    for i in last..text_len {
+                        dest[index] = text_flat.code_unit_at(i as u32);
+                        index += 1;
+                    }
+                })
+                .ok()
+                .map(|flat| *flat.as_value())?
             }
         }
     };
@@ -7513,7 +7538,7 @@ fn jit_regexp_op_inner(
                 } else {
                     // text_flat is behind a handle, so it stays
                     // valid across the substring allocation.
-                    *text_flat.substring(cx, start, end).ok()?.as_value()
+                    *text_flat.substring_string(cx, start, end).ok()?.as_value()
                 };
                 let mut dense = array.array_properties().as_dense_opt()?;
                 dense.set_unchecked(index as u32, piece);
@@ -7573,12 +7598,9 @@ fn jit_regexp_op_inner(
             if matches.is_empty() {
                 return Some(*text_handle);
             }
-            // Build the result in one flat allocation from the
-            // flat text/replacement code units: no per-part
-            // substring strings and no concat rope nodes. Both
-            // flats are behind handles; the byte/unit buffer is
-            // fully copied before the single allocation, so no
-            // raw pointer crosses it.
+            // Segmented builder: one flat allocation filled in
+            // place from the handle-rooted text/replacement; no
+            // per-part substrings, rope nodes, or temporary buffer.
             use crate::common::string::StringWidth;
             use crate::runtime::string_value::FlatString;
             let result_len =
@@ -7586,29 +7608,46 @@ fn jit_regexp_op_inner(
             if text_flat.width() == StringWidth::OneByte
                 && replacement.width() == StringWidth::OneByte
             {
-                let text_units = text_flat.as_one_byte_slice();
-                let replacement_units = replacement.as_one_byte_slice();
-                let mut buf: Vec<u8> = Vec::with_capacity(result_len);
-                let mut last = 0usize;
-                for &(start, end) in &matches {
-                    buf.extend_from_slice(&text_units[last..start as usize]);
-                    buf.extend_from_slice(replacement_units);
-                    last = end as usize;
-                }
-                buf.extend_from_slice(&text_units[last..]);
-                let result = FlatString::from_one_byte_slice(cx, &buf).ok()?;
-                Some(Value::from(result.as_string()))
+                let result = FlatString::build_one_byte(cx, result_len as u32, |dest| {
+                    let text_units = text_flat.as_one_byte_slice();
+                    let replacement_units = replacement.as_one_byte_slice();
+                    let mut index = 0usize;
+                    let mut last = 0usize;
+                    for &(start, end) in &matches {
+                        let start = start as usize;
+                        dest[index..index + (start - last)]
+                            .copy_from_slice(&text_units[last..start]);
+                        index += start - last;
+                        dest[index..index + replacement_units.len()]
+                            .copy_from_slice(replacement_units);
+                        index += replacement_units.len();
+                        last = end as usize;
+                    }
+                    dest[index..].copy_from_slice(&text_units[last..]);
+                })
+                .ok()?;
+                Some(*result.as_value())
             } else {
-                let mut buf: Vec<u16> = Vec::with_capacity(result_len);
-                let mut last = 0u32;
-                for &(start, end) in &matches {
-                    buf.extend((last..start).map(|i| text_flat.code_unit_at(i)));
-                    buf.extend((0..replacement.len()).map(|i| replacement.code_unit_at(i)));
-                    last = end;
-                }
-                buf.extend((last..text_len).map(|i| text_flat.code_unit_at(i)));
-                let code_points: Vec<u32> = buf.iter().map(|&unit| unit as u32).collect();
-                let result = FlatString::from_code_points(cx, &code_points).ok()?;
+                let result = FlatString::build_two_byte(cx, result_len as u32, |dest| {
+                    let mut index = 0usize;
+                    let mut last = 0u32;
+                    for &(start, end) in &matches {
+                        for i in last..start {
+                            dest[index] = text_flat.code_unit_at(i);
+                            index += 1;
+                        }
+                        for i in 0..replacement.len() {
+                            dest[index] = replacement.code_unit_at(i);
+                            index += 1;
+                        }
+                        last = end;
+                    }
+                    for i in last..text_len {
+                        dest[index] = text_flat.code_unit_at(i);
+                        index += 1;
+                    }
+                })
+                .ok()?;
                 Some(*result.as_value())
             }
         }
@@ -7683,9 +7722,8 @@ fn jit_build_match_object(
                 // text_flat is behind a handle, so it stays valid
                 // across the substring allocation.
                 text_flat
-                    .substring(cx, capture.start, capture.end)
+                    .substring_string(cx, capture.start, capture.end)
                     .ok()?
-                    .as_string()
                     .into()
             }
         } else {
@@ -8438,7 +8476,6 @@ fn jit_split_op(
     has_limit: bool,
 ) -> Option<Value> {
     use crate::common::string::StringWidth;
-    use crate::runtime::string_value::FlatString;
     let cx = vm.cx();
     handle_scope_guard!(cx);
     if !receiver.is_string() {
@@ -8537,16 +8574,16 @@ fn jit_split_op(
             *cx.names.empty_string().as_string().as_value()
         } else if start == 0 && end == text_len {
             *text.as_value()
-        } else if text.width() == StringWidth::OneByte {
-            // Go through the rooted text handle: borrowing a slice
-            // of the text across the substring allocation is unsafe
-            // because that allocation may GC and move the text,
-            // leaving the slice pointing into the old semispace.
-            let substring = text.substring(cx, start, end).ok()?;
-            *substring.as_value()
         } else {
-            let substring = text.substring(cx, start, end).ok()?;
-            *substring.as_value()
+            // Sliced-string policy applies (long pieces share the
+            // text storage); short pieces copy directly. The
+            // rooted text handle keeps the parent valid across
+            // the allocation.
+            if end - start < 16 {
+                *text.substring(cx, start, end).ok()?.as_value()
+            } else {
+                *text.substring_string(cx, start, end).ok()?.as_value()
+            }
         };
         // Substring allocation may GC; re-fetch dense storage
         // through the rooted array handle each iteration.
@@ -8574,12 +8611,16 @@ fn jit_join_op(
     if !crate::runtime::array_object::is_fast_dense_array(object) {
         return None;
     }
-    // Flat separator only; a concat separator (rare) and coercions
-    // stay generic. The comma name is interned flat.
-    let separator = if !has_separator || separator.is_undefined() {
-        cx.names.comma().as_string().as_flat_if_available()?
+    // Root receiver and separator: the result allocation may GC
+    // and move both, and the fill pass re-derives everything from
+    // these handles. Any string representation is accepted for
+    // the separator and elements (rope/sliced pieces are copied
+    // in place); coercions stay generic.
+    let receiver_handle = receiver.to_handle(cx);
+    let separator_handle = if !has_separator || separator.is_undefined() {
+        cx.names.comma().as_string()
     } else if separator.is_string() {
-        separator.as_string().as_flat_if_available()?
+        separator.to_handle(cx).as_string()
     } else {
         return None;
     };
@@ -8588,104 +8629,196 @@ fn jit_join_op(
     if length == 0 {
         return Some(*cx.names.empty_string().as_string().as_value());
     }
-    // Segments borrow flat element strings directly: elements are
-    // rooted by the receiver array (itself rooted in the caller
-    // frame) and nothing allocates on the GC heap until the final
-    // result string, so the pointers cannot move. Concat elements
-    // miss to the generic lazy concat chain.
-    enum Segment {
-        Flat(crate::runtime::HeapPtr<FlatString>),
-        Owned(String),
-        Static(&'static str),
-        Empty,
+    if length == 1 {
+        let element = dense.get_unchecked(0);
+        if element.is_string() {
+            // Single element: the joined string is the element.
+            return Some(element);
+        }
     }
-    let mut segments: Vec<Segment> = Vec::with_capacity(length as usize);
-    let mut total: u64 = u64::from(separator.len()) * u64::from(length - 1);
-    let mut two_byte = separator.width() == StringWidth::TwoByte;
+    // Validation pass: nothing allocates, so the dense pointer
+    // stays valid. Computes total length and result width.
+    let mut total: u64 = u64::from(separator_handle.len()) * u64::from(length - 1);
+    let mut two_byte = separator_handle.width() == StringWidth::TwoByte;
+    // Formatted number segments, computed once in validation and
+    // reused by the fill pass (formatting twice taxed numeric
+    // joins). None for string/nullish elements.
+    let mut formatted: Vec<Option<String>> = Vec::with_capacity(length as usize);
     for index in 0..length {
-        // Nothing allocates in this loop, so the dense pointer stays
-        // valid.
         let element = dense.get_unchecked(index);
-        let segment = if element.is_nullish() {
-            Segment::Empty
+        if element.is_nullish() || element.is_empty() {
+            // Empty segment. Holes miss: the prototype may supply
+            // a value, which only the generic path observes.
+            if element.is_empty() {
+                return None;
+            }
+            formatted.push(None);
         } else if element.is_string() {
-            let flat = element.as_string().as_flat_if_available()?;
-            two_byte |= flat.width() == StringWidth::TwoByte;
-            total += u64::from(flat.len());
-            Segment::Flat(flat)
+            let string = element.as_string();
+            two_byte |= string.width() == StringWidth::TwoByte;
+            total += u64::from(string.len());
+            formatted.push(None);
         } else if element.is_bool() {
-            let text = if element.as_bool() { "true" } else { "false" };
-            total += text.len() as u64;
-            Segment::Static(text)
+            total += if element.as_bool() { 4 } else { 5 };
+            formatted.push(None);
         } else if element.is_smi() {
             let text = element.as_smi().to_string();
             total += text.len() as u64;
-            Segment::Owned(text)
+            formatted.push(Some(text));
         } else if element.is_number() {
             let text = number_to_string(element.as_number());
             total += text.len() as u64;
-            Segment::Owned(text)
+            formatted.push(Some(text));
         } else {
-            // Holes (empty), objects (toString), bigint, symbol:
-            // generic path observes them exactly.
+            // Objects (toString), bigint, symbol: generic path.
             return None;
-        };
-        segments.push(segment);
+        }
         if total > (1 << 23) {
-            // Very large results stay with the lazy concat chain
-            // instead of one eager buffer.
+            // Very large results stay with the generic segmented
+            // builder instead of one eager buffer here.
             return None;
         }
     }
-    if length == 1 {
-        if let Segment::Flat(flat) = &segments[0] {
-            return Some(Value::from(flat.as_string()));
-        }
-    }
+    // Segmented builder: one flat allocation, filled in place.
+    // The fill pass re-walks the (rooted) dense array; no user
+    // code ran since validation and the allocation cannot mutate
+    // the array, so every element still matches its validated
+    // kind. Nothing allocates on the GC heap while filling.
+    let total = total as u32;
     let result = if !two_byte {
-        let mut buf: Vec<u8> = Vec::with_capacity(total as usize);
-        for (index, segment) in segments.iter().enumerate() {
-            if index > 0 {
-                buf.extend_from_slice(separator.as_one_byte_slice());
+        FlatString::build_one_byte(cx, total, |dest| {
+            let mut index = 0usize;
+            let dense = receiver_handle
+                .as_object()
+                .array_properties()
+                .as_dense_opt()
+                .expect("validated dense array");
+            for i in 0..length {
+                if i > 0 {
+                    index = copy_pieces_one_byte(dest, index, *separator_handle);
+                }
+                let element = dense.get_unchecked(i);
+                if element.is_string() {
+                    index = copy_pieces_one_byte(dest, index, element.as_string());
+                } else if element.is_bool() {
+                    let text: &[u8] = if element.as_bool() { b"true" } else { b"false" };
+                    dest[index..index + text.len()].copy_from_slice(text);
+                    index += text.len();
+                } else if let Some(text) = &formatted[i as usize] {
+                    dest[index..index + text.len()].copy_from_slice(text.as_bytes());
+                    index += text.len();
+                }
             }
-            match segment {
-                Segment::Flat(flat) => buf.extend_from_slice(flat.as_one_byte_slice()),
-                Segment::Owned(text) => buf.extend_from_slice(text.as_bytes()),
-                Segment::Static(text) => buf.extend_from_slice(text.as_bytes()),
-                Segment::Empty => {}
-            }
-        }
-        let flat = FlatString::from_one_byte_slice(cx, &buf).ok()?;
-        Value::from(flat.as_string())
+            debug_assert_eq!(index, dest.len());
+        })
+        .ok()?
     } else {
-        let mut buf: Vec<u16> = Vec::with_capacity(total as usize);
-        let mut push_flat = |buf: &mut Vec<u16>, flat: &crate::runtime::HeapPtr<FlatString>| {
-            if flat.width() == StringWidth::OneByte {
-                buf.extend(flat.as_one_byte_slice().iter().map(|&byte| u16::from(byte)));
-            } else {
-                buf.extend_from_slice(flat.as_two_byte_slice());
-            }
-        };
-        for (index, segment) in segments.iter().enumerate() {
-            if index > 0 {
-                push_flat(&mut buf, &separator);
-            }
-            match segment {
-                Segment::Flat(flat) => push_flat(&mut buf, flat),
-                Segment::Owned(text) => {
-                    buf.extend(text.bytes().map(u16::from));
+        FlatString::build_two_byte(cx, total, |dest| {
+            let mut index = 0usize;
+            let dense = receiver_handle
+                .as_object()
+                .array_properties()
+                .as_dense_opt()
+                .expect("validated dense array");
+            for i in 0..length {
+                if i > 0 {
+                    index = copy_pieces_two_byte(dest, index, *separator_handle);
                 }
-                Segment::Static(text) => {
-                    buf.extend(text.bytes().map(u16::from));
+                let element = dense.get_unchecked(i);
+                if element.is_string() {
+                    index = copy_pieces_two_byte(dest, index, element.as_string());
+                } else if element.is_bool() {
+                    let text: &[u8] = if element.as_bool() { b"true" } else { b"false" };
+                    for &byte in text {
+                        dest[index] = u16::from(byte);
+                        index += 1;
+                    }
+                } else if let Some(text) = &formatted[i as usize] {
+                    for byte in text.bytes() {
+                        dest[index] = u16::from(byte);
+                        index += 1;
+                    }
                 }
-                Segment::Empty => {}
+            }
+            debug_assert_eq!(index, dest.len());
+        })
+        .ok()?
+    };
+    Some(*result.as_value())
+}
+
+/// Copy a one-byte string's pieces into a one-byte destination.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn copy_pieces_one_byte(
+    dest: &mut [u8],
+    mut index: usize,
+    string: crate::runtime::HeapPtr<crate::runtime::string_value::StringValue>,
+) -> usize {
+    if let Some(flat) = string.as_flat_if_available() {
+        let segment = flat.as_one_byte_slice();
+        dest[index..index + segment.len()].copy_from_slice(segment);
+        return index + segment.len();
+    }
+    for (flat, start, piece_len) in
+        crate::runtime::string_value::StringPieces::new(string)
+    {
+        let start = start as usize;
+        let piece_len = piece_len as usize;
+        dest[index..index + piece_len]
+            .copy_from_slice(&flat.as_one_byte_slice()[start..start + piece_len]);
+        index += piece_len;
+    }
+    index
+}
+
+/// Copy a string's pieces into a two-byte destination, widening
+/// one-byte pieces.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn copy_pieces_two_byte(
+    dest: &mut [u16],
+    mut index: usize,
+    string: crate::runtime::HeapPtr<crate::runtime::string_value::StringValue>,
+) -> usize {
+    use crate::common::string::StringWidth;
+    if let Some(flat) = string.as_flat_if_available() {
+        match flat.width() {
+            StringWidth::OneByte => {
+                for (dest, &byte) in dest[index..index + flat.len() as usize]
+                    .iter_mut()
+                    .zip(flat.as_one_byte_slice())
+                {
+                    *dest = u16::from(byte);
+                }
+            }
+            StringWidth::TwoByte => {
+                let segment = flat.as_two_byte_slice();
+                dest[index..index + segment.len()].copy_from_slice(segment);
             }
         }
-        let code_points: Vec<u32> = buf.iter().map(|&unit| u32::from(unit)).collect();
-        let flat = FlatString::from_code_points(cx, &code_points).ok()?;
-        *flat.as_value()
-    };
-    Some(result)
+        return index + flat.len() as usize;
+    }
+    for (flat, start, piece_len) in
+        crate::runtime::string_value::StringPieces::new(string)
+    {
+        let start = start as usize;
+        let piece_len = piece_len as usize;
+        match flat.width() {
+            StringWidth::OneByte => {
+                for (dest, &byte) in dest[index..index + piece_len]
+                    .iter_mut()
+                    .zip(&flat.as_one_byte_slice()[start..start + piece_len])
+                {
+                    *dest = u16::from(byte);
+                }
+            }
+            StringWidth::TwoByte => {
+                dest[index..index + piece_len]
+                    .copy_from_slice(&flat.as_two_byte_slice()[start..start + piece_len]);
+            }
+        }
+        index += piece_len;
+    }
+    index
 }
 
 /// Object.values/keys/entries fast path (bit 28 ops 3/4/5):
@@ -9090,7 +9223,14 @@ fn jit_try_char_code_at<W: Width>(
     if index >= string.len() {
         return false;
     }
-    let Some(flat) = string.as_flat_if_available() else {
+    // Flat and sliced receivers qualify (generated code reads
+    // both); concat ropes stay generic, where small ropes flatten
+    // on access and qualify through forwarding next time.
+    let code_unit = if let Some(flat) = string.as_flat_if_available() {
+        flat.code_unit_at(index)
+    } else if string.as_sliced_opt().is_some() {
+        crate::runtime::string_value::string_code_unit_at(string, index)
+    } else {
         return false;
     };
     if !is_builtin_function(
@@ -9101,7 +9241,7 @@ fn jit_try_char_code_at<W: Width>(
         return false;
     }
     // Fill the inline cache keyed by this call site; generated code
-    // revalidates method identity, receiver flatness, and bounds.
+    // revalidates method identity, receiver representation, and bounds.
     if code_id < 0xff_ffff {
         let slot = super::jit_state::ic_slot(code_id, pc as usize);
         vm.jit.ic_table[slot] = super::jit_state::IcEntry {
@@ -9113,7 +9253,6 @@ fn jit_try_char_code_at<W: Width>(
             _pad: 0,
         };
     }
-    let code_unit = flat.code_unit_at(index);
     vm.write_register(instr.dest(), Value::smi(i32::from(code_unit)));
     if vm.jit.stats_enabled {
         vm.jit.backoff_stats.native_char_code_at_hits += 1;

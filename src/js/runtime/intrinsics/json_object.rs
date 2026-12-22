@@ -204,7 +204,7 @@ impl JSONObject {
             if space_string.len() <= 10 {
                 space_string.to_wtf8_string()?
             } else {
-                space_string.substring(cx, 0, 10)?.to_wtf8_string()
+                space_string.substring(cx, 0, 10)?.to_wtf8_string()?
             }
         } else {
             Wtf8String::new()

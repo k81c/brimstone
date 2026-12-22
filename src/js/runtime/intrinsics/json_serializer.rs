@@ -16,7 +16,7 @@ use crate::{
         error::type_error,
         get,
         object_value::ObjectValue,
-        string_value::{FlatString, StringValue},
+        string_value::{FlatString, StringPieces, StringValue},
         to_string,
         type_utilities::{
             format_i128_to_string, format_number_to_string, is_array, is_callable, to_number,
@@ -803,28 +803,23 @@ fn write_json_string(builder: &mut Wtf8String, string: HeapPtr<StringValue>) -> 
 
     let mut pending_high_surrogate: Option<u16> = None;
 
-    if let Some(flat) = string.as_flat_if_available() {
-        write_flat_json_string_segment(builder, flat, &mut pending_high_surrogate);
-    } else {
-        // Iterative in-order traversal of the concat tree.
-        let mut stack = vec![string];
-        let mut segments = 0usize;
-        while let Some(current) = stack.pop() {
-            if let Some(flat) = current.as_flat_if_available() {
-                write_flat_json_string_segment(builder, flat, &mut pending_high_surrogate);
-            } else {
-                segments += 1;
-                if segments > MAX_CONCAT_SEGMENTS || stack.len() > MAX_CONCAT_SEGMENTS {
-                    builder.truncate(start_length);
-                    return false;
-                }
-                let concat = current.as_concat_opt().expect("not flat");
-                if let Some(right) = concat.right() {
-                    stack.push(right);
-                }
-                stack.push(concat.left());
-            }
+    // Piecewise over flat/concat/sliced representations; no
+    // flattening, and a surrogate pair split across pieces is
+    // combined via the pending high surrogate.
+    let mut segments = 0usize;
+    for (flat, start, len) in StringPieces::new(string) {
+        segments += 1;
+        if segments > MAX_CONCAT_SEGMENTS {
+            builder.truncate(start_length);
+            return false;
         }
+        write_flat_json_string_segment_range(
+            builder,
+            flat,
+            start as usize,
+            len as usize,
+            &mut pending_high_surrogate,
+        );
     }
 
     if let Some(high) = pending_high_surrogate {
@@ -834,9 +829,11 @@ fn write_json_string(builder: &mut Wtf8String, string: HeapPtr<StringValue>) -> 
     true
 }
 
-fn write_flat_json_string_segment(
+fn write_flat_json_string_segment_range(
     builder: &mut Wtf8String,
     flat: HeapPtr<FlatString>,
+    start: usize,
+    len: usize,
     pending_high_surrogate: &mut Option<u16>,
 ) {
     match flat.width() {
@@ -845,10 +842,14 @@ fn write_flat_json_string_segment(
             if let Some(high) = pending_high_surrogate.take() {
                 write_unicode_escape(builder, high);
             }
-            write_one_byte_json_segment(builder, flat.as_one_byte_slice());
+            write_one_byte_json_segment(builder, &flat.as_one_byte_slice()[start..start + len]);
         }
         StringWidth::TwoByte => {
-            write_two_byte_json_segment(builder, flat.as_two_byte_slice(), pending_high_surrogate);
+            write_two_byte_json_segment(
+                builder,
+                &flat.as_two_byte_slice()[start..start + len],
+                pending_high_surrogate,
+            );
         }
     }
 }

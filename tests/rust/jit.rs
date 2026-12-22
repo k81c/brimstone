@@ -8384,3 +8384,105 @@ fn elements_kind_lattice() {
         },
     );
 }
+
+#[test]
+fn string_representation_segmented_sliced_concat_accessor() {
+    // Segmented builder (join/concat/replace/String.raw), sliced
+    // strings (nested, two-byte, astral, lone surrogates), and
+    // concat/sliced accessors (charCodeAt/codePointAt/equals/
+    // compare without flattening) must be representation-exact:
+    // identity unobservable, aliasing never mutated, surrogate
+    // pairs split across segments/slices preserved.
+    let script = r##"
+        function eq(a, b, what) {
+            if (a !== b) throw Error(what + ": " + a + " !== " + b);
+        }
+        const parent = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        const slice = parent.slice(10, 49);
+        eq(slice, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLM", "slice");
+        eq(slice.slice(5, 30), "fghijklmnopqrstuvwxyzABCD", "nested slice");
+        eq(slice.charCodeAt(0), 97, "slice charCodeAt");
+        eq(slice[38], "M", "slice index");
+        const uni = "αβγδεζηθικλμνξοπρστυφχψωαβγδεζηθικλμνξοπρστυφχψω";
+        eq(uni.slice(5, 35), uni.substring(5, 35), "two-byte slice");
+        const astral = "a😀b😀c😀d😀e😀f😀g😀h😀i😀j😀k😀l😀m😀n😀o😀p";
+        const astralSlice = astral.slice(4, 34);
+        eq(astralSlice.codePointAt(0), 0x1F600, "astral slice codePointAt");
+        eq(astralSlice.charCodeAt(1), 0xDE00, "low surrogate unit");
+        const lone = "\uD800x\uDC00y\uD800\uD800z0123456789abcdefghij";
+        eq(lone.slice(0, 20), lone.substring(0, 20), "lone surrogate slice");
+        eq(("\uD83D" + "\uDE00" + "0123456789abcdefghij").codePointAt(0),
+           0x1F600, "surrogate pair across segments");
+
+        let rope = "";
+        for (let i = 0; i < 50; i++) rope += "Hello user123, age 42, from Tokyo! #7\n";
+        let rope2 = "";
+        for (let i = 0; i < 50; i++) rope2 += "Hello user123, age 42, from Tokyo! #7\n";
+        eq(rope.length, 1900, "rope length");
+        eq(rope.charCodeAt(1000), 51, "rope charCodeAt");
+        eq(rope === rope2, true, "rope equals");
+        eq(rope < rope2, false, "rope compare");
+        eq((rope + "x") > rope, true, "rope compare prefix");
+        eq(rope.startsWith("Hello user123"), true, "rope startsWith");
+        eq(rope.endsWith("#7\n"), true, "rope endsWith");
+        eq(slice.includes("xyzABC"), true, "slice includes");
+
+        let s = "start-0123456789-abcdefghij";
+        const alias = s;
+        s += "-more-and-more-and-more";
+        eq(alias, "start-0123456789-abcdefghij", "alias unchanged");
+        let t = slice;
+        const tAlias = t;
+        t += "XYZ";
+        eq(tAlias.length, 39, "slice alias unchanged");
+
+        eq(["THE", "QUICK", "BROWN"].join("-"), "THE-QUICK-BROWN", "join");
+        eq([1, 2.5, true, null, undefined, "x"].join(","), "1,2.5,true,,,x", "join mixed");
+        eq(["αβ", "γδ", "😀"].join("-"), "αβ-γδ-😀", "join two-byte");
+        eq([, ,].join("-"), "-", "join holes");
+        eq("a".concat("b", "c", 1, true), "abc1true", "String.concat");
+        eq("hello world hello".replace(/hello/g, "bye"), "bye world bye", "replace");
+        eq("hello world hello".replaceAll("hello", "bye"), "bye world bye", "replaceAll");
+        eq("αβγ αβγ".replace(/α/g, "Ω"), "Ωβγ Ωβγ", "replace two-byte");
+        eq(String.raw`a\n${1 + 1}b`, "a\\n2b", "String.raw");
+        eq("   padded string here   ".trim(), "padded string here", "trim");
+        eq("ab".repeat(10), "abababababababababab", "repeat");
+        eq(slice.toUpperCase(), "ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLM", "upper slice");
+
+        const m = new Map();
+        m.set(slice, 1);
+        m.set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLM", 2);
+        eq(m.size, 1, "map sliced key");
+        const handlers = {};
+        handlers[slice] = 99;
+        eq(handlers["abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLM"], 99, "sliced property key");
+
+        // Hot template/join/string loops so the JIT paths
+        // (chain flat accumulator, join/replace builders) run.
+        function kernel(n) {
+            let out = 0;
+            for (let k = 0; k < n; k++) {
+                const user = { name: "user" + k, age: 20 + (k % 50), city: "Tokyo" };
+                let acc = "";
+                for (let i = 0; i < 50; i++) {
+                    acc += `Hello ${user.name}, age ${user.age + i}, from ${user.city}! #${i}\n`;
+                }
+                const words = acc.split("\n")[0].split(" ");
+                out += acc.length + words.join("-").length
+                    + acc.replace(/Hello/g, "Hi").length
+                    + slice.length + rope.charCodeAt(k % 1900);
+            }
+            return out;
+        }
+        const expected = kernel(200);
+        if (!(expected > 0)) throw Error("kernel");
+        globalThis.readAfterGc = () => {
+            if (slice !== "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLM") return 0;
+            if (rope.length !== 1900 || kernel(5) <= 0) return 0;
+            return 7;
+        };
+    "##;
+    run(script, false, false);
+    run(script, true, false);
+    run(script, true, true);
+}

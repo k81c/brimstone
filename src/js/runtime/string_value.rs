@@ -50,6 +50,10 @@ enum StringKind {
     ///
     /// May only contain code units representable in a OneByte string.
     TwoByte,
+    /// A substring sharing its parent flat string's storage at an
+    /// offset. Materialized (flattened) only by operations that need
+    /// contiguous storage; accessors below read through the offset.
+    Sliced,
 }
 
 /// Layout constants for JIT generated code.
@@ -57,6 +61,16 @@ pub(crate) const STRING_LEN_OFFSET: usize = std::mem::offset_of!(StringValue, le
 pub(crate) const STRING_KIND_OFFSET: usize = std::mem::offset_of!(StringValue, kind);
 pub(crate) const STRING_KIND_ONE_BYTE: u8 = StringKind::OneByte as u8;
 pub(crate) const STRING_KIND_TWO_BYTE: u8 = StringKind::TwoByte as u8;
+pub(crate) const STRING_KIND_SLICED: u8 = StringKind::Sliced as u8;
+pub(crate) const SLICED_OFFSET_OFFSET: usize = std::mem::offset_of!(SlicedString, offset);
+pub(crate) const SLICED_PARENT_OFFSET: usize = std::mem::offset_of!(SlicedString, parent);
+/// Flatten policy bound: strings up to this length are materialized
+/// flat (segmented builder) or flattened on first random access
+/// (concat accessor), because the copy is cheaper than repeated
+/// rope descent / native fast-path misses. Larger ropes stay lazy
+/// and are read through the accessor; sliced strings are O(1)
+/// through their parent at any size and never flatten on access.
+pub(crate) const SMALL_STRING_FLATTEN_LIMIT: u32 = 1024;
 pub(crate) const FLAT_STRING_DATA_OFFSET: usize = FlatString::DATA_OFFSET;
 pub(crate) const FLAT_STRING_HASH_OFFSET: usize =
     std::mem::offset_of!(FlatStringNoInteriorMutability, hash_code);
@@ -91,20 +105,77 @@ impl StringValue {
         ConcatString::new(cx, left, right, new_len, width)
     }
 
+    /// Segmented builder: join all segments into a single flat
+    /// string with one allocation, copying each segment directly
+    /// into the result storage. This replaces a left-leaning rope
+    /// chain (one concat node per segment, plus a flattening copy
+    /// at first content access) for callers that already hold every
+    /// segment: replace/replaceAll parts, String.raw, join,
+    /// String.prototype.concat. Segment identity is unobservable,
+    /// so returning a lone segment (or the empty singleton) matches
+    /// concat semantics exactly. Concat/sliced segments are
+    /// flattened first (through their handles, so GC movement is
+    /// tracked); the result allocation happens after that, and the
+    /// copy loop itself allocates nothing, so segment pointers
+    /// cannot move while copying.
     pub fn concat_all(
         cx: Context,
         strings: &[Handle<StringValue>],
     ) -> EvalResult<Handle<StringValue>> {
-        if strings.is_empty() {
-            Ok(cx.names.empty_string().as_string())
-        } else {
-            let mut concat_string = strings[0];
-            for string in &strings[1..] {
-                concat_string = StringValue::concat(cx, concat_string, *string)?;
+        let mut total: u64 = 0;
+        let mut width = StringWidth::OneByte;
+        let mut single: Option<Handle<StringValue>> = None;
+        let mut count = 0usize;
+        for string in strings {
+            if string.is_empty() {
+                continue;
             }
-
-            Ok(concat_string)
+            count += 1;
+            single = Some(*string);
+            total = total.saturating_add(u64::from(string.len()));
+            if string.width() == StringWidth::TwoByte {
+                width = StringWidth::TwoByte;
+            }
         }
+        let total = check_string_length(cx, total)?;
+        match count {
+            0 => return Ok(cx.names.empty_string().as_string()),
+            1 => return Ok(single.unwrap()),
+            _ => {}
+        }
+        if total > SMALL_STRING_FLATTEN_LIMIT {
+            // Flatten policy: eagerly copying a large result only
+            // pays when its contents are read; length-only and
+            // further-concat uses are cheaper as a rope, and a
+            // later flatten copies once either way. (Balanced
+            // rope construction was measured slower than the
+            // left-leaning fold under copying GC, and every rope
+            // walk here is iterative, so depth is not a hazard.)
+            let mut result: Option<Handle<StringValue>> = None;
+            for string in strings {
+                if string.is_empty() {
+                    continue;
+                }
+                result = Some(match result {
+                    None => *string,
+                    Some(left) => StringValue::concat(cx, left, *string)?,
+                });
+            }
+            return Ok(result.unwrap());
+        }
+        // Allocate the result first (the only GC point), then
+        // copy each segment's pieces directly into it. Rope and
+        // sliced segments are read in place, never flattened;
+        // segment handles are re-derived after the allocation and
+        // nothing allocates while copying.
+        let result = FlatString::new_uninit(cx, total, width)?.to_handle();
+        let mut index = 0usize;
+        for string in strings {
+            index = copy_string_pieces_into(result, width, **string, index);
+        }
+        debug_assert_eq!(index, string_index_to_usize(total));
+
+        Ok(result.as_string())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -117,7 +188,7 @@ impl StringValue {
 
     #[inline]
     pub fn is_flat(&self) -> bool {
-        self.kind != StringKind::Concat
+        matches!(self.kind, StringKind::OneByte | StringKind::TwoByte)
     }
 
     /// Return the Context for this heap item. Only use when absolutely necessary - prefer to
@@ -137,10 +208,21 @@ impl HeapPtr<StringValue> {
     /// This never allocates or flattens an unprocessed concat.
     #[inline]
     pub fn as_flat_if_available(&self) -> Option<HeapPtr<FlatString>> {
-        match self.as_concat_opt() {
-            None => Some(self.as_flat()),
-            Some(concat) if concat.right.is_none() => Some(concat.left.as_flat()),
-            Some(_) => None,
+        if self.is_flat() {
+            Some(self.as_flat())
+        } else if let Some(concat) = self.as_concat_opt() {
+            if concat.right.is_none() {
+                Some(concat.left.as_flat())
+            } else {
+                None
+            }
+        } else {
+            let sliced = self.as_sliced();
+            if sliced.is_forwarded() {
+                Some(sliced.parent)
+            } else {
+                None
+            }
         }
     }
 
@@ -154,9 +236,25 @@ impl HeapPtr<StringValue> {
     }
 
     #[inline]
+    pub fn as_sliced(&self) -> HeapPtr<SlicedString> {
+        self.cast()
+    }
+
+    #[inline]
+    pub fn as_sliced_opt(&self) -> Option<HeapPtr<SlicedString>> {
+        if self.kind == StringKind::Sliced {
+            Some(self.cast())
+        } else {
+            None
+        }
+    }
+
+    #[inline]
     pub fn width(&self) -> StringWidth {
         if let Some(concat_string) = self.as_concat_opt() {
             concat_string.width()
+        } else if let Some(sliced) = self.as_sliced_opt() {
+            sliced.width
         } else {
             self.as_flat().width()
         }
@@ -167,6 +265,8 @@ impl DebugPrint for HeapPtr<StringValue> {
     fn debug_format(&self, printer: &mut DebugPrinter) {
         if let Some(concat_string) = self.as_concat_opt() {
             concat_string.debug_format(printer)
+        } else if self.as_sliced_opt().is_some() {
+            printer.write_default("SlicedString");
         } else {
             self.as_flat().debug_format(printer)
         }
@@ -189,6 +289,11 @@ impl Handle<StringValue> {
     }
 
     #[inline]
+    pub fn as_sliced_opt(&self) -> Option<HeapPtr<SlicedString>> {
+        (**self).as_sliced_opt()
+    }
+
+    #[inline]
     pub fn as_value(&self) -> Handle<Value> {
         self.cast()
     }
@@ -197,9 +302,29 @@ impl Handle<StringValue> {
     /// combined with an adjacent code unit to form a full unicode code point.
     ///
     /// Does not bounds check, so only call if index is known to be in range.
+    #[inline]
     pub fn code_unit_at(&self, index: u32) -> AllocResult<CodeUnit> {
-        let flat_string = self.flatten()?;
-        Ok(flat_string.code_unit_at(index))
+        if self.is_flat() {
+            return Ok((**self).as_flat().code_unit_at(index));
+        }
+        // Flatten policy: a small concat rope flattens on first
+        // random access (leaving forwarding), so repeated access
+        // and the JIT native charCodeAt/index fast paths hit flat
+        // storage instead of descending the rope or missing on
+        // every iteration. Large ropes and sliced strings (O(1)
+        // through the parent) read through the accessor without
+        // copying.
+        self.maybe_flatten_small_concat()?;
+        Ok(string_code_unit_at(**self, index))
+    }
+
+    fn maybe_flatten_small_concat(&self) -> AllocResult<()> {
+        if self.len() <= SMALL_STRING_FLATTEN_LIMIT
+            && self.as_concat_opt().is_some_and(|concat| concat.right.is_some())
+        {
+            self.flatten()?;
+        }
+        Ok(())
     }
 
     /// Return the unicode code point that starts with the code unit at the given index. If pointing
@@ -207,17 +332,55 @@ impl Handle<StringValue> {
     /// of that surrogate code unit.
     ///
     /// Does not bounds check, so only call if index is known to be in range.
+    #[inline]
     pub fn code_point_at(&self, index: u32) -> AllocResult<CodePoint> {
-        let flat_string = self.flatten()?;
-        Ok(flat_string.code_point_at(index))
+        if !self.is_flat() {
+            self.maybe_flatten_small_concat()?;
+        }
+        // The second half of a surrogate pair may live in the next
+        // rope segment, so read both units through the accessor.
+        let code_unit = string_code_unit_at(**self, index);
+        if is_high_surrogate_code_unit(code_unit) && index + 1 < self.len() {
+            let next = string_code_unit_at(**self, index + 1);
+            if is_low_surrogate_code_unit(next) {
+                return Ok(code_point_from_surrogate_pair(code_unit, next));
+            }
+        }
+        Ok(code_unit as CodePoint)
     }
 
     /// Return a substring of this string between the given indices. Indices refer to a half-open
     /// range of code units in the string. This function does not bounds check, so caller must make
     /// sure that 0 <= start <= end < string length.
-    pub fn substring(&self, cx: Context, start: u32, end: u32) -> AllocResult<Handle<FlatString>> {
+    #[inline]
+    pub fn substring(
+        &self,
+        cx: Context,
+        start: u32,
+        end: u32,
+    ) -> AllocResult<Handle<StringValue>> {
+        if start == end {
+            return Ok(cx.names.empty_string().as_string());
+        }
+        if start == 0 && end == self.len() {
+            return Ok(*self);
+        }
+        if self.is_flat() {
+            if end - start < SlicedString::MIN_SLICE_LEN {
+                return Ok(self.as_flat().substring(cx, start, end)?.as_string());
+            }
+            return self.as_flat().substring_string(cx, start, end);
+        }
+        if let Some(sliced) = self.as_sliced_opt()
+            && !sliced.is_forwarded()
+        {
+            // Nested slice: reference the ultimate parent directly
+            // so slices never chain.
+            let parent = sliced.parent.to_handle();
+            return parent.substring_string(cx, sliced.offset + start, sliced.offset + end);
+        }
         let flat_string = self.flatten_to_handle()?;
-        flat_string.substring(cx, start, end)
+        flat_string.substring_string(cx, start, end)
     }
 
     /// Return the index of the first occurrence of the search string in this string, starting after
@@ -329,134 +492,55 @@ impl Handle<StringValue> {
         Ok(None)
     }
 
-    /// If this string is a concat string, flatten it into a single buffer. This modifies the string
-    /// value in-place and switches it from a concat string to a sequential string type.
+    /// If this string is a concat or sliced string, flatten it into
+    /// a single buffer. The node is left as a forwarding pointer to
+    /// the flat string, so later flattening is free and every alias
+    /// observes the same contents (strings are immutable; only the
+    /// representation changes).
     ///
     /// Returns a pointer to the flattened string.
     #[inline]
     pub fn flatten(&self) -> AllocResult<HeapPtr<FlatString>> {
-        let Some(concat_string) = self.as_concat_opt() else {
-            // Already flat
-            return Ok(*self.as_flat());
-        };
-
-        // Is a forwarding concat string when right is None
-        if concat_string.right.is_none() {
-            return Ok(concat_string.left.as_flat());
+        if let Some(flat) = (**self).as_flat_if_available() {
+            return Ok(flat);
         }
-
-        Ok(*self.flatten_concat_string(concat_string)?)
+        Ok(*self.flatten_to_handle()?)
     }
 
-    /// If this string is a concat string, flatten it into a single buffer. This modifies the string
-    /// value in-place and switches it from a concat string to a sequential string type.
-    ///
-    /// Returns a handle to the flattened string.
+    /// Flatten as above, returning a handle to the flat string.
     #[inline]
     pub fn flatten_to_handle(&self) -> AllocResult<Handle<FlatString>> {
-        let Some(concat_string) = self.as_concat_opt() else {
-            // Already flat
+        if self.is_flat() {
+            // Cast the existing handle slot: creating a fresh
+            // handle here taxed every substring/flatten caller
+            // and accumulated slots in the caller's scope.
             return Ok(self.as_flat());
-        };
-
-        // Is a forwarding concat string when right is None
-        if concat_string.right.is_none() {
-            return Ok(concat_string.left.as_flat().to_handle());
+        }
+        if let Some(flat) = (**self).as_flat_if_available() {
+            return Ok(flat.to_handle());
         }
 
-        self.flatten_concat_string(concat_string)
-    }
+        let length = self.len();
+        let width = (**self).width();
+        // Allocate the result first: this is the only GC point.
+        // Afterwards the rope/slice is walked through `self` (a
+        // handle, updated by any collection) and copied segment by
+        // segment directly into the result storage -- no temporary
+        // buffer and no per-code-unit iterator.
+        let result = must_a!(FlatString::new_uninit(self.cx(), length, width)).to_handle();
+        let index = copy_string_pieces_into(result, width, **self, 0);
+        debug_assert_eq!(index, string_index_to_usize(length));
 
-    #[inline(never)]
-    fn flatten_concat_string(
-        &self,
-        mut concat_string: Handle<ConcatString>,
-    ) -> AllocResult<Handle<FlatString>> {
-        let length = concat_string.len;
-        let mut index = 0;
-
-        if concat_string.width == StringWidth::OneByte {
-            let mut buf: Vec<u8> = Vec::with_capacity(string_index_to_usize(length));
-            let uninit_buf = buf.spare_capacity_mut();
-
-            let mut stack = vec![concat_string.as_string()];
-
-            while let Some(current_string) = stack.pop() {
-                if let Some(str) = current_string.as_concat_opt() {
-                    if let Some(right) = str.right {
-                        stack.push(right);
-                    }
-
-                    stack.push(str.left);
-                } else {
-                    let str = current_string.as_flat();
-                    match str.width() {
-                        StringWidth::OneByte => {
-                            for code_unit in UnsafeCodeUnitIterator::from_one_byte(str) {
-                                uninit_buf[index].write(code_unit as u8);
-                                index += 1;
-                            }
-                        }
-                        StringWidth::TwoByte => {
-                            unreachable!(
-                                "Two-byte strings cannot appear in one-byte concat strings",
-                            )
-                        }
-                    }
-                }
-            }
-
-            unsafe { buf.set_len(string_index_to_usize(length)) };
-
-            // Safe since flatten doesn't change the length of a string, so length is still valid
-            let flat_string = must_a!(FlatString::new_one_byte(self.cx(), &buf));
-
-            concat_string.left = flat_string.as_string();
+        // Leave a forwarding pointer behind.
+        if let Some(mut concat_string) = self.as_concat_opt() {
+            concat_string.left = *result.as_string();
             concat_string.right = None;
-
-            Ok(flat_string.to_handle())
-        } else {
-            let mut buf: Vec<u16> = Vec::with_capacity(string_index_to_usize(length));
-            let uninit_buf = buf.spare_capacity_mut();
-
-            let mut stack = vec![concat_string.as_string()];
-
-            while let Some(current_string) = stack.pop() {
-                if let Some(str) = current_string.as_concat_opt() {
-                    if let Some(right) = str.right {
-                        stack.push(right);
-                    }
-
-                    stack.push(str.left);
-                } else {
-                    let str = current_string.as_flat();
-                    match str.width() {
-                        StringWidth::OneByte => {
-                            for code_unit in UnsafeCodeUnitIterator::from_one_byte(str) {
-                                uninit_buf[index].write(code_unit);
-                                index += 1;
-                            }
-                        }
-                        StringWidth::TwoByte => {
-                            for code_unit in UnsafeCodeUnitIterator::from_two_byte(str) {
-                                uninit_buf[index].write(code_unit);
-                                index += 1;
-                            }
-                        }
-                    }
-                }
-            }
-
-            unsafe { buf.set_len(string_index_to_usize(length)) };
-
-            // Safe since flatten doesn't change the length of a string, so length is still valid
-            let flat_string = must_a!(FlatString::new_two_byte(self.cx(), &buf));
-
-            concat_string.left = flat_string.as_string();
-            concat_string.right = None;
-
-            Ok(flat_string.to_handle())
+        } else if let Some(mut sliced) = self.as_sliced_opt() {
+            sliced.parent = *result;
+            sliced.offset = SlicedString::FORWARDED;
         }
+
+        Ok(result)
     }
 
     pub fn trim(
@@ -465,88 +549,86 @@ impl Handle<StringValue> {
         trim_start: bool,
         trim_end: bool,
     ) -> AllocResult<Handle<StringValue>> {
-        let mut code_points_iter = self.iter_code_points()?;
-
-        let mut start_ptr = code_points_iter.ptr();
-
+        // Compute the surviving code-unit range, then substring:
+        // the sliced-string policy decides copy vs share, and no
+        // temporary buffer is needed either way.
+        let mut start = 0u32;
+        let mut end = self.len();
         if trim_start {
-            while let Some(code_point) = code_points_iter.next() {
+            for code_point in self.iter_code_points()? {
                 if !is_whitespace(code_point) && !is_newline(code_point) {
                     break;
                 }
-
-                start_ptr = code_points_iter.ptr();
+                start += if code_point > 0xFFFF { 2 } else { 1 };
             }
         }
-
-        let mut end_ptr = code_points_iter.ptr_back();
-
-        if trim_end {
-            while let Some(code_point) = code_points_iter.next_back() {
+        if trim_end && end > start {
+            for code_point in self.iter_code_points()?.rev() {
                 if !is_whitespace(code_point) && !is_newline(code_point) {
                     break;
                 }
-
-                end_ptr = code_points_iter.ptr_back();
+                end -= if code_point > 0xFFFF { 2 } else { 1 };
+                if end <= start {
+                    break;
+                }
             }
         }
-
-        if start_ptr == end_ptr {
+        if start >= end {
             return Ok(cx.names.empty_string().as_string());
         }
-
-        match code_points_iter.width() {
-            StringWidth::OneByte => {
-                // Must copy into a temporary buffer as GC may occur
-                let buf = unsafe {
-                    let length = end_ptr.offset_from_unsigned(start_ptr);
-                    std::slice::from_raw_parts(start_ptr, length).to_owned()
-                };
-
-                // Safe since trim cannot increase the length of a string, so length is still valid
-                Ok(must_a!(FlatString::new_one_byte(cx, &buf))
-                    .as_string()
-                    .to_handle())
-            }
-            StringWidth::TwoByte => {
-                // Must copy into a temporary buffer as GC may occur
-                let buf = unsafe {
-                    let length =
-                        (end_ptr as *const u16).offset_from_unsigned(start_ptr as *const u16);
-                    std::slice::from_raw_parts(start_ptr as *const u16, length).to_owned()
-                };
-
-                // Safe since trim cannot increase the length of a string, so length is still valid
-                Ok(must_a!(FlatString::new_two_byte(cx, &buf))
-                    .as_string()
-                    .to_handle())
-            }
-        }
+        self.substring(cx, start, end)
     }
 
     pub fn repeat(&self, cx: Context, n: u32) -> EvalResult<Handle<FlatString>> {
-        let flat_string = self.flatten()?;
-
-        match flat_string.width() {
-            StringWidth::OneByte => {
-                // Check resulting length before allocating rust string
-                let slice = flat_string.as_one_byte_slice();
-                let result_len = (flat_string.len() as u64).saturating_mul(n as u64);
-                check_string_length(cx, result_len)?;
-
-                let repeated_buf = slice.repeat(n as usize);
-                Ok(FlatString::new_one_byte(cx, &repeated_buf)?.to_handle())
-            }
-            StringWidth::TwoByte => {
-                // Check resulting length before allocating rust string
-                let slice = flat_string.as_two_byte_slice();
-                let result_len = (flat_string.len() as u64).saturating_mul(n as u64);
-                check_string_length(cx, result_len)?;
-
-                let repeated_buf = slice.repeat(n as usize);
-                Ok(FlatString::new_two_byte(cx, &repeated_buf)?.to_handle())
+        let flat_string = self.flatten_to_handle()?;
+        let result_len = check_string_length(
+            cx,
+            (flat_string.len() as u64).saturating_mul(n as u64),
+        )?;
+        // Segmented builder: allocate once and fill in place,
+        // doubling the filled prefix so large repeats are
+        // O(log n) memcpys. The source is behind a handle, so the
+        // result allocation may move it safely; nothing allocates
+        // while filling.
+        let result =
+            FlatString::new_uninit(cx, result_len, flat_string.width())?.to_handle();
+        if result_len > 0 {
+            match flat_string.width() {
+                StringWidth::OneByte => {
+                    let dest = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            result.one_byte_data().cast_mut(),
+                            string_index_to_usize(result_len),
+                        )
+                    };
+                    let segment = flat_string.as_one_byte_slice();
+                    dest[..segment.len()].copy_from_slice(segment);
+                    let mut filled = segment.len();
+                    while filled < dest.len() {
+                        let take = filled.min(dest.len() - filled);
+                        dest.copy_within(..take, filled);
+                        filled += take;
+                    }
+                }
+                StringWidth::TwoByte => {
+                    let dest = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            result.two_byte_data().cast_mut(),
+                            string_index_to_usize(result_len),
+                        )
+                    };
+                    let segment = flat_string.as_two_byte_slice();
+                    dest[..segment.len()].copy_from_slice(segment);
+                    let mut filled = segment.len();
+                    while filled < dest.len() {
+                        let take = filled.min(dest.len() - filled);
+                        dest.copy_within(..take, filled);
+                        filled += take;
+                    }
+                }
             }
         }
+        Ok(result)
     }
 
     pub fn substring_equals(
@@ -554,14 +636,15 @@ impl Handle<StringValue> {
         search: Handle<StringValue>,
         start_index: u32,
     ) -> AllocResult<bool> {
-        // First flatten so that we do not allocate while iterating
-        search.flatten()?;
-
-        let mut slice_code_units =
-            self.iter_slice_code_units(start_index, start_index + search.len())?;
-        let mut search_code_units = search.iter_code_units()?;
-
-        Ok(slice_code_units.consume_equals(&mut search_code_units))
+        // Piecewise compare through the concat/sliced accessor:
+        // neither side is flattened.
+        Ok(compare_string_pieces(
+            **self,
+            start_index,
+            *search,
+            0,
+            Some(search.len()),
+        ) == Ordering::Equal)
     }
 
     pub fn to_lower_case(self, cx: Context) -> EvalResult<Handle<FlatString>> {
@@ -569,29 +652,32 @@ impl Handle<StringValue> {
 
         match flat_string.width() {
             StringWidth::OneByte => {
-                // One byte fast path. Know the length of the result string in advance, and can
-                // convert to lowercase with bitwise operations.
-                let mut lowercased = Vec::with_capacity(string_index_to_usize(flat_string.len));
-
-                for latin1_byte in flat_string.as_one_byte_slice() {
-                    let set_lowercase = if *latin1_byte < 0x80 {
-                        // ASCII lowercase
-                        *latin1_byte >= b'A' && *latin1_byte <= b'Z'
+                // One byte fast path: allocate the result and
+                // convert in place (bitwise), no temporary buffer.
+                // The source handle roots it across the allocation.
+                let source = self.flatten_to_handle()?;
+                let result = FlatString::new_uninit(cx, source.len(), StringWidth::OneByte)?
+                    .to_handle();
+                let dest = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        result.one_byte_data().cast_mut(),
+                        string_index_to_usize(source.len()),
+                    )
+                };
+                for (dest, &latin1_byte) in dest.iter_mut().zip(source.as_one_byte_slice()) {
+                    let set_lowercase = if latin1_byte < 0x80 {
+                        latin1_byte >= b'A' && latin1_byte <= b'Z'
                     } else {
-                        // Latin1 lowercase. Note the exclusion of the multiplication sign 0xD7.
-                        *latin1_byte >= b'\xC0'
-                            && *latin1_byte <= b'\xDE'
-                            && *latin1_byte != b'\xD7'
+                        // Latin1 lowercase, excluding multiplication sign 0xD7.
+                        (b'\xC0'..=b'\xDE').contains(&latin1_byte) && latin1_byte != b'\xD7'
                     };
-
-                    if set_lowercase {
-                        lowercased.push(*latin1_byte ^ 0x20);
+                    *dest = if set_lowercase {
+                        latin1_byte ^ 0x20
                     } else {
-                        lowercased.push(*latin1_byte);
-                    }
+                        latin1_byte
+                    };
                 }
-
-                Ok(FlatString::new_one_byte(cx, &lowercased)?.to_handle())
+                Ok(result)
             }
             StringWidth::TwoByte => {
                 // Two byte slow path - must convert to valid str ranges for to_lowercase function
@@ -611,17 +697,24 @@ impl Handle<StringValue> {
                 // Fast path for ASCII-only string, as uppercased Latin1 code points may be out of
                 // one byte range or map to multiple code points.
                 if flat_string.is_one_byte_ascii() {
-                    let mut uppercased = Vec::with_capacity(string_index_to_usize(flat_string.len));
-
-                    for ascii_byte in flat_string.as_one_byte_slice() {
-                        if *ascii_byte >= b'a' && *ascii_byte <= b'z' {
-                            uppercased.push(*ascii_byte ^ 0x20);
+                    let source = self.flatten_to_handle()?;
+                    let result =
+                        FlatString::new_uninit(cx, source.len(), StringWidth::OneByte)?
+                            .to_handle();
+                    let dest = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            result.one_byte_data().cast_mut(),
+                            string_index_to_usize(source.len()),
+                        )
+                    };
+                    for (dest, &ascii_byte) in dest.iter_mut().zip(source.as_one_byte_slice()) {
+                        *dest = if (b'a'..=b'z').contains(&ascii_byte) {
+                            ascii_byte ^ 0x20
                         } else {
-                            uppercased.push(*ascii_byte);
-                        }
+                            ascii_byte
+                        };
                     }
-
-                    return Ok(FlatString::new_one_byte(cx, &uppercased)?.to_handle());
+                    return Ok(result);
                 }
 
                 UnsafeCodePointIterator::from_one_byte(flat_string)
@@ -699,24 +792,19 @@ impl Handle<StringValue> {
     }
 
     pub fn equals(&self, other: &Self) -> AllocResult<bool> {
-        // Fast path if lengths differ
         if self.len() != other.len() {
             return Ok(false);
         }
-
-        // First flatten so that we do not allocate while iterating
-        let flat_string_1 = self.flatten_to_handle()?;
-        let flat_string_2 = other.flatten()?;
-
-        Ok(*flat_string_1 == flat_string_2)
+        // Piecewise compare: ropes and slices are read in place
+        // instead of being flattened for one comparison.
+        Ok(string_values_equal(**self, **other))
     }
 
     pub fn compare(&self, other: &Self) -> AllocResult<Ordering> {
-        // First flatten so that we do not allocate while iterating
-        let flat_string_1 = self.flatten_to_handle()?;
-        let flat_string_2 = other.flatten()?;
-
-        Ok((*flat_string_1).cmp(&flat_string_2))
+        if (**self).ptr_eq(&**other) {
+            return Ok(Ordering::Equal);
+        }
+        Ok(compare_string_pieces(**self, 0, **other, 0, None))
     }
 }
 
@@ -850,6 +938,46 @@ impl FlatString {
         string.hash_code = Cell::new(None);
 
         Ok(string)
+    }
+
+    /// Segmented builder: allocate a flat string of `len` code
+    /// units and fill its storage in place. The fill closure runs
+    /// after the allocation (the only GC point) and must not
+    /// allocate on the GC heap or run JS -- the result would move
+    /// under the destination slice. It may read any rooted
+    /// (handle-held) source strings, re-deriving their slices
+    /// inside the closure. This replaces build-a-Vec-then-copy
+    /// for join/replace-style segment assembly.
+    pub(crate) fn build_one_byte(
+        cx: Context,
+        len: u32,
+        fill: impl FnOnce(&mut [u8]),
+    ) -> EvalResult<Handle<FlatString>> {
+        let result = Self::new_uninit(cx, len, StringWidth::OneByte)?.to_handle();
+        let dest = unsafe {
+            std::slice::from_raw_parts_mut(
+                result.one_byte_data().cast_mut(),
+                string_index_to_usize(len),
+            )
+        };
+        fill(dest);
+        Ok(result)
+    }
+
+    pub(crate) fn build_two_byte(
+        cx: Context,
+        len: u32,
+        fill: impl FnOnce(&mut [u16]),
+    ) -> EvalResult<Handle<FlatString>> {
+        let result = Self::new_uninit(cx, len, StringWidth::TwoByte)?.to_handle();
+        let dest = unsafe {
+            std::slice::from_raw_parts_mut(
+                result.two_byte_data().cast_mut(),
+                string_index_to_usize(len),
+            )
+        };
+        fill(dest);
+        Ok(result)
     }
 
     pub fn from_wtf8(cx: Context, bytes: &[u8]) -> EvalResult<HeapPtr<FlatString>> {
@@ -1057,29 +1185,6 @@ impl FlatString {
         }
     }
 
-    #[inline]
-    fn code_point_at(&self, index: u32) -> CodePoint {
-        match self.width() {
-            // Every byte in a one byte string is a code point
-            StringWidth::OneByte => self.one_byte_code_unit_at(index) as CodePoint,
-            // Must check if this index is the start of a surrogate pair
-            StringWidth::TwoByte => {
-                let code_unit = self.two_byte_code_unit_at(index);
-                if is_high_surrogate_code_unit(code_unit)
-                    && string_index_to_usize(index) + 1 < string_index_to_usize(self.len)
-                {
-                    let next_code_unit = self.two_byte_code_unit_at(index + 1);
-                    if is_low_surrogate_code_unit(next_code_unit) {
-                        code_point_from_surrogate_pair(code_unit, next_code_unit)
-                    } else {
-                        code_unit as CodePoint
-                    }
-                } else {
-                    code_unit as CodePoint
-                }
-            }
-        }
-    }
 }
 
 /// Deterministic string hash code, cached on the flat string.
@@ -1104,6 +1209,24 @@ impl FlatString {
 /// resistance to cheap algebraic multicollisions, which the multiply-fold
 /// mix gives and a polynomial/FNV-style hash would not.
 fn compute_hash_code(string: HeapPtr<FlatString>) -> NonZeroU32 {
+    match string.width() {
+        StringWidth::OneByte => {
+            compute_hash_code_slice(string.len(), Some(string.as_one_byte_slice()), None)
+        }
+        StringWidth::TwoByte => {
+            compute_hash_code_slice(string.len(), None, Some(string.as_two_byte_slice()))
+        }
+    }
+}
+
+/// Hash code over a code-unit slice (a whole flat string or a
+/// sliced string's range of its parent). Identical algorithm and
+/// packing either way, so representation never affects the hash.
+fn compute_hash_code_slice(
+    len: u32,
+    one_byte: Option<&[u8]>,
+    two_byte: Option<&[u16]>,
+) -> NonZeroU32 {
     #[inline]
     fn mum_mix(a: u64, b: u64) -> u64 {
         let product = (a as u128).wrapping_mul(b as u128);
@@ -1114,12 +1237,11 @@ fn compute_hash_code(string: HeapPtr<FlatString>) -> NonZeroU32 {
     const MIX_1: u64 = 0xe703_7ed1_a0b4_28db;
     const MIX_2: u64 = 0x8ebc_6af0_9c88_c6e3;
 
-    let len = string.len() as u64;
+    let len = u64::from(len);
     let mut hash = SEED ^ len;
 
-    match string.width() {
-        StringWidth::OneByte => {
-            let bytes = string.as_one_byte_slice();
+    match (one_byte, two_byte) {
+        (Some(bytes), None) => {
             let mut chunks = bytes.chunks_exact(4);
             for chunk in &mut chunks {
                 let packed = chunk[0] as u64
@@ -1137,8 +1259,7 @@ fn compute_hash_code(string: HeapPtr<FlatString>) -> NonZeroU32 {
                 hash = mum_mix(hash ^ MIX_1, packed ^ MIX_2);
             }
         }
-        StringWidth::TwoByte => {
-            let units = string.as_two_byte_slice();
+        (None, Some(units)) => {
             let mut chunks = units.chunks_exact(4);
             for chunk in &mut chunks {
                 let packed = chunk[0] as u64
@@ -1156,6 +1277,7 @@ fn compute_hash_code(string: HeapPtr<FlatString>) -> NonZeroU32 {
                 hash = mum_mix(hash ^ MIX_1, packed ^ MIX_2);
             }
         }
+        _ => unreachable!("exactly one slice form"),
     }
 
     // Final avalanche so the truncated low 32 bits are as strong as the
@@ -1306,6 +1428,31 @@ impl Handle<FlatString> {
         Ok(substring.to_handle())
     }
 
+    /// Substring as a general string value, applying the
+    /// sliced-string policy: share the parent's storage when the
+    /// substring is at least `MIN_SLICE_LEN` code units and at
+    /// least a quarter of the parent (bounded pinning), otherwise
+    /// copy flat. Identity is unobservable either way.
+    #[inline]
+    pub fn substring_string(
+        &self,
+        cx: Context,
+        start: u32,
+        end: u32,
+    ) -> AllocResult<Handle<StringValue>> {
+        let len = end - start;
+        if len == 0 {
+            return Ok(cx.names.empty_string().as_string());
+        }
+        if len == self.len() {
+            return Ok(self.as_string());
+        }
+        if len >= SlicedString::MIN_SLICE_LEN && u64::from(len) * 4 >= u64::from(self.len()) {
+            return SlicedString::new(cx, *self, start, len);
+        }
+        Ok(self.substring(cx, start, end)?.as_string())
+    }
+
     /// Return a substring of this string between two *byte* indices as a new FlatString.
     #[inline]
     pub fn substring_by_byte_index(
@@ -1328,10 +1475,21 @@ impl PartialEq for HeapPtr<FlatString> {
             return false;
         }
 
-        let mut iter1 = self.iter_code_units();
-        let mut iter2 = other.iter_code_units();
-
-        iter1.consume_equals(&mut iter2)
+        // Same-width slice compare (memcmp); mixed widths fall
+        // back to code-unit iteration.
+        match (self.width(), other.width()) {
+            (StringWidth::OneByte, StringWidth::OneByte) => {
+                self.as_one_byte_slice() == other.as_one_byte_slice()
+            }
+            (StringWidth::TwoByte, StringWidth::TwoByte) => {
+                self.as_two_byte_slice() == other.as_two_byte_slice()
+            }
+            _ => {
+                let mut iter1 = self.iter_code_units();
+                let mut iter2 = other.iter_code_units();
+                iter1.consume_equals(&mut iter2)
+            }
+        }
     }
 }
 
@@ -1391,7 +1549,16 @@ impl PartialOrd for Handle<FlatString> {
 
 impl Ord for HeapPtr<FlatString> {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // Cannot allocate while iterating
+        // Same-width slice order is code-unit order.
+        match (self.width(), other.width()) {
+            (StringWidth::OneByte, StringWidth::OneByte) => {
+                return self.as_one_byte_slice().cmp(other.as_one_byte_slice());
+            }
+            (StringWidth::TwoByte, StringWidth::TwoByte) => {
+                return self.as_two_byte_slice().cmp(other.as_two_byte_slice());
+            }
+            _ => {}
+        }
         let mut iter1 = self.iter_code_units();
         let mut iter2 = other.iter_code_units();
 
@@ -1487,6 +1654,424 @@ impl HeapPtr<ConcatString> {
 impl DebugPrint for HeapPtr<ConcatString> {
     fn debug_format(&self, printer: &mut DebugPrinter) {
         printer.write_default("ConcatString");
+    }
+}
+
+/// A substring sharing its parent flat string's storage. Created
+/// only by the substring policy in `substring_string`: long enough
+/// that copying costs more than the node, and at least a quarter
+/// of the parent so a small slice cannot pin a huge parent (and
+/// copying-GC cannot be taxed for the parent's full size on behalf
+/// of a tiny live slice). Short or relatively tiny substrings are
+/// copied flat, as before.
+///
+/// When flattened, `parent` points at the materialized flat string
+/// and `offset` is `FORWARDED`, mirroring concat forwarding.
+#[repr(C)]
+pub struct SlicedString {
+    // Fields inherited from StringValue
+    shape: HeapPtr<Shape>,
+    len: u32,
+    kind: StringKind,
+    width: StringWidth,
+    offset: u32,
+    hash_code: Cell<Option<NonZeroU32>>,
+    parent: HeapPtr<FlatString>,
+}
+
+impl SlicedString {
+    pub(crate) const FORWARDED: u32 = u32::MAX;
+    /// Minimum substring length worth sharing storage for.
+    pub(crate) const MIN_SLICE_LEN: u32 = 16;
+
+    fn new(
+        cx: Context,
+        parent: Handle<FlatString>,
+        offset: u32,
+        len: u32,
+    ) -> AllocResult<Handle<StringValue>> {
+        let mut string = cx.alloc_uninit::<SlicedString>()?;
+        string.shape = cx.shapes.get(HeapItemKind::StringValue);
+        string.len = len;
+        string.kind = StringKind::Sliced;
+        string.width = parent.width();
+        string.offset = offset;
+        string.hash_code = Cell::new(None);
+        string.parent = *parent;
+        Ok(string.as_string().to_handle())
+    }
+
+    #[inline]
+    pub fn is_forwarded(&self) -> bool {
+        self.offset == Self::FORWARDED
+    }
+}
+
+impl HeapPtr<SlicedString> {
+    #[inline]
+    pub fn as_string(&self) -> HeapPtr<StringValue> {
+        self.cast()
+    }
+
+    /// Content hash without flattening, cached on the node. Equal
+    /// strings hash equally regardless of representation because
+    /// the hash is over code units (see `compute_hash_code`).
+    pub fn hash_code(&self) -> NonZeroU32 {
+        if let Some(hash_code) = self.hash_code.get() {
+            return hash_code;
+        }
+        let hash_code = if self.is_forwarded() {
+            self.parent.hash_code()
+        } else {
+            let start = string_index_to_usize(self.offset);
+            let end = start + string_index_to_usize(self.len);
+            match self.width {
+                StringWidth::OneByte => compute_hash_code_slice(
+                    self.len,
+                    Some(&self.parent.as_one_byte_slice()[start..end]),
+                    None,
+                ),
+                StringWidth::TwoByte => compute_hash_code_slice(
+                    self.len,
+                    None,
+                    Some(&self.parent.as_two_byte_slice()[start..end]),
+                ),
+            }
+        };
+        self.hash_code.set(Some(hash_code));
+        hash_code
+    }
+}
+
+/// One contiguous piece of a string: (flat string, start, len) in
+/// code units. Concat trees and slices decompose into pieces
+/// without allocating on the GC heap or flattening; the caller
+/// must not allocate on the GC heap while holding pieces (the
+/// flat pointers would move), which the accessor operations
+/// below never do.
+pub(crate) type StringPiece = (HeapPtr<FlatString>, u32, u32);
+
+/// Copy every piece of `string` into `result` at code-unit
+/// `index`, widening one-byte pieces into a two-byte result.
+/// Returns the next index. Allocates nothing on the GC heap;
+/// `result` is handle-rooted and `string` must be re-derived
+/// from a handle by the caller after any allocation.
+pub(crate) fn copy_string_pieces_into(
+    result: Handle<FlatString>,
+    width: StringWidth,
+    string: HeapPtr<StringValue>,
+    mut index: usize,
+) -> usize {
+    if let Some(flat) = string.as_flat_if_available() {
+        let piece_len = string_index_to_usize(string.len());
+        match width {
+            StringWidth::OneByte => {
+                let dest = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        result.one_byte_data().cast_mut().add(index),
+                        piece_len,
+                    )
+                };
+                dest.copy_from_slice(flat.as_one_byte_slice());
+            }
+            StringWidth::TwoByte => {
+                let dest = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        result.two_byte_data().cast_mut().add(index),
+                        piece_len,
+                    )
+                };
+                match flat.width() {
+                    StringWidth::OneByte => {
+                        for (dest, &byte) in
+                            dest.iter_mut().zip(flat.as_one_byte_slice())
+                        {
+                            *dest = u16::from(byte);
+                        }
+                    }
+                    StringWidth::TwoByte => {
+                        dest.copy_from_slice(flat.as_two_byte_slice());
+                    }
+                }
+            }
+        }
+        return index + piece_len;
+    }
+    for (flat, start, piece_len) in StringPieces::new(string) {
+        let start = string_index_to_usize(start);
+        let piece_len = string_index_to_usize(piece_len);
+        match width {
+            StringWidth::OneByte => {
+                debug_assert!(flat.width() == StringWidth::OneByte);
+                let segment = &flat.as_one_byte_slice()[start..start + piece_len];
+                let dest = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        result.one_byte_data().cast_mut().add(index),
+                        piece_len,
+                    )
+                };
+                dest.copy_from_slice(segment);
+            }
+            StringWidth::TwoByte => {
+                let dest = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        result.two_byte_data().cast_mut().add(index),
+                        piece_len,
+                    )
+                };
+                match flat.width() {
+                    StringWidth::OneByte => {
+                        for (dest, &byte) in
+                            dest.iter_mut().zip(&flat.as_one_byte_slice()[start..start + piece_len])
+                        {
+                            *dest = u16::from(byte);
+                        }
+                    }
+                    StringWidth::TwoByte => {
+                        dest.copy_from_slice(&flat.as_two_byte_slice()[start..start + piece_len]);
+                    }
+                }
+            }
+        }
+        index += piece_len;
+    }
+    index
+}
+
+/// Streaming piece iterator with an inline stack: flat and
+/// sliced strings (the common segment shapes) and shallow ropes
+/// allocate nothing; only deep ropes spill to a Vec.
+pub(crate) struct StringPieces {
+    // Uninitialized inline stack: zeroing an array of options on
+    // every segment copy measurably taxed join/concat_all.
+    stack: [std::mem::MaybeUninit<HeapPtr<StringValue>>; 16],
+    stack_len: usize,
+    overflow: Vec<HeapPtr<StringValue>>,
+}
+
+impl StringPieces {
+    pub(crate) fn new(string: HeapPtr<StringValue>) -> Self {
+        let mut pieces = Self {
+            // SAFETY: array of MaybeUninit, slots below stack_len
+            // are written before they are read.
+            stack: unsafe { std::mem::MaybeUninit::uninit().assume_init() },
+            stack_len: 0,
+            overflow: Vec::new(),
+        };
+        pieces.push(string);
+        pieces
+    }
+
+    fn push(&mut self, string: HeapPtr<StringValue>) {
+        if self.stack_len < self.stack.len() && self.overflow.is_empty() {
+            self.stack[self.stack_len].write(string);
+            self.stack_len += 1;
+        } else {
+            self.overflow.push(string);
+        }
+    }
+
+    fn pop(&mut self) -> Option<HeapPtr<StringValue>> {
+        if let Some(string) = self.overflow.pop() {
+            return Some(string);
+        }
+        if self.stack_len == 0 {
+            return None;
+        }
+        self.stack_len -= 1;
+        // SAFETY: slot was written by push.
+        Some(unsafe { self.stack[self.stack_len].assume_init_read() })
+    }
+}
+
+impl Iterator for StringPieces {
+    type Item = StringPiece;
+
+    fn next(&mut self) -> Option<StringPiece> {
+        loop {
+            let current = self.pop()?;
+            if current.is_empty() {
+                continue;
+            }
+            if current.is_flat() {
+                return Some((current.as_flat(), 0, current.len()));
+            }
+            if let Some(concat) = current.as_concat_opt() {
+                match concat.right {
+                    None => return Some((concat.left.as_flat(), 0, current.len())),
+                    Some(right) => {
+                        self.push(right);
+                        self.push(concat.left);
+                    }
+                }
+            } else {
+                let sliced = current.as_sliced();
+                if sliced.is_forwarded() {
+                    return Some((sliced.parent, 0, current.len()));
+                }
+                return Some((sliced.parent, sliced.offset, current.len()));
+            }
+        }
+    }
+}
+
+/// Read one code unit through concat/sliced representation
+/// without flattening. Index must be in range. Iterative, so
+/// rope depth is not a stack hazard.
+#[inline]
+pub(crate) fn string_code_unit_at(string: HeapPtr<StringValue>, mut index: u32) -> CodeUnit {
+    let mut current = string;
+    loop {
+        if current.is_flat() {
+            return current.as_flat().code_unit_at(index);
+        }
+        if let Some(concat) = current.as_concat_opt() {
+            match concat.right {
+                None => return concat.left.as_flat().code_unit_at(index),
+                Some(right) => {
+                    if index < concat.left.len() {
+                        current = concat.left;
+                    } else {
+                        index -= concat.left.len();
+                        current = right;
+                    }
+                }
+            }
+        } else {
+            let sliced = current.as_sliced();
+            if sliced.is_forwarded() {
+                return sliced.parent.code_unit_at(index);
+            }
+            return sliced.parent.code_unit_at(sliced.offset + index);
+        }
+    }
+}
+
+/// Content equality for any representation, without flattening
+/// or allocating on the GC heap.
+pub(crate) fn string_values_equal(
+    left: HeapPtr<StringValue>,
+    right: HeapPtr<StringValue>,
+) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    if left.ptr_eq(&right) {
+        return true;
+    }
+    if let (Some(left_flat), Some(right_flat)) =
+        (left.as_flat_if_available(), right.as_flat_if_available())
+    {
+        return left_flat == right_flat;
+    }
+    compare_string_pieces(left, 0, right, 0, None) == Ordering::Equal
+}
+
+/// Compare two strings lexicographically by code unit through
+/// their pieces, starting at the given code-unit offsets. With
+/// `limit`, at most that many code units are compared and the
+/// left side is assumed to have at least that many remaining
+/// (substring equality); without it, the shorter total length
+/// breaks a prefix tie. Allocates nothing for shallow ropes.
+pub(crate) fn compare_string_pieces(
+    left: HeapPtr<StringValue>,
+    left_skip: u32,
+    right: HeapPtr<StringValue>,
+    right_skip: u32,
+    limit: Option<u32>,
+) -> Ordering {
+    struct Cursor {
+        pieces: StringPieces,
+        piece: Option<StringPiece>,
+        offset: u32,
+        remaining: u32,
+    }
+    impl Cursor {
+        fn new(string: HeapPtr<StringValue>, mut skip: u32) -> Self {
+            let mut cursor = Self {
+                pieces: StringPieces::new(string),
+                piece: None,
+                offset: 0,
+                remaining: 0,
+            };
+            cursor.refill();
+            while skip > 0 && cursor.piece.is_some() {
+                let take = skip.min(cursor.remaining);
+                cursor.offset += take;
+                cursor.remaining -= take;
+                skip -= take;
+                if cursor.remaining == 0 {
+                    cursor.refill();
+                }
+            }
+            cursor
+        }
+        fn refill(&mut self) {
+            self.piece = self.pieces.next();
+            self.offset = 0;
+            self.remaining = self.piece.map_or(0, |piece| piece.2);
+        }
+        fn advance(&mut self, take: u32) {
+            self.offset += take;
+            self.remaining -= take;
+            if self.remaining == 0 {
+                self.refill();
+            }
+        }
+    }
+
+    let mut left = Cursor::new(left, left_skip);
+    let mut right = Cursor::new(right, right_skip);
+    let mut compared = 0u32;
+    loop {
+        if let Some(limit) = limit
+            && compared >= limit
+        {
+            return Ordering::Equal;
+        }
+        let (Some((lflat, lstart, _)), Some((rflat, rstart, _))) =
+            (left.piece, right.piece)
+        else {
+            return match (left.piece, right.piece) {
+                (None, None) => Ordering::Equal,
+                (None, Some(_)) => Ordering::Less,
+                (Some(_), None) => Ordering::Greater,
+                _ => unreachable!(),
+            };
+        };
+        let mut take = left.remaining.min(right.remaining);
+        if let Some(limit) = limit {
+            take = take.min(limit - compared);
+        }
+        let lstart = string_index_to_usize(lstart + left.offset);
+        let rstart = string_index_to_usize(rstart + right.offset);
+        let take_usize = string_index_to_usize(take);
+        let ordering = match (lflat.width(), rflat.width()) {
+            (StringWidth::OneByte, StringWidth::OneByte) => lflat.as_one_byte_slice()
+                [lstart..lstart + take_usize]
+                .cmp(&rflat.as_one_byte_slice()[rstart..rstart + take_usize]),
+            (StringWidth::TwoByte, StringWidth::TwoByte) => lflat.as_two_byte_slice()
+                [lstart..lstart + take_usize]
+                .cmp(&rflat.as_two_byte_slice()[rstart..rstart + take_usize]),
+            _ => {
+                let mut ordering = Ordering::Equal;
+                for i in 0..take {
+                    let lunit = lflat.code_unit_at((lstart as u32) + i);
+                    let runit = rflat.code_unit_at((rstart as u32) + i);
+                    if lunit != runit {
+                        ordering = lunit.cmp(&runit);
+                        break;
+                    }
+                }
+                ordering
+            }
+        };
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+        compared += take;
+        left.advance(take);
+        right.advance(take);
     }
 }
 
@@ -1721,6 +2306,8 @@ impl HeapItem for StringValue {
     fn byte_size(string_value: HeapPtr<Self>) -> usize {
         if let Some(concat_string) = string_value.as_concat_opt() {
             ConcatString::byte_size(concat_string)
+        } else if let Some(sliced) = string_value.as_sliced_opt() {
+            SlicedString::byte_size(sliced)
         } else {
             FlatString::byte_size(string_value.as_flat())
         }
@@ -1729,6 +2316,8 @@ impl HeapItem for StringValue {
     fn visit_pointers(string_value: HeapPtr<Self>, visitor: &mut impl HeapVisitor) {
         if let Some(concat_string) = string_value.as_concat_opt() {
             ConcatString::visit_pointers(concat_string, visitor)
+        } else if let Some(sliced) = string_value.as_sliced_opt() {
+            SlicedString::visit_pointers(sliced, visitor)
         } else {
             FlatString::visit_pointers(string_value.as_flat(), visitor)
         }
@@ -1744,6 +2333,17 @@ impl HeapItem for ConcatString {
         visitor.visit_pointer(&mut concat_string.shape);
         visitor.visit_pointer(&mut concat_string.left);
         visitor.visit_pointer_opt(&mut concat_string.right);
+    }
+}
+
+impl HeapItem for SlicedString {
+    fn byte_size(_: HeapPtr<Self>) -> usize {
+        size_of::<SlicedString>()
+    }
+
+    fn visit_pointers(mut sliced: HeapPtr<Self>, visitor: &mut impl HeapVisitor) {
+        visitor.visit_pointer(&mut sliced.shape);
+        visitor.visit_pointer(&mut sliced.parent);
     }
 }
 

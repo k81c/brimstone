@@ -2335,3 +2335,99 @@ transitions), kind-specialized fusion driver loops / proven-number
 result fact to remove the store classification, flat() raw copy,
 comparator sort gather/writeback already dense-aware via
 get_unchecked/set_unchecked.
+
+## Round D2 integrated: string representation (2026-12-22, local unpushed)
+
+Segmented builder, sliced strings, flatten policy, and concat
+accessor. Resumed from a partial tree after a restart; audited,
+completed (native sliced paths + flatten-on-access policy below),
+and measured non-PGO interleaved vs parent 8193eec7 worktree
+binary, checksums equal everywhere.
+
+Design:
+- Segmented builder: `concat_all` builds one flat string in a
+  single allocation, copying each segment's pieces in place
+  (rope/sliced segments read in place, never flattened; result
+  allocated first, segment handles re-derived after, copy loop
+  allocates nothing on the GC heap). Lone/empty segment returns
+  as-is. Callers collecting segments in spec order with a
+  running-length check so the max-length RangeError timing is
+  unchanged: Array.prototype.join (generic), String.prototype
+  .concat, String.raw, replace/replaceAll parts. JIT join /
+  literal-replace / regexp-replace fill the result in place via
+  `FlatString::build_one_byte/build_two_byte` (no temporary Vec);
+  JIT join accepts any representation for separator/elements and
+  formats numbers once. JSON stringify walks pieces, combining
+  surrogate pairs split across pieces via the pending high
+  surrogate. Repeat fills by prefix doubling; trim computes the
+  surviving range and substrings; one-byte case conversion is
+  in place.
+- Sliced strings: new `Sliced` kind (parent flat + offset +
+  width + cached hash). Substring policy: share storage when
+  len >= 16 and len >= parent/4 (bounded pinning), else copy
+  flat; nested slices reference the ultimate parent. Applied by
+  substring/slice/trim/split pieces/regexp captures and replace
+  parts. Flattening leaves forwarding (offset = u32::MAX),
+  mirroring concat. GC visits shape+parent; hash is over the
+  slice range with the same algorithm, so representation never
+  affects hashing. Property-key/Map/Set paths still flatten +
+  intern as before.
+- Concat accessor: `StringPieces` (inline stack, Vec only for
+  deep ropes), `string_code_unit_at`, piecewise equals/compare/
+  substring_equals. charCodeAt/codePointAt (incl. surrogate pair
+  split across segments), startsWith/endsWith/includes,
+  strict/SameValueZero equality, and `<` compare read ropes and
+  slices in place without flattening or GC-heap allocation.
+- Flatten policy (the measured compromise): results/accesses
+  up to 1024 code units materialize -- `concat_all` past 1024
+  stays a left-leaning rope (length-only/further-concat uses
+  win; later flatten copies once), and a small concat rope
+  flattens on first code_unit_at/code_point_at so repeated
+  access and the JIT native charCodeAt/index paths hit flat
+  storage through forwarding (without this,
+  flattened_concat_reuses_string_fast_paths regressed to
+  permanent native misses). Sliced strings never flatten on
+  access: generated charCodeAt and string-index code read the
+  parent at offset (forwarded slices read the materialized
+  parent), and the bridge helpers qualify sliced receivers for
+  the IC / unit cache. A flat template accumulator past the
+  existing 32 bound was measured (limit 48/128) to regress
+  templateLiteral in-suite; chain adds keep the rope helper.
+
+Numbers (interleaved medians of 5, new/parent; best in parens):
+bench TOTAL jit 289 -> 284 (0.983x; best 281 -> 278), bench
+interp TOTAL 1957 -> 1947 (0.995x). Realworld TOTAL jit
+1147 -> 1145 (0.998x), interp 4424 -> 4337 (0.980x).
+stringProcess jit 107 -> 102 (0.953x), interp 434 -> 417
+(0.961x); closureHandlers interp 224 -> 196 (0.875x), jit
+31 -> 30; templateLiteral jit 95 -> 97 in-suite (1.021x) but
+flat isolated (94-97 both, in-suite heap/GC effect), interp
+175 -> 172. stringOps/stringIndex interp flat after inlining
+the flat code_unit_at fast path (an accessor-only form was
+1.18x/1.10x). arrayMap jit 13 -> 15 in-suite, flat isolated
+(13 both). No interp regression in TOTAL.
+
+Tests: 127/127 JIT integration (126 +
+string_representation_segmented_sliced_concat_accessor) +
+24/24 core JIT unit. micro/string_repr_correct.js (sliced/
+nested/two-byte/astral/lone-surrogate, rope equals/compare/
+startsWith/endsWith/includes, aliasing, join/concat/replace/
+String.raw incl. getter mutation and separator-conversion
+order, split/trim/repeat/case, template chains, Map/Set/
+property keys, big >1024 join/concat, hot sliced scan incl.
+forwarded, GC churn) matches Node and is ok under interp,
+--jit, --jit-gc-stress, --jit-direct-gc-stress; all 30
+*_correct micros ok under --jit, --jit-gc-stress, and
+--jit-direct-gc-stress. An extra adversarial script (join/
+concat/raw coercion order, $-patterns + named captures, JSON
+lone surrogates across pieces, pad/repeat/trim, sigma case,
+normalize, String object, split/matchAll, numeric sliced keys)
+matches Node exactly under interp, --jit, and --jit-gc-stress.
+Windows msvc type-check passes incl. tests (link/runtime
+unverified).
+
+Remaining: sliced/concat-aware property-key and Map/Set lookup
+without flatten+intern (hash is already representation-free),
+generated-code rope charCodeAt for large ropes (accessor in
+helper instead), substring of a rope without flattening first
+(piecewise slice), interned-string table keyed by pieces.

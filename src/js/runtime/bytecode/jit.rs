@@ -10807,6 +10807,7 @@ mod x64 {
                         let empty_bits = Value::empty().as_raw_bits() as i64;
                         let string_path = ops.new_dynamic_label();
                         let two_byte = ops.new_dynamic_label();
+                        let sliced_path = ops.new_dynamic_label();
                         let len_off = crate::runtime::string_value::STRING_LEN_OFFSET as i32;
                         let kind_off = crate::runtime::string_value::STRING_KIND_OFFSET as i32;
                         let data_off =
@@ -10814,6 +10815,12 @@ mod x64 {
                         let one_byte = crate::runtime::string_value::STRING_KIND_ONE_BYTE as i8;
                         let two_byte_kind =
                             crate::runtime::string_value::STRING_KIND_TWO_BYTE as i8;
+                        let sliced_kind =
+                            crate::runtime::string_value::STRING_KIND_SLICED as i8;
+                        let slice_offset_off =
+                            crate::runtime::string_value::SLICED_OFFSET_OFFSET as i32;
+                        let slice_parent_off =
+                            crate::runtime::string_value::SLICED_PARENT_OFFSET as i32;
                         let units_off = jit_bridge::string_units_offset();
                         dynasm!(ops
                             ; mov rax, QWORD [rcx+object]
@@ -10842,11 +10849,28 @@ mod x64 {
                             ; test r9d, r9d ; js =>slow
                             ; mov r9d, r9d
                             ; cmp r9d, DWORD [rax+len_off] ; jae =>slow
+                            ; cmp BYTE [rax+kind_off], sliced_kind ; je =>sliced_path
                             ; cmp BYTE [rax+kind_off], one_byte ; jne =>two_byte
                             ; movzx eax, BYTE [rax+r9+data_off]
                             ; jmp >unit_done
                             ; =>two_byte
                             ; cmp BYTE [rax+kind_off], two_byte_kind ; jne =>slow
+                            ; movzx eax, WORD [rax+r9*2+data_off]
+                            ; jmp >unit_done
+                            ; =>sliced_path
+                            // Sliced: index += offset (forwarded
+                            // offset is -1, parent is the whole
+                            // flat string), then read the parent
+                            // flat storage by its kind.
+                            ; mov r10d, DWORD [rax+slice_offset_off]
+                            ; cmp r10d, BYTE -1 ; je >sliced_forwarded
+                            ; add r9d, r10d
+                            ; sliced_forwarded:
+                            ; mov rax, QWORD [rax+slice_parent_off]
+                            ; cmp BYTE [rax+kind_off], one_byte ; jne >sliced_two
+                            ; movzx eax, BYTE [rax+r9+data_off]
+                            ; jmp >unit_done
+                            ; sliced_two:
                             ; movzx eax, WORD [rax+r9*2+data_off]
                             ; unit_done:
                             ; cmp eax, 256 ; jae =>slow
@@ -11334,6 +11358,7 @@ mod x64 {
                         let successor_pc = instructions[index + 1].1;
                         let slow = ops.new_dynamic_label();
                         let two_byte = ops.new_dynamic_label();
+                        let sliced_path = ops.new_dynamic_label();
                         let char_path = ops.new_dynamic_label();
                         let math_path = ops.new_dynamic_label();
                         let mapset_path = ops.new_dynamic_label();
@@ -11354,6 +11379,12 @@ mod x64 {
                         let one_byte = crate::runtime::string_value::STRING_KIND_ONE_BYTE as i8;
                         let two_byte_kind =
                             crate::runtime::string_value::STRING_KIND_TWO_BYTE as i8;
+                        let sliced_kind =
+                            crate::runtime::string_value::STRING_KIND_SLICED as i8;
+                        let slice_offset_off =
+                            crate::runtime::string_value::SLICED_OFFSET_OFFSET as i32;
+                        let slice_parent_off =
+                            crate::runtime::string_value::SLICED_PARENT_OFFSET as i32;
                         let string_kind = crate::runtime::HeapItemKind::StringValue as i8;
                         let array_kind =
                             crate::runtime::HeapItemKind::ArrayObject as i8;
@@ -11503,11 +11534,25 @@ mod x64 {
                             ; test r9d, r9d ; js =>slow
                             ; mov r9d, r9d
                             ; cmp r9d, DWORD [rax+len_off] ; jae =>slow
+                            ; cmp BYTE [rax+kind_off], sliced_kind ; je =>sliced_path
                             ; cmp BYTE [rax+kind_off], one_byte ; jne =>two_byte
                             ; movzx eax, BYTE [rax+r9+data_off]
                             ; jmp >unit_done
                             ; =>two_byte
                             ; cmp BYTE [rax+kind_off], two_byte_kind ; jne =>slow
+                            ; movzx eax, WORD [rax+r9*2+data_off]
+                            ; jmp >unit_done
+                            ; =>sliced_path
+                            // Sliced: see string-index path.
+                            ; mov r10d, DWORD [rax+slice_offset_off]
+                            ; cmp r10d, BYTE -1 ; je >char_sliced_forwarded
+                            ; add r9d, r10d
+                            ; char_sliced_forwarded:
+                            ; mov rax, QWORD [rax+slice_parent_off]
+                            ; cmp BYTE [rax+kind_off], one_byte ; jne >char_sliced_two
+                            ; movzx eax, BYTE [rax+r9+data_off]
+                            ; jmp >unit_done
+                            ; char_sliced_two:
                             ; movzx eax, WORD [rax+r9*2+data_off]
                             ; unit_done:
                             ; mov r10d, eax ; mov rax, QWORD tag ; or rax, r10
@@ -14198,7 +14243,12 @@ mod x64 {
                             // stack buffer). Total length <= 32, the
                             // helper's flat-copy bound; anything else
                             // misses to the helper before any side
-                            // effect. Chain adds keep the rope helper.
+                            // effect. Chain adds keep the rope helper:
+                            // a flat template accumulator was measured
+                            // (round D2, limit 48/128) to regress
+                            // templateLiteral in-suite -- intermediate
+                            // flat garbage exceeds rope-node garbage
+                            // and taxes later kernels' GC.
                             // The fresh string is fully initialized
                             // (shape, length, kind, hash) before
                             // publication; no write barrier is needed
@@ -14294,12 +14344,13 @@ mod x64 {
                             let cx_off = jit_bridge::cx_offset();
                             let gc_epoch_off = jit_bridge::gc_epoch_offset();
                             let shape_off = jit_bridge::alloc_string_shape_offset();
+                            let flat_limit: i32 = 32;
                             dynasm!(ops
                                 ; mov DWORD [rsp+20], eax
                                 ; =>concat_copy
                                 ; mov eax, DWORD [rsp+20]
                                 ; lea rax, [r9+rax]
-                                ; cmp rax, BYTE 32 ; ja =>miss
+                                ; cmp rax, flat_limit ; ja =>miss
                                 ; test rax, rax ; jz =>miss
                                 ; mov DWORD [rsp+16], eax
                                 ; mov rax, QWORD [r12+cx_off]

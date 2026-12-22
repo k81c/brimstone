@@ -738,8 +738,7 @@ pub fn same_value_zero(v1_handle: Handle<Value>, v2_handle: Handle<Value>) -> Al
     same_value_non_numeric(v1_handle, v2_handle)
 }
 
-// Same as same_value_zero but cannot allocate. Callers must ensure that all string values passed to
-// this function are flat.
+// Same as same_value_zero but cannot allocate on the GC heap.
 pub fn same_value_zero_non_allocating(v1: Value, v2: Value) -> bool {
     // Fast path: identical bit patterns are always SameValueZero-equal
     // (same SMI, same pointer, same canonical NaN, same boolean/null/etc).
@@ -798,8 +797,9 @@ fn same_value_non_numeric(v1_handle: Handle<Value>, v2_handle: Handle<Value>) ->
     Ok(false)
 }
 
-// Same as same_value_non_numeric but cannot allocate. Callers must ensure that all string values
-// passed to this function are flat (but only if both values are strings).
+// Same as same_value_non_numeric but cannot allocate on the GC
+// heap. Strings of any representation compare through the
+// concat/sliced accessor.
 #[inline]
 pub fn same_value_non_numeric_non_allocating(v1: Value, v2: Value) -> bool {
     // Fast path, if values have same bits they are always equal
@@ -814,15 +814,10 @@ pub fn same_value_non_numeric_non_allocating(v1: Value, v2: Value) -> bool {
         if kind1 == v2.as_pointer().shape().kind() {
             match kind1 {
                 HeapItemKind::StringValue => {
-                    // Must be flat strings to be non allocating
-                    let v1_string = v1.as_string();
-                    let v2_string = v2.as_string();
-
-                    debug_assert!(v1_string.is_flat());
-                    debug_assert!(v2_string.is_flat());
-
-                    // Cannot allocate
-                    return v1_string.as_flat() == v2_string.as_flat();
+                    return crate::runtime::string_value::string_values_equal(
+                        v1.as_string(),
+                        v2.as_string(),
+                    );
                 }
                 HeapItemKind::BigIntValue => {
                     return v1.as_bigint().bigint().eq(&v2.as_bigint().bigint());

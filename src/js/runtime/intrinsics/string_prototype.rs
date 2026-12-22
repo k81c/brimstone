@@ -236,19 +236,29 @@ impl StringPrototype {
     /// String.prototype.concat (https://tc39.es/ecma262/#sec-string.prototype.concat)
     fn concat(cx, this_value, arguments) {
         let object = this_object_coercible_value(cx, this_value, "concat")?;
-        let mut concat_string = to_string(cx, object)?;
+        // Collect segments in spec order (each ToString may run
+        // user code), checking the running length so the
+        // maximum-length RangeError fires before later arguments
+        // are converted, then build one flat string.
+        let mut segments = vec![to_string(cx, object)?];
+        let mut total = u64::from(segments[0].len());
 
-        // Handle is shared between iterations
         let mut argument_handle = Handle::<Value>::empty(cx);
-
         for argument in arguments.iter() {
             argument_handle.replace(*argument);
 
             let string = to_string(cx, argument_handle)?;
-            concat_string = StringValue::concat(cx, concat_string, string)?;
+            total = total.saturating_add(u64::from(string.len()));
+            if total > u64::from(crate::common::constants::MAX_STRING_LENGTH) {
+                return string_exceeds_max_length_error(cx);
+            }
+            // Root in a fresh handle slot: `string` may share
+            // the reused argument handle's slot, which the next
+            // iteration overwrites.
+            segments.push((*string).to_handle());
         }
 
-        Ok(concat_string.as_value())
+        Ok(StringValue::concat_all(cx, &segments)?.as_value())
     }}
 
     runtime_fn! {
@@ -564,7 +574,7 @@ impl StringPrototype {
         // Add a partial pad string if the pad strings did not evenly divide the padding length
         let partial_length = fill_length - (num_whole_repetitions * fill_string_length);
         if partial_length != 0 {
-            let partial_string = fill_string.substring(cx, 0, partial_length)?.as_string();
+            let partial_string = fill_string.substring(cx, 0, partial_length)?;
             pad_string = StringValue::concat(cx, pad_string, partial_string)?;
         }
 
@@ -664,11 +674,9 @@ impl StringPrototype {
 
         // Replace the matched substring with the replacement string
         let preceding_string = target_string
-            .substring(cx, 0, matched_position)?
-            .as_string();
+            .substring(cx, 0, matched_position)?;
         let following_string = target_string
-            .substring(cx, matched_position + search_string.len(), target_string.len())?
-            .as_string();
+            .substring(cx, matched_position + search_string.len(), target_string.len())?;
 
         let result_string =
             StringValue::concat_all(cx, &[preceding_string, replacement_string, following_string])?;
@@ -737,8 +745,7 @@ impl StringPrototype {
         for matched_position in matched_positions {
             // Add the unchanged substring between the last match and this match
             let preserved_substring = target_string
-                .substring(cx, end_of_last_match, matched_position)?
-                .as_string();
+                .substring(cx, end_of_last_match, matched_position)?;
             string_parts.push(preserved_substring);
 
             // Calculate the replacement string and add it
@@ -782,8 +789,7 @@ impl StringPrototype {
         // Add the unchanged substring after the last match
         if end_of_last_match < target_string.len() {
             let preserved_substring = target_string
-                .substring(cx, end_of_last_match, target_string.len())?
-                .as_string();
+                .substring(cx, end_of_last_match, target_string.len())?;
             string_parts.push(preserved_substring);
         }
 
@@ -905,7 +911,7 @@ impl StringPrototype {
 
         while let Some(next_separator_index) = next_separator_index_opt {
             // Add the substring up until the next separator
-            let substring = string.substring(cx, i, next_separator_index)?.as_string();
+            let substring = string.substring(cx, i, next_separator_index)?;
             substrings.push(substring.into());
 
             // If we have reached the limit of substrings then return them
@@ -926,7 +932,7 @@ impl StringPrototype {
         }
 
         // Now that the last separator has the rest of the string is the last substring
-        let last_substring = string.substring(cx, i, string.len())?.as_string();
+        let last_substring = string.substring(cx, i, string.len())?;
         substrings.push(last_substring.into());
 
         Ok(create_array_from_list(cx, &substrings)?.as_value())
@@ -1587,8 +1593,7 @@ impl SubstitutionTemplateParser {
 
                     // Must be a named capture group, so extract name
                     let name = template
-                        .substring(cx, self.pos + 2, name_end_pos)?
-                        .as_string();
+                        .substring_string(cx, self.pos + 2, name_end_pos)?;
 
                     self.flush_range_and_skip(name_end_pos - self.pos + 1);
                     self.parts.push(SubstitutionPart::NamedCapture(name));
@@ -1623,7 +1628,7 @@ impl SubstitutionTemplate {
         for template_part in &self.parts {
             match template_part {
                 SubstitutionPart::Range(start, end) => {
-                    let substring = self.template.substring(cx, *start, *end)?.as_string();
+                    let substring = self.template.substring_string(cx, *start, *end)?;
                     string_parts.push(substring);
                 }
                 SubstitutionPart::Match => {
@@ -1631,8 +1636,7 @@ impl SubstitutionTemplate {
                 }
                 SubstitutionPart::BeforeMatch => {
                     let substring = target_string
-                        .substring(cx, 0, matched_position)?
-                        .as_string();
+                        .substring(cx, 0, matched_position)?;
                     string_parts.push(substring);
                 }
                 SubstitutionPart::AfterMatch => {
@@ -1641,8 +1645,7 @@ impl SubstitutionTemplate {
                         u32::min(matched_position + matched_string.len(), target_string_length);
 
                     let substring = target_string
-                        .substring(cx, after_match_pos, target_string_length)?
-                        .as_string();
+                        .substring(cx, after_match_pos, target_string_length)?;
                     string_parts.push(substring);
                 }
                 SubstitutionPart::IndexedCapture(index, start, end) => {
@@ -1663,7 +1666,7 @@ impl SubstitutionTemplate {
                         }
                         // Entire reference is invalid and treated as a literal
                         None => {
-                            let substring = self.template.substring(cx, *start, *end)?.as_string();
+                            let substring = self.template.substring_string(cx, *start, *end)?;
                             string_parts.push(substring);
                         }
                     }
