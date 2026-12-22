@@ -31,7 +31,7 @@ use crate::{
         string_value::{FlatString, StringValue},
         to_string,
         type_utilities::{
-            is_array, is_callable, is_less_than, is_strictly_equal, number_to_string,
+            format_number_to_string, is_array, is_callable, is_less_than, is_strictly_equal,
             resolve_relative_index_argument, same_value_zero, to_boolean, to_integer_or_infinity,
             to_number, to_object,
         },
@@ -789,16 +789,24 @@ impl ArrayPrototype {
                     if separator_flat.width() == StringWidth::OneByte {
                         let separator_bytes = separator_flat.as_one_byte_slice().to_vec();
                         let mut buf = Vec::new();
+                        let mut int_buf = [0u8; 32];
+                        let mut ryu_buf = ryu_js::Buffer::new();
                         for (index, &slot) in dense.raw_slots().iter().enumerate() {
                             if index > 0 {
                                 buf.extend_from_slice(&separator_bytes);
                             }
                             let element = Value::from_raw_bits(slot);
-                            if element.is_smi() {
-                                buf.extend_from_slice(element.as_smi().to_string().as_bytes());
-                            } else if !element.is_empty() {
+                            if !element.is_empty() {
+                                // SMI values are exact f64 integers,
+                                // so one formatter serves both kinds
+                                // without allocating a String.
                                 buf.extend_from_slice(
-                                    number_to_string(element.as_number()).as_bytes(),
+                                    format_number_to_string(
+                                        element.as_number(),
+                                        &mut int_buf,
+                                        &mut ryu_buf,
+                                    )
+                                    .as_bytes(),
                                 );
                             }
                         }
@@ -2091,28 +2099,39 @@ fn fast_dense_properties(
 }
 
 /// Non-hole slots of a numeric (Smi/Double kind) dense array, stable
-/// sorted by their default-sort string conversion. The strings are
-/// computed once per element instead of once per comparison.
+/// sorted by their default-sort string conversion. Each element is
+/// formatted once into a stack buffer and packed left-aligned into
+/// a 32-byte big-endian key: number strings are at most 24 bytes
+/// ("-1.7976931348623157e+308") of nonzero ASCII, so zero padding
+/// reproduces lexicographic byte order including the prefix rule,
+/// and no per-element String is allocated. The original index is
+/// the tie-break, preserving spec sort stability for equal strings
+/// with different slots (-0 vs 0, SMI 1 vs double 1.0) under an
+/// unstable sort.
 fn sorted_numeric_slots(dense: HeapPtr<DenseArrayProperties>) -> Vec<u64> {
     let empty = Value::empty().as_raw_bits();
-    let mut keyed: Vec<(String, u64)> = dense
-        .raw_slots()
-        .iter()
-        .filter(|&&slot| slot != empty)
-        .map(|&slot| {
-            let value = Value::from_raw_bits(slot);
-            let text = if value.is_smi() {
-                value.as_smi().to_string()
-            } else {
-                number_to_string(value.as_number())
-            };
-            (text, slot)
-        })
-        .collect();
-    // Vec::sort_by is stable, matching the spec's sort stability.
-    // Number strings are ASCII, so byte order is code-unit order.
-    keyed.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-    keyed.into_iter().map(|(_, slot)| slot).collect()
+    let slots = dense.raw_slots();
+    let mut keyed: Vec<([u64; 4], u32, u64)> = Vec::with_capacity(slots.len());
+    let mut int_buf = [0u8; 32];
+    let mut ryu_buf = ryu_js::Buffer::new();
+    for (index, &slot) in slots.iter().enumerate() {
+        if slot == empty {
+            continue;
+        }
+        let text = format_number_to_string(
+            Value::from_raw_bits(slot).as_number(),
+            &mut int_buf,
+            &mut ryu_buf,
+        );
+        debug_assert!(text.len() <= 32);
+        let mut key = [0u64; 4];
+        for (i, &byte) in text.as_bytes().iter().enumerate() {
+            key[i / 8] |= u64::from(byte) << (56 - 8 * (i % 8));
+        }
+        keyed.push((key, index as u32, slot));
+    }
+    keyed.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    keyed.into_iter().map(|(_, _, slot)| slot).collect()
 }
 
 /// Scan dense slots in `[start, end)` for `search`. Returns
