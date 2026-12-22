@@ -7958,3 +7958,16 @@ fn set_add_growth_tombstones_and_map_zero_keys() {
         );
     }
 }
+
+#[test]
+fn short_receiver_predicate_preserves_coercions_and_short_circuiting() {
+    let script = include_str!("../../jit-bench/micro/predicate_correct.js");
+    run(script, false, false);
+    // Stats disable speculative inlining, so use the production path here.
+    for stress in [false, true] {
+        with_test_context(
+            OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(stress),
+            |cx| eval_checked(cx, script),
+        );
+    }
+}

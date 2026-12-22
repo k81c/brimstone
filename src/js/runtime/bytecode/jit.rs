@@ -1641,6 +1641,7 @@ mod x64 {
         BinImm { op: InlineBinOp, dest: InlineLoc, l: InlineLoc, imm: i32 },
         Rel { op: InlineRelOp, dest: InlineLoc, l: InlineLoc, r: InlineLoc },
         StrictEq { dest: InlineLoc, l: InlineLoc, r: InlineLoc, negate: bool },
+        SmiEq { dest: InlineLoc, l: InlineLoc, r: InlineLoc, negate: bool },
         IncDec { loc: InlineLoc, delta: i32 },
         Neg { dest: InlineLoc, src: InlineLoc },
         BitNot { dest: InlineLoc, src: InlineLoc },
@@ -1789,6 +1790,8 @@ mod x64 {
         /// from fusion/stub drivers, which have no segment
         /// budget/refill contract).
         pub has_recursive_call: bool,
+        /// A loose comparison is specialized for small integers only.
+        pub has_smi_eq: bool,
         pub uses_this: bool,
         pub is_strict: bool,
     }
@@ -2086,9 +2089,7 @@ mod x64 {
         // on a value loaded from one cannot fail.
         let mut stored_scope: Vec<(u32, u32)> = Vec::new();
         let mut last_scope_load: HashMap<(u8, u32), (u32, u32)> = HashMap::new();
-        // Destinations known to hold booleans (relational results),
-        // the only values JumpCond accepts.
-        let mut bool_locs: Vec<InlineLoc> = Vec::new();
+        let mut has_smi_eq = false;
         let mut string_methods: u32 = 0;
         let mut has_builtin_call = false;
         // A delete/push BuiltinCall already executed in the
@@ -2166,6 +2167,8 @@ mod x64 {
                     | OpCode::GreaterThanOrEqual
                     | OpCode::StrictEqual
                     | OpCode::StrictNotEqual
+                    | OpCode::LooseEqual
+                    | OpCode::LooseNotEqual
                     | OpCode::Inc
                     | OpCode::Dec
                     | OpCode::Neg
@@ -2300,9 +2303,6 @@ mod x64 {
                         _ => Value::bool(false),
                     };
                     let dest = reg(0, true)?;
-                    if matches!(op, OpCode::LoadTrue | OpCode::LoadFalse) {
-                        bool_locs.push(dest);
-                    }
                     instrs.push(InlineInstr::Mov {
                         dest,
                         src: InlineLoc::Const(value.as_raw_bits() as i64),
@@ -2371,7 +2371,6 @@ mod x64 {
                         _ => InlineRelOp::Ge,
                     };
                     let dest = reg(0, true)?;
-                    bool_locs.push(dest);
                     instrs.push(InlineInstr::Rel {
                         op: rel,
                         dest,
@@ -2379,9 +2378,21 @@ mod x64 {
                         r: reg(2, false)?,
                     });
                 }
+                // Short receiver predicates often compare a flag or mask with
+                // zero. Coercions must stay on the ordinary call path.
+                OpCode::LooseEqual | OpCode::LooseNotEqual
+                    if with_receiver && !this_prop_names.is_empty() =>
+                {
+                    has_smi_eq = true;
+                    instrs.push(InlineInstr::SmiEq {
+                        dest: reg(0, true)?,
+                        l: reg(1, false)?,
+                        r: reg(2, false)?,
+                        negate: op == OpCode::LooseNotEqual,
+                    });
+                }
                 OpCode::StrictEqual | OpCode::StrictNotEqual => {
                     let dest = reg(0, true)?;
-                    bool_locs.push(dest);
                     instrs.push(InlineInstr::StrictEq {
                         dest,
                         l: reg(1, false)?,
@@ -2509,6 +2520,7 @@ mod x64 {
                                                             | InlineInstr::BinImm { dest, .. }
                                                             | InlineInstr::Rel { dest, .. }
                                                             | InlineInstr::StrictEq { dest, .. }
+                                                            | InlineInstr::SmiEq { dest, .. }
                                                             | InlineInstr::Neg { dest, .. }
                                                             | InlineInstr::BitNot { dest, .. }
                                                             | InlineInstr::GetThis { dest, .. }
@@ -3159,6 +3171,18 @@ mod x64 {
         if !seen_ret || (partial && seen_side_effect) || pending_builtin.is_some() {
             return None;
         }
+        // Keep speculative loose comparisons confined to read-only methods.
+        // A non-SMI operand must be able to restart the entire call.
+        if has_smi_eq
+            && (seen_side_effect
+                || this_prop_set_mask != 0
+                || has_builtin_call
+                || string_methods != 0
+                || partial
+                || has_scope_store)
+        {
+            return None;
+        }
         // Recursive plans re-execute the whole call on any
         // miss, so the body must be observably pure: no
         // stores, builtin/string-method calls, this-props, or
@@ -3194,7 +3218,8 @@ mod x64 {
             InlineInstr::Mov { src, .. } => *src == InlineLoc::This,
             InlineInstr::Bin { l, r, .. }
             | InlineInstr::Rel { l, r, .. }
-            | InlineInstr::StrictEq { l, r, .. } => {
+            | InlineInstr::StrictEq { l, r, .. }
+            | InlineInstr::SmiEq { l, r, .. } => {
                 *l == InlineLoc::This || *r == InlineLoc::This
             }
             InlineInstr::BinImm { l, .. } => *l == InlineLoc::This,
@@ -3229,6 +3254,7 @@ mod x64 {
             string_methods,
             has_builtin_call,
             has_recursive_call: seen_recursive,
+            has_smi_eq,
             uses_this,
             is_strict: function.is_strict(),
         })
@@ -3572,6 +3598,7 @@ mod x64 {
                 | InlineInstr::BinImm { dest, .. }
                 | InlineInstr::Rel { dest, .. }
                 | InlineInstr::StrictEq { dest, .. }
+                | InlineInstr::SmiEq { dest, .. }
                 | InlineInstr::Neg { dest, .. }
                 | InlineInstr::BitNot { dest, .. }
                 | InlineInstr::GetThis { dest, .. }
@@ -3823,6 +3850,18 @@ mod x64 {
                     store_loc!(dest, rax);
                     dynasm!(ops ; =>done);
                 }
+                InlineInstr::SmiEq { dest, l, r, negate } => {
+                    load_smi_loc!(l, r9);
+                    load_smi_loc!(r, r10);
+                    dynasm!(ops ; cmp r9d, r10d);
+                    if negate {
+                        dynasm!(ops ; setne al);
+                    } else {
+                        dynasm!(ops ; sete al);
+                    }
+                    dynasm!(ops ; movzx eax, al ; mov r10, QWORD bool_tag ; or rax, r10);
+                    store_loc!(dest, rax);
+                }
                 InlineInstr::StrictEq { dest, l, r, negate } => {
                     // Raw-bit equality decides same object / bool /
                     // null / undefined / interned string / SMI, except
@@ -3895,6 +3934,26 @@ mod x64 {
                     dynasm!(ops ; jmp =>labels[target]);
                 }
                 InlineInstr::JumpCond { src, target, if_true } => {
+                    // Only a fallthrough from the comparison proves a boolean.
+                    // Another edge into the branch can carry any JS value.
+                    if index > 0
+                        && !jump_targets.contains(&index)
+                        && matches!(
+                            plan.instrs[index - 1],
+                            InlineInstr::SmiEq { dest, .. }
+                                | InlineInstr::StrictEq { dest, .. }
+                                | InlineInstr::Rel { dest, .. } if dest == src
+                        )
+                    {
+                        load_loc!(src, rax);
+                        dynasm!(ops ; test eax, eax);
+                        if if_true {
+                            dynasm!(ops ; jnz =>labels[target]);
+                        } else {
+                            dynasm!(ops ; jz =>labels[target]);
+                        }
+                        continue;
+                    }
                     // General truthiness for primitive values
                     // (logical-operator shape: (a-b) || (c-d));
                     // pointers miss to the helper (empty string
@@ -6995,6 +7054,13 @@ mod x64 {
                         && let Some((_, successor_pc, _)) = instructions.get(index + 1)
                         && let Some(successor) = labels.get(successor_pc)
                     {
+                        if *DUMP.get_or_init(|| std::env::var_os("BRIMSTONE_JIT_DUMP").is_some()) {
+                            let start = function.source_range().map(|range| range.start);
+                            eprintln!(
+                                "jit-inline id={id} start={start:?} pc={pc} smi_eq={}",
+                                plan.has_smi_eq
+                            );
+                        }
                         // Speculative small-callee inlining: expanded
                         // body behind identity/shape/SMI guards, miss
                         // falls through to the ordinary call below.

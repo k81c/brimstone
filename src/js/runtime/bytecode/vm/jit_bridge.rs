@@ -3004,16 +3004,13 @@ fn record_inline_site(
                 && site
                     .plan
                     .as_ref()
-                    .is_some_and(|plan| plan.has_recursive_call)
+                    .is_some_and(|plan| plan.has_recursive_call || plan.has_smi_eq)
             {
-                // Mature recursive plan missed again (mutual
-                // recursion identity, persistent type/shape
-                // change): drop it after a long streak so the
-                // site stops paying plan-entry overhead. The
-                // site stays mature-planless; analysis is not
-                // repeated.
-                site.miss_streak = site.miss_streak.saturating_add(1);
-                if site.miss_streak >= 512
+                // Reuse the recursive plan miss budget. Repeated coercions
+                // would otherwise pay for a failed comparison and guard
+                // patching before every ordinary call.
+                site.guard_misses = site.guard_misses.saturating_add(1);
+                if site.guard_misses >= 512
                     && vm.jit.inline_invalidations < 32
                 {
                     site.plan = None;
@@ -3037,7 +3034,7 @@ fn record_inline_site(
             }
             site.closure = closure_addr;
             site.count = 1;
-            site.miss_streak = 0;
+            site.guard_misses = 0;
             site.plan = super::super::jit::analyze_inline(closure, argc, with_receiver)
                 .map(std::rc::Rc::new);
         }
@@ -3054,7 +3051,7 @@ fn record_inline_site(
                     count: 1,
                     plan,
                     mature: false,
-                    miss_streak: 0,
+                    guard_misses: 0,
                 },
             );
         }
