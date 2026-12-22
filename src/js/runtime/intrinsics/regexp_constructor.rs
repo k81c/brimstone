@@ -223,7 +223,7 @@ pub fn regexp_create(
 
 /// RegExpInitialize (https://tc39.es/ecma262/#sec-regexpinitialize)
 pub fn regexp_init(
-    cx: Context,
+    mut cx: Context,
     mut regexp_object: Handle<RegExpObject>,
     regexp_source: RegExpSource,
 ) -> EvalResult<Handle<Value>> {
@@ -277,7 +277,31 @@ pub fn regexp_init(
             let pattern_string = to_string(cx, pattern)?;
 
             let flags = flags_from_source(cx, flags_source)?;
-            let compiled_regexp = compile_regexp(cx, pattern_string, flags)?;
+
+            // Compiled-pattern cache keyed by pattern string
+            // identity + flags (see ContextCell field). A hit
+            // skips parse + compile entirely; syntax errors are
+            // never inserted, so they rethrow identically.
+            let cached = cx
+                .regexp_compile_cache
+                .iter()
+                .find(|(pattern, cached_flags, _)| {
+                    pattern.ptr_eq(&*pattern_string) && *cached_flags == flags
+                })
+                .map(|(_, _, compiled)| *compiled);
+            let compiled_regexp = match cached {
+                Some(compiled) => compiled.to_handle(),
+                None => {
+                    let compiled = compile_regexp(cx, pattern_string, flags)?;
+                    const CAPACITY: usize = 64;
+                    if cx.regexp_compile_cache.len() >= CAPACITY {
+                        cx.regexp_compile_cache.remove(0);
+                    }
+                    cx.regexp_compile_cache
+                        .push((*pattern_string, flags, *compiled));
+                    compiled
+                }
+            };
 
             regexp_object.set_compiled_regexp(*compiled_regexp);
         }

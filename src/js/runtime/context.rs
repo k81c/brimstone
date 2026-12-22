@@ -21,7 +21,8 @@ use crate::{
     },
     eval_err, handle_scope, handle_scope_guard, impl_hash_map_instance, must_a,
     parser::{
-        ParseContext, analyze::analyze, parse_module, parse_script, print_program, source::Source,
+        ParseContext, analyze::analyze, parse_module, parse_script, print_program,
+        regexp::RegExpFlags, source::Source,
     },
     runtime::{
         EvalResult, Handle, HeapPtr, PropertyKey, SymbolValue, Value,
@@ -50,7 +51,7 @@ use crate::{
         },
         object_value::{NamedPropertiesMap, ObjectValue},
         realm::Realm,
-        regexp::matcher::MatchEngineCache,
+        regexp::{compiled_regexp::CompiledRegExp, matcher::MatchEngineCache},
         shape::Shape,
         shape_registry::ShapeRegistry,
         string_value::{FlatString, StringValue},
@@ -149,6 +150,24 @@ pub struct ContextCell {
     /// Shared buffers used by the match engine to avoid having to reallocate on every match.
     pub regexp_match_engine_cache: MatchEngineCache,
 
+    /// Bounded cache of compiled regexps keyed by pattern string
+    /// identity + flags (round E2): `new RegExp(sameString, flags)`
+    /// in a loop otherwise re-parses and re-compiles on every
+    /// construction (~6us for typical patterns, dominating
+    /// dynamic-regexp workloads). Strings are immutable, so
+    /// identity implies identical content; distinct string objects
+    /// with equal content simply miss. Entries are GC roots
+    /// (visited in visit_post_initialization_roots), capped at
+    /// REGEXP_COMPILE_CACHE_CAPACITY with oldest-first eviction,
+    /// and cleared before heap serialization. CompiledRegExp
+    /// carries no realm state and is already shared verbatim when
+    /// constructing from an existing RegExp.
+    pub regexp_compile_cache: Vec<(
+        HeapPtr<StringValue>,
+        RegExpFlags,
+        HeapPtr<CompiledRegExp>,
+    )>,
+
     /// If set, this is the unix time in nanoseconds.
     mocked_unix_time_nanos: Option<u128>,
 
@@ -206,6 +225,7 @@ impl Context {
             // initial heap has been set up switch to a PRNG seeded from a random source.
             rand: StdRng::from_seed([0; 32]),
             regexp_match_engine_cache: MatchEngineCache::default(),
+            regexp_compile_cache: Vec::new(),
             mocked_unix_time_nanos: None,
             temporal_provider: CompiledTzdbProvider::default(),
             embed_main: None,
@@ -770,6 +790,10 @@ impl Context {
     /// Visit all heap roots that are needed for heap serialization. This includes all pointers to
     /// the permanent semispace.
     pub fn visit_roots_for_serialization(&mut self, visitor: &mut impl HeapVisitor) {
+        // The regexp compile cache points into the non-permanent
+        // heap and is not serialized; drop it so no stale entry
+        // survives a serialize/deserialize cycle.
+        self.regexp_compile_cache.clear();
         self.visit_common_roots(visitor);
         self.visit_permanent_roots(visitor);
 
@@ -808,6 +832,11 @@ impl Context {
 
         if let Some(main) = &mut self.embed_main {
             visitor.visit_value(main);
+        }
+
+        for (pattern, _, compiled) in &mut self.regexp_compile_cache {
+            visitor.visit_pointer(pattern);
+            visitor.visit_pointer(compiled);
         }
     }
 
