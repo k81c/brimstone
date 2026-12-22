@@ -153,6 +153,65 @@ pub(super) fn alloc_slot(code_id: u64, pc: usize) -> usize {
     (mixed ^ (mixed >> 29)) as usize & (ALLOC_SLOTS - 1)
 }
 
+/// One chain-call cache entry for a Call/CallWithReceiver site,
+/// keyed by (caller code id, bytecode pc) packed into `key` like
+/// `IcEntry`. Generated code reads the first 56 bytes directly;
+/// keep field offsets stable. On a hit (key, code epoch, closure
+/// kind, and callee function identity all match) generated code
+/// pushes the callee frame inline -- arguments, receiver, scope,
+/// constants, caches -- and jumps to `target`, the callee body's
+/// function-entry label, with a hardware return address at the
+/// caller's successor. `receiver_bits` is the receiver for a plain
+/// Call (undefined when strict, the callee realm's global object
+/// when sloppy) and the sloppy-nullish replacement for
+/// CallWithReceiver. `meta` packs the callee code id (low 32
+/// bits, restored into the helper result so helper fills key to
+/// the executing body), num_registers (bits 32..45),
+/// num_parameters (bits 45..58), and the strict flag (bit 58).
+/// `code` pins the callee body: a chained body has no segment
+/// owner, so the table holds the Rc, and any overwrite/clear
+/// while a segment is active moves it to the graveyard until the
+/// outermost segment exits. Raw heap addresses are guarded by
+/// `epoch`: every eviction/GC-repair path bumps the code epoch,
+/// and repair/invalidate clear the table outright.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+#[repr(C)]
+pub(super) struct CallEntry {
+    pub(super) key: u64,
+    pub(super) function: usize,
+    pub(super) target: usize,
+    pub(super) receiver_bits: u64,
+    pub(super) epoch: u64,
+    pub(super) bytecode_base: usize,
+    pub(super) meta: u64,
+    pub(super) code: Option<std::rc::Rc<super::super::jit::Code>>,
+}
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+impl Default for CallEntry {
+    fn default() -> Self {
+        Self {
+            key: 0,
+            function: 0,
+            target: 0,
+            receiver_bits: 0,
+            epoch: 0,
+            bytecode_base: 0,
+            meta: 0,
+            code: None,
+        }
+    }
+}
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(super) const CALL_SLOTS: usize = 512;
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(super) fn call_slot(code_id: u64, pc: usize) -> usize {
+    let mixed = code_id.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (pc as u64).wrapping_mul(0x85eb_ca6b);
+    (mixed ^ (mixed >> 29)) as usize & (CALL_SLOTS - 1)
+}
+
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) fn ic_slot(code_id: u64, pc: usize) -> usize {
     let mixed = code_id.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (pc as u64).wrapping_mul(0x85eb_ca6b);
@@ -360,6 +419,21 @@ pub(super) struct JitState {
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) alloc_table: Box<[AllocEntry; ALLOC_SLOTS]>,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) call_table: Box<[CallEntry; CALL_SLOTS]>,
+    /// Callee bodies unpinned from the call table while a segment
+    /// was active: a chained activation may still be executing (or
+    /// returning into) one, so the Rc is only dropped when the
+    /// outermost segment exits.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) call_graveyard: Vec<std::rc::Rc<super::super::jit::Code>>,
+    /// Native segments currently executing (try_jit nesting).
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) active_segments: u32,
+    /// Chain calls taken, incremented by generated code; folded
+    /// into backoff_stats by the accessor.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) chain_calls: u64,
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) link_call_cache: Option<LinkTransition>,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) link_return_cache: Option<LinkTransition>,
@@ -470,6 +544,14 @@ impl JitState {
             ic_table: Box::new([IcEntry::default(); IC_SLOTS]),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             alloc_table: Box::new([AllocEntry::default(); ALLOC_SLOTS]),
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+            call_table: Box::new(std::array::from_fn(|_| CallEntry::default())),
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+            call_graveyard: Vec::new(),
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+            active_segments: 0,
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+            chain_calls: 0,
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             link_call_cache: None,
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -608,6 +690,7 @@ impl JitState {
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) fn evict_caller_for_plan(&mut self, base: usize) {
         self.code.evict(base);
+        self.clear_call_table();
         self.link_call_cache = None;
         self.link_return_cache = None;
         self.link_recorded_entry = None;
@@ -811,8 +894,44 @@ impl JitState {
         self.link_return_cache = None;
         self.link_recorded_entry = None;
         self.link_recorded_return = None;
+        // Chain entries hold raw function/receiver addresses and a
+        // native target; the epoch bump alone would miss them, but
+        // clearing also releases the pinned callee bodies.
+        self.clear_call_table();
         self.code_epoch = self.code_epoch.wrapping_add(1);
         self.admission_epoch = self.admission_epoch.wrapping_add(1);
+    }
+
+    /// Drop every chain-call entry, moving pinned callee bodies to
+    /// the graveyard while a segment is active (a chained
+    /// activation may still execute or return into one).
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) fn clear_call_table(&mut self) {
+        for entry in self.call_table.iter_mut() {
+            if entry.key != 0 {
+                if self.active_segments > 0
+                    && let Some(code) = entry.code.take()
+                {
+                    self.call_graveyard.push(code);
+                }
+                *entry = CallEntry::default();
+            }
+        }
+    }
+
+    /// Unpin one chain-call entry (fill overwrite, guard-exit
+    /// clear), with the same graveyard rule as clear_call_table.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) fn retire_call_entry(&mut self, slot: usize) {
+        let entry = &mut self.call_table[slot];
+        if entry.key != 0 {
+            if self.active_segments > 0
+                && let Some(code) = entry.code.take()
+            {
+                self.call_graveyard.push(code);
+            }
+            *entry = CallEntry::default();
+        }
     }
 
     /// Old clear-everything behavior, kept behind
@@ -825,6 +944,7 @@ impl JitState {
         for slot in self.admission.iter() { slot.set(AdmissionSlot::default()); }
         self.ic_table.fill(IcEntry::default());
         self.alloc_table.fill(AllocEntry::default());
+        self.clear_call_table();
         self.link_call_cache = None;
         self.link_return_cache = None;
         self.link_recorded_entry = None;

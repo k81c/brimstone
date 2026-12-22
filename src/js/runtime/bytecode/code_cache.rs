@@ -492,6 +492,32 @@ impl CodeCache {
             .is_some_and(|(site, _)| site.active())
     }
 
+    /// Pin a resident body's function-entry target for a chain-call
+    /// table entry: (code, target, code id, site cooling). The Rc
+    /// keeps the executable alive while generated code may jump to
+    /// it without a segment owner.
+    pub fn function_entry_pin(
+        &self,
+        base: usize,
+    ) -> Option<(Rc<Code>, *const u8, u64, bool)> {
+        let body = self.entries.get(&base)?;
+        let (index, target) = body.function_entry?;
+        let cooling = body.code.site_at(index).cooling();
+        Some((body.code.clone(), target, body.code.id, cooling))
+    }
+
+    /// Record a guard/unsupported exit against a resident body's
+    /// function-entry site (chain-call clear path), so repeated
+    /// short exits cool the site down and fill refuses it.
+    pub fn record_function_exit(&self, base: usize, instruction_pc: usize, reason: u32) {
+        if let Some(body) = self.entries.get(&base)
+            && body.function_entry.is_some()
+        {
+            body.code
+                .record_exit(0, true, instruction_pc, reason, 0, false, false, 0);
+        }
+    }
+
     // Failed links fall back to ordinary dispatch. Leave any cooldown for
     // that path to consume exactly once, and never heat a cold target here.
     #[cfg(test)]

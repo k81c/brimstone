@@ -182,6 +182,13 @@ pub struct VM {
     /// The frame pointer
     fp: *mut StackSlotValue,
 
+    /// Lowest stack pointer a new frame may reach (stack start plus
+    /// the reserve slots `stack_depth_check` keeps free). Fixed for
+    /// the VM's lifetime; JIT generated code compares its inline
+    /// frame push against it and misses to the helper, which throws
+    /// the RangeError, when the frame would cross it.
+    stack_limit: *mut StackSlotValue,
+
     /// The stack frame directly above the last stack frame that should be reported in a stack trace,
     /// if there is one.
     stack_trace_top: Option<StackFrame>,
@@ -610,12 +617,21 @@ impl VM {
             transmute::<Vec<MaybeUninit<StackSlotValue>>, Vec<StackSlotValue>>(stack)
         };
 
+        let stack_limit = unsafe {
+            stack.as_ptr().add(
+                cx.options
+                    .stack
+                    .reserve_slots
+                    .min(stack.len().saturating_sub(1024)),
+            ) as *mut StackSlotValue
+        };
         let mut vm = VM {
             cx,
             jit: JitState::new(&cx.options),
             published_pc: std::ptr::null(),
             sp: std::ptr::null_mut(),
             fp: std::ptr::null_mut(),
+            stack_limit,
             stack_trace_top: None,
             thrown_non_error_info: None,
             nested_dispatch_depth: 0,

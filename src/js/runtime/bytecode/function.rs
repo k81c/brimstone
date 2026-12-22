@@ -56,6 +56,15 @@ extend_object! {
 pub(crate) const CLOSURE_FUNCTION_OFFSET: usize = std::mem::offset_of!(ClosureObject, function);
 pub(crate) const CLOSURE_SCOPE_OFFSET: usize = std::mem::offset_of!(ClosureObject, scope);
 
+/// Byte offsets of BytecodeFunction fields read by JIT generated
+/// code when it pushes a callee frame inline (chain call) or
+/// restores the caller stack pointer on a chained return.
+pub(crate) const FUNCTION_CONSTANT_TABLE_OFFSET: usize =
+    std::mem::offset_of!(BytecodeFunction, constant_table);
+pub(crate) const FUNCTION_CACHES_OFFSET: usize = std::mem::offset_of!(BytecodeFunction, caches);
+pub(crate) const FUNCTION_NUM_REGISTERS_OFFSET: usize =
+    std::mem::offset_of!(BytecodeFunction, num_registers);
+
 impl ClosureObject {
     fn new_with_common_shape(
         cx: Context,

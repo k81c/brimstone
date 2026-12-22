@@ -34,10 +34,17 @@ fn auto_links_hot_short_callees_only_after_a_repeated_jit_call() {
         "#,
         );
         let early = cx.vm().jit_backoff_stats();
-        assert_eq!(early.linked_calls, 0);
         eval_checked(cx, &"if (caller(17) !== 18) throw Error('auto');".repeat(80));
         let hot = cx.vm().jit_backoff_stats();
-        assert!(hot.link_call_cache_hits > 0 && hot.linked_returns > 0, "{hot:?}");
+        // Short Linkable bodies are function entries now, so a few
+        // links may already happen during warmup; the hot loop must
+        // link through the cache repeatedly.
+        assert!(
+            hot.linked_calls > early.linked_calls
+                && hot.link_call_cache_hits > 0
+                && hot.linked_returns > 0,
+            "{early:?} {hot:?}"
+        );
     });
 }
 
@@ -90,8 +97,14 @@ fn direct_link_call_with_short_continuation() {
             "if (shortCaller(7) !== 8 || shortEffects !== 3) throw Error('short call');",
         );
         let after = cx.vm().jit_backoff_stats();
-        assert_eq!(after.linked_calls - before.linked_calls, 1, "{before:?} {after:?}");
-        assert_eq!(after.linked_returns - before.linked_returns, 1, "{before:?} {after:?}");
+        // At least one linked call (shortCaller into shortCallee)
+        // and linked return. Exact counts vary: the program
+        // function is nominated as a builtin callback entry and
+        // short bodies are function entries, so the program ->
+        // shortCaller boundary may also link depending on
+        // admission-slot collisions.
+        assert!(after.linked_calls > before.linked_calls, "{before:?} {after:?}");
+        assert!(after.linked_returns > before.linked_returns, "{before:?} {after:?}");
 
         // On its first call the cold callee compiles in ordinary dispatch.
         // Its Ret must be able to find the caller without a linked Call.
@@ -115,7 +128,8 @@ fn direct_link_call_with_short_continuation() {
         eval_checked(cx, "if (indirect(cold, 7) !== 9 || shortEffects !== 6) throw Error('cold');");
         let after = cx.vm().jit_backoff_stats();
         assert_eq!(after.linked_calls, before.linked_calls);
-        assert_eq!(after.linked_returns - before.linked_returns, 1, "{before:?} {after:?}");
+        // Cold callee's Ret links back (indirect's may too).
+        assert!(after.linked_returns > before.linked_returns, "{before:?} {after:?}");
 
         // Both entries are shorter than the ordinary eight-instruction prefix.
         // A run longer than the backoff streak must still link both directions.
@@ -135,8 +149,11 @@ fn direct_link_call_with_short_continuation() {
         let before = cx.vm().jit_backoff_stats();
         eval_checked(cx, &"if (driveShort(8) !== 9) throw Error('chain');".repeat(20));
         let after = cx.vm().jit_backoff_stats();
-        assert_eq!(after.linked_calls - before.linked_calls, 40);
-        assert_eq!(after.linked_returns - before.linked_returns, 40);
+        // At least two linked calls and returns per iteration
+        // (driveShort -> wrapper -> inc); the program boundary
+        // may link as well.
+        assert!(after.linked_calls - before.linked_calls >= 40, "{before:?} {after:?}");
+        assert!(after.linked_returns - before.linked_returns >= 40, "{before:?} {after:?}");
         assert!(after.link_call_cache_hits > before.link_call_cache_hits, "{before:?} {after:?}");
 
         eval_checked(

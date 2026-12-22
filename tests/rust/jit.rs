@@ -6,6 +6,8 @@ mod execution_control;
 mod direct_link;
 #[path = "jit/string_keys.rs"]
 mod string_keys;
+#[path = "jit/chain_call.rs"]
+mod chain_call;
 
 use brimstone_core::{
     common::{

@@ -87,6 +87,53 @@ pub(in crate::runtime::bytecode) fn alloc_table_offset() -> i32 {
         + std::mem::offset_of!(super::jit_state::JitState, alloc_table)) as i32
 }
 
+/// Slot of a call site in the JIT chain-call table.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) fn call_slot(code_id: u64, pc: usize) -> usize {
+    super::jit_state::call_slot(code_id, pc)
+}
+
+/// Byte offsets for generated-code chain calls: the call table and
+/// code epoch inside JitState, the chain-call counter, and the VM
+/// frame/stack fields the inline frame push maintains.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) fn call_table_offset() -> i32 {
+    (std::mem::offset_of!(VM, jit)
+        + std::mem::offset_of!(super::jit_state::JitState, call_table)) as i32
+}
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) fn code_epoch_offset() -> i32 {
+    (std::mem::offset_of!(VM, jit)
+        + std::mem::offset_of!(super::jit_state::JitState, code_epoch)) as i32
+}
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) fn chain_calls_offset() -> i32 {
+    (std::mem::offset_of!(VM, jit)
+        + std::mem::offset_of!(super::jit_state::JitState, chain_calls)) as i32
+}
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) fn vm_fp_offset() -> i32 {
+    std::mem::offset_of!(VM, fp) as i32
+}
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) fn vm_sp_offset() -> i32 {
+    std::mem::offset_of!(VM, sp) as i32
+}
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) fn vm_published_pc_offset() -> i32 {
+    std::mem::offset_of!(VM, published_pc) as i32
+}
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) fn vm_stack_limit_offset() -> i32 {
+    std::mem::offset_of!(VM, stack_limit) as i32
+}
+
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(in crate::runtime::bytecode) fn alloc_current_offset() -> i32 {
     std::mem::offset_of!(VM, alloc_current) as i32
@@ -2125,7 +2172,7 @@ pub(in crate::runtime::bytecode) struct JitHelperResult {
     pub(in crate::runtime::bytecode) native_backedges: u64,
     pub(in crate::runtime::bytecode) native_backedges_to_entry: u64,
     code_epoch: u64,
-    code_id: u64,
+    pub(in crate::runtime::bytecode) code_id: u64,
     hot_link: bool,
     instruction_offset: Option<u32>,
     instruction_opcode: Option<OpCode>,
@@ -2133,6 +2180,14 @@ pub(in crate::runtime::bytecode) struct JitHelperResult {
     error: Option<EvalError>,
     pub(in crate::runtime::bytecode) helper_remaining: u32,
     accounted: u32,
+    /// Chain-call nesting inside this segment: generated code
+    /// increments on a chain call, decrements on the chained
+    /// return, and the exit stub abandons `chain_depth * 16`
+    /// native stack bytes when a chained callee exits the segment.
+    /// `chain_last_slot` is the call-table slot that entered the
+    /// innermost chained callee, for guard-exit clearing.
+    pub(in crate::runtime::bytecode) chain_depth: u32,
+    pub(in crate::runtime::bytecode) chain_last_slot: u32,
     segment: NativeSegment,
 }
 
@@ -2165,6 +2220,8 @@ impl NativeSegment {
             error: None,
             helper_remaining: 0,
             accounted: 0,
+            chain_depth: 0,
+            chain_last_slot: 0,
             segment: self,
         }
     }
@@ -5595,6 +5652,115 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_map_set_for
 }
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+/// Fill the chain-call entry for a call site whose callee frame the
+/// helper just pushed, when the callee body is resident with a
+/// function entry. The next execution of the site in generated
+/// code then pushes the frame inline and jumps to the callee body
+/// instead of exiting through this helper and dispatch. A fresh
+/// entry for a different callee function is kept (first callee
+/// wins) so a polymorphic site does not churn fills; the other
+/// callees keep taking the helper path.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn jit_fill_chain_entry(vm: &mut VM, offset: u32, opcode: OpCode, caller_code_id: u64) {
+    use super::jit_state::CallEntry;
+    if vm.jit.stats_enabled
+        || vm.jit.direct_link
+        || !super::super::jit::chain_enabled()
+        || caller_code_id >= 0xff_ffff
+    {
+        return;
+    }
+    let frame = vm.stack_frame();
+    if frame.argc() > 8 {
+        return;
+    }
+    let function = frame.closure().function_ptr();
+    if function.is_generator()
+        || function.is_async()
+        || function.is_class_constructor()
+        || function.runtime_function_id().is_some()
+    {
+        return;
+    }
+    let num_registers = function.num_registers();
+    let num_parameters = function.num_parameters();
+    if num_registers > 4096 || num_parameters > 4096 {
+        return;
+    }
+    let base = function.bytecode().as_ptr().addr();
+    let Some((code, target, callee_code_id, cooling)) =
+        vm.jit.code.function_entry_pin(base)
+    else {
+        return;
+    };
+    if cooling || callee_code_id > u64::from(u32::MAX) {
+        return;
+    }
+    let key = (caller_code_id << 32) | u64::from(offset);
+    let slot = super::jit_state::call_slot(caller_code_id, offset as usize);
+    let existing = &vm.jit.call_table[slot];
+    if existing.key != 0 && existing.epoch == vm.jit.code_epoch {
+        if existing.key == key
+            && existing.function != 0
+            && existing.function != function.as_ptr().addr()
+        {
+            // Polymorphic site: chaining one callee makes the
+            // caller segment complete enough bytecodes to avoid
+            // short-exit cooldown, so it re-enters natively every
+            // iteration only to exit at the next polymorphic miss
+            // (measured 7x slower than the helper path). Tombstone
+            // the entry until the next epoch bump; every callee
+            // takes the helper path and the caller cools down as
+            // before. A tombstone has function 0, so generated
+            // code always misses and fill keeps it while fresh.
+            vm.jit.retire_call_entry(slot);
+            vm.jit.call_table[slot] = CallEntry {
+                key,
+                epoch: vm.jit.code_epoch,
+                ..CallEntry::default()
+            };
+            vm.jit.backoff_stats.chain_clears += 1;
+        }
+        // Otherwise keep the fresh entry: same function means
+        // already filled, a tombstone means polymorphic, and a
+        // different key means a slot collision.
+        return;
+    }
+    let receiver_bits = if opcode == OpCode::Call {
+        // The exact receiver generate_receiver produced for this
+        // callee function (undefined strict, realm global sloppy);
+        // the function identity guard makes it exact for repeats.
+        frame.receiver().as_raw_bits()
+    } else if function.is_strict() {
+        0
+    } else {
+        // Sloppy CallWithReceiver: replacement for a nullish
+        // receiver; object receivers pass through in generated
+        // code and other primitives miss to the helper for boxing.
+        function
+            .realm_ptr()
+            .global_object_ptr()
+            .as_value()
+            .as_raw_bits()
+    };
+    let meta = callee_code_id
+        | (u64::from(num_registers) << 32)
+        | (u64::from(num_parameters) << 45)
+        | (u64::from(function.is_strict()) << 58);
+    vm.jit.retire_call_entry(slot);
+    vm.jit.call_table[slot] = CallEntry {
+        key,
+        function: function.as_ptr().addr(),
+        target: target.addr(),
+        receiver_bits,
+        epoch: vm.jit.code_epoch,
+        bytecode_base: base,
+        meta,
+        code: Some(code),
+    };
+    vm.jit.backoff_stats.chain_fills += 1;
+}
+
 pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_call_bytecode(
     vm: *mut VM,
     offset: u32,
@@ -5646,6 +5812,10 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_call_bytecode(
                 )
             {
                 jit_profile_call_frame(vm, resume, result.code_epoch);
+            }
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+            if matches!(decoded.opcode, OpCode::Call | OpCode::CallWithReceiver) {
+                jit_fill_chain_entry(vm, offset, decoded.opcode, result.code_id);
             }
             vm.publish_pc(after_pc);
             result.instruction_offset = Some(offset);
@@ -8909,6 +9079,7 @@ impl VM {
         {
             stats.suppressed_entries += self.jit.suppressed_pending.get();
             stats.native_entry_hits += self.jit.native_entry_hits_pending.get();
+            stats.chain_calls += self.jit.chain_calls;
         }
         stats
     }
@@ -9456,7 +9627,14 @@ impl VM {
         let first_entry_setup = first_entry_start.map(|start| start.elapsed());
         let first_entry_run = first_entry_start.map(|_| std::time::Instant::now());
         let vm = self as *mut VM;
+        self.jit.active_segments += 1;
         let result = unsafe { run(fp, budget, vm, &raw mut helper_result) };
+        self.jit.active_segments -= 1;
+        if self.jit.active_segments == 0 {
+            // No chained activation can still execute or return
+            // into a retired callee body.
+            self.jit.call_graveyard.clear();
+        }
         if let (Some(setup), Some(run)) = (first_entry_setup, first_entry_run) {
             eprintln!(
                 "jit-first-{} post_publish_setup_ns={} first_slice_ns={}",
@@ -9737,6 +9915,37 @@ impl VM {
             }
         }
         record_activation(self, decoded.completed);
+        if helper_result.chain_depth > 0
+            && matches!(
+                decoded.kind,
+                JitExitKind::Guard | JitExitKind::Unsupported
+            )
+        {
+            // The chained callee guard-exited the whole segment.
+            // Clear its chain entry and record the exit on the
+            // callee's function-entry site so repeated short exits
+            // cool it down and fill refuses it while cooling;
+            // otherwise every call would chain in and exit again.
+            let slot = helper_result.chain_last_slot as usize;
+            if slot < super::jit_state::CALL_SLOTS
+                && self.jit.call_table[slot].key != 0
+            {
+                self.jit.retire_call_entry(slot);
+                self.jit.backoff_stats.chain_clears += 1;
+            }
+            let callee_base = self
+                .stack_frame()
+                .closure()
+                .function_ptr()
+                .bytecode()
+                .as_ptr()
+                .addr();
+            self.jit.code.record_function_exit(
+                callee_base,
+                decoded.offset as usize,
+                decoded.kind as u32,
+            );
+        }
         if !is_entry && let Some(completed) = decoded.completed {
             self.jit.backoff_stats.return_native_instructions += u64::from(completed);
             self.jit.backoff_stats.return_short_exits += u64::from(completed <= 8);

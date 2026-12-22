@@ -264,6 +264,12 @@ pub struct JitBackoffStats {
     pub method_call_unexecuted: u64,
     pub profile_exits_dropped: u64,
     pub method_call_profiles_dropped: u64,
+    /// Generated-code chain calls (inline frame push + native jump
+    /// to the callee body), fills of the call table, and entries
+    /// cleared after a guard/unsupported exit from a chained callee.
+    pub chain_calls: u64,
+    pub chain_fills: u64,
+    pub chain_clears: u64,
 }
 
 /// Exit status stored in bits 32..40 of the native result word.
@@ -386,6 +392,19 @@ pub(super) fn decode_jit_exit(result: u64, entry_budget: u32) -> DecodedJitExit 
 #[cfg(test)]
 #[path = "jit_exit_contract_tests.rs"]
 mod exit_contract_tests;
+
+/// Chain-call master switch (env kill switch for A/B; disabled in
+/// gc_stress_test builds so every call still collects there).
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(super) fn chain_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !cfg!(feature = "gc_stress_test")
+            && std::env::var("BRIMSTONE_JIT_CHAIN")
+                .map(|value| value != "0")
+                .unwrap_or(true)
+    })
+}
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 #[derive(Default)]
@@ -664,6 +683,14 @@ mod x64 {
     impl EntrySite {
         pub fn active(&self) -> bool {
             self.active.get()
+        }
+
+        /// Whether the site is in short-exit cooldown, without
+        /// consuming an attempt. Chain-call fill refuses cooling
+        /// sites so a repeatedly guard-exiting callee is not
+        /// re-entered natively on every call.
+        pub fn cooling(&self) -> bool {
+            self.backoff.borrow().cooldown != 0
         }
 
         /// Err carries the cooldown attempts remaining after this one, so
@@ -6276,6 +6303,266 @@ mod x64 {
         })
     }
 
+    /// Emit a chain call at a Call/CallWithReceiver site: on a
+    /// call-table hit, push the callee frame inline (arguments,
+    /// receiver, scope, constant table, caches, return address and
+    /// destination) and jump to the callee body's function entry
+    /// with a hardware return address at the successor, so the
+    /// callee's chained Ret resumes the caller with no segment
+    /// boundary. Every guard miss falls through to the ordinary
+    /// helper call emission with no state changed: key/epoch,
+    /// closure kind and function identity, receiver coercion
+    /// (sloppy primitive boxing misses), chain depth, and the
+    /// stack-overflow check (the helper throws the RangeError).
+    /// The frame is fully materialized and chained into the VM
+    /// frame list (vm.fp/sp/published_pc updated before the jump),
+    /// so GC rooting, exception unwinding, arguments/rest, and
+    /// stack traces see exact frames. Budget (EDX) is shared
+    /// across the chain; the successor label charges its own
+    /// instruction on return.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_chain_call(
+        ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>,
+        id: u64,
+        pc: usize,
+        dest_off: i32,
+        function_off: i32,
+        receiver_off: Option<i32>,
+        argv_off: i32,
+        argc: i32,
+        successor: dynasmrt::DynamicLabel,
+        successor_pc: usize,
+    ) {
+        use crate::runtime::bytecode::function::{
+            BytecodeFunction, CLOSURE_FUNCTION_OFFSET, CLOSURE_SCOPE_OFFSET,
+            FUNCTION_CACHES_OFFSET, FUNCTION_CONSTANT_TABLE_OFFSET,
+        };
+        let miss = ops.new_dynamic_label();
+        let slot = jit_bridge::call_slot(id, pc);
+        let entry_off = (slot * 64) as i32;
+        let table_off = jit_bridge::call_table_offset();
+        let epoch_off = jit_bridge::code_epoch_offset();
+        let sp_off = jit_bridge::vm_sp_offset();
+        let fp_off = jit_bridge::vm_fp_offset();
+        let published_off = jit_bridge::vm_published_pc_offset();
+        let limit_off = jit_bridge::vm_stack_limit_offset();
+        let chain_calls_off = jit_bridge::chain_calls_offset();
+        let depth_off = std::mem::offset_of!(JitHelperResult, chain_depth) as i32;
+        let last_slot_off = std::mem::offset_of!(JitHelperResult, chain_last_slot) as i32;
+        let code_id_off = std::mem::offset_of!(JitHelperResult, code_id) as i32;
+        let key = ((id << 32) | pc as u64) as i64;
+        let closure_kind = crate::runtime::HeapItemKind::ClosureObject as i8;
+        let shape_kind = crate::runtime::HeapItemKind::Shape as i8;
+        let closure_function_off = CLOSURE_FUNCTION_OFFSET as i32;
+        let closure_scope_off = CLOSURE_SCOPE_OFFSET as i32;
+        let const_off = FUNCTION_CONSTANT_TABLE_OFFSET as i32;
+        let caches_off = FUNCTION_CACHES_OFFSET as i32;
+        let return_pc_disp =
+            (BytecodeFunction::BYTECODE_DATA_OFFSET + successor_pc) as i32;
+        let undefined_bits = Value::undefined().as_raw_bits() as i64;
+        let null_bits = Value::null().as_raw_bits() as i64;
+        dynasm!(ops
+            ; mov r9, QWORD [r12+table_off]
+            ; lea r9, [r9+entry_off]
+            ; mov rax, QWORD key
+            ; cmp QWORD [r9], rax ; jne =>miss
+            ; mov rax, QWORD [r12+epoch_off]
+            ; cmp QWORD [r9+32], rax ; jne =>miss
+            ; cmp DWORD [r13+depth_off], 512 ; jae =>miss
+            ; mov rax, QWORD [rcx+function_off]
+            ; mov r8, rax ; shr r8, BYTE 48
+            ; test r8d, r8d ; jnz =>miss
+            ; mov r8, QWORD [rax]
+            ; cmp BYTE [r8+16], closure_kind ; jne =>miss
+            ; mov r8, QWORD [rax+closure_function_off]
+            ; cmp QWORD [r9+8], r8 ; jne =>miss);
+        // Receiver into R11.
+        match receiver_off {
+            None => {
+                dynasm!(ops ; mov r11, QWORD [r9+24]);
+            }
+            Some(receiver_off) => {
+                let receiver_ok = ops.new_dynamic_label();
+                let receiver_global = ops.new_dynamic_label();
+                let receiver_nullish = ops.new_dynamic_label();
+                dynasm!(ops
+                    ; mov r11, QWORD [rcx+receiver_off]
+                    ; mov rax, QWORD [r9+48]
+                    ; shr rax, BYTE 58
+                    ; test eax, 1 ; jnz =>receiver_ok
+                    ; mov rax, r11 ; shr rax, BYTE 48
+                    ; test eax, eax ; jnz =>receiver_nullish
+                    ; mov rax, QWORD [r11]
+                    ; cmp BYTE [rax+16], shape_kind ; jb =>receiver_ok
+                    ; jmp =>miss
+                    ; =>receiver_nullish
+                    ; mov rax, QWORD undefined_bits
+                    ; cmp r11, rax ; je =>receiver_global
+                    ; mov rax, QWORD null_bits
+                    ; cmp r11, rax ; je =>receiver_global
+                    ; jmp =>miss
+                    ; =>receiver_global
+                    ; mov r11, QWORD [r9+24]
+                    ; =>receiver_ok);
+            }
+        }
+        // Frame size and stack-overflow check. R10 = new frame
+        // pointer, R8 = new stack pointer; nothing is written
+        // before this point, so a miss is exact.
+        let have_slots = ops.new_dynamic_label();
+        dynasm!(ops
+            ; mov r10, QWORD [r9+48]
+            ; mov rax, r10 ; shr rax, BYTE 45 ; and eax, 0x1fff
+            ; cmp eax, argc ; jae =>have_slots
+            ; mov eax, argc
+            ; =>have_slots
+            ; lea rax, [rax+9]
+            ; mov r8, r10 ; shr r8, BYTE 32 ; and r8d, 0x1fff
+            ; add rax, r8 ; shl rax, BYTE 3
+            ; mov r8, QWORD [r12+sp_off]
+            ; sub r8, rax
+            ; cmp r8, QWORD [r12+limit_off] ; jb =>miss
+            ; mov rax, r10 ; shr rax, BYTE 32 ; and eax, 0x1fff
+            ; lea r10, [r8+rax*8]);
+        // Commit: header slots, then arguments. Caller slots are
+        // read before the destination slot is ever written (the
+        // return value lands there in the chained Ret), so dest
+        // may alias the function/receiver/argv slots.
+        dynasm!(ops
+            ; mov QWORD [r12+sp_off], r8
+            ; mov QWORD [r10], rcx
+            ; mov rax, QWORD [rcx+48]
+            ; mov rax, QWORD [rax+closure_function_off]
+            ; lea rax, [rax+return_pc_disp]
+            ; mov QWORD [r10+8], rax
+            ; lea rax, [rcx+dest_off]
+            ; mov QWORD [r10+16], rax
+            ; mov rax, QWORD [rcx+function_off]
+            ; mov QWORD [r10+48], rax
+            ; mov r8, QWORD [rax+closure_scope_off]
+            ; mov QWORD [r10+24], r8
+            ; mov r8, QWORD [rax+closure_function_off]
+            ; mov rax, QWORD [r8+const_off]
+            ; mov QWORD [r10+32], rax
+            ; mov rax, QWORD [r8+caches_off]
+            ; mov QWORD [r10+40], rax
+            ; mov QWORD [r10+56], argc
+            ; mov QWORD [r10+64], r11);
+        for i in 0..argc {
+            let arg_off = argv_off - i * 8;
+            let slot_off = 72 + i * 8;
+            dynasm!(ops
+                ; mov rax, QWORD [rcx+arg_off]
+                ; mov QWORD [r10+slot_off], rax);
+        }
+        // Missing parameters and locals are undefined, exactly as
+        // push_stack_frame fills them.
+        let missing_done = ops.new_dynamic_label();
+        let missing_loop = ops.new_dynamic_label();
+        let missing_base = 72 + argc * 8;
+        dynasm!(ops
+            ; mov rax, QWORD [r9+48]
+            ; shr rax, BYTE 45 ; and eax, 0x1fff
+            ; sub eax, argc ; jle =>missing_done
+            ; mov ecx, eax
+            ; lea r8, [r10+missing_base]
+            ; mov rax, QWORD undefined_bits
+            ; =>missing_loop
+            ; mov QWORD [r8], rax
+            ; add r8, BYTE 8
+            ; dec ecx ; jnz =>missing_loop
+            ; =>missing_done);
+        let regs_done = ops.new_dynamic_label();
+        let regs_loop = ops.new_dynamic_label();
+        dynasm!(ops
+            ; mov rax, QWORD [r9+48]
+            ; shr rax, BYTE 32 ; and eax, 0x1fff
+            ; test eax, eax ; jz =>regs_done
+            ; mov ecx, eax
+            ; mov r8, QWORD [r12+sp_off]
+            ; mov rax, QWORD undefined_bits
+            ; =>regs_loop
+            ; mov QWORD [r8], rax
+            ; add r8, BYTE 8
+            ; dec ecx ; jnz =>regs_loop
+            ; =>regs_done);
+        // Publish the callee frame, save the caller's code id and
+        // chain slot on the native stack (16 bytes per level with
+        // the hardware return address, preserving helper-call
+        // alignment), and enter the callee body.
+        let slot_imm = slot as i32;
+        dynasm!(ops
+            ; mov QWORD [r12+fp_off], r10
+            ; mov rax, QWORD [r9+40]
+            ; mov QWORD [r12+published_off], rax
+            ; mov eax, DWORD [r13+code_id_off]
+            ; mov r8d, DWORD [r13+last_slot_off]
+            ; shl r8, BYTE 32
+            ; or rax, r8
+            ; push rax
+            ; inc DWORD [r13+depth_off]
+            ; mov DWORD [r13+last_slot_off], slot_imm
+            ; mov eax, DWORD [r9+48]
+            ; mov QWORD [r13+code_id_off], rax
+            ; inc QWORD [r12+chain_calls_off]
+            ; mov rcx, r10
+            ; mov rbx, r10
+            ; mov r14d, edx
+            ; call QWORD [r9+16]
+            ; jmp =>successor
+            ; =>miss);
+    }
+
+    /// Emit the chained return at a Ret site: when this activation
+    /// was entered by a chain call, write the return value to the
+    /// caller's destination slot, pop the frame (restoring
+    /// vm.fp/sp/published_pc and the helper result's code id), and
+    /// jump to the hardware return address at the caller's
+    /// successor. Falls through to the ordinary packed exit when
+    /// the chain depth is zero.
+    fn emit_chain_return(ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>, ret_off: i32) {
+        use crate::runtime::bytecode::function::{
+            CLOSURE_FUNCTION_OFFSET, FUNCTION_NUM_REGISTERS_OFFSET,
+        };
+        let ordinary = ops.new_dynamic_label();
+        let depth_off = std::mem::offset_of!(JitHelperResult, chain_depth) as i32;
+        let last_slot_off = std::mem::offset_of!(JitHelperResult, chain_last_slot) as i32;
+        let code_id_off = std::mem::offset_of!(JitHelperResult, code_id) as i32;
+        let sp_off = jit_bridge::vm_sp_offset();
+        let fp_off = jit_bridge::vm_fp_offset();
+        let published_off = jit_bridge::vm_published_pc_offset();
+        let closure_function_off = CLOSURE_FUNCTION_OFFSET as i32;
+        let num_registers_off = FUNCTION_NUM_REGISTERS_OFFSET as i32;
+        dynasm!(ops
+            ; cmp DWORD [r13+depth_off], 0 ; je =>ordinary
+            ; mov rax, QWORD [rcx+ret_off]
+            ; mov r8, QWORD [rcx+16]
+            ; mov QWORD [r8], rax
+            ; mov r8, QWORD [rcx+8]
+            ; mov QWORD [r12+published_off], r8
+            ; mov r9, QWORD [rcx]
+            ; mov rax, QWORD [r9+48]
+            ; mov rax, QWORD [rax+closure_function_off]
+            ; mov eax, DWORD [rax+num_registers_off]
+            ; shl rax, BYTE 3
+            ; mov r8, r9
+            ; sub r8, rax
+            ; mov QWORD [r12+sp_off], r8
+            ; mov QWORD [r12+fp_off], r9
+            ; dec DWORD [r13+depth_off]
+            ; pop r10
+            ; pop rax
+            ; mov r8, rax ; shr r8, BYTE 32
+            ; mov DWORD [r13+last_slot_off], r8d
+            ; mov eax, eax
+            ; mov QWORD [r13+code_id_off], rax
+            ; mov rcx, r9
+            ; mov rbx, r9
+            ; mov r14d, edx
+            ; jmp r10
+            ; =>ordinary);
+    }
+
     pub fn compile(
         function: HeapPtr<BytecodeFunction>,
         entry: usize,
@@ -6476,15 +6763,18 @@ mod x64 {
                     | OpCode::JumpToBooleanFalse
             )
         }) && (0..instructions.len()).any(|i| ordinary_call(i));
+        // Short Linkable bodies (a call or return within the first
+        // eight instructions) are function entries too: a chain
+        // call enters them without a segment boundary, so the
+        // segment-entry cost that justified rejecting plain short
+        // wrappers no longer applies to the hot path. Ordinary
+        // dispatch admission still thresholds them, and short-exit
+        // cooldown plus native-entry clearing protect the segment
+        // path; chain fill refuses a cooling site.
+        let _ = (direct_link, link_short_functions, recursive_shape);
         let function_entry = tier.is_none()
             && instructions.first().is_some_and(|(_, pc, _)| *pc == 0)
-            && match prefix(0) {
-                Prefix::Long => true,
-                Prefix::Linkable => {
-                    (direct_link && link_short_functions) || recursive_shape
-                }
-                Prefix::Reject => false,
-            };
+            && prefix(0) != Prefix::Reject;
         let eligible = if is_function {
             entry == 0 && function_entry
         } else {
@@ -6497,7 +6787,11 @@ mod x64 {
         // no relocation depends on the eventual mapped address. This permits
         // resolving into a Vec at base zero before allocating executable memory.
         let has_helper = instructions.iter().any(|(_, _, route)| route.uses_helper());
-        let nonleaf = direct_gc || has_helper || collect_stats || direct_link;
+        // A function-entry body can be entered by a chain call,
+        // which relies on the pinned registers (RBX/R12/R13) and
+        // the chained-return sequence; it is never a leaf body.
+        let nonleaf =
+            direct_gc || has_helper || collect_stats || direct_link || function_entry;
         // Persistent cache: helper identity is the position in this
         // list, constructed identically on store and load.
         let helper_identities: [i64; 31] = [
@@ -6567,8 +6861,10 @@ mod x64 {
                 // Generated-code ABI version: 2 = pinned callee-saved
                 // registers (RBX/R12/R13/R14) in helper-tier bodies;
                 // 3 = epoch read preludes (reserved regions);
-                // 4 = inline bump allocation (alloc table + region).
-                4,
+                // 4 = inline bump allocation (alloc table + region);
+                // 5 = chain calls (call table, inline frame push,
+                // chained return, short Linkable function entries).
+                5,
                 exe.0,
                 exe.1,
             ];
@@ -8412,6 +8708,15 @@ mod x64 {
                         Route::Suspend => JitExitKind::Suspend,
                         _ => unreachable!(),
                     };
+                    if route == Route::Return
+                        && nonleaf
+                        && tier.is_none()
+                        && !collect_stats
+                        && !direct_link
+                        && super::chain_enabled()
+                    {
+                        emit_chain_return(&mut ops, reg(0)?);
+                    }
                     let result = ((kind as u64) << 32 | pc as u64) as i64;
                     dynasm!(ops ; mov rax, QWORD result);
                     if direct_link && route == Route::Return {
@@ -9231,6 +9536,40 @@ mod x64 {
                             ; mov QWORD [rcx+dest], r11
                             ; jmp =>labels[&successor_pc]
                             ; =>slow);
+                    }
+                    if route == Route::GeneralCall
+                        && matches!(instr.opcode(), OpCode::Call | OpCode::CallWithReceiver)
+                        && tier.is_none()
+                        && !collect_stats
+                        && !direct_link
+                        && super::chain_enabled()
+                        && id < 0xff_ffff
+                        && let Some((_, successor_pc, _)) = instructions.get(index + 1)
+                        && let Some(successor) = labels.get(successor_pc)
+                    {
+                        // Chain call: inline frame push + native
+                        // jump to the resident callee body on a
+                        // call-table hit; miss falls through to
+                        // the helper call below, which fills the
+                        // entry after pushing the frame itself.
+                        let with_receiver =
+                            instr.opcode() == OpCode::CallWithReceiver;
+                        let argc = instr
+                            .get_raw_operand_unsigned(if with_receiver { 4 } else { 3 });
+                        if argc <= 8 {
+                            emit_chain_call(
+                                &mut ops,
+                                id,
+                                pc,
+                                reg(0)?,
+                                reg(1)?,
+                                if with_receiver { Some(reg(2)?) } else { None },
+                                reg(if with_receiver { 3 } else { 2 })?,
+                                argc as i32,
+                                *successor,
+                                *successor_pc,
+                            );
+                        }
                     }
                     let successor = instructions.get(index + 1).copied();
                     let can_resume =
@@ -10966,9 +11305,14 @@ mod x64 {
                         dynasm!(ops ; mov rcx, r12 ; mov edx, pc as i32
                             );
                             call_helper!(helper);
+                            // Exit through the shared stub: a budget
+                            // exit inside a chained callee must
+                            // abandon the chain levels' native stack
+                            // bytes, which only the shared exit does.
                             dynasm!(ops
                             ; mov rax, QWORD ((2u64 << 32) | pc as u64) as i64
-                            ; add rsp, BYTE 40 ; pop r14 ; pop r13 ; pop r12 ; pop rbx ; ret);
+                            ; xor edx, edx
+                            ; jmp >exit);
                     } else {
                         // The head check charged EDX below zero. Refund
                         // a strip-mined run so the packed remaining
@@ -11378,7 +11722,21 @@ mod x64 {
         if nonleaf {
             emit_alloc_release!();
         }
-        dynasm!(ops ; exit: ; shl rdx, BYTE 40 ; or rax, rdx);
+        if nonleaf {
+            // Abandon the native stack bytes of any chain levels
+            // still open when a chained callee exits the segment
+            // (guard/budget/throw/completed): 16 bytes per level
+            // (saved code id/slot + hardware return address).
+            let depth_off =
+                std::mem::offset_of!(JitHelperResult, chain_depth) as i32;
+            dynasm!(ops ; exit:
+                ; mov r8d, DWORD [r13+depth_off]
+                ; shl r8, BYTE 4
+                ; add rsp, r8
+                ; shl rdx, BYTE 40 ; or rax, rdx);
+        } else {
+            dynasm!(ops ; exit: ; shl rdx, BYTE 40 ; or rax, rdx);
+        }
         if nonleaf {
             dynasm!(ops ; add rsp, BYTE 40 ; pop r14 ; pop r13 ; pop r12 ; pop rbx);
         }

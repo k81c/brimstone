@@ -1961,3 +1961,122 @@ template chains keep helpers; region tail can strand up to 64KiB
 when Rust allocation interleaves; canonical short-string cache is
 bypassed by inline concat (identity unobservable, but repeated
 identical concats re-allocate instead of hitting the cache).
+
+## Round C2 integrated: native call protocol slice 2 (2026-12-22)
+
+Generated-code frame push (chain calls) + builtin callback entry.
+Survey item 2 remainder; persistent-cache ABI version 5; kill
+switch BRIMSTONE_JIT_CHAIN=0 (disabled in stats mode, read tier,
+direct-link mode, and gc_stress_test builds).
+
+Design:
+- Call table: 512 direct-mapped entries keyed (caller code id, pc)
+  like the IC/alloc tables. Entry holds callee function identity,
+  native function-entry target, receiver bits, code epoch,
+  bytecode base, packed meta (callee code id, num_registers,
+  num_parameters, strict flag), and an Rc pinning the callee body
+  (a chained body has no segment owner). Overwrite/clear while a
+  segment is active moves the Rc to a graveyard dropped when the
+  outermost segment exits, so eviction/arena reuse cannot free
+  executing or return-target code. GC repair/invalidate and
+  plan-maturity eviction clear the table; the epoch guard covers
+  every other eviction.
+- Fill: jit_call_bytecode, after the helper pushes a JS frame for
+  Call/CallWithReceiver (argc <= 8, ordinary closure function, not
+  generator/async/class-constructor/runtime, regs/params <= 4096),
+  pins the resident callee body if its function-entry site is not
+  in short-exit cooldown. A fresh entry for a different callee
+  function at the same site tombstones the entry until the next
+  epoch bump: chaining one polymorphic callee made the caller
+  segment complete enough bytecodes to avoid short-exit cooldown,
+  so it re-entered natively every iteration only to exit at the
+  next polymorphic miss (polyCall 47 -> 323ms; tombstone restores
+  46ms).
+- Generated chain sequence (after fusion/inline-plan/builtin-IC
+  attempts, before the helper call): key/epoch/closure-kind/
+  function-identity guards, receiver coercion (Call uses the
+  filled receiver; sloppy CallWithReceiver passes objects through,
+  replaces nullish with the realm global, and misses on other
+  primitives so boxing stays in the helper), chain-depth cap 512,
+  stack-overflow check against the VM stack_limit (miss throws the
+  RangeError in the helper, no partial frame). On hit it writes
+  the full frame inline -- saved fp, return PC, destination
+  address, scope, constant table, caches, closure, argc, receiver,
+  arguments unrolled, missing parameters and locals undefined --
+  updates vm.fp/sp/published_pc, saves caller code id + chain slot
+  on the native stack (16B/level with the hardware return address,
+  preserving helper-call alignment), and calls the callee entry
+  label. Budget is shared across the chain; the successor charges
+  its own instruction on return. The frame is fully materialized
+  and chained into the VM frame list, so GC rooting, exception
+  unwinding, arguments/rest, and stack traces are exact. Lazy
+  frame materialization was not implemented: the materialized
+  push is already helper-free, and a shadow frame would need GC
+  rooting plus materialize-on-exception/scope-capture paths.
+  Tail-call frame reuse was not implemented either; chain
+  call+return is already boundary-free and reuse would complicate
+  scope/trace preservation.
+- Chained Ret: writes the return value to the destination slot,
+  pops the frame (vm.fp/sp/published_pc and helper-result code id
+  restored), jumps to the hardware return address. Segment exits
+  from a chained callee (guard/budget/throw/completed) abandon
+  chain_depth*16 native stack bytes in the shared exit stub; the
+  direct-GC budget cold block now exits through that stub too
+  (it previously popped the epilogue directly and segfaulted
+  under --jit-direct-gc-stress with an open chain). Guard/
+  unsupported exits clear the chain entry and record the exit on
+  the callee function-entry site so repeated short exits cool it
+  down and fill refuses it while cooling.
+- Short Linkable bodies (call/return within eight instructions)
+  are function entries generally now: chain entry removes the
+  segment-entry cost that justified rejecting plain short
+  wrappers. Ordinary dispatch admission still thresholds them and
+  short-exit cooldown plus native-entry clearing protect the
+  segment path. Function-entry bodies are never leaf bodies (the
+  chained return needs the pinned registers).
+- Builtin callback entry: Dispatch::new nominates the entered
+  frame as a function entry when the published PC is the function
+  start, the body is at least 40 bytecode bytes, and it is not
+  generator/async/runtime. Admission is decided in Dispatch::new
+  (native-entry fast path, else the admission slot), so counting/
+  rejected/cooling callbacks never reach try_jit. The candidate
+  shares the helper-depth gate with on_call/on_return: nominating
+  nested callbacks (per-element Array callbacks, getters invoked
+  from JIT helpers) measured slower, while depth-zero callbacks
+  (Promise reactions, top-level builtin callbacks) are where
+  function entry pays. on_return also skips return-site lookup
+  for Rust-caller frames. Array methods remain fusion-first;
+  sort comparator remains the stub.
+
+Numbers (interleaved A/B vs parent 7e870228 binary, non-PGO,
+checksums match on bench/realworld/micros): callbackPipeline
+micro 74 -> 16ms, callWork 38 -> 17, methodWork 34 -> 14, mutual
+78 -> 63, fib flat 13, polyCall 47 -> 46 (tombstone), promiseThen
+heavy 62 -> 60; forEachCb 87 -> 91 and getter 70 -> 76 regress
+(short Linkable admission / callback-entry bookkeeping on
+per-element paths; not isolated further). Bench TOTAL jit
+355 -> 351-355 flat (callLoop/methodCall already plan-inlined,
+fib 14 -> 13). Realworld TOTAL jit 1344-1365 -> 1166-1193
+(-13%): callbackPipeline 76 -> 23, treeTraversal 189 -> 77,
+classInstances 52 -> 40, rest within noise.
+
+Tests: 124/124 JIT integration (122 + chain_call and
+promise_then_handler tests; two direct_link tests updated for
+short-Linkable admission and program callback entry, exact link
+counts relaxed where admission-slot collisions make them vary) +
+24/24 core JIT unit. micro/chain_correct.js (chain basics,
+mutual, arguments/rest, strict/sloppy/boxed this, method this,
+exception+finally through chained frames, stack-overflow
+RangeError, polymorphic site, closure identity change,
+generator/class/bound/proxy callee misses, -0/NaN return,
+getter, Promise then) ok under --jit, --jit-gc-stress,
+--jit-direct-gc-stress, and 4MB heap; all 26 *_correct micros ok
+in all four modes. Windows msvc type-check passes incl. tests
+(link/runtime unverified; generated chain bytes follow the same
+win64 contract, hardware return addresses are not described by
+unwind info, as with existing generated code).
+
+Remaining: lazy frame materialization, tail-call frame reuse,
+construct chaining, multi-entry polymorphic chain slots (today
+tombstoned), nested (helper-depth) callback entry, exception/
+generator resume entry, getter/forEach micro regression.
