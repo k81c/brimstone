@@ -8590,3 +8590,28 @@ fn jit_feedback_vector_profitability_admission() {
     run(script, true, false);
     run(script, true, true);
 }
+
+#[test]
+fn builtin_plan_get_does_not_pop_array() {
+    // Stats disable inline plan recording. Exercise a non-Map receiver
+    // whose own get must take the generic path even after warmup.
+    with_test_context(OptionsBuilder::new().jit(true).jit_stats(false), |cx| {
+        eval_checked(
+            cx,
+            r#"
+            const read = a => a.get("k");
+            function warm(a) {
+                let result;
+                for (let i = 0; i < 2000; i++) result = read(a);
+                return result;
+            }
+            const array = [11, 22, 33];
+            array.get = () => 77;
+            const result = warm(array);
+            if (result !== 77) throw Error("wrong result " + result);
+            if (array.length !== 3 || array[0] !== 11 || array[1] !== 22 || array[2] !== 33)
+                throw Error("array changed");
+            "#,
+        );
+    });
+}

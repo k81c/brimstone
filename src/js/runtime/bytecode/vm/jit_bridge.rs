@@ -4253,6 +4253,7 @@ fn plan_receiver_proto(
 /// Fusion driver state result/args/thisArg are rooted across
 /// allocation and written back.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+#[deny(unreachable_patterns)]
 pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_builtin_call(
     vm: *mut VM,
     op: u32,
@@ -4360,7 +4361,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_builtin_call(
                 }
             }
         }
-        PLAN_BUILTIN_POP => {
+        super::super::jit::PLAN_BUILTIN_POP => {
             use crate::runtime::array_object::ARRAY_LENGTH_WRITABLE_OFFSET;
             if !plan_receiver_proto(cx, receiver, Intrinsic::ArrayPrototype, cx.names.pop())
                 || !plan_proto_method_intact(
