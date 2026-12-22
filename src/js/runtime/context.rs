@@ -39,6 +39,7 @@ use crate::{
         },
         common_shapes::CommonShape,
         error::BsResult,
+        for_in_iterator::ForInEnumCacheEntry,
         gc::{GarbageCollector, Heap, HeapItem, HeapRootsDeserializer, HeapVisitor},
         get,
         interned_strings::InternedStrings,
@@ -168,6 +169,14 @@ pub struct ContextCell {
         HeapPtr<CompiledRegExp>,
     )>,
 
+    /// Shape-keyed for-in enumeration cache: named enumerable keys per
+    /// prototype level for a receiver shape, validated by B3 validity
+    /// epochs (see for_in_iterator::ForInEnumCacheEntry). Entries are
+    /// GC roots (visited in visit_post_initialization_roots), bounded
+    /// with oldest-first eviction, and cleared before heap
+    /// serialization.
+    pub for_in_enum_cache: Vec<ForInEnumCacheEntry>,
+
     /// If set, this is the unix time in nanoseconds.
     mocked_unix_time_nanos: Option<u128>,
 
@@ -226,6 +235,7 @@ impl Context {
             rand: StdRng::from_seed([0; 32]),
             regexp_match_engine_cache: MatchEngineCache::default(),
             regexp_compile_cache: Vec::new(),
+            for_in_enum_cache: Vec::new(),
             mocked_unix_time_nanos: None,
             temporal_provider: CompiledTzdbProvider::default(),
             embed_main: None,
@@ -794,6 +804,7 @@ impl Context {
         // heap and is not serialized; drop it so no stale entry
         // survives a serialize/deserialize cycle.
         self.regexp_compile_cache.clear();
+        self.for_in_enum_cache.clear();
         self.visit_common_roots(visitor);
         self.visit_permanent_roots(visitor);
 
@@ -837,6 +848,10 @@ impl Context {
         for (pattern, _, compiled) in &mut self.regexp_compile_cache {
             visitor.visit_pointer(pattern);
             visitor.visit_pointer(compiled);
+        }
+
+        for entry in &mut self.for_in_enum_cache {
+            entry.visit_roots(visitor);
         }
     }
 
