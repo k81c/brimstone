@@ -6,9 +6,57 @@ use super::{
 };
 use crate::runtime::{
     EvalResult,
-    bytecode::jit::JitExitKind,
+    bytecode::{
+        function::{BytecodeFunction, FunctionFeedback},
+        jit::JitExitKind,
+    },
     gc::{GcType, Heap},
+    HeapPtr,
 };
+
+/// Record function entries in the feedback vector and return
+/// the updated feedback. Callers sample: hot call paths record
+/// one entry in sixteen with `amount` 16, so the per-call cost
+/// is a local counter increment, not a heap read-modify-write.
+/// Signature fields (argc, argument representation classes,
+/// receiver shape) update on sampled entries.
+#[inline(always)]
+fn record_feedback(
+    vm: &VM,
+    function: HeapPtr<BytecodeFunction>,
+    amount: u32,
+) -> FunctionFeedback {
+    let feedback = function.feedback();
+    let calls = feedback.calls();
+    let sample = amount > 1 || calls < 4 || calls & 15 == 15;
+    let (argc, arg_reps, receiver_shape) = if sample {
+        let frame = vm.stack_frame();
+        let args = frame.args();
+        let mut reps = [FunctionFeedback::REP_UNKNOWN; 4];
+        for (index, arg) in args.iter().take(4).enumerate() {
+            reps[index] = if arg.is_smi() {
+                FunctionFeedback::REP_SMI
+            } else if arg.is_number() {
+                FunctionFeedback::REP_NUMBER
+            } else {
+                FunctionFeedback::REP_OTHER
+            };
+        }
+        let receiver = frame.receiver();
+        let shape = if receiver.is_object() {
+            receiver.as_object().shape_ptr().as_ptr().addr()
+        } else {
+            0
+        };
+        (args.len(), reps, shape)
+    } else {
+        (0, [0; 4], 0)
+    };
+    let updated = feedback.record_call(sample, argc, arg_reps, receiver_shape, amount);
+    let mut function = function;
+    function.set_feedback(updated);
+    updated
+}
 
 pub(super) enum Next {
     Continue(*const u8),
@@ -29,13 +77,15 @@ pub(super) struct Dispatch {
     enabled: bool,
     /// Last callee closures and their stable admission verdicts (-1
     /// suppress, 1 ready, -2 cooling down with the remaining count, 0
-    /// none). Two ways: call loops and self-recursion hit one closure,
-    /// mutual recursion alternates two. Counting verdicts are not
-    /// cached because they must advance per call, while a cooldown
-    /// countdown is cached and advanced locally. A stale verdict after
-    /// GC or address reuse can only delay or hasten compilation, never
-    /// admit wrongly: try_jit revalidates the body.
-    last_callee: [(usize, i8, u64, u32); 2],
+    /// none), direct-mapped by closure address so polymorphic call
+    /// sites rotating through several callees hit instead of paying
+    /// the admission table and threshold policy per call. Counting
+    /// verdicts are not cached because they must advance per call,
+    /// while a cooldown countdown is cached and advanced locally. A
+    /// stale verdict after GC or address reuse can only delay or
+    /// hasten compilation, never admit wrongly: try_jit revalidates
+    /// the body.
+    last_callee: [(usize, i8, u64, u32); 8],
     /// Last OSR loop head cooling down: (base, offset, epoch, remaining).
     /// The countdown advances locally and syncs back to the admission
     /// mirror every 32 suppressions, so dropping this dispatch mid-
@@ -45,6 +95,10 @@ pub(super) struct Dispatch {
     /// chase closure -> function -> bytecode every iteration. Validated
     /// by admission epoch, which bumps on GC and compilation.
     last_closure: (usize, usize, usize, u64),
+    /// Jump counter for sampled branch feedback (1 in 64).
+    branch_samples: u32,
+    /// Call counter for sampled feedback recording (1 in 16).
+    call_samples: u32,
 }
 
 impl Dispatch {
@@ -74,65 +128,148 @@ impl Dispatch {
         // by flag), and the top-level program function simply counts
         // once toward the warmup threshold. A generation-fresh
         // native entry admits immediately, mirroring on_call.
-        let candidate = if allow_calls && vm.jit.function_threshold != 0 && !vm.fp().is_null() {
+        let candidate = if jit_enabled && vm.jit.function_threshold != 0 && !vm.fp().is_null() {
             let function = vm.stack_frame().closure().function_ptr();
             let base = function.bytecode().as_ptr();
-            // Short callbacks (per-element Array callbacks, trivial
-            // getters) cannot pay for a segment entry per invocation
-            // and already reach native code through OSR or inline
-            // plans when they contain a loop; only nominate bodies
-            // large enough that function entry can win.
             if vm.published_pc() == base
-                && function.bytecode().len() >= 40
                 && !function.is_generator()
                 && !function.is_async()
                 && function.runtime_function_id().is_none()
             {
-                let (target, generation) = function.native_entry();
-                if target != 0 && generation == ((vm.jit.code_epoch + 1) & 0xffff) {
-                    if vm.jit.stats_enabled {
-                        vm.jit
-                            .native_entry_hits_pending
-                            .set(vm.jit.native_entry_hits_pending.get() + 1);
-                    }
-                    Some(Candidate::Enter(
-                        JitEntryOrigin::Function,
-                        false,
-                        Some((true, false)),
-                    ))
+                // Every builtin-boundary entry feeds the feedback
+                // vector, including nested getter/callback entries
+                // that are never nominated: their warmup count is
+                // what later earns a profitability trial.
+                let feedback = if function.feedback().calls() < 4096 {
+                    record_feedback(vm, function, 1)
                 } else {
-                    if target != 0 {
-                        let mut stale = function;
-                        stale.clear_native_entry();
+                    let samples = vm.jit.callback_samples.get().wrapping_add(1);
+                    vm.jit.callback_samples.set(samples);
+                    if samples & 15 == 0 {
+                        record_feedback(vm, function, 16)
+                    } else {
+                        function.feedback()
                     }
-                    // Decide admission here, like on_call: counting,
-                    // rejected and cooling-down callbacks never reach
-                    // try_jit, so a short callback invoked per element
-                    // costs one direct-mapped slot check, not a
-                    // segment-entry attempt. The slot count reaching
-                    // the threshold is what lets a builtin-only
-                    // callback compile at all.
-                    use super::jit_state::Admission;
-                    match vm.jit.admission_check(
-                        base.addr(),
-                        u32::MAX,
-                        vm.jit.function_threshold,
-                        false,
-                    ) {
-                        Admission::Proceed(ready) => Some(Candidate::Enter(
+                };
+                // Short callbacks (per-element Array callbacks,
+                // trivial getters) cannot pay for a segment entry
+                // per invocation and already reach native code
+                // through OSR or inline plans when they contain a
+                // loop; only nominate bodies large enough that
+                // function entry can win, or short bodies whose
+                // feedback proves them hot enough that the
+                // measured-profitability trial is worth running
+                // (it demotes them with exponential backoff when
+                // the segment entry does not pay). Nested entries
+                // additionally require that hot proof, since
+                // nominating per-element callbacks measured slower.
+                let hot_short = feedback.calls() >= 4096;
+                if (allow_calls && (function.bytecode().len() >= 40 || hot_short))
+                    || (!allow_calls && hot_short)
+                {
+                    let (target, generation) = function.native_entry();
+                    if target != 0 && generation == ((vm.jit.code_epoch + 1) & 0xffff) {
+                        if vm.jit.stats_enabled {
+                            vm.jit
+                                .native_entry_hits_pending
+                                .set(vm.jit.native_entry_hits_pending.get() + 1);
+                        }
+                        Some(Candidate::Enter(
                             JitEntryOrigin::Function,
                             false,
-                            Some((ready, false)),
-                        )),
-                        Admission::ProceedAfterCooldown => Some(Candidate::Enter(
-                            JitEntryOrigin::Function,
+                            Some((true, false)),
+                        ))
+                    } else {
+                        if target != 0 {
+                            let mut stale = function;
+                            stale.clear_native_entry();
+                        }
+                        // Decide admission here, like on_call: counting,
+                        // rejected and cooling-down callbacks never reach
+                        // try_jit, so a short callback invoked per element
+                        // costs one direct-mapped slot check, not a
+                        // segment-entry attempt. The feedback-seeded slot
+                        // count reaching the threshold is what lets a
+                        // builtin-only callback compile at all.
+                        use super::jit_state::Admission;
+                        let suppressed_slot =
+                            &vm.jit.suppressed_callbacks[(function.as_ptr().addr() >> 4) & 7];
+                        let suppressed = suppressed_slot.get();
+                        if suppressed.0 == function.as_ptr().addr()
+                            && suppressed.2 == vm.jit.admission_epoch
+                            && suppressed.1 > 0
+                        {
+                            suppressed_slot.set((
+                                suppressed.0,
+                                suppressed.1 - 1,
+                                suppressed.2,
+                            ));
+                            vm.jit
+                                .suppressed_pending
+                                .set(vm.jit.suppressed_pending.get() + 1);
+                            return Self {
+                                candidate: None,
+                                allow_calls,
+                                enabled: vm.cx().options.jit,
+                                last_callee: [(0, 0, 0, 0); 8],
+                                last_branch: (0, 0, 0, 0),
+                                last_closure: (0, 0, 0, 0),
+                                branch_samples: 0,
+                                call_samples: 0,
+                            };
+                        }
+                        if suppressed.0 == function.as_ptr().addr()
+                            && suppressed.0 != 0
+                            && suppressed.2 == vm.jit.admission_epoch
+                            && suppressed.1 == 0
+                        {
+                            // Local countdown expired; sync the
+                            // mirror so admission probes the trial.
+                            vm.jit.admission_record(
+                                base.addr(),
+                                u32::MAX,
+                                super::jit_state::ADMISSION_COOLDOWN,
+                                0,
+                            );
+                            suppressed_slot.set((0, 0, 0));
+                        }
+                        let threshold = vm.jit.function_admission_threshold(
+                            feedback,
+                            function.bytecode().len(),
+                            vm.jit.code.may_enter_function(base.addr()),
+                        );
+                        match vm.jit.admission_check_seeded(
+                            base.addr(),
+                            u32::MAX,
+                            threshold,
                             false,
-                            Some((true, true)),
-                        )),
-                        Admission::Suppress
-                        | Admission::SuppressCounting
-                        | Admission::SuppressCooldown(_) => None,
+                            feedback.calls(),
+                        ) {
+                            Admission::Proceed(ready) if allow_calls || ready => {
+                                Some(Candidate::Enter(
+                                    JitEntryOrigin::Function,
+                                    false,
+                                    Some((ready, false)),
+                                ))
+                            }
+                            Admission::ProceedAfterCooldown => Some(Candidate::Enter(
+                                JitEntryOrigin::Function,
+                                false,
+                                Some((true, true)),
+                            )),
+                            Admission::SuppressCooldown(remaining) => {
+                                suppressed_slot.set((
+                                    function.as_ptr().addr(),
+                                    remaining,
+                                    vm.jit.admission_epoch,
+                                ));
+                                None
+                            }
+                            _ => None,
+                        }
                     }
+                } else {
+                    None
                 }
             } else {
                 None
@@ -140,7 +277,7 @@ impl Dispatch {
         } else {
             None
         };
-        Self { candidate, allow_calls, enabled: vm.cx().options.jit, last_callee: [(0, 0, 0, 0); 2], last_branch: (0, 0, 0, 0), last_closure: (0, 0, 0, 0) }
+        Self { candidate, allow_calls, enabled: vm.cx().options.jit, last_callee: [(0, 0, 0, 0); 8], last_branch: (0, 0, 0, 0), last_closure: (0, 0, 0, 0), branch_samples: 0, call_samples: 0 }
     }
 
     #[inline(always)]
@@ -159,8 +296,29 @@ impl Dispatch {
     }
 
     #[inline(always)]
-    pub(super) fn on_branch(&mut self, vm: &VM, from: *const u8, to: *const u8) {
-        if !self.enabled || to.addr() >= from.addr() {
+    pub(super) fn on_branch(
+        &mut self,
+        vm: &VM,
+        from: *const u8,
+        to: *const u8,
+        taken: Option<bool>,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        // Sampled branch feedback (1 in 64 jumps): the taken /
+        // not-taken mix prices unpredictable branches into the
+        // admission threshold. Forward jumps only feed feedback;
+        // OSR admission below is for backedges.
+        if let Some(taken) = taken.filter(|_| to.addr() > from.addr()) {
+            self.branch_samples = self.branch_samples.wrapping_add(1);
+            if self.branch_samples & 63 == 0 {
+                let mut function = vm.stack_frame().closure().function_ptr();
+                let feedback = function.feedback().record_branch(taken);
+                function.set_feedback(feedback);
+            }
+        }
+        if to.addr() >= from.addr() {
             return;
         }
         // Decide OSR admission here like on_call: counting, rejected and
@@ -207,7 +365,8 @@ impl Dispatch {
             ));
             return;
         }
-        self.candidate = match vm.jit.admission_check(base, offset as u32, 32, false) {
+        let threshold = vm.jit.osr_admission_threshold(from.addr() - to.addr());
+        self.candidate = match vm.jit.admission_check(base, offset as u32, threshold, false) {
             Admission::Proceed(ready) => {
                 Some(Candidate::Enter(JitEntryOrigin::Osr, false, Some((ready, false))))
             }
@@ -229,14 +388,7 @@ impl Dispatch {
     /// frame and initialized the receiver, arguments and local registers.
     #[inline(always)]
     fn cache_callee(&mut self, addr: usize, verdict: i8, epoch: u64, remaining: u32) {
-        if self.last_callee[0].0 == addr {
-            self.last_callee[0] = (addr, verdict, epoch, remaining);
-        } else if self.last_callee[1].0 == addr {
-            self.last_callee[1] = (addr, verdict, epoch, remaining);
-        } else {
-            self.last_callee[1] = self.last_callee[0];
-            self.last_callee[0] = (addr, verdict, epoch, remaining);
-        }
+        self.last_callee[(addr >> 4) & 7] = (addr, verdict, epoch, remaining);
     }
 
     #[inline(always)]
@@ -250,6 +402,10 @@ impl Dispatch {
             return;
         }
         let closure = vm.stack_frame().closure();
+        self.call_samples = self.call_samples.wrapping_add(1);
+        if self.call_samples & 15 == 0 {
+            record_feedback(vm, closure.function_ptr(), 16);
+        }
         // Native-entry fast path: a resident compiled body for this
         // closure's function, installed in the current code epoch.
         // One load replaces the last-callee and admission-table checks
@@ -280,11 +436,7 @@ impl Dispatch {
                 stale.clear_native_entry();
             }
         }
-        let slot = if self.last_callee[0].0 == closure.as_ptr().addr() {
-            0
-        } else {
-            1
-        };
+        let slot = (closure.as_ptr().addr() >> 4) & 7;
         if self.last_callee[slot].0 == closure.as_ptr().addr()
             && self.last_callee[slot].2 == vm.jit.admission_epoch
             && !hot_link
@@ -339,11 +491,18 @@ impl Dispatch {
         // interpreted call costs one direct-mapped slot check.
         use super::jit_state::Admission;
         let auto_short = vm.jit.auto_link && hot_link;
-        self.candidate = match vm.jit.admission_check(
+        let feedback = function.feedback();
+        let threshold = vm.jit.function_admission_threshold(
+            feedback,
+            function.bytecode().len(),
+            vm.jit.code.may_enter_function(base),
+        );
+        self.candidate = match vm.jit.admission_check_seeded(
             base,
             u32::MAX,
-            vm.jit.function_threshold,
+            threshold,
             auto_short,
+            feedback.calls(),
         ) {
             Admission::Proceed(ready) => {
                 if ready {
@@ -434,8 +593,9 @@ impl Dispatch {
         if result.is_none() && origin == JitEntryOrigin::Function {
             // Suppressed (cooldown) or not compiled: do not keep serving
             // the cached ready verdict past the cooldown mirror.
-            self.last_callee[0].1 = 0;
-            self.last_callee[1].1 = 0;
+            for verdict in &mut self.last_callee {
+                verdict.1 = 0;
+            }
         }
         Some(result?.map(|outcome| self.after_exit(vm, outcome)))
     }

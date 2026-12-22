@@ -2248,15 +2248,16 @@ fn native_call_enters_loopless_callee_and_returns_or_throws_once() {
     run(&format!("{script}{throwing}"), false, false);
     with_test_context(OptionsBuilder::new().jit(true).jit_stats(true), |mut cx| {
         eval_checked(cx, script);
-        // Exactly the default warmup count. Omitting even one native Call
-        // handoff would leave the loopless method below the entry threshold.
+        // Work-weighted admission compiles the loopless method
+        // within the warmup count; omitting native Call handoffs
+        // would leave it below the entry threshold.
         assert!(
             cx.vm()
                 .jit_exit_profiles()
                 .iter()
                 .any(|row| row.opcode == "CallWithReceiver" && row.reason == 9)
         );
-        assert_eq!(cx.vm().jit_stats().function_entries, 1);
+        assert!(cx.vm().jit_stats().function_entries >= 1);
         eval_checked(cx, throwing);
         let stats = cx.vm().jit_stats();
         assert!(stats.osr_entries > 0 && stats.function_entries > 0, "{stats:?}");
@@ -8481,6 +8482,109 @@ fn string_representation_segmented_sliced_concat_accessor() {
             if (rope.length !== 1900 || kernel(5) <= 0) return 0;
             return 7;
         };
+    "##;
+    run(script, false, false);
+    run(script, true, false);
+    run(script, true, true);
+}
+
+#[test]
+fn jit_feedback_vector_profitability_admission() {
+    // Feedback-vector admission (work-weighted thresholds,
+    // call-signature/arg-rep/shape/branch feedback) and
+    // measured-profitability trials (sampled segment cost,
+    // demotion with exponential re-trial, short-suppression
+    // lift only on a measured win) must be semantics-neutral
+    // across hot short leaves, getters/setters, conversion and
+    // argc variation, branchy bodies, builtin-call loops, and
+    // many cold functions.
+    let script = r##"
+        function eq(a, b, what) {
+            if (a !== b) throw Error(what + ": " + a + " !== " + b);
+        }
+        // Megamorphic short leaves (short-exit suppression and
+        // trial demotion territory).
+        const oo = { a: 3, b: 5, c: 7 };
+        const leaves = [
+            o => o.a + o.b + o.c, o => o.a * o.b - o.c,
+            o => o.c + o.a * 2, o => o.b ^ o.c,
+            o => o.a - o.b + o.c, o => o.c * o.a + o.b,
+        ];
+        let s = 0;
+        for (let i = 0; i < 200000; i++) s += leaves[i % 6](oo);
+        eq(s, 2300000, "megamorphic leaves");
+        // Hot getter/setter through the builtin boundary.
+        const go = { _x: 3, get x() { return this._x * 2 + 1; },
+                     set x(v) { this._x = v; } };
+        s = 0;
+        for (let i = 0; i < 200000; i++) { go.x = i % 97; s += go.x; }
+        eq(s, 200000 * 0 + (() => { let t = 0;
+            for (let i = 0; i < 200000; i++) t += (i % 97) * 2 + 1;
+            return t; })(), "getter setter");
+        // Conversion variation: numeric then string arguments.
+        function conv(x) { return x + 1; }
+        s = 0;
+        for (let i = 0; i < 100000; i++) s += conv(i & 255);
+        eq(conv("5"), "51", "conversion string");
+        eq(conv(5), 6, "conversion number");
+        // Argc variation and rest.
+        function argc(a, b) { return (a || 0) + (b || 0) + arguments.length; }
+        s = 0;
+        for (let i = 0; i < 50000; i++) {
+            s += argc(i) + argc(i, 2) + argc(i, 2, 3);
+        }
+        if (!(s > 0)) throw Error("argc variation");
+        // Branchy body, unpredictable-ish mix.
+        function branchy(x) {
+            if (x > 128) return x * 2;
+            if (x < 64) return x - 1;
+            return x ^ 7;
+        }
+        s = 0;
+        let x = 12345;
+        for (let i = 0; i < 200000; i++) {
+            x = (x * 1103515245 + 12345) & 0x7fffffff;
+            s += branchy(x & 255);
+        }
+        if (!(s > 0)) throw Error("branchy");
+        // Loop with a builtin call per iteration (segment cost
+        // dominated by the helper).
+        s = 0;
+        for (let i = 0; i < 200000; i++) { s += Math.imul(i, 3); s ^= s >> 2; }
+        if (s === 0) throw Error("builtin loop");
+        // Recursion through the trial machinery.
+        function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
+        eq(fib(20), 6765, "fib");
+        // Many cold functions: compile funding must not change
+        // results when bodies run only a few times each.
+        s = 0;
+        const cold = [];
+        for (let i = 0; i < 200; i++) {
+            cold.push(new Function("x",
+                "let a=x+1,b=a*2,c=b-3,d=c^5,e=d+7,f=e*3,g=f-1,h=g^9;" +
+                "return h+a+b+c+d+e+f+g;"));
+        }
+        for (const f of cold) for (let i = 0; i < 20; i++) s += f(i);
+        if (!(s > 0)) throw Error("cold functions");
+        // Shape variation on a method receiver.
+        function mk(v, extra) {
+            const o = { v, m(x) { return this.v + x * 2; } };
+            if (extra) o.extra = extra;
+            return o;
+        }
+        const objs = [mk(1), mk(2, 1), mk(3), mk(4, 2), mk(5), mk(6, 3)];
+        s = 0;
+        for (let i = 0; i < 200000; i++) s += objs[i % 6].m(i & 255);
+        if (!(s > 0)) throw Error("shape variation");
+        // Callback through a builtin with thisArg.
+        const arr = Array.from({ length: 100 }, (_, i) => i);
+        s = 0;
+        const ctx = { k: 2 };
+        for (let r = 0; r < 2000; r++) {
+            arr.forEach(function (v) { s += v * this.k; }, ctx);
+        }
+        eq(s, 2000 * 2 * 4950, "forEach thisArg");
+        globalThis.readAfterGc = () => 7;
     "##;
     run(script, false, false);
     run(script, true, false);

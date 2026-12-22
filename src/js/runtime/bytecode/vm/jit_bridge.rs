@@ -2198,6 +2198,9 @@ pub(in crate::runtime::bytecode) struct JitHelperResult {
     pub(in crate::runtime::bytecode) chain_depth: u32,
     pub(in crate::runtime::bytecode) chain_last_slot: u32,
     segment: NativeSegment,
+    /// Profitability-trial segment timing in TSC ticks; zero
+    /// when this segment was not sampled.
+    trial_ticks: u64,
 }
 
 /// One logical entry. Its owner pins both code and unwind metadata even when
@@ -2232,6 +2235,7 @@ impl NativeSegment {
             chain_depth: 0,
             chain_last_slot: 0,
             segment: self,
+            trial_ticks: 0,
         }
     }
 }
@@ -3527,6 +3531,26 @@ fn analyze_entry(
 }
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+/// Recordings needed before an inline/fusion plan matures.
+/// Feedback seeds formation: a callee already proven hot with a
+/// stable signature and a small body matures on first recording,
+/// because once its compiled body is resident the chain-call
+/// fill would otherwise succeed forever and the plan would
+/// never be recorded again (the caller/callee admission race
+/// work-weighted thresholds create).
+fn feedback_mature_at(
+    feedback: super::super::function::FunctionFeedback,
+    bytecode_len: usize,
+) -> u32 {
+    if feedback.calls() >= 64 && bytecode_len <= 160 {
+        1
+    } else if feedback.calls() >= 2048 && feedback.signature_stable() {
+        3
+    } else {
+        8
+    }
+}
+
 fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
     use super::super::instruction::InstructionIterator;
     if vm.jit.stats_enabled
@@ -3611,9 +3635,17 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
                             site.stale_plan = false;
                             just_matured = site.mature && site.plan.is_some();
                         }
+                        // Feedback-seeded maturation: a callback
+                        // already proven hot with a stable
+                        // signature matures after three recordings
+                        // instead of eight helper round-trips.
+                        let mature_at = feedback_mature_at(
+                            callback_closure.function_ptr().feedback(),
+                            callback_closure.function_ptr().bytecode().len(),
+                        );
                         if !site.mature
                             && site.plan.is_some()
-                            && site.count >= 8
+                            && site.count >= mature_at
                             && vm.jit.inline_invalidations < 32
                         {
                             site.mature = true;
@@ -3635,6 +3667,16 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
                     None => {
                         if vm.jit.fusion_sites.len() < 128 {
                             let plan = fusion_plan_for(method, closure_addr, callback_closure);
+                            // Feedback-seeded formation can mature
+                            // on first recording; the chain/fusion
+                            // fast path may never record again.
+                            let mature = plan.is_some()
+                                && feedback_mature_at(
+                                    callback_closure.function_ptr().feedback(),
+                                    callback_closure.function_ptr().bytecode().len(),
+                                ) <= 1
+                                && vm.jit.inline_invalidations < 32;
+                            just_matured = mature;
                             vm.jit.fusion_sites.insert(
                                 key,
                                 super::jit_state::FusionSite {
@@ -3642,7 +3684,7 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
                                     callback: callback_addr,
                                     count: 1,
                                     plan,
-                                    mature: false,
+                                    mature,
                                     stale_plan: false,
                                 },
                             );
@@ -3714,9 +3756,13 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
                     just_matured = true;
                 }
             }
+            let mature_at = feedback_mature_at(
+                closure.function_ptr().feedback(),
+                closure.function_ptr().bytecode().len(),
+            );
             if !site.mature
                 && entry.plan.is_some()
-                && entry.count >= 8
+                && entry.count >= mature_at
                 && vm.jit.inline_invalidations < 32
             {
                 site.mature = true;
@@ -3737,6 +3783,21 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
         } else {
             let plan = analyze_entry(closure, caller_closure, argc, with_receiver, argv_value);
             entry_index = site.entries.len();
+            // Feedback-seeded formation can mature on first
+            // recording; once the callee body is resident the
+            // chain-call fill succeeds and this site would
+            // otherwise never be recorded again.
+            if !site.mature
+                && plan.is_some()
+                && feedback_mature_at(
+                    closure.function_ptr().feedback(),
+                    closure.function_ptr().bytecode().len(),
+                ) <= 1
+                && vm.jit.inline_invalidations < 32
+            {
+                site.mature = true;
+                just_matured = true;
+            }
             site.entries.push(super::jit_state::InlineEntry {
                 closure: closure_addr,
                 count: 1,
@@ -9397,6 +9458,10 @@ impl VM {
             stats.suppressed_entries += self.jit.suppressed_pending.get();
             stats.native_entry_hits += self.jit.native_entry_hits_pending.get();
             stats.chain_calls += self.jit.chain_calls;
+            let trial = self.jit.code.trial_stats();
+            stats.trial_windows += trial.0;
+            stats.trial_demotions += trial.1;
+            stats.trial_lifts += trial.2;
         }
         stats
     }
@@ -9578,7 +9643,12 @@ impl VM {
             // Fast admission: counting and rejected entries are suppressed
             // here without touching the warmup or code-cache hash maps.
             let admission_offset = if is_function { u32::MAX } else { offset as u32 };
-            let threshold = if is_function { self.jit.function_threshold } else { 32 };
+            let threshold = if is_function {
+                self.jit
+                    .function_admission_threshold(function.feedback(), bytes.len(), self.jit.code.may_enter_function(base))
+            } else {
+                self.jit.osr_admission_threshold(bytes.len())
+            };
             let auto_short = self.jit.auto_link && hot_link;
             let (admission_ready, after_cooldown) = match prechecked_admission {
                 // on_call already decided admission for this function entry;
@@ -9600,15 +9670,42 @@ impl VM {
                 },
             };
             if after_cooldown {
-                if let Some(entry) =
-                    self.jit.code.enter_site_after_cooldown(base, offset, is_function)
-                {
-                    self.jit.backoff_stats.retries += u64::from(entry.1);
-                    entry
-                } else {
-                    return None;
+                match self.jit.code.enter_site_after_cooldown(
+                    base,
+                    offset,
+                    is_function,
+                    self.jit.interp_ticks_per_instr,
+                ) {
+                    Some(Ok(entry)) => {
+                        self.jit.backoff_stats.retries += u64::from(entry.1);
+                        entry
+                    }
+                    Some(Err(remaining)) => {
+                        // The profitability trial demoted this site
+                        // at the probe point; mirror the new,
+                        // longer cooldown like an ordinary one.
+                        self.jit.admission_record(
+                            base,
+                            admission_offset,
+                            ADMISSION_COOLDOWN,
+                            remaining,
+                        );
+                        self.jit.backoff_stats.suppressed_entries += 1;
+                        if is_function {
+                            let mut function = self.stack_frame().closure().function_ptr();
+                            function.clear_native_entry();
+                        }
+                        return None;
+                    }
+                    None => return None,
                 }
-            } else if let Some(entry) = self.jit.code.enter_site(base, offset, is_function, true) {
+            } else if let Some(entry) = self.jit.code.enter_site(
+                base,
+                offset,
+                is_function,
+                true,
+                self.jit.interp_ticks_per_instr,
+            ) {
                 let entry = match entry {
                     Ok(entry) => entry,
                     Err(remaining) => {
@@ -9616,7 +9713,7 @@ impl VM {
                             base,
                             admission_offset,
                             ADMISSION_COOLDOWN,
-                            u32::from(remaining),
+                            remaining,
                         );
                         self.jit.backoff_stats.suppressed_entries += 1;
                         if is_function {
@@ -9658,9 +9755,13 @@ impl VM {
                         .or_insert(FunctionWarmup::Counting(0));
                     // Copy the state out so the admission table can be synced
                     // without holding the hash-map borrow.
+                    let feedback_calls = function.feedback().calls();
                     let synced = match warmup {
                         FunctionWarmup::Counting(count) => {
-                            *count = count.saturating_add(1).min(threshold);
+                            *count = count
+                                .saturating_add(1)
+                                .max(feedback_calls)
+                                .min(threshold);
                             (ADMISSION_COUNTING, *count)
                         }
                         FunctionWarmup::AwaitingLink => (ADMISSION_AWAITING_LINK, 0),
@@ -9700,6 +9801,7 @@ impl VM {
                         return None;
                     }
                 } else {
+                    self.jit.spend_compile_credit();
                     let Some(code) = super::super::jit::compile(
                         function,
                         offset,
@@ -9896,19 +9998,30 @@ impl VM {
                         self.jit.code_epoch = self.jit.code_epoch.wrapping_add(1);
                     }
                     self.jit.admission_record(base, admission_offset, ADMISSION_READY, 0);
+                    {
+                        let mut function = function;
+                        let feedback = function.feedback().record_compile();
+                        function.set_feedback(feedback);
+                    }
                     self.jit.admission_epoch = self.jit.admission_epoch.wrapping_add(1);
                     self.jit.next_code_id = self.jit.next_code_id.saturating_add(1);
                     self.jit.stats.compilations += 1;
                     self.jit.stats.function_compilations += u64::from(is_function);
                 }
-                let entry = match self.jit.code.enter_site(base, offset, is_function, false)? {
+                let entry = match self.jit.code.enter_site(
+                    base,
+                    offset,
+                    is_function,
+                    false,
+                    self.jit.interp_ticks_per_instr,
+                )? {
                     Ok(entry) => entry,
                     Err(remaining) => {
                         self.jit.admission_record(
                             base,
                             admission_offset,
                             ADMISSION_COOLDOWN,
-                            u32::from(remaining),
+                            remaining,
                         );
                         self.jit.backoff_stats.suppressed_entries += 1;
                         if is_function {
@@ -9960,6 +10073,11 @@ impl VM {
         // contains no heap references. A local owner keeps code and its unwind
         // table alive if a helper collects or reenters and invalidates the cache.
         let run = code.entrypoint();
+        // Sampled profitability trial: time only the native run
+        // (helpers inside the segment included, caller/callee
+        // work outside it excluded).
+        let trial_start = (is_entry && code.trial_active(offset, is_function))
+            .then(|| unsafe { core::arch::x86_64::_rdtsc() });
         let mut helper_result = NativeSegment { code, base, origin, retry, generation, budget }
             .start(offset, resume_target, self.jit.code_epoch);
         self.jit.backoff_stats.physical_entries += 1;
@@ -9968,6 +10086,10 @@ impl VM {
         let vm = self as *mut VM;
         self.jit.active_segments += 1;
         let result = unsafe { run(fp, budget, vm, &raw mut helper_result) };
+        if let Some(start) = trial_start {
+            helper_result.trial_ticks =
+                unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(start).max(1);
+        }
         self.jit.active_segments -= 1;
         if self.jit.active_segments == 0 {
             // No chained activation can still execute or return
@@ -10028,6 +10150,7 @@ impl VM {
         let is_entry = matches!(origin, JitEntryOrigin::Osr | JitEntryOrigin::Function);
         self.jit.stats.native_entries += 1;
         self.jit.stats.native_instructions += u64::from(completed);
+        self.jit.earn_compile_credit(completed);
         if origin == JitEntryOrigin::Osr {
             self.jit.stats.osr_entries += 1;
             self.jit.stats.shared_osr_entries +=
@@ -10336,6 +10459,10 @@ impl VM {
             .completed
             .expect("non-allocation JIT exits are accounted");
         self.jit.stats.native_instructions += u64::from(completed);
+        self.jit.earn_compile_credit(completed);
+        if helper_result.trial_ticks != 0 && is_entry {
+            code.record_trial_sample(entry_pc, is_function, helper_result.trial_ticks, completed);
+        }
         if matches!(kind, JitExitKind::FrameHandoff | JitExitKind::DispatchReturn) {
             let instruction_pc = if pending_return {
                 next

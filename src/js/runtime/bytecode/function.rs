@@ -679,6 +679,17 @@ pub struct BytecodeFunction {
     /// kernels (arrayMap in-suite +30%), and one entry serves every
     /// closure instance of the function.
     native_entry: u64,
+    /// JIT feedback vector, packed into one word (see
+    /// `FunctionFeedback`): warmup call count, call signature
+    /// (argc stability, argument representation classes),
+    /// receiver-shape fingerprint, sampled branch outcomes, and
+    /// compile history. Recorded only while the JIT is enabled,
+    /// on the shared function template so it survives moving GCs
+    /// and closure churn with no side table to repair. It is a
+    /// hint for admission and plan formation only: no generated
+    /// code reads it and no semantics depend on it, so stale or
+    /// sampled values can only change when compilation happens.
+    feedback: u64,
     /// Inlined bytecode array for the function.
     bytecode: InlineArray<u8>,
 }
@@ -733,6 +744,7 @@ impl BytecodeFunction {
         object.source_map = Some(*source_map);
         object.runtime_function_id = None;
         object.native_entry = 0;
+        object.feedback = 0;
         object.bytecode.init_from_slice(&bytecode);
 
         Ok(object.to_handle())
@@ -778,6 +790,7 @@ impl BytecodeFunction {
         object.source_map = None;
         object.runtime_function_id = Some(runtime_func_id);
         object.native_entry = 0;
+        object.feedback = 0;
         object.bytecode.init_from_slice(&[]);
 
         Ok(object.to_handle())
@@ -816,6 +829,16 @@ impl BytecodeFunction {
     #[inline]
     pub fn clear_native_entry(&mut self) {
         self.native_entry = 0;
+    }
+
+    #[inline]
+    pub fn feedback(&self) -> FunctionFeedback {
+        FunctionFeedback(self.feedback)
+    }
+
+    #[inline]
+    pub fn set_feedback(&mut self, feedback: FunctionFeedback) {
+        self.feedback = feedback.0;
     }
 
     #[inline]
@@ -1003,6 +1026,152 @@ pub fn dump_bytecode_function(cx: Context, func: HeapPtr<BytecodeFunction>) {
     cx.print_or_add_to_dump_buffer(&bytecode_string);
 }
 
+/// Packed per-function JIT feedback (survey item 13). Layout:
+/// calls [0..20) saturating warmup entries; last argc [20..24)
+/// capped at 15; argc-varying [24]; argument representation
+/// classes [25..33), two bits for each of the first four
+/// arguments (0 unknown, 1 SMI only, 2 number, 3 other/mixed --
+/// the conversion feedback: a class that widens past SMI/number
+/// predicts guard exits in arithmetic plans and segments);
+/// receiver shape fingerprint [33..41) with varying [41] and
+/// seen [42]; sampled branch taken [43..49) and not-taken
+/// [49..55), both saturating; compiles [55..59) saturating;
+/// log2 of the call count at the last compile [59..64), so
+/// re-admission after a cache eviction must re-earn its funding
+/// instead of recompiling on the next call.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct FunctionFeedback(pub u64);
+
+impl FunctionFeedback {
+    pub const REP_UNKNOWN: u64 = 0;
+    pub const REP_SMI: u64 = 1;
+    pub const REP_NUMBER: u64 = 2;
+    pub const REP_OTHER: u64 = 3;
+
+    fn field(self, shift: u32, mask: u64) -> u64 {
+        (self.0 >> shift) & mask
+    }
+    fn with_field(mut self, shift: u32, mask: u64, value: u64) -> Self {
+        self.0 = (self.0 & !(mask << shift)) | ((value & mask) << shift);
+        self
+    }
+
+    pub fn calls(self) -> u32 {
+        self.field(0, 0xf_ffff) as u32
+    }
+    pub fn argc(self) -> u32 {
+        self.field(20, 0xf) as u32
+    }
+    pub fn argc_varying(self) -> bool {
+        self.field(24, 1) != 0
+    }
+    pub fn arg_rep(self, index: usize) -> u64 {
+        self.field(25 + 2 * index as u32, 3)
+    }
+    /// Every sampled argument class is SMI/number (or unsampled).
+    pub fn args_numeric(self) -> bool {
+        (0..4).all(|i| self.arg_rep(i) != Self::REP_OTHER)
+    }
+    pub fn receiver_seen(self) -> bool {
+        self.field(42, 1) != 0
+    }
+    pub fn receiver_varying(self) -> bool {
+        self.field(41, 1) != 0
+    }
+    pub fn branch_taken(self) -> u32 {
+        self.field(43, 0x3f) as u32
+    }
+    pub fn branch_not_taken(self) -> u32 {
+        self.field(49, 0x3f) as u32
+    }
+    pub fn compiles(self) -> u32 {
+        self.field(55, 0xf) as u32
+    }
+    pub fn calls_at_compile(self) -> u32 {
+        let log = self.field(59, 0x1f) as u32;
+        if log == 0 { 0 } else { 1u32 << log.min(20) }
+    }
+    /// Stable signature worth trusting for earlier admission and
+    /// faster plan maturation: enough calls, one argc, numeric
+    /// argument classes, one receiver shape (or none seen).
+    pub fn signature_stable(self) -> bool {
+        self.calls() >= 64
+            && !self.argc_varying()
+            && self.args_numeric()
+            && !self.receiver_varying()
+    }
+
+    /// Record one function entry. The call count advances every
+    /// entry; the signature fields update only on sampled entries
+    /// (`sample`), so the hot call path pays one saturating
+    /// increment plus a predictable branch. `arg_reps` holds the
+    /// representation class of each of the first four arguments
+    /// and `receiver_shape` the receiver's shape address (0 for a
+    /// non-object receiver); both are read only when sampling.
+    pub fn record_call(
+        mut self,
+        sample: bool,
+        argc: usize,
+        arg_reps: [u64; 4],
+        receiver_shape: usize,
+        amount: u32,
+    ) -> Self {
+        let calls = self.calls().saturating_add(amount).min(0xf_ffff);
+        self = self.with_field(0, 0xf_ffff, u64::from(calls));
+        if !sample {
+            return self;
+        }
+        let argc = (argc.min(15)) as u32;
+        if calls > 16 && argc != self.argc() {
+            self = self.with_field(24, 1, 1);
+        }
+        self = self.with_field(20, 0xf, u64::from(argc));
+        for (index, rep) in arg_reps.into_iter().enumerate() {
+            if index >= argc as usize && argc < 4 {
+                break;
+            }
+            let old = self.arg_rep(index);
+            let widened = match (old, rep) {
+                (0, rep) => rep,
+                (old, rep) if old == rep => old,
+                (1, 2) | (2, 1) => 2,
+                _ => 3,
+            };
+            self = self.with_field(25 + 2 * index as u32, 3, widened);
+        }
+        if receiver_shape != 0 {
+            let fingerprint = ((receiver_shape >> 4) ^ (receiver_shape >> 12)) & 0xff;
+            if self.receiver_seen() && self.field(33, 0xff) != fingerprint as u64 {
+                self = self.with_field(41, 1, 1);
+            }
+            self = self
+                .with_field(33, 0xff, fingerprint as u64)
+                .with_field(42, 1, 1);
+        }
+        self
+    }
+
+    pub fn record_branch(mut self, taken: bool) -> Self {
+        if taken {
+            let count = self.branch_taken().saturating_add(1).min(0x3f);
+            self = self.with_field(43, 0x3f, u64::from(count));
+        } else {
+            let count = self.branch_not_taken().saturating_add(1).min(0x3f);
+            self = self.with_field(49, 0x3f, u64::from(count));
+        }
+        self
+    }
+
+    pub fn record_compile(mut self) -> Self {
+        let compiles = self.compiles().saturating_add(1).min(0xf);
+        let log = 32 - self.calls().max(1).leading_zeros();
+        self = self
+            .with_field(55, 0xf, u64::from(compiles))
+            .with_field(59, 0x1f, u64::from(log));
+        self
+    }
+}
+
 impl HeapItem for BytecodeFunction {
     fn byte_size(bytecode_function: HeapPtr<Self>) -> usize {
         BytecodeFunction::calculate_size_in_bytes(bytecode_function.bytecode.len())
@@ -1018,5 +1187,43 @@ impl HeapItem for BytecodeFunction {
         visitor.visit_pointer_opt(&mut bytecode_function.name);
         visitor.visit_pointer_opt(&mut bytecode_function.source_file);
         visitor.visit_pointer_opt(&mut bytecode_function.source_map);
+    }
+}
+
+#[cfg(test)]
+mod feedback_tests {
+    use super::FunctionFeedback;
+
+    #[test]
+    fn feedback_packing_round_trips() {
+        let mut feedback = FunctionFeedback::default();
+        for _ in 0..100 {
+            feedback = feedback.record_call(true, 2, [1, 2, 0, 0], 0x12340, 1);
+        }
+        assert_eq!(feedback.calls(), 100);
+        assert_eq!(feedback.argc(), 2);
+        assert!(!feedback.argc_varying());
+        assert_eq!(feedback.arg_rep(0), FunctionFeedback::REP_SMI);
+        assert_eq!(feedback.arg_rep(1), FunctionFeedback::REP_NUMBER);
+        assert!(feedback.args_numeric());
+        assert!(feedback.receiver_seen());
+        assert!(!feedback.receiver_varying());
+        assert!(feedback.signature_stable());
+        // Widening: SMI arg seen as string, argc changes, new shape.
+        feedback = feedback.record_call(true, 3, [3, 2, 1, 0], 0x56780, 1);
+        assert!(feedback.argc_varying());
+        assert_eq!(feedback.arg_rep(0), FunctionFeedback::REP_OTHER);
+        assert!(!feedback.args_numeric());
+        assert!(feedback.receiver_varying());
+        assert!(!feedback.signature_stable());
+        for _ in 0..70 {
+            feedback = feedback.record_branch(true);
+        }
+        feedback = feedback.record_branch(false);
+        assert_eq!(feedback.branch_taken(), 63);
+        assert_eq!(feedback.branch_not_taken(), 1);
+        feedback = feedback.record_compile();
+        assert_eq!(feedback.compiles(), 1);
+        assert_eq!(feedback.calls_at_compile(), 128);
     }
 }

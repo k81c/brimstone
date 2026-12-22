@@ -389,6 +389,21 @@ pub(super) struct JitState {
     /// references in dispatch; folded into backoff_stats by the accessor.
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) native_entry_hits_pending: std::cell::Cell<u64>,
+    /// Builtin-boundary functions (getters/callbacks) suppressed
+    /// by a trial demotion or cooldown: eight direct-mapped
+    /// (function address, remaining suppressed entries,
+    /// admission epoch) countdowns. Dispatch is recreated per
+    /// builtin entry, so the countdowns live here; without them
+    /// every getter access would pay the admission table and
+    /// threshold policy while demoted, and a single entry
+    /// thrashes when two short callbacks alternate per element
+    /// (map/filter pipelines).
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) suppressed_callbacks: [std::cell::Cell<(usize, u32, u64)>; 8],
+    /// Builtin-boundary entry counter for sampled feedback
+    /// recording once a callback/getter is proven hot.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) callback_samples: std::cell::Cell<u32>,
     pub(super) opcode_stats: Option<Box<[super::super::jit::JitOpcodeStats; OpCode::ALL.len()]>>,
     pub(super) exit_profiles: Vec<super::super::jit::JitExitProfile>,
     pub(super) activation_exit_profiles: Vec<super::super::jit::JitActivationExitProfile>,
@@ -418,8 +433,29 @@ pub(super) struct JitState {
     pub(super) hot: rustc_hash::FxHashMap<(usize, usize), u32>,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) function_hot: rustc_hash::FxHashMap<usize, FunctionWarmup>,
+    /// BRIMSTONE_JIT_FUNCTION_THRESHOLD override: 0 disables
+    /// function entry, any other value is a fixed call threshold,
+    /// and u32::MAX (the default, unset) selects the feedback
+    /// work-weighted policy in `function_admission_threshold`.
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) function_threshold: u32,
+    /// Compile funding (survey item 16): a token bucket spent by
+    /// every compilation attempt and refilled by native work, so
+    /// a cold phase compiling many distinct bodies raises the
+    /// admission bar instead of paying full compile cost for
+    /// bodies that may never run enough to recover it.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) compile_credit: i32,
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) native_work_since_credit: u64,
+    /// Calibrated interpreter cost model for profitability
+    /// trials: EMA of TSC ticks per dispatched instruction,
+    /// sampled at dispatch safepoints (clamped, since elapsed
+    /// time there also charges helpers and native segments).
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) interp_ticks_per_instr: u32,
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) interp_tick_last: u64,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) function_cached_only: bool,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -514,6 +550,10 @@ impl JitState {
             suppressed_pending: std::cell::Cell::new(0),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             native_entry_hits_pending: std::cell::Cell::new(0),
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+            suppressed_callbacks: [const { std::cell::Cell::new((0, 0, 0)) }; 8],
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+            callback_samples: std::cell::Cell::new(0),
             opcode_stats: stats_enabled.then(|| Box::new([Default::default(); OpCode::ALL.len()])),
             exit_profiles: Vec::new(),
             activation_exit_profiles: Vec::new(),
@@ -543,8 +583,16 @@ impl JitState {
             function_threshold: std::env::var("BRIMSTONE_JIT_FUNCTION_THRESHOLD")
                 .ok()
                 .and_then(|value| value.parse().ok())
-                .unwrap_or(64)
-                .min(u32::MAX - 1),
+                .unwrap_or(u32::MAX)
+                .min(u32::MAX),
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+            compile_credit: 48,
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+            native_work_since_credit: 0,
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+            interp_ticks_per_instr: 32,
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+            interp_tick_last: 0,
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             function_cached_only: std::env::var("BRIMSTONE_JIT_FUNCTION_CACHED_ONLY")
                 .is_ok_and(|value| value == "1"),
@@ -639,10 +687,37 @@ impl JitState {
         threshold: u32,
         auto_short: bool,
     ) -> Admission {
+        self.admission_check_seeded(base, offset, threshold, auto_short, 0)
+    }
+
+    /// Like `admission_check`, but a slot that was evicted by a
+    /// collision (or never created) starts counting from `seed`
+    /// -- the function's feedback warmup count -- instead of
+    /// zero, so admission progress survives slot collisions and
+    /// entries that bypassed dispatch (builtin callbacks counted
+    /// in feedback before they were ever nominated).
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    #[inline]
+    pub(super) fn admission_check_seeded(
+        &self,
+        base: usize,
+        offset: u32,
+        threshold: u32,
+        auto_short: bool,
+        seed: u32,
+    ) -> Admission {
         let cell = &self.admission[Self::admission_slot(base, offset)];
         let mut slot = cell.get();
         if slot.base != base || slot.offset() != offset {
-            return Admission::Proceed(false);
+            if seed == 0 {
+                return Admission::Proceed(false);
+            }
+            slot = AdmissionSlot::new(
+                base,
+                offset,
+                ADMISSION_COUNTING,
+                seed.min(threshold.saturating_sub(1)),
+            );
         }
         let verdict = match slot.state() {
             ADMISSION_REJECTED => Admission::Suppress,
@@ -665,7 +740,9 @@ impl JitState {
                 }
             }
             ADMISSION_COUNTING => {
-                slot.set_count(slot.count().saturating_add(1));
+                // The feedback seed can run ahead of the slot when
+                // entries bypassed dispatch; never count backwards.
+                slot.set_count(slot.count().saturating_add(1).max(seed));
                 if slot.count() < threshold {
                     Admission::SuppressCounting
                 } else {
@@ -677,6 +754,126 @@ impl JitState {
         };
         cell.set(slot);
         verdict
+    }
+
+
+    /// Work-weighted function admission (items 13+16). A compile
+    /// costs tens of microseconds regardless of body size, while
+    /// the saving per call scales with the work the body does, so
+    /// the threshold is denominated in estimated executed
+    /// bytecodes (calls x body size), not calls: a 20-bytecode
+    /// body needs hundreds of calls to fund its compile, a
+    /// 200-bytecode body tens. Feedback adjusts the price: a
+    /// stable numeric signature halves it (guards will hold), a
+    /// varying argc / non-numeric argument classes / varying
+    /// receiver shape doubles it, an unpredictable sampled branch
+    /// mix raises it by half. Recompiles after cache eviction
+    /// must re-earn funding past the call count at the last
+    /// compile, doubling per compile, and a drained compile
+    /// credit bucket multiplies the price. The result is a call
+    /// count compared against the feedback warmup counter.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) fn function_admission_threshold(
+        &self,
+        feedback: super::super::function::FunctionFeedback,
+        bytecode_len: usize,
+        resident: bool,
+    ) -> u32 {
+        if self.function_threshold != u32::MAX {
+            return self.function_threshold;
+        }
+        // Estimated instructions executed per call: bytecode is
+        // roughly five bytes per instruction and a straight-line
+        // body executes most of them; branches execute a subset,
+        // which the branch adjustment below partly prices.
+        let work_per_call = (bytecode_len / 5).clamp(4, 512) as u32;
+        let mut work = 1_024u32;
+        if feedback.signature_stable() {
+            work /= 2;
+        } else if feedback.argc_varying()
+            || !feedback.args_numeric()
+            || feedback.receiver_varying()
+        {
+            work *= 2;
+        }
+        let taken = feedback.branch_taken();
+        let not_taken = feedback.branch_not_taken();
+        if taken >= 8 && not_taken >= 8 {
+            work = work * 3 / 2;
+        }
+        let mut threshold = (work / work_per_call).clamp(16, 64);
+        // The credit multiplier applies after the cap: a drained
+        // bucket must actually defer cold compiles past the
+        // ordinary threshold, not merely reach the same cap.
+        if self.compile_credit == 0 {
+            threshold *= 2;
+        }
+        // Re-earn funding only when the compiled body is gone
+        // (evicted); a resident body that survived GC must not
+        // re-warmup just because the admission slot was cleared.
+        if feedback.compiles() > 0 && !resident {
+            let reearn = feedback
+                .calls_at_compile()
+                .saturating_add(threshold << feedback.compiles().min(4));
+            threshold = threshold.max(reearn);
+        }
+        threshold
+    }
+
+    /// Work-weighted OSR admission: the same funding argument
+    /// with loop-body size as the per-backedge work estimate, so
+    /// a large loop body compiles after a few backedges and a
+    /// tiny loop at the 32-backedge cap, and a drained compile
+    /// credit bucket defers cold loops well past it.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) fn osr_admission_threshold(&self, loop_body_bytes: usize) -> u32 {
+        let work_per_backedge = (loop_body_bytes / 5).clamp(4, 512) as u32;
+        let threshold = (1_024 / work_per_backedge).clamp(16, 32);
+        if self.compile_credit == 0 {
+            threshold * 2
+        } else {
+            threshold
+        }
+    }
+
+    /// Spend one compile credit; called on every compilation
+    /// attempt, successful or rejected, since both pay the
+    /// analysis cost the funding model prices.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) fn spend_compile_credit(&mut self) {
+        self.compile_credit = self.compile_credit.saturating_sub(1).max(0);
+    }
+
+    /// Refill compile credit from executed native work: one
+    /// credit per million native bytecodes, capped, so sustained
+    /// hot execution funds further compiles while a cold phase
+    /// that only compiles and barely runs drains the bucket.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) fn earn_compile_credit(&mut self, completed: u32) {
+        self.native_work_since_credit += u64::from(completed);
+        if self.native_work_since_credit >= 1_000_000 {
+            let earned = (self.native_work_since_credit / 1_000_000) as i32;
+            self.native_work_since_credit %= 1_000_000;
+            self.compile_credit = (self.compile_credit + earned).min(96);
+        }
+    }
+
+    /// Sample interpreter cost at a dispatch safepoint:
+    /// `instructions` dispatched since the last sample. The
+    /// elapsed ticks also charge helper, builtin, GC, and
+    /// native-segment time between safepoints, so the sample is
+    /// clamped and smoothed; it only has to separate clear
+    /// native wins from clear losses.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) fn sample_interp_cost(&mut self, instructions: u64) {
+        let now = unsafe { core::arch::x86_64::_rdtsc() };
+        if self.interp_tick_last != 0 && instructions > 0 {
+            let sample = (now.wrapping_sub(self.interp_tick_last) / instructions)
+                .clamp(8, 40) as u32;
+            self.interp_ticks_per_instr =
+                (self.interp_ticks_per_instr * 7 + sample) / 8;
+        }
+        self.interp_tick_last = now;
     }
 
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]

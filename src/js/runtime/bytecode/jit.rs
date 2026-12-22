@@ -211,6 +211,13 @@ pub struct JitBackoffStats {
     pub native_backedges: u64,
     pub suppressed_entries: u64,
     pub retries: u64,
+    /// Measured-profitability trials (item 16): A/B windows run,
+    /// sites demoted to exponential re-trial backoff, and
+    /// short-exit suppressions lifted by a measured win. Summed
+    /// over resident bodies at stats read time.
+    pub trial_windows: u64,
+    pub trial_demotions: u64,
+    pub trial_lifts: u64,
     pub property_cache_misses: u64,
     pub native_set_named_property_hits: u64,
     pub set_named_property_vm_fast_hits: u64,
@@ -407,26 +414,244 @@ pub(super) fn chain_enabled() -> bool {
 }
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn trial_tick() -> u64 {
+    // Ratio-only timing for profitability windows; the raw TSC
+    // is a few cycles and needs no frequency calibration. Called
+    // only at window boundaries, never per segment.
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
+/// Measured-profitability admission per entry site (survey item
+/// 16), layered on the short-exit cooldown. A site periodically
+/// runs a sampled trial: `TRIAL_WINDOW` admitted segments are
+/// timed around the native run only, charged a fixed
+/// segment-entry overhead each, and compared per completed
+/// bytecode against a calibrated interpreter ticks-per-
+/// instruction model (sampled at dispatch safepoints). Segment
+/// timing excludes caller/callee work between entries, which
+/// entry-to-entry A/B windows misattribute when sites couple
+/// (a megamorphic caller and its leaves). A clear win keeps (or,
+/// for a short-exit site, lifts) native admission for a stretch
+/// that grows eightfold per profitable trial; a clear loss
+/// demotes the site to a cooldown that quadruples per demotion,
+/// with a fresh trial as the re-entry probe; the zone between
+/// keeps admission and re-trials soon. Short-exit streaks enter
+/// the same machinery: after the first 512-entry cooldown the
+/// probe is a trial, and only a measured win lifts
+/// short-function suppression. The legacy adaptive-backoff
+/// option disables trials and keeps its doubling-delay
+/// behavior exactly.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum TrialPhase {
+    #[default]
+    Normal,
+    NativeWindow,
+    Demoted,
+}
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 #[derive(Default)]
 struct Backoff {
     last: Option<(usize, u32)>,
     streak: u8,
-    cooldown: u16,
-    delay: u16,
+    cooldown: u32,
+    delay: u32,
     probe: bool,
     generation: u64,
+    phase: TrialPhase,
+    trial_disabled: bool,
+    entries_since_trial: u32,
+    trial_interval: u32,
+    window_left: u16,
+    trial_completed: u64,
+    trial_native_ticks: u64,
+    trial_short: bool,
+    trial_repeated: bool,
+    demote_delay: u32,
+    profitable_stretch: u32,
+    trial_windows: u64,
+    trial_demotions: u64,
+    trial_lifts: u64,
 }
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 impl Backoff {
-    fn enter(&mut self) -> (bool, bool) {
+    const TRIAL_WINDOW: u32 = 64;
+    /// Fixed per-segment entry/exit charge in TSC ticks, pricing
+    /// the bridge round-trip and dispatch re-entry that segment
+    /// timing alone does not see.
+    const TRIAL_SEGMENT_OVERHEAD: u64 = 1200;
+    const TRIAL_INITIAL_INTERVAL: u32 = 128;
+    const TRIAL_MAX_INTERVAL: u32 = 1 << 20;
+    const DEMOTE_FIRST: u32 = 4096;
+    const DEMOTE_MAX: u32 = 262_144;
+
+    fn interval(&self) -> u32 {
+        if self.trial_interval == 0 {
+            Self::TRIAL_INITIAL_INTERVAL
+        } else {
+            self.trial_interval
+        }
+    }
+
+    /// Begin a sampled profitability trial over the next
+    /// `TRIAL_WINDOW` admitted segments.
+    fn start_trial(&mut self, short: bool, retry: bool) {
+        self.phase = TrialPhase::NativeWindow;
+        self.window_left = (Self::TRIAL_WINDOW - 1) as u16;
+        self.trial_native_ticks = 0;
+        self.trial_completed = 0;
+        self.trial_short = short;
+        self.trial_windows += 1;
+        if retry {
+            self.probe = true;
+        }
+    }
+
+    /// Accumulate one timed segment sample from the bridge.
+    fn record_trial_sample(&mut self, ticks: u64, completed: u32) {
+        if self.phase == TrialPhase::NativeWindow {
+            self.trial_native_ticks += ticks + Self::TRIAL_SEGMENT_OVERHEAD;
+            self.trial_completed += u64::from(completed);
+        }
+    }
+
+    fn trial_active(&self) -> bool {
+        self.phase == TrialPhase::NativeWindow
+    }
+
+    fn lift(&mut self) {
+        self.phase = TrialPhase::Normal;
+        self.entries_since_trial = 0;
+        self.trial_interval = self
+            .interval()
+            .saturating_mul(8)
+            .min(Self::TRIAL_MAX_INTERVAL);
+        self.demote_delay = 0;
+        self.streak = 0;
+        self.delay = 0;
+        self.trial_repeated = false;
+        if self.trial_short {
+            // Proven-profitable short segments stay admitted for
+            // half the stretch before the next trial; the streak
+            // rule is suspended meanwhile.
+            self.profitable_stretch = self.trial_interval / 2;
+            self.trial_lifts += 1;
+        }
+    }
+
+    fn demote(&mut self) {
+        self.phase = TrialPhase::Demoted;
+        self.demote_delay = if self.demote_delay == 0 {
+            Self::DEMOTE_FIRST
+        } else {
+            self.demote_delay
+                .saturating_mul(4)
+                .min(Self::DEMOTE_MAX)
+        };
+        self.cooldown = self.demote_delay;
+        self.probe = true;
+        self.entries_since_trial = 0;
+        self.trial_repeated = false;
+        self.trial_demotions += 1;
+    }
+
+    fn enter(&mut self, interp_ticks_per_instr: u32) -> (bool, bool) {
         if self.cooldown != 0 {
             self.cooldown -= 1;
             return (false, false);
         }
-        let retry = std::mem::take(&mut self.probe);
-        (true, retry)
+        match self.phase {
+            TrialPhase::Demoted => {
+                self.start_trial(true, true);
+                (true, std::mem::take(&mut self.probe))
+            }
+            TrialPhase::NativeWindow => {
+                if self.window_left > 0 {
+                    self.window_left -= 1;
+                    return (true, std::mem::take(&mut self.probe));
+                }
+                // Trial window complete: price the sampled
+                // segments against the interpreter model.
+                let native_per_bytecode =
+                    self.trial_native_ticks / self.trial_completed.max(1);
+                let model = u64::from(interp_ticks_per_instr.max(1));
+                let work_per_entry =
+                    self.trial_completed / u64::from(Self::TRIAL_WINDOW);
+                if std::env::var_os("BRIMSTONE_JIT_TRIAL_DEBUG").is_some() {
+                    eprintln!(
+                        "trial native/bc={} model={} work={} short={}",
+                        native_per_bytecode, model, work_per_entry, self.trial_short
+                    );
+                }
+                // Debug-build native code timing is not
+                // representative of release segment cost, so
+                // trials never demote (or lift) there; the
+                // window still runs and re-trials.
+                if cfg!(all(debug_assertions, not(test))) {
+                    self.phase = TrialPhase::Normal;
+                    self.entries_since_trial = 0;
+                    self.trial_repeated = false;
+                    (true, std::mem::take(&mut self.probe))
+                } else if work_per_entry < 2
+                    || native_per_bytecode > model.saturating_mul(5) / 4
+                    || (self.trial_short
+                        && native_per_bytecode.saturating_mul(10)
+                            >= model.saturating_mul(9))
+                {
+                    // Clear loss, a segment that does almost no
+                    // work, or a short segment without a clear
+                    // win: demote to exponential re-trial.
+                    self.demote();
+                    (false, false)
+                } else if native_per_bytecode.saturating_mul(10)
+                    < model.saturating_mul(9)
+                {
+                    // Clear win: keep, or lift short suppression.
+                    self.lift();
+                    (true, std::mem::take(&mut self.probe))
+                } else {
+                    // Between: keep admission, re-trial at the
+                    // current interval instead of growing it.
+                    self.phase = TrialPhase::Normal;
+                    self.entries_since_trial = 0;
+                    self.trial_repeated = false;
+                    (true, std::mem::take(&mut self.probe))
+                }
+            }
+            TrialPhase::Normal => {
+                if self.profitable_stretch > 0 {
+                    self.profitable_stretch -= 1;
+                }
+                self.entries_since_trial = self.entries_since_trial.saturating_add(1);
+                if !self.trial_disabled && self.entries_since_trial >= self.interval() {
+                    self.start_trial(false, false);
+                }
+                (true, std::mem::take(&mut self.probe))
+            }
+        }
     }
+
+    /// Linked (chain/direct) entries pay no segment-entry cost,
+    /// so they neither count toward a trial window nor can be
+    /// demoted by one; they only reset the trial cadence. A
+    /// cooling site refuses links; once the cooldown expires a
+    /// demoted site may link again while its re-trial probe
+    /// remains pending for ordinary dispatch.
+    fn enter_link(&mut self) -> bool {
+        if self.cooldown != 0 {
+            return false;
+        }
+        self.entries_since_trial = 0;
+        true
+    }
+
+    fn cooling(&self) -> bool {
+        self.cooldown != 0
+            || self.phase == TrialPhase::Demoted
+    }
+
     fn exit(
         &mut self,
         pc: usize,
@@ -440,10 +665,15 @@ impl Backoff {
         // An effectful helper can reenter this same code. Its newer observation
         // takes precedence over the suspended activation, including cooldown.
         if adaptive {
+            self.trial_disabled = true;
             if generation != self.generation {
                 return;
             }
             self.generation = self.generation.wrapping_add(1);
+        } else if self.phase == TrialPhase::Demoted && self.cooldown != 0 {
+            // An outer activation finishing after a demotion
+            // began must not shorten it.
+            return;
         }
         let boundary = reason == JitExitKind::FrameHandoff as u32
             || reason == JitExitKind::DispatchReturn as u32;
@@ -477,10 +707,24 @@ impl Backoff {
             self.streak = self.streak.saturating_add(1);
             self.last = Some(key);
             if self.streak >= 8 {
-                self.delay = 512;
-                self.cooldown = self.delay;
-                self.probe = true;
                 self.streak = 0;
+                if adaptive {
+                    self.delay = 512;
+                    self.cooldown = self.delay;
+                    self.probe = true;
+                } else if self.phase == TrialPhase::Normal && self.profitable_stretch == 0 {
+                    // First suppression is plain cooldown; the
+                    // probe after it runs the measured trial.
+                    self.delay = 512;
+                    self.cooldown = self.delay;
+                    self.probe = true;
+                    self.phase = TrialPhase::Demoted;
+                    self.trial_short = true;
+                }
+                // Inside a native trial window or a proven
+                // profitable stretch, short exits are recorded
+                // but do not interrupt admission; the trial
+                // decision prices them.
             }
         } else {
             self.last = None;
@@ -690,41 +934,68 @@ mod x64 {
         /// sites so a repeatedly guard-exiting callee is not
         /// re-entered natively on every call.
         pub fn cooling(&self) -> bool {
-            self.backoff.borrow().cooldown != 0
+            self.backoff.borrow().cooling()
+        }
+
+        /// Profitability trial counters for --jit-stats:
+        /// (windows, demotions, short-suppression lifts).
+        pub fn trial_active(&self) -> bool {
+            self.backoff.borrow().trial_active()
+        }
+
+        pub fn record_trial_sample(&self, ticks: u64, completed: u32) {
+            self.backoff.borrow_mut().record_trial_sample(ticks, completed);
+        }
+
+        pub fn trial_stats(&self) -> (u64, u64, u64) {
+            let backoff = self.backoff.borrow();
+            (
+                backoff.trial_windows,
+                backoff.trial_demotions,
+                backoff.trial_lifts,
+            )
         }
 
         /// Err carries the cooldown attempts remaining after this one, so
         /// dispatch can mirror the countdown and skip this lookup entirely
         /// until it expires.
-        pub fn enter(&self) -> Result<(bool, u64), u16> {
-            self.enter_impl(false)
+        pub fn enter(&self, interp_ticks_per_instr: u32) -> Result<(bool, u64), u32> {
+            self.enter_impl(false, interp_ticks_per_instr)
         }
 
         /// Enter after a mirrored cooldown expired in dispatch; the mirror
         /// counted the suppressed attempts, so clear the site countdown.
-        pub fn enter_after_cooldown(&self) -> (bool, u64) {
+        /// Err when the profitability trial demotes the site at this
+        /// point: the caller mirrors the new, longer cooldown.
+        pub fn enter_after_cooldown(&self, interp_ticks_per_instr: u32) -> Result<(bool, u64), u32> {
             let mut backoff = self.backoff.borrow_mut();
             backoff.cooldown = 0;
-            let (enter, retry) = backoff.enter();
-            debug_assert!(enter);
+            let (enter, retry) = backoff.enter(interp_ticks_per_instr);
+            if !enter {
+                return Err(backoff.cooldown);
+            }
             self.active.set(true);
-            (retry, backoff.generation)
+            Ok((retry, backoff.generation))
         }
 
         // A failed direct link must leave cooldown for ordinary dispatch.
         pub fn enter_link(&self) -> Option<(bool, u64)> {
-            self.enter_impl(true).ok()
+            self.enter_impl(true, 0).ok()
         }
 
-        fn enter_impl(&self, link: bool) -> Result<(bool, u64), u16> {
+        fn enter_impl(&self, link: bool, interp_ticks_per_instr: u32) -> Result<(bool, u64), u32> {
             if link && !self.active() {
                 return Err(0);
             }
             let mut backoff = self.backoff.borrow_mut();
-            if link && backoff.cooldown != 0 {
-                return Err(backoff.cooldown);
+            if link {
+                if !backoff.enter_link() {
+                    return Err(backoff.cooldown);
+                }
+                self.active.set(true);
+                return Ok((false, backoff.generation));
             }
-            let (enter, retry) = backoff.enter();
+            let (enter, retry) = backoff.enter(interp_ticks_per_instr);
             if !enter {
                 return Err(backoff.cooldown);
             }
@@ -1707,6 +1978,36 @@ mod x64 {
             state.last = None;
             state.streak = 0;
             state.delay = 0;
+            state.entries_since_trial = 0;
+        }
+
+        pub fn trial_active(&self, pc: usize, is_function: bool) -> bool {
+            self.entry_site(pc, is_function)
+                .is_some_and(|site| site.trial_active())
+        }
+
+        pub fn record_trial_sample(
+            &self,
+            pc: usize,
+            is_function: bool,
+            ticks: u64,
+            completed: u32,
+        ) {
+            if let Some(site) = self.entry_site(pc, is_function) {
+                site.record_trial_sample(ticks, completed);
+            }
+        }
+
+        /// Profitability trial counters summed over entry sites.
+        pub fn trial_stats(&self) -> (u64, u64, u64) {
+            let mut total = (0u64, 0u64, 0u64);
+            for site in &self.entries {
+                let stats = site.trial_stats();
+                total.0 += stats.0;
+                total.1 += stats.1;
+                total.2 += stats.2;
+            }
+            total
         }
 
         pub fn record_exit(
@@ -8094,8 +8395,10 @@ mod x64 {
                 // 5 = chain calls (call table, inline frame push,
                 // chained return, short Linkable function entries);
                 // 6 = loop register cache (RBP/RSI/RDI/R15 saved in
-                // the pinned prologue, multi-slot loop contracts).
-                6,
+                // the pinned prologue, multi-slot loop contracts);
+                // 7 = feedback word in BytecodeFunction (bytecode
+                // offset shifted by eight).
+                7,
                 exe.0,
                 exe.1,
             ];
@@ -15167,15 +15470,15 @@ mod x64 {
             assert!(code.entry_target(3, true).is_none());
             assert!(code.entry_target(4, false).is_none());
             for _ in 0..8 {
-                let (retry, generation) = first.enter().unwrap();
+                let (retry, generation) = first.enter(8).unwrap();
                 code.record_exit(3, false, 9, 3, 0, true, retry, generation);
             }
-            assert!(first.enter().is_err());
+            assert!(first.enter(8).is_err());
             assert!(first.active());
             let other = code.entry_target(7, false).unwrap().0;
             assert!(!other.active());
-            assert!(other.enter().is_ok());
-            assert!(code.entry_target(0, true).unwrap().0.enter().is_ok());
+            assert!(other.enter(8).is_ok());
+            assert!(code.entry_target(0, true).unwrap().0.enter(8).is_ok());
             code.entries.insert(0, EntrySite::new(0, false, 1));
             assert!(code.entry_target(0, true).unwrap().0.active());
             assert!(!code.entry_target(0, false).unwrap().0.active());
@@ -15185,92 +15488,110 @@ mod x64 {
         fn backoff_only_retries_repeated_short_exits() {
             let mut state = super::super::Backoff::default();
             for _ in 0..8 {
-                assert_eq!(state.enter(), (true, false));
+                assert_eq!(state.enter(8), (true, false));
                 state.exit(10, 3, 3, false, false, state.generation, 8);
             }
             for _ in 0..512 {
-                assert_eq!(state.enter(), (false, false));
+                assert_eq!(state.enter(8), (false, false));
             }
-            assert_eq!(state.enter(), (true, true));
-            for _ in 0..20 {
+            // The probe runs the sampled profitability trial,
+            // and a high-work segment lifts short-exit
+            // suppression.
+            assert_eq!(state.enter(8), (true, true));
+            let mut admitted = 1;
+            let mut suppressed = 0;
+            while state.phase != super::super::TrialPhase::Normal {
+                state.record_trial_sample(100, 1024);
                 state.exit(10, 2, 1024, false, false, state.generation, 8);
-                assert_eq!(state.enter(), (true, false));
-            }
-            // Repeated short guard exits cool down like unsupported
-            // exits; the probe after the cooldown recovers.
-            for _ in 0..8 {
-                state.exit(10, 1, 0, false, false, state.generation, 8);
-                if state.enter() == (false, false) {
-                    break;
+                if state.enter(8).0 {
+                    admitted += 1;
+                } else {
+                    suppressed += 1;
                 }
+                assert!(admitted + suppressed < 1000);
             }
-            for _ in 0..511 {
-                assert_eq!(state.enter(), (false, false));
+            assert_eq!(admitted, 65); // 64 trial entries + the lifting entry
+            assert_eq!(suppressed, 0);
+            assert_eq!(state.trial_lifts, 1);
+            // A zero-work segment fails the trial and demotes to
+            // exponential re-trial backoff instead of the old
+            // fixed 512-entry cooldown.
+            let mut state = super::super::Backoff::default();
+            for _ in 0..8 {
+                assert_eq!(state.enter(8), (true, false));
+                state.exit(10, 3, 3, false, false, state.generation, 8);
             }
-            assert_eq!(state.enter(), (true, true));
-            for _ in 0..20 {
-                state.exit(10, 3, 9, false, false, state.generation, 8);
-                assert_eq!(state.enter(), (true, false));
+            for _ in 0..512 {
+                assert_eq!(state.enter(8), (false, false));
             }
+            assert_eq!(state.enter(8), (true, true));
+            while state.phase != super::super::TrialPhase::Demoted {
+                state.record_trial_sample(100_000, 0);
+                state.exit(10, 3, 0, false, false, state.generation, 8);
+                state.enter(8);
+            }
+            assert_eq!(state.trial_demotions, 1);
+            assert_eq!(state.cooldown, 4096);
             // Alternating short-exit keys (recursive FrameHandoff /
             // Return shape) also cool down: every activation is
             // short even though no single key repeats 8 times.
+            let mut state = super::super::Backoff::default();
             for i in 0..8 {
                 state.exit(10 + i % 2, 4, 0, false, false, state.generation, 8);
                 if i < 7 {
-                    assert_eq!(state.enter(), (true, false));
+                    assert_eq!(state.enter(8), (true, false));
                 }
             }
             for _ in 0..512 {
-                assert_eq!(state.enter(), (false, false));
+                assert_eq!(state.enter(8), (false, false));
             }
-            assert_eq!(state.enter(), (true, true));
+            assert_eq!(state.enter(8), (true, true));
         }
 
         #[test]
         fn function_short_limit_cools_down_ten_bytecode_activations() {
             let mut state = super::super::Backoff::default();
             for _ in 0..8 {
-                assert_eq!(state.enter(), (true, false));
+                assert_eq!(state.enter(8), (true, false));
                 // Return boundary: progress is completed - 1 = 9, above the
                 // OSR limit of 8 but within the function limit of 16.
                 state.exit(10, 9, 10, false, false, state.generation, 16);
             }
             for _ in 0..512 {
-                assert_eq!(state.enter(), (false, false));
+                assert_eq!(state.enter(8), (false, false));
             }
-            assert_eq!(state.enter(), (true, true));
+            assert_eq!(state.enter(8), (true, true));
         }
 
         #[test]
         fn adaptive_backoff_doubles_only_matching_retries_and_resets() {
             let mut state = super::super::Backoff::default();
             for _ in 0..8 {
-                assert_eq!(state.enter(), (true, false));
+                assert_eq!(state.enter(8), (true, false));
                 state.exit(10, 3, 8, true, false, state.generation, 8);
             }
             for delay in [512, 1024, 2048, 4096, 8192, 8192] {
                 for _ in 0..delay {
-                    assert_eq!(state.enter(), (false, false));
+                    assert_eq!(state.enter(8), (false, false));
                 }
-                assert_eq!(state.enter(), (true, true));
+                assert_eq!(state.enter(8), (true, true));
                 state.exit(10, 3, 8, true, true, state.generation, 8);
             }
             for _ in 0..8192 {
-                assert_eq!(state.enter(), (false, false));
+                assert_eq!(state.enter(8), (false, false));
             }
-            assert_eq!(state.enter(), (true, true));
+            assert_eq!(state.enter(8), (true, true));
             state.exit(11, 3, 8, true, true, state.generation, 8);
             for _ in 0..7 {
-                assert_eq!(state.enter(), (true, false));
+                assert_eq!(state.enter(8), (true, false));
                 state.exit(11, 3, 8, true, false, state.generation, 8);
             }
             for _ in 0..512 {
-                assert_eq!(state.enter(), (false, false));
+                assert_eq!(state.enter(8), (false, false));
             }
-            assert_eq!(state.enter(), (true, true));
+            assert_eq!(state.enter(8), (true, true));
             state.exit(11, 3, 9, true, true, state.generation, 8);
-            assert_eq!(state.enter(), (true, false));
+            assert_eq!(state.enter(8), (true, false));
             assert_eq!(state.delay, 0);
         }
 
@@ -15278,18 +15599,18 @@ mod x64 {
         fn adaptive_backoff_keeps_newer_nested_observation() {
             let mut state = super::super::Backoff::default();
             for _ in 0..8 {
-                assert_eq!(state.enter(), (true, false));
+                assert_eq!(state.enter(8), (true, false));
                 state.exit(10, 3, 0, true, false, state.generation, 8);
             }
             for _ in 0..512 {
-                assert_eq!(state.enter(), (false, false));
+                assert_eq!(state.enter(8), (false, false));
             }
-            assert_eq!(state.enter(), (true, true));
+            assert_eq!(state.enter(8), (true, true));
             let outer_generation = state.generation;
             // A nested activation observes a different exit and establishes its
             // own cooldown before the older outer activation returns.
             for _ in 0..8 {
-                assert_eq!(state.enter(), (true, false));
+                assert_eq!(state.enter(8), (true, false));
                 state.exit(11, 4, 0, true, false, state.generation, 8);
             }
             state.exit(10, 3, 0, true, true, outer_generation, 8);
@@ -15297,9 +15618,9 @@ mod x64 {
             assert_eq!(state.cooldown, 512);
             assert_eq!(state.delay, 512);
             for _ in 0..512 {
-                assert_eq!(state.enter(), (false, false));
+                assert_eq!(state.enter(8), (false, false));
             }
-            assert_eq!(state.enter(), (true, true));
+            assert_eq!(state.enter(8), (true, true));
             state.exit(11, 4, 0, true, true, state.generation, 8);
             assert_eq!(state.cooldown, 1024);
         }

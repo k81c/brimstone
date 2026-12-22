@@ -1011,9 +1011,10 @@ impl VM {
                     let instr = get_instr!($instr, $width, $opcode_pc);
 
                     // Does not allocate or throw so the use the local PC
+                    let after_pc = self.get_pc_after(instr);
                     let new_pc = self.$func(local_pc, instr);
                     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-                    jit.on_branch(self, local_pc, new_pc);
+                    jit.on_branch(self, local_pc, new_pc, Some(new_pc != after_pc));
                     set_local_pc!(new_pc)
                 }};
             }
@@ -1035,7 +1036,7 @@ impl VM {
                             let new_pc =
                                 self.try_fuse_conditional_jump(after_pc, instr.dest(), result);
                             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-                            jit.on_branch(self, after_pc, new_pc);
+                            jit.on_branch(self, after_pc, new_pc, None);
                             set_local_pc!(new_pc);
                         }
                         None => {
@@ -1179,6 +1180,10 @@ impl VM {
             self.instructions_since_safepoint += 1;
             if self.instructions_since_safepoint >= DEFAULT_SAFEPOINT_INTERVAL {
                 self.instructions_since_safepoint = 0;
+                #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+                if self.cx().options.jit {
+                    self.jit.sample_interp_cost(DEFAULT_SAFEPOINT_INTERVAL);
+                }
                 self.safepoint(DEFAULT_SAFEPOINT_INTERVAL)?;
             }
 

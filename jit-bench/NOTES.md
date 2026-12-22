@@ -2431,3 +2431,104 @@ without flatten+intern (hash is already representation-free),
 generated-code rope charCodeAt for large ropes (accessor in
 helper instead), substring of a rope without flattening first
 (piecewise slice), interned-string table keyed by pieces.
+
+## Round E1 integrated: feedback vector + measured-profitability admission (2026-12-22, local unpushed)
+
+Survey items 13+16. Design:
+
+- Feedback vector: one packed u64 in BytecodeFunction (after
+  native_entry; persistent-cache ABI version 6 -> 7): saturating
+  warmup calls, last argc + argc-varying, argument representation
+  classes for the first four args (unknown/SMI/number/other --
+  widening past SMI/number is the conversion signal), receiver
+  shape fingerprint + varying/seen, sampled branch taken/not-taken,
+  compile count + log2 calls at last compile. Hint-only; no
+  generated code reads it. Recording is sampled: on_call records
+  1-in-16 calls with amount 16 (per-call RMW measured +25% on
+  callLoop/methodCall/closureLoop), builtin-boundary entries
+  record exactly until 4096 calls then 1-in-16, forward jumps
+  sample branch feedback 1-in-64. Admission slots seed from the
+  feedback count, so warmup survives slot collisions and
+  builtin-only entries.
+- Work-weighted admission: function threshold denominated in
+  estimated executed bytecodes (1024 work budget, body bytes/5
+  per call, clamp 16..64 calls; stable signature halves the
+  budget, varying argc/non-numeric args/varying receiver doubles
+  it, mixed sampled branches x1.5). OSR the same with loop-body
+  size, clamp 16..32 backedges. Larger budgets (8192/512) were
+  measured better on cold workloads but starved entry in
+  GC-epoch-reset and short-loop cases (41 integration failures);
+  the shipped caps keep parent-like entry latency and let the
+  compile-credit bucket do the cold deferral. Compile credit:
+  48 initial, -1 per compilation attempt, +1 per 1M native
+  bytecodes (cap 96, floor 0); a drained bucket doubles the
+  threshold after the cap. Recompiles after eviction re-earn
+  funding past calls-at-compile (doubling per compile); a
+  resident body that survived GC skips re-earn. Fixed-threshold
+  env override semantics preserved (0 disables).
+- Profitability trial: per entry site, periodic sampled windows
+  (64 admitted segments, first after 128 entries, interval x8
+  per clear win to 1M). Only the native segment run is timed
+  (_rdtsc) plus a fixed 1200-tick segment overhead charge,
+  divided by completed bytecodes, priced against a calibrated
+  interpreter model (safepoint-sampled ticks/instruction, EMA,
+  clamp 8..40, default 32; the clamp is load-bearing because
+  helper/native time inflates samples to 60-121). Demote on
+  work/entry < 2, native > model x1.25, or a short site without
+  a clear win (native x10 >= model x9); clear win lifts short
+  suppression for a profitable stretch; middle zone re-trials.
+  Demotion cooldown 4096 entries quadrupling to 262144, expiry
+  is a fresh trial probe. Short-exit streaks enter the same
+  machinery after the first 512 cooldown. Entry-to-entry A/B
+  windows were tried first and rejected: coupled sites
+  misattribute work (megamorphic caller/leaves regressed 2.14x).
+  Linked entries neither count toward trials nor are demoted;
+  chain fill refuses cooling sites. Legacy adaptive backoff
+  disables trials. Debug builds never demote/lift (timing not
+  representative; unit tests still exercise decisions).
+  BRIMSTONE_JIT_TRIAL_DEBUG=1 prints trial decisions.
+  trial_windows/demotions/lifts in JitBackoffStats (resident
+  bodies only; evicted bodies lose counters).
+- Getter/short-callback nomination: hot short bodies (feedback
+  calls >= 4096) earn a trial even nested; demoted callbacks
+  suppress through eight direct-mapped countdowns instead of
+  the admission table per element. Return-continuation short
+  cooldown doubles per re-trigger (512 -> 4096 cap).
+- Plan formation: inline/fusion plans mature on first recording
+  when callee feedback shows >= 64 calls and body <= 160 bytes
+  (once the callee body is resident the chain fill succeeds and
+  the site would never record again -- the caller/callee
+  admission race), at 3 recordings for hot stable callees,
+  else 8. Dispatch last-callee verdict cache widened 2 -> 8
+  entries (polymorphic rotating callees).
+
+Numbers (non-PGO, interleaved vs parent 7ed406c3, medians;
+machine noisy/shared, treat small deltas as flat): bench TOTAL
+jit 283 -> 283 (RUNS=5), interp ~1930 -> ~1960; realworld TOTAL
+jit 1188/1204 -> 1160/1158, interp 4392/4490 -> 4420/4383.
+Targeted: megamorphic string leaves jit 766 -> 352 (0.46x),
+megamorphic leaves 628 -> 569 (0.91x), getter/setter
+981 -> 1002 (1.02x), short-callback mix 1782 -> 1849 (1.04x),
+builtin-loop/getter 763 -> 787 (1.03x); cold 2000-function
+workloads: 20 calls each jit 52 -> 61, 100 calls 96 -> 99,
+15-iteration loops x3 37 -> 36 (interp 48/75/37 -> 49/76/35);
+tiny startup ~3.2ms both modes both binaries. Earlier
+large-budget variants measured cold100 208 -> 118 and
+coldloop 117 -> 52 but failed entry-latency tests; the shipped
+credit deferral keeps only part of that win. Checksums matched
+in every A/B.
+
+Tests: 128/128 JIT integration (127 +
+jit_feedback_vector_profitability_admission; one assertion
+relaxed from exact warmup entries to >= 1 under work-weighted
+admission) + 24/24 core JIT unit + feedback packing unit.
+micro/feedback_profitability_correct.js ok under interp,
+--jit, --jit --jit-gc-stress, --jit --jit-direct-gc-stress;
+all 31 *_correct micros ok under the three JIT modes. Windows
+msvc type-check passes incl. tests (link/runtime unverified).
+
+Remaining: interp cost model still biased by helper time
+(clamp/margins compensate); sampled feedback aliasing on
+rotating callees; feedback word grows every BytecodeFunction
+by 8 bytes; trial stats lost on eviction; cold compile
+deferral is weaker than the rejected large-budget form.

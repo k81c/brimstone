@@ -27,6 +27,10 @@ const AUTO_LINK_HITS: u8 = 8;
 struct ShortCooldown {
     short: u8,
     remaining: u16,
+    /// Current suppression delay; doubles per re-trigger
+    /// (exponential re-trial backoff, item 16) and resets when a
+    /// long segment proves the site profitable again.
+    delay: u16,
 }
 
 impl ShortCooldown {
@@ -41,11 +45,17 @@ impl ShortCooldown {
     fn observe(&mut self, short: bool) {
         if !short {
             self.short = 0;
+            self.delay = 0;
         } else {
             self.short += 1;
             if self.short == 8 {
                 self.short = 0;
-                self.remaining = 512;
+                self.delay = if self.delay == 0 {
+                    512
+                } else {
+                    self.delay.saturating_mul(2).min(4_096)
+                };
+                self.remaining = self.delay;
             }
         }
     }
@@ -380,7 +390,8 @@ impl CodeCache {
         pc: usize,
         is_function: bool,
         require_active: bool,
-    ) -> Option<Result<Activation, u16>> {
+        interp_ticks_per_instr: u32,
+    ) -> Option<Result<Activation, u32>> {
         if let Some(last) = &self.last_entries[Self::last_slot(base, pc, is_function)]
             && last.base == base
             && last.pc == pc
@@ -392,7 +403,7 @@ impl CodeCache {
                 return None;
             }
             let target = last.target;
-            return Some(site.enter().map(|(retry, generation)| {
+            return Some(site.enter(interp_ticks_per_instr).map(|(retry, generation)| {
                 body.admit(&mut self.clock, self.usage_shift);
                 (body.code.clone(), retry, generation, target)
             }));
@@ -410,7 +421,7 @@ impl CodeCache {
         if require_active && !site.active() {
             return None;
         }
-        Some(site.enter().map(|(retry, generation)| {
+        Some(site.enter(interp_ticks_per_instr).map(|(retry, generation)| {
             body.admit(&mut self.clock, self.usage_shift);
             (body.code.clone(), retry, generation, target)
         }))
@@ -423,17 +434,19 @@ impl CodeCache {
         base: usize,
         pc: usize,
         is_function: bool,
-    ) -> Option<Activation> {
+        interp_ticks_per_instr: u32,
+    ) -> Option<Result<Activation, u32>> {
         if let Some(last) = &self.last_entries[Self::last_slot(base, pc, is_function)]
             && last.base == base
             && last.pc == pc
             && last.is_function == is_function
         {
             let body = last.body.clone();
-            let (retry, generation) =
-                body.code.site_at(last.site_index).enter_after_cooldown();
-            body.admit(&mut self.clock, self.usage_shift);
-            return Some((body.code.clone(), retry, generation, last.target));
+            let entered = body.code.site_at(last.site_index).enter_after_cooldown(interp_ticks_per_instr);
+            return Some(entered.map(|(retry, generation)| {
+                body.admit(&mut self.clock, self.usage_shift);
+                (body.code.clone(), retry, generation, last.target)
+            }));
         }
         let body = self.entries.get(&base)?.clone();
         let (site_index, site, target) = body.code.entry_target_indexed(pc, is_function)?;
@@ -445,9 +458,23 @@ impl CodeCache {
             site_index,
             target,
         });
-        let (retry, generation) = site.enter_after_cooldown();
-        body.admit(&mut self.clock, self.usage_shift);
-        Some((body.code.clone(), retry, generation, target))
+        let entered = site.enter_after_cooldown(interp_ticks_per_instr);
+        Some(entered.map(|(retry, generation)| {
+            body.admit(&mut self.clock, self.usage_shift);
+            (body.code.clone(), retry, generation, target)
+        }))
+    }
+
+    /// Profitability trial counters summed over resident bodies.
+    pub fn trial_stats(&self) -> (u64, u64, u64) {
+        let mut total = (0u64, 0u64, 0u64);
+        for body in self.entries.values() {
+            let stats = body.code.trial_stats();
+            total.0 += stats.0;
+            total.1 += stats.1;
+            total.2 += stats.2;
+        }
+        total
     }
 
     #[cfg(test)]
@@ -457,7 +484,7 @@ impl CodeCache {
         pc: usize,
         is_function: bool,
     ) -> Option<(Rc<Code>, bool, u64)> {
-        self.enter_site(base, pc, is_function, false)?
+        self.enter_site(base, pc, is_function, false, 48)?
             .ok()
             .map(|(code, retry, generation, _)| (code, retry, generation))
     }
