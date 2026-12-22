@@ -11,6 +11,8 @@ eq(warm(() => (2.5).toFixed(0)), "3", "toFixed tie up");
 eq(warm(() => (-2.5).toFixed(0)), "-3", "toFixed negative tie");
 eq(warm(() => (0).toFixed(2)), "0.00", "toFixed zero");
 eq(warm(() => (-0).toFixed(2)), "0.00", "toFixed -0");
+eq(warm(() => (-0.001).toFixed(2)), "-0.00", "toFixed negative rounded to zero");
+eq(warm(() => (-1e21).toFixed(2)), "-1e+21", "toFixed negative exponent");
 eq(warm(() => (123.456).toFixed()), "123", "toFixed noarg");
 eq(warm(() => (1e21).toFixed(2)), "1e+21", "toFixed 1e21");
 eq(warm(() => (Infinity).toFixed(2)), "Infinity", "toFixed inf");
@@ -81,6 +83,11 @@ eq(warm(() => String(true)), "true", "String true");
 eq(warm(() => String(null)), "null", "String null");
 eq(warm(() => String(undefined)), "undefined", "String undefined");
 eq(warm(() => String(-0)), "0", "String -0");
+
+// Non-ASCII whitespace requires the generic parser, including one-byte Latin-1.
+eq(warm(() => parseFloat("\u00a0-12.5px")), -12.5, "parseFloat NBSP");
+eq(warm(() => parseInt("\u00a02a", 16)), 42, "parseInt NBSP");
+eq(warm(() => Number("\u300012.5\u3000")), 12.5, "Number ideographic space");
 
 // Overrides after warmup.
 const origFixed = Number.prototype.toFixed;

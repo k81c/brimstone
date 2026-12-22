@@ -7911,3 +7911,50 @@ fn short_osr_burst_defers_new_bodies_and_recovers() {
         assert!(cx.vm().jit_stats().compilations > after_long);
     });
 }
+
+#[test]
+fn set_add_growth_tombstones_and_map_zero_keys() {
+    let script = r##"
+        function check(cond, name) { if (!cond) throw Error(name); }
+        function test() {
+            const m = new Map();
+            const s = new Set();
+            // Keep the -0 insertion on the same hot sites as the integer keys.
+            for (let i = 0; i < 512; i++) {
+                const key = i === 300 ? -0 : i + 1;
+                if (s.add(key) !== s || m.set(key, i) !== m) throw Error("receiver");
+            }
+            for (const key of s) if (key === 0) check(1 / key === Infinity, "Set -0");
+            for (const key of m.keys()) if (key === 0) check(1 / key === Infinity, "Map -0");
+            s.add(+0);
+            m.set(+0, 999);
+            m.set(NaN, 3);
+            m.set(NaN, 4);
+            check(m.size === 513 && m.get(0) === 999 && m.get(NaN) === 4, "map duplicates");
+            // Deletions leave tombstones behind. The next insertion can require growth.
+            for (let i = 1; i <= 256; i++) check(s.delete(i), "delete");
+            for (let i = 513; i <= 1024; i++) {
+                s.add(i);
+                s.add(i);
+            }
+            s.add(NaN);
+            s.add(NaN);
+            check(s.size === 769, "set duplicates");
+            let next = 257;
+            for (const key of s) {
+                const expected = next === 301 ? 0 : next === 1025 ? NaN : next;
+                check(Object.is(key, expected), "iteration order");
+                next++;
+            }
+            check(next === 1026, "iteration length");
+        }
+        test();
+    "##;
+    run(script, false, false);
+    for stress in [false, true] {
+        with_test_context(
+            OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(stress),
+            |cx| eval_checked(cx, script),
+        );
+    }
+}

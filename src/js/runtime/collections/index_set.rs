@@ -38,6 +38,11 @@ impl<T: Eq + Hash + Clone, H: BsBuildHasher> BsIndexSet<T, H> {
         self.0.num_entries_occupied()
     }
 
+    /// Includes deleted entries that cannot be reused until the next resize.
+    pub(crate) fn num_entries_used(&self) -> usize {
+        self.0.num_entries_used()
+    }
+
     /// Total number of elements that the IndexSet can hold.
     pub fn capacity(&self) -> usize {
         self.0.capacity()
