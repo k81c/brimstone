@@ -2532,3 +2532,107 @@ Remaining: interp cost model still biased by helper time
 rotating callees; feedback word grows every BytecodeFunction
 by 8 bytes; trial stats lost on eviction; cold compile
 deferral is weaker than the rejected large-budget form.
+
+## Round E2 integrated: remaining survey items (2026-12-22, local unpushed)
+
+Survey items 11, 14, 15 plus the round-C1 construct remainder.
+Parent-binary A/B was not available this round (parent worktree
+binary could not be built); numbers are same-binary toggles
+(BRIMSTONE_JIT_CHAIN=0), before/after on targeted micros, and
+the E1 recorded totals. Machine noisy/shared; small deltas flat.
+
+(a) Construct inline allocation -- implemented (eda3dfe8).
+Chain construct reuses the chain-call table/frame-push machinery
+at Construct sites for base constructors whose new.target is the
+closure itself: generated code guards closure shape, prototype
+value at its cached location, alloc-region epoch/space, then
+bump-allocates the receiver inline from the cached receiver
+shape and pushes the constructor frame. Non-object returns
+yield the receiver in the chained Ret and, via a return-address
+bit-0 tag, in the VM return path for segment exits. Derived,
+bound, proxy and builtin constructors keep the helper path;
+polymorphic sites tombstone like chain calls. The first version
+measured slower than chain-off (two-field construct ~246ms/1M
+vs 185 chain-off) despite ~98% chain hits; sampling showed the
+time in fill_ic. Root cause was a pre-existing fill_ic way
+selection bug: it picked the first way owned by a different
+site, so two sites sharing an IC group -- exactly the two
+transition stores of a two-field constructor -- evicted each
+other on every fill and missed to the helper forever. Fixed to
+prefer same key+shape, then a free way, then the last way.
+After: two-field construct 246 -> 35ms/1M (chain-off 185),
+empty/one-field 25/30, classAlloc/fnAlloc 36/37 (interp
+~190), realworld classInstances 58 chain-off -> 40-41,
+treeTraversal 197 chain-off -> 69-70 (chain calls generally).
+micro/construct_chain_correct.js ok under interp, --jit,
+--jit-gc-stress, --jit-direct-gc-stress.
+
+(b) Builtin kernels -- implemented (24dbd3fa, 1b9e00c0).
+Numeric default sort: sorted_numeric_slots allocated a String
+per element; now formats once into stack buffers and packs the
+<=24-byte nonzero-ASCII text into a 32-byte big-endian key
+(zero padding reproduces lexicographic order incl. prefix
+rule), original index as tie-break preserving stability for
+-0/0 and SMI/double equal strings under sort_unstable. The
+numeric dense join fast path uses the same stack formatter.
+sortNum300 jit 134 -> 123, sortNumNeg300 139 -> 126,
+sortDbl300 191 -> 155 (interp 527 -> 508, 587 -> 558);
+sortNum30 and comparator sort flat. Comparator numeric
+specialization ((x,y)=>x-y) rejected: NaN/inconsistent-
+comparator and coercion semantics make equivalence delicate,
+and the fusion comparator stub already covers sortObjects.
+Regex general path: decomposition showed construction
+dominating dynamic use (constructOnly 1214ms/200k, ~6us per
+new RegExp; execDyn 1567 vs execPre 267). Added a bounded
+(64, oldest-first eviction) compiled-regexp cache in
+ContextCell keyed by pattern string identity + exact flags;
+strings are immutable so identity implies content, distinct
+equal strings miss, syntax errors never insert, entries are
+GC roots and cleared before heap serialization.
+constructOnly jit 1214 -> 79, interp 1204 -> 73; execDyn
+1567 -> 328, replaceDyn 1506 -> 334 (interp 1539 -> 376,
+1566 -> 419); precompiled paths flat. Regex exec/replace
+machinery itself (execPre 267, replacePre 280 per 200k) is
+the remaining general-path cost; no further kernel taken.
+
+(c) Escape analysis / scalar replacement -- rejected with
+measurements. Pure temp-object loop is already 37ms/2M jit
+(18.5ns/iter) vs 8ms scalar; bench objectAlloc is 8ms of a
+~272 TOTAL, so even perfect dissolution of the whitelist
+shape is ~2% of bench. Realworld temp shapes mostly escape
+(rows/active arrays, tree nodes, template user object read
+across calls), and iterator-result already has direct
+value/done paths. The soundness surface (alias/liveness
+proof across register reuse, getters, prototype mutation,
+exceptions) is the highest-risk item on the survey; the
+measured headroom does not justify it this round. Revisit
+only if a temp-object-heavy kernel shows up in realworld.
+
+(d) Generational nursery -- rejected with measurements.
+Heap-size sweep (min=max, median of 3): bench jit TOTAL
+290/284/290/301 at 4/16/64/256MB, realworld jit
+1232/1190/1244/1741; interp likewise flat-to-worse at
+256MB. Larger heaps do not help -- collection frequency is
+not the cost; copying/page-fault footprint is. A
+retaining-live-set churn micro (600k live objects + 4M temp
+allocs) runs jit 358ms at the default policy (64MB min,
+occupancy growth to 1GB max) vs 578ms fixed 256MB, so the
+round-A4 occupancy growth already handles the high-occupancy
+case a nursery would target. Nursery + write barriers at
+every interp/JIT pointer store remains unjustified; revisit
+only with pause-bound evidence (live occupancy high AND
+larger heap helping), which current data contradicts.
+
+Numbers (non-PGO): bench TOTAL jit 272, interp 1974 (E1:
+283, ~1930-1960); realworld TOTAL jit 1161, interp 4396
+(E1: 1158-1160, 4383-4420). Checksums matched in every A/B.
+Tests: 128/128 JIT integration + 24/24 core JIT unit; all 32
+*_correct micros ok under --jit, --jit-gc-stress and
+--jit-direct-gc-stress; sort/regex correctness micros ok
+interp/jit/GC-stress. Windows msvc type-check passes incl.
+tests (cargo check --target x86_64-pc-windows-msvc
+--all-targets; link/runtime unverified).
+
+Remaining: regex exec/replace machinery; scalar replacement
+and nursery rejected above with revisit conditions;
+construct chain admits argc <= 8, base constructors only.
