@@ -2636,3 +2636,139 @@ tests (cargo check --target x86_64-pc-windows-msvc
 Remaining: regex exec/replace machinery; scalar replacement
 and nursery rejected above with revisit conditions;
 construct chain admits argc <= 8, base constructors only.
+
+## Final round integrated: for-in enum cache + TypedArray raw sort (2026-12-22, local unpushed)
+
+The last two identified kernels, both implemented (Pros) and
+committed per slice: d47d90ae (for-in), 84d96781 (TypedArray sort).
+Parent for A/B is e177f174; non-PGO, interleaved, checksums matched
+in every run. Machine noisy/shared; small TOTAL deltas are flat.
+
+(a) Shape-keyed for-in enumeration cache (d47d90ae). The legacy
+iterator materialized every key up front (own_property_keys +
+HashSet visited + get_own_property per key, walking the whole chain)
+and re-checked has_property on every next(). Now a bounded cache in
+ContextCell (64 entries, oldest-first eviction, GC roots, cleared
+before heap serialization, like the regexp compile cache) keyed by
+receiver shape identity stores, in a shared ValueVec, the prototype
+level objects and the named enumerable string keys of each level
+already shadow-filtered against earlier levels' named keys (incl.
+non-enumerable and Array `length`). Validation is the B3 epoch
+machinery: at fill the chain is registered via
+request_*_validity_guard, so any named define/delete/setPrototypeOf/
+preventExtensions/map-mode conversion on a prototype or ancestor
+bumps the immediate prototype shape's validity_epoch (and the
+receiver's own epoch when the receiver is a prototype object);
+receiver shape identity fixes its own named definitions and, for
+non-prototype receivers, its prototype object. Indexed keys are not
+cached (per-object, not per-shape): they are scanned lazily per
+level from the live array properties (dense hole scan; sparse
+smallest-enumerable scan), with earlier-level presence shadowing,
+which also gives spec-like per-level addition/deletion behavior.
+Deletion fast path: while shape + epochs still match at next(), no
+cached named key can have been deleted or made non-enumerable, so
+keys are yielded with no has_property check; once a mutation is
+detected the iterator sticks to the legacy per-key has_property
+check for the remaining named keys. Bail to the legacy iterator if
+any chain level is proxy, map-mode, lazy-property, or an exotic kind
+whose OwnPropertyKeys is not the ordinary one (function, string,
+typed array, arguments, global, module namespace, ...); ordinary
+kinds plus ArrayObject (length shadowing handled) take the fast
+path. Indexed mutations do not bump epochs but cannot affect the
+named list (index/named keys are disjoint) and are observed live.
+
+Numbers (micro/forin_enum.js, best-of-5 in-process, 3 interleaved
+rounds, parent interp -> new interp / new jit): forinNamed8
+622-654 -> 172-178 / 145-148, forinProto 584-601 -> 162-163 /
+123-125, forinArray100 1068-1085 -> 343-350 / 401-408 (indexed key
+string allocation per key remains, as in legacy), forinMixed
+485-496 -> 88-90 / 105, forinNamed40 514-538 -> 210-217 / 149-151,
+forinFresh (same shape, fresh objects) 453-462 -> 103-106 / 91-92.
+Roughly 3-5.5x. micro/forin_enum_correct.js (order, shadowing,
+non-enumerable/symbol, array length/holes/sparse, deletion of
+own/proto/indexed during iteration, addition during iteration,
+proto/own/setPrototypeOf mutation between iterations, proxy traps,
+map-mode, class, getter, frozen/sealed, null-proto, nested, GC
+churn, exotic receivers) matches Node and is ok under interp,
+--jit, --jit-gc-stress, --jit-direct-gc-stress.
+
+(b) TypedArray sort/toSorted raw slice (84d96781). Default-comparator
+sort previously materialized every element as a Value handle,
+merge-sorted with a per-comparison callback, and wrote back through
+generic set. Now, with no comparator (no user code), elements sort
+directly in the backing buffer: 8-bit kinds counting sort in place;
+16-bit integers counting sort for n >= 16384 else 2-pass LSD radix
+on sign-flipped keys; 32/64-bit integer and BigInt kinds LSD radix
+(8-bit digits), sort_unstable for n <= 128; float kinds total-order
+key transform (sign flip, all NaNs mapped to the maximum key)
+sorting (key, original bits) pairs with stable radix/insertion so
+NaN payloads and their relative order are preserved exactly, -0
+before +0, NaN after +Infinity. toSorted copies source bytes into
+the fresh destination and sorts it in place. Bail to legacy on
+comparator present, detached buffer, resizable/growable buffer or
+AUTO length, or a viewed buffer that is not a plain ArrayBuffer
+(SharedArrayBuffer guard; none exists in-tree yet). No JS-heap
+allocation and no user code, so detach/resize cannot interleave.
+Note the legacy compare_typed_array_elements has a pre-existing
+-0/-0 quirk (returns Less); the raw path implements the spec total
+order, indistinguishable for equal bit patterns.
+
+Numbers (micro/typedarray_sort.js, slice()+sort() unless noted,
+2 interleaved rounds, parent -> new, interp; jit parent was flat vs
+interp): taSortU8_1k 252 -> 11-12, taSortI32_1k 266-268 -> 35,
+taSortF64_1k 265 -> 69-70, taSortF64_100 236-243 -> 194-197
+(slice-dominated), taSortI32_100k 1460 -> 77, taSortU8_100k
+826-839 -> 14, taSortBig64_1k 1007-1039 -> 24, taToSortedF64_1k
+249-251 -> 67, comparator sort flat within noise (559-565 ->
+587-589, path unchanged). micro/typedarray_sort_correct.js (all
+kinds incl. Float16 when present, sizes 0..50000, sorted/reversed/
+equal, float specials, NaN payload stability via DataView,
+subarray byte offsets, comparator incl. NaN result and type error,
+resizable/length-tracking/resized buffers, detached throws) matches
+Node and is ok under interp, --jit, --jit-gc-stress,
+--jit-direct-gc-stress.
+
+Bench/realworld (interleaved medians of 3, two A/B runs with
+alternating order, checksums matched): bench TOTAL interp
+2004/1985 -> 1905/1906, jit 278/280 -> 286/283; realworld TOTAL
+interp 4337/4345 -> 4338/4456, jit 1174/1157 -> 1140/1178. Neither
+suite exercises for-in or TypedArray sort materially; TOTALs are
+flat within the machine noise (the two runs disagree in sign) and
+there is no attributable interp regression -- both changes only
+touch for-in iterator creation/next and default-comparator
+TypedArray sort/toSorted.
+
+Tests: 128/128 JIT integration + 24/24 core JIT unit; all 34
+*_correct micros ok under --jit, --jit-gc-stress and
+--jit-direct-gc-stress. Windows msvc type-check passes incl. tests
+(cargo check --target x86_64-pc-windows-msvc --all-targets;
+link/runtime unverified).
+
+Final search conclusion. The integrated survey (rounds A-E2 plus
+this round) has now applied or measured-and-rejected every
+technique it identified within the branch constraints (single
+baseline tier, no multi-level optimization): inline caches and
+repatching with B3 epochs, elements-kind lattice, inline bump
+allocation, generated-code frame push / chain calls and construct,
+builtin callback entry, inline-plan expansion, loop register cache,
+segmented/sliced strings, feedback vector + profitability
+admission, packed-key numeric sort / allocation-free join,
+compiled-regexp cache, for-in enumeration cache, and TypedArray
+raw sort. Scalar replacement and generational nursery were rejected
+with measurements and explicit revisit conditions (E2). A final
+re-search this round (baseline-JIT/enumeration-cache and
+TypedArray-sort literature, incl. JSC's enumerator structure cache
+and SpiderMonkey/V8 radix/raw sort fast paths) surfaced no
+technique outside what is implemented, rejected, or excluded by
+the mandate (multi-tier optimizing JIT, SSA/trace). Per the
+stopping rule -- polish until survey techniques are exhausted and
+repeated searching finds no new ones -- the campaign stops here.
+
+Remaining (known, deliberately not taken): regex exec/replace
+machinery proper; sliced/concat-aware property-key and Map/Set
+lookup without flatten+intern; generated-code rope charCodeAt and
+piecewise rope substring; construct chain argc <= 8 / base
+constructors only; for-in indexed key strings still allocate per
+key and sparse indexed scan is O(capacity) per key; comparator
+TypedArray sort still uses the Value merge sort; scalar
+replacement / nursery revisit conditions as recorded in E2.

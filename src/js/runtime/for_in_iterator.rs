@@ -196,7 +196,7 @@ impl ForInIterator {
 
     /// Create a new for-in iterator for the given object.
     pub fn new_for_object(
-        mut cx: Context,
+        cx: Context,
         object: Handle<ObjectValue>,
     ) -> EvalResult<HeapPtr<ForInIterator>> {
         if let Some(iterator) = Self::try_new_fast(cx, object)? {
