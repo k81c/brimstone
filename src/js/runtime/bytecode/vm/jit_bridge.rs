@@ -3333,17 +3333,27 @@ fn fusion_plan_for(
     let plan = super::super::jit::analyze_inline(callback, method.callback_argc(), true)?;
     use super::super::jit::{FusionMethod, InlineInstr};
     let stub_driver = matches!(method, FusionMethod::MapForEach | FusionMethod::SetForEach);
-    // Scope-store callbacks could alias generated-driver state
-    // through the captured scope, so array fusion excludes them;
-    // the Map/Set forEach stub driver keeps state in Rust
-    // locals/handles and allows them. This-prop plans need a
-    // patched shape guard the fusion drivers do not maintain.
-    // Sort comparators additionally must not use `this`
-    // (undefined receiver; sloppy boxing is not reproduced).
+    // Scope-store callbacks (accumulator shape) are allowed in
+    // every fusion driver: driver state lives in native stack
+    // slots / Rust locals, never in a JS scope, and the result
+    // array is unreachable from the callback, so a scope store
+    // cannot alias driver state. The ordering check below
+    // keeps every miss-capable op before the first scope store,
+    // so a plan miss/resume re-executes a callback that has
+    // not observably run. This-prop plans need a patched shape
+    // guard the fusion drivers do not maintain. Sort
+    // comparators additionally must not use `this` (undefined
+    // receiver; sloppy boxing is not reproduced) and stay
+    // scope-store-free: a comparator miss falls back to
+    // call_object for that comparison, and sort may compare
+    // the same pair again after other comparisons, so the
+    // accumulator shape has no exact resume point there.
     // Stub plans have no VM pointer, so string-method and
     // builtin-call ops (helper calls) are excluded there.
     if plan.has_recursive_call
-        || (plan.has_scope_store && !stub_driver)
+        || plan.call_arg_pending.is_some()
+        || (plan.has_loop && method.is_stub_driver())
+        || (plan.has_scope_store && method == FusionMethod::Sort)
         || !plan.this_prop_names.is_empty()
         || (method.is_stub_driver()
             && (plan.string_methods != 0 || plan.has_builtin_call || plan.partial))
@@ -3351,13 +3361,15 @@ fn fusion_plan_for(
     {
         return None;
     }
-    if stub_driver && plan.has_scope_store {
-        // A stub miss re-executes that one callback through
-        // call_object, so no miss-capable op may follow the
+    if plan.has_scope_store {
+        // A plan miss re-executes that one callback (resume /
+        // call_object), so no miss-capable op may follow the
         // first scope store, and no backward jump may loop
         // back over one. (Analysis already bans miss-capable
-        // arithmetic after a side effect; this covers the
-        // remaining guard ops.)
+        // arithmetic, conditional jumps, arg-prop reads, TDZ
+        // checks, global loads, and builtin calls after a side
+        // effect; this covers the remaining guard ops and the
+        // loop-back edge.)
         let mut stored = false;
         for (index, instr) in plan.instrs.iter().enumerate() {
             match instr {
@@ -3371,6 +3383,9 @@ fn fusion_plan_for(
                 InlineInstr::GetArgProp { .. }
                 | InlineInstr::GetArgLength { .. }
                 | InlineInstr::CheckTdz { .. }
+                | InlineInstr::LoadGlobal { .. }
+                | InlineInstr::BuiltinCall { .. }
+                | InlineInstr::StringMethod { .. }
                 | InlineInstr::Bail
                     if stored =>
                 {
@@ -3399,6 +3414,109 @@ fn fusion_plan_for(
     }))
 }
 
+/// Analyze a callee for an ordinary call site, attaching the
+/// callback sub-plan when the body is a CallArg shape
+/// (step(v, cb) { cb(v + 1); }): the callback closure is read
+/// from the actual argument at recording time and its body
+/// must miss before any side effect, with no helper-needing
+/// or patch-guarded ops, so a nested miss re-executes the
+/// whole outer call generically.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn analyze_entry(
+    closure: HeapPtr<ClosureObject>,
+    caller: HeapPtr<ClosureObject>,
+    argc: usize,
+    with_receiver: bool,
+    argv: impl Fn(u32) -> Value,
+) -> Option<std::rc::Rc<super::super::jit::InlinePlan>> {
+    let plan = super::super::jit::analyze_inline(closure, argc, with_receiver);
+    // Mutual recursion: when the plain plan is missing or
+    // partial (the callee calls back into the caller by global
+    // name or through scope), pair callee and caller plans so
+    // each target-1 call enters the partner body natively.
+    // Both directions must analyze as pure recursive plans
+    // containing a partner call; emission identity-guards
+    // every level, so a wrong pairing only misses.
+    let mut plan = match plan {
+        Some(plan) if !plan.partial => plan,
+        other => {
+            use super::super::jit::InlineInstr;
+            let mutual = (|| {
+                if with_receiver
+                    || caller.function_ptr().as_ptr().addr()
+                        == closure.function_ptr().as_ptr().addr()
+                {
+                    return None;
+                }
+                let caller_name = caller
+                    .function_ptr()
+                    .name_ptr()
+                    .map(|name| name.as_ptr().addr() as u64);
+                let callee_name = closure
+                    .function_ptr()
+                    .name_ptr()
+                    .map(|name| name.as_ptr().addr() as u64);
+                // Scope-captured mutual recursion has no global
+                // names to match; analysis then treats scope
+                // callees as partner calls in both bodies.
+                let mut plan_a = super::super::jit::analyze_inline_mutual(
+                    closure,
+                    argc,
+                    false,
+                    caller_name,
+                )?;
+                let plan_b = super::super::jit::analyze_inline_mutual(
+                    caller,
+                    argc,
+                    false,
+                    callee_name,
+                )?;
+                let partner_call = |plan: &super::super::jit::InlinePlan| {
+                    plan.has_recursive_call
+                        && !plan.partial
+                        && !plan.has_loop
+                        && plan.call_arg_pending.is_none()
+                        && plan.arg_prop_names.is_empty()
+                        && plan.this_prop_names.is_empty()
+                        && plan.instrs.iter().any(|instr| {
+                            matches!(
+                                instr,
+                                InlineInstr::RecursiveCall { target: 1, .. }
+                            )
+                        })
+                };
+                if !partner_call(&plan_a) || !partner_call(&plan_b) {
+                    return None;
+                }
+                plan_a.mutual = Some(std::rc::Rc::new(plan_b));
+                Some(plan_a)
+            })();
+            match mutual {
+                Some(plan) => plan,
+                None => other?,
+            }
+        }
+    };
+    if let Some((callee_arg, inner_argc)) = plan.call_arg_pending {
+        let callback = argv(callee_arg).as_opt::<ClosureObject>()?;
+        let sub = super::super::jit::analyze_inline(callback, inner_argc as usize, false)?;
+        if sub.partial
+            || sub.has_recursive_call
+            || sub.has_loop
+            || sub.call_arg_pending.is_some()
+            || sub.string_methods != 0
+            || sub.has_builtin_call
+            || !sub.arg_prop_names.is_empty()
+            || !sub.this_prop_names.is_empty()
+            || sub.uses_this
+        {
+            return None;
+        }
+        plan.call_arg = Some(std::rc::Rc::new(sub));
+    }
+    Some(std::rc::Rc::new(plan))
+}
+
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
     use super::super::instruction::InstructionIterator;
@@ -3408,7 +3526,8 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
     {
         return;
     }
-    let function = vm.stack_frame().closure().function_ptr();
+    let caller_closure = vm.stack_frame().closure();
+    let function = caller_closure.function_ptr();
     let bytes = function.bytecode();
     let base = bytes.as_ptr().addr();
     let Some((instr, _)) = InstructionIterator::new(&bytes[offset as usize..]).next() else {
@@ -3430,6 +3549,10 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
     let callee = read_reg(1);
     let Some(closure) = callee.as_opt::<ClosureObject>() else {
         return;
+    };
+    let argv_signed = instr.get_raw_operand_signed(if with_receiver { 3 } else { 2 });
+    let argv_value = |index: u32| -> Value {
+        unsafe { *(fp.offset(((argv_signed - index as isize) * 8) as isize) as *const Value) }
     };
     let closure_addr = closure.function_ptr().as_ptr().addr();
     let key = (base, offset as usize);
@@ -3524,20 +3647,48 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
             }
         }
     }
+    // Polymorphic inline plans: up to four callee functions per
+    // site, each with its own plan; emission tries them in
+    // frequency order behind identity guards. A site matures
+    // when one entry reaches eight recordings; later entries
+    // join the compiled body after four helper misses (each
+    // miss is a segment exit, so the threshold is lower), via
+    // the same caller eviction. A fifth distinct callee marks
+    // the site megamorphic and recording stops.
     let mut just_matured = false;
-    match vm.jit.inline_sites.get_mut(&key) {
-        Some(site) if site.closure == closure_addr => {
-            site.count = site.count.saturating_add(1);
-            if site.stale_plan {
-                site.plan = super::super::jit::analyze_inline(closure, argc, with_receiver)
-                    .map(std::rc::Rc::new);
-                site.stale_plan = false;
-                if site.mature && site.plan.is_some() {
+    let mut entry_index = usize::MAX;
+    {
+        if !vm.jit.inline_sites.contains_key(&key) {
+            if vm.jit.inline_sites.len() >= 128 {
+                return;
+            }
+            vm.jit.inline_sites.insert(
+                key,
+                super::jit_state::InlineSite {
+                    entries: Vec::new(),
+                    mature: false,
+                    megamorphic: false,
+                },
+            );
+        }
+        let site = vm.jit.inline_sites.get_mut(&key).unwrap();
+        if let Some(index) = site
+            .entries
+            .iter()
+            .position(|entry| entry.closure == closure_addr)
+        {
+            entry_index = index;
+            let entry = &mut site.entries[index];
+            entry.count = entry.count.saturating_add(1);
+            if entry.stale_plan {
+                entry.plan = analyze_entry(closure, caller_closure, argc, with_receiver, argv_value);
+                entry.stale_plan = false;
+                if site.mature && entry.plan.is_some() {
                     just_matured = true;
                 }
             }
             if site.mature
-                && site
+                && entry
                     .plan
                     .as_ref()
                     .is_some_and(|plan| plan.has_recursive_call)
@@ -3546,70 +3697,62 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
                 // recursion identity, persistent type/shape
                 // change): drop it after a long streak so the
                 // site stops paying plan-entry overhead. The
-                // site stays mature-planless; analysis is not
-                // repeated.
-                site.miss_streak = site.miss_streak.saturating_add(1);
-                if site.miss_streak >= 512
-                    && vm.jit.inline_invalidations < 32
-                {
-                    site.plan = None;
+                // entry stays planless; analysis is not repeated.
+                entry.miss_streak = entry.miss_streak.saturating_add(1);
+                if entry.miss_streak >= 512 && vm.jit.inline_invalidations < 32 {
+                    entry.plan = None;
+                    entry.compiled_in = false;
                     just_matured = true;
                 }
             }
             if !site.mature
-                && site.plan.is_some()
-                && site.count >= 8
+                && entry.plan.is_some()
+                && entry.count >= 8
                 && vm.jit.inline_invalidations < 32
             {
                 site.mature = true;
                 just_matured = true;
-            }
-        }
-        Some(site) => {
-            if site.mature && !site.stale_plan {
-                // Polymorphic site: keep the existing plan; its
-                // identity guard misses to this helper.
-                return;
-            }
-            site.closure = closure_addr;
-            if !site.mature {
-                site.count = 1;
-            }
-            site.miss_streak = 0;
-            site.plan = super::super::jit::analyze_inline(closure, argc, with_receiver)
-                .map(std::rc::Rc::new);
-            site.stale_plan = false;
-            if site.mature && site.plan.is_some() {
+            } else if site.mature
+                && !entry.compiled_in
+                && entry.plan.is_some()
+                && entry.count >= 4
+                && vm.jit.inline_invalidations < 32
+            {
                 just_matured = true;
             }
+        } else if site.megamorphic {
+            return;
+        } else if site.entries.len() >= 4 {
+            site.megamorphic = true;
+            return;
+        } else {
+            let plan = analyze_entry(closure, caller_closure, argc, with_receiver, argv_value);
+            entry_index = site.entries.len();
+            site.entries.push(super::jit_state::InlineEntry {
+                closure: closure_addr,
+                count: 1,
+                plan,
+                miss_streak: 0,
+                stale_plan: false,
+                compiled_in: false,
+            });
         }
-        None => {
-            if vm.jit.inline_sites.len() >= 128 {
-                return;
+        if just_matured {
+            // The eviction recompiles the caller with every
+            // recorded plan at this site.
+            for entry in &mut site.entries {
+                if entry.plan.is_some() {
+                    entry.compiled_in = true;
+                }
             }
-            let plan = super::super::jit::analyze_inline(closure, argc, with_receiver)
-                .map(std::rc::Rc::new);
-            vm.jit.inline_sites.insert(
-                key,
-                super::jit_state::InlineSite {
-                    closure: closure_addr,
-                    count: 1,
-                    plan,
-                    mature: false,
-                    stale_plan: false,
-                    miss_streak: 0,
-                },
-            );
         }
     }
-    if vm
-        .jit
-        .inline_sites
-        .get(&key)
-        .is_some_and(|site| site.plan.is_none())
-    {
-        vm.jit.last_planless_inline_site =
-            Some((base, offset as usize, closure_addr));
+    if vm.jit.inline_sites.get(&key).is_some_and(|site| {
+        site.entries
+            .get(entry_index)
+            .is_some_and(|entry| entry.plan.is_none())
+    }) {
+        vm.jit.last_planless_inline_site = Some((base, offset as usize, closure_addr));
     }
     if just_matured {
         vm.jit.evict_caller_for_plan(base);
@@ -3622,7 +3765,10 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
     if !site.mature {
         return;
     }
-    let Some(plan) = &site.plan else { return };
+    let Some(entry) = site.entries.get(entry_index) else { return };
+    let Some(plan) = &entry.plan else { return };
+    // Patch-site key base for this entry's plan (see emission).
+    let patch_key = offset as usize + (entry_index << 48);
     // Patch arg-prop shape/disp guards from the argument
     // objects (own data property, inline location only).
     if !plan.arg_prop_names.is_empty() {
@@ -3661,7 +3807,7 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
                 };
                 vm.jit.code.patch_guard_key(
                     code_id,
-                    offset as usize + ((prop + 1) << 32),
+                    patch_key + ((prop + 1) << 32),
                     shape.as_ptr().addr(),
                     disp,
                 );
@@ -3705,14 +3851,14 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
     for (prop, &disp) in disps.iter().enumerate().take(plan.this_prop_names.len()) {
         vm.jit.code.patch_guard_key(
             code_id,
-            offset as usize + ((prop + 1) << 40),
+            patch_key + ((prop + 1) << 40),
             shape.as_ptr().addr(),
             disp,
         );
     }
     vm.jit
         .code
-        .patch_guard(code_id, offset as usize, shape.as_ptr().addr(), 0);
+        .patch_guard(code_id, patch_key, shape.as_ptr().addr(), 0);
 }
 
 
@@ -9498,15 +9644,37 @@ impl VM {
                         self.jit.next_code_id,
                         self.jit.direct_link && self.jit.link_eligible,
                         self.jit.link_short_functions || auto_short,
-                        &self
-                            .jit
-                            .inline_sites
-                            .iter()
-                            .filter(|((site_base, _), site)| *site_base == base && site.mature)
-                            .filter_map(|((_, site_pc), site)| {
-                                site.plan.clone().map(|plan| (*site_pc, plan))
-                            })
-                            .collect::<Vec<_>>(),
+                        &{
+                            // Polymorphic plans per site, most
+                            // frequent first; patch key carries
+                            // the entry index (see recording).
+                            let mut plans: Vec<(usize, usize, std::rc::Rc<super::super::jit::InlinePlan>, u32)> =
+                                Vec::new();
+                            for ((site_base, site_pc), site) in
+                                self.jit.inline_sites.iter()
+                            {
+                                if *site_base != base || !site.mature {
+                                    continue;
+                                }
+                                for (index, entry) in site.entries.iter().enumerate() {
+                                    if let Some(plan) = &entry.plan {
+                                        plans.push((
+                                            *site_pc,
+                                            site_pc + (index << 48),
+                                            plan.clone(),
+                                            entry.count,
+                                        ));
+                                    }
+                                }
+                            }
+                            plans.sort_by_key(|(_, _, _, count)| {
+                                std::cmp::Reverse(*count)
+                            });
+                            plans
+                                .into_iter()
+                                .map(|(pc, key, plan, _)| (pc, key, plan))
+                                .collect::<Vec<_>>()
+                        },
                         &self
                             .jit
                             .fusion_sites

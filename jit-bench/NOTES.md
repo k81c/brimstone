@@ -2156,3 +2156,85 @@ beyond the current facts, call/store loops, guard-fail
 degradation for type-crossing accumulators (recompile without
 the cache on repeated guard exits), second cache loop per body,
 fib/propRead prologue cost.
+
+## Round C4 integrated: inline plan expansion (2026-12-22, local unpushed)
+
+Survey item 9, all five shapes. Non-PGO interleaved A/B vs
+parent 67f24caf, checksums match everywhere.
+
+Design:
+- Polymorphic plans: a call site records up to four callee
+  functions, each with its own plan; emission tries them in
+  frequency order behind identity guards (patch-site keys
+  carry the entry index, so this/arg-prop guards patch per
+  plan). Site matures at eight recordings of one entry;
+  later entries join after four helper misses via caller
+  eviction; a fifth distinct callee marks the site
+  megamorphic. Previously one plan + chain tombstone meant
+  every non-first callee paid a segment exit per call
+  (poly4 micro 1513ms vs interp ~296).
+- Scope-store fusion callbacks: array fusion drivers now
+  accept accumulator callbacks (forEach/map/filter/...);
+  driver state is native-stack/Rust state and the result
+  array is unreachable, so a scope store cannot alias it.
+  Analysis keeps every miss-capable op before the first
+  store or proven miss-free after it (new proven
+  number/SMI/boolean/TDZ facts: acc += x; return x + 1
+  fuses). Sort comparators stay scope-store-free (no exact
+  resume point). The same miss-after-side-effect rule now
+  covers conditional jumps, arg-prop reads, TDZ checks,
+  global loads, and builtin calls in ordinary plans too
+  (previously only arithmetic was checked; a pointer
+  truthiness miss after a scope store would have
+  re-executed the store).
+- CallArg return-continuation plans: step(v, cb) { cb(v+1); }
+  inlines step with the callback body attached as a sub-plan
+  analyzed from the actual argument closure at recording
+  time (identity-guarded at runtime; sub-plan misses before
+  its first side effect; outer continuation is miss-free
+  after the call, so the outer Ret need not return the
+  callback result). No frame push for either call.
+- Callee-internal loops: backward jumps in pure plans
+  (40-instruction cap), per-backedge budget charge with
+  safepoint refill like RecursiveCall; a guard/refill miss
+  re-executes the pure call generically. Flat at ordinary
+  sites (chain call + C3 register cache already covers
+  them; plan loops are spill-based) but large inside fusion
+  callbacks, where no chain entry exists.
+- Mutual recursion plans: when the plain plan is missing or
+  partial, callee and caller are analyzed as a pair; a call
+  to the partner global name (or a scope-loaded callee)
+  becomes a target-1 RecursiveCall entering the partner
+  body behind the same marker/identity/depth/budget
+  protocol. Both directions must analyze pure with a
+  partner call; wrong pairings only miss.
+- Written arguments are shadowed in spill slots
+  (initialized from argv, undefined for missing arguments):
+  plan writes no longer mutate caller argv slots (a loop
+  plan decrementing its parameter corrupted the argument a
+  GC-stress refill miss re-executed with; found by the new
+  correctness micro) or fusion driver arg slots. Missing-
+  argument writes are read back correctly now too.
+
+Numbers (interleaved medians of 5): poly4var 1513 -> 44,
+poly4arr 1540 -> 37, mono flat 26; forEachAcc 494 -> 25,
+mapAcc 566 -> 37; callback micro 56 -> 33, realworld
+callbackPipeline 23 -> 11; mutual 77 -> 60; loopCallee
+58 -> 56 flat, mapLoop (fusion callback loop) 993 -> 368.
+Bench TOTAL jit median 281 -> 284 (flat, noise; best
+278 -> 277), realworld TOTAL median 1158 -> 1139.
+
+Tests: 125/125 JIT integration (124 + inline_plan_expansion)
++ 24/24 core JIT unit. micro/plan_expansion_correct.js
+(poly4/5, arg/this-prop poly, scope-store fusion + throw
+identity, CallArg return/TypeError/throw, loop callees,
+arg-write shadow, mutual global/scope/reassignment/deep
+RangeError, proven-arithmetic type change) and all 28
+*_correct micros ok under --jit, --jit-gc-stress, and
+--jit-direct-gc-stress. Windows msvc type-check passes
+incl. tests (link/runtime unverified).
+
+Remaining: loop plans with side effects (needs committed
+refill), CallArg with helper/builtin/arg-prop sub-plans or
+multiple callback calls, mutual plans with arg-props,
+megamorphic (>4) plan sets, register-cached plan loops.

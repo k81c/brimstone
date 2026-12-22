@@ -7837,6 +7837,126 @@ fn recursive_inline_plan() {
 }
 
 #[test]
+fn inline_plan_expansion() {
+    // Round C4: polymorphic 2-4-way plans, scope-store fusion
+    // callbacks, CallArg return-continuation plans,
+    // callee-internal loops, and mutual recursion plans. Every
+    // miss re-executes generically, so identity/type changes,
+    // throw identity, and RangeError keep interpreter
+    // semantics; written arguments are shadowed so argv and
+    // fusion driver slots stay pristine across a miss.
+    let script = r##"
+        function check(name, cond) { if (!cond) throw Error("FAIL " + name); }
+        function eq(actual, expected, name) {
+            check(name + " got " + actual, Object.is(actual, expected));
+        }
+        // Polymorphic plans.
+        function pa(x) { return x * 2 + 1; }
+        function pb(x) { return x * 3 - 1; }
+        function pc(x) { return x + 7; }
+        function pd(x) { return x * x % 97; }
+        const fs = [pa, pb, pc, pd];
+        let out = 0;
+        for (let i = 0; i < 20000; i++) out += fs[i & 3](i % 100);
+        let want = 0;
+        for (let i = 0; i < 20000; i++)
+            want += [x => x * 2 + 1, x => x * 3 - 1, x => x + 7,
+                     x => x * x % 97][i & 3](i % 100);
+        eq(out, want, "poly4");
+        function pv(o) { return o.v * 2; }
+        function pw(o) { return o.w + 1; }
+        out = 0;
+        for (let i = 0; i < 20000; i++) out += (i & 1 ? pw : pv)({ v: 3, w: 4 });
+        eq(out, 20000 * 5.5, "poly argprop");
+        // Scope-store fusion.
+        const arr = [];
+        for (let i = 0; i < 100; i++) arr.push(i);
+        for (let k = 0; k < 200; k++) {
+            let acc = 0;
+            arr.forEach(x => { acc += x * 2; });
+            eq(acc, 9900, "forEachAcc");
+            acc = 0;
+            const r = arr.map(x => { acc += x; return x + 1; });
+            eq(acc, 4950, "mapAcc");
+            eq(r[99], 100, "mapAcc result");
+        }
+        const sentinel = new Error("boom");
+        let caught = null;
+        try {
+            arr.forEach(x => { if (x === 50) throw sentinel; });
+        } catch (e) { caught = e; }
+        check("fusion throw identity", caught === sentinel);
+        // CallArg return continuation.
+        function step(v, cb) { cb(v + 1); }
+        let v = 0;
+        for (let k = 0; k < 5000; k++) {
+            v = k;
+            for (let i = 0; i < 100; i++) step(v, (x) => { v = x * 2 - 1; });
+        }
+        check("callback finite", Number.isFinite(v));
+        function step2(v, cb) { const r = cb(v + 1); return r + 1; }
+        let ret = 0;
+        for (let k = 0; k < 10000; k++) ret = step2(k, (x) => x * 2);
+        eq(ret, 20001, "callarg return value");
+        let typeThrew = false;
+        try { step(1, 42); } catch (e) { typeThrew = e instanceof TypeError; }
+        check("callarg TypeError", typeThrew);
+        caught = null;
+        try {
+            for (let k = 0; k < 10000; k++)
+                step(k, (x) => { if (x === 5000) throw sentinel; });
+        } catch (e) { caught = e; }
+        check("callarg throw identity", caught === sentinel);
+        // Callee-internal loops (incl. written-argument shadow).
+        function sumTo(n) {
+            let s = 0;
+            for (let i = 0; i < n; i++) s += i * 3 - 1;
+            return s;
+        }
+        out = 0;
+        for (let k = 0; k < 20000; k++) out += sumTo(50);
+        eq(out, 20000 * sumTo(50), "loop callee");
+        function decLoop(n) { let s = 0; while (n > 0) { s += n; n--; } return s; }
+        out = 0;
+        for (let k = 0; k < 20000; k++) out += decLoop(100);
+        eq(out, 20000 * 5050, "arg-write loop");
+        function missingArg(x, y) { y = 5; return x + y; }
+        out = 0;
+        for (let k = 0; k < 20000; k++) out += missingArg(1);
+        eq(out, 20000 * 6, "missing arg write");
+        // Mutual recursion plans (global and scope-captured).
+        function isEven(n) { return n === 0 ? true : isOdd(n - 1); }
+        function isOdd(n) { return n === 0 ? false : isEven(n - 1); }
+        for (let k = 0; k < 2000; k++) {
+            eq(isEven(1000), true, "mutual even");
+            eq(isOdd(999), true, "mutual odd");
+        }
+        const origOdd = isOdd;
+        isOdd = function (n) { return true; };
+        eq(isEven(3), true, "mutual reassign");
+        isOdd = origOdd;
+        eq(isEven(3), false, "mutual restored");
+        function makeMutual() {
+            const ev = n => n === 0 ? true : od(n - 1);
+            const od = n => n === 0 ? false : ev(n - 1);
+            return ev;
+        }
+        const ev = makeMutual();
+        for (let k = 0; k < 2000; k++) eq(ev(500), true, "scope mutual");
+        let threw = false;
+        try { isEven(10000000); } catch (e) { threw = e instanceof RangeError; }
+        check("mutual deep RangeError", threw);
+    "##;
+    run(script, false, false);
+    with_test_context(
+        OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(true),
+        |mut cx| {
+            eval_checked(cx, script);
+        },
+    );
+}
+
+#[test]
 fn named_store_function_compiles_non_stats() {
     // Regression: the store mega-miss jump referenced a dynasm local
     // label (`>miss_restore`) that only the fusion driver defines, so

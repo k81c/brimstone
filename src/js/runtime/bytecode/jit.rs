@@ -3349,8 +3349,30 @@ mod x64 {
             arg0: InlineLoc,
             arg1: InlineLoc,
             argc: u32,
+            /// 0 = re-enter this plan, 1 = enter the mutual
+            /// partner plan (InlinePlan::mutual). The identity
+            /// guard checks the callee function against the
+            /// target plan's function either way.
+            target: u32,
         },
         StoreScope { src: InlineLoc, index: u32, depth: u32 },
+        /// Call of a callback argument (`callee_arg` indexes the
+        /// plan's own arguments) with the callback body inlined
+        /// as InlinePlan::call_arg: the return-continuation
+        /// transform. The outer plan continues after the call
+        /// (its Ret need not return the callback result); every
+        /// miss-capable op is before the call or proven
+        /// miss-free after it, and the callback plan keeps its
+        /// own misses before its first side effect, so any miss
+        /// re-executes the whole outer call generically with
+        /// the callback not observably run.
+        CallArg {
+            dest: InlineLoc,
+            callee_arg: u32,
+            arg0: InlineLoc,
+            arg1: InlineLoc,
+            argc: u32,
+        },
         CheckTdz { src: InlineLoc },
         Ret { src: InlineLoc },
         Bail,
@@ -3427,6 +3449,38 @@ mod x64 {
         pub has_recursive_call: bool,
         pub uses_this: bool,
         pub is_strict: bool,
+        /// Body contains a backward jump (callee-internal loop).
+        /// Loop plans are observably pure (no stores, builtin
+        /// calls, or partial bail): a budget-refill or guard
+        /// miss re-executes the whole call generically. Each
+        /// backedge charges the segment budget and refills at
+        /// a safepoint, like RecursiveCall.
+        pub has_loop: bool,
+        /// Callback sub-plan for a CallArg instruction,
+        /// attached by the bridge from the actual argument
+        /// closure seen at recording time. Emission identity-
+        /// guards the argument closure's function.
+        pub call_arg: Option<std::rc::Rc<InlinePlan>>,
+        /// (callee argument index, inner argc) when the body
+        /// contains a CallArg awaiting its sub-plan.
+        pub call_arg_pending: Option<(u32, u32)>,
+        /// Mutual-recursion partner plan: this plan's
+        /// RecursiveCall target 1 enters the partner body,
+        /// whose target 1 re-enters this plan. Both bodies
+        /// are observably pure; any miss unwinds to the
+        /// outermost call, which re-executes generically.
+        pub mutual: Option<std::rc::Rc<InlinePlan>>,
+        /// Site argc the plan was analyzed for, callee local
+        /// count, and the bitmask of argument indices the body
+        /// writes. Written arguments live in spill shadow slots
+        /// (initialized from argv, or undefined for missing
+        /// arguments, at plan entry): the caller's argv slots
+        /// must stay pristine so a miss can re-execute the
+        /// whole call, and fusion driver arg slots must not be
+        /// mutated by the callback body.
+        pub argc: u32,
+        pub num_locals: u32,
+        pub arg_shadow_mask: u32,
     }
 
     /// Callback fusion (Phase 1: map; Phase 2: filter/forEach/
@@ -3613,9 +3667,28 @@ mod x64 {
                             && loc(arg0, resolve)
                             && loc(arg1, resolve)
                     }
+                    InlineInstr::CallArg { dest, arg0, arg1, .. } => {
+                        loc(dest, resolve)
+                            && loc(arg0, resolve)
+                            && loc(arg1, resolve)
+                    }
                     InlineInstr::Jump { .. } | InlineInstr::Bail => true,
                 };
                 if !ok {
+                    return false;
+                }
+            }
+            if let Some(partner) = &mut self.mutual {
+                let repaired = std::rc::Rc::get_mut(partner)
+                    .is_some_and(|partner| partner.repair_for_gc(resolve));
+                if !repaired {
+                    return false;
+                }
+            }
+            if let Some(sub) = &mut self.call_arg {
+                let repaired = std::rc::Rc::get_mut(sub)
+                    .is_some_and(|sub| sub.repair_for_gc(resolve));
+                if !repaired {
                     return false;
                 }
             }
@@ -3683,8 +3756,9 @@ mod x64 {
             &mut ops,
             plan,
             0,
-            InlineAddr::Frame(32),
             0,
+            InlineAddr::Frame(32),
+            InlineAddr::Frame(0),
             Some(InlineAddr::Frame(24)),
             InlineAddr::Frame(16),
             success,
@@ -3740,8 +3814,9 @@ mod x64 {
             &mut ops,
             plan,
             0,
-            InlineAddr::Frame(40),
             0,
+            InlineAddr::Frame(40),
+            InlineAddr::Frame(0),
             Some(InlineAddr::Frame(32)),
             InlineAddr::Frame(24),
             success,
@@ -3783,6 +3858,22 @@ mod x64 {
         argc: usize,
         with_receiver: bool,
     ) -> Option<InlinePlan> {
+        analyze_inline_mutual(closure, argc, with_receiver, None)
+    }
+
+    /// Like analyze_inline, but a plain call to the named
+    /// global (name constant bits) or to a scope-loaded callee
+    /// becomes a RecursiveCall to the mutual partner plan
+    /// (target 1) instead of a partial bail. The bridge pairs
+    /// two such plans (callee + caller) after checking both
+    /// directions; emission identity-guards every level, so a
+    /// wrong pairing only misses.
+    pub fn analyze_inline_mutual(
+        closure: HeapPtr<super::super::function::ClosureObject>,
+        argc: usize,
+        with_receiver: bool,
+        mutual_name_bits: Option<u64>,
+    ) -> Option<InlinePlan> {
         let function = closure.function_ptr();
         // Ordinary functions are constructors too; only class
         // constructors cannot be called as plain functions.
@@ -3803,23 +3894,54 @@ mod x64 {
             return None;
         }
         let raw: Vec<_> = InstructionIterator::new(bytes).collect();
-        if raw.is_empty() || raw.len() > 24 {
+        // Callee-internal loops get a larger instruction budget;
+        // straight-line plans stay at 24.
+        let has_backward_jump = raw.iter().any(|(instr, pc)| {
+            matches!(
+                instr.opcode(),
+                OpCode::Jump
+                    | OpCode::JumpTrue
+                    | OpCode::JumpFalse
+                    | OpCode::JumpToBooleanTrue
+                    | OpCode::JumpToBooleanFalse
+            ) && get_jump_offset(function, *instr)
+                .is_some_and(|delta| delta < 0 && pc.checked_add_signed(delta).is_some())
+        });
+        if raw.is_empty() || raw.len() > if has_backward_jump { 40 } else { 24 } {
             return None;
         }
         let pc_to_index: HashMap<usize, usize> =
             raw.iter().enumerate().map(|(i, (_, pc))| (*pc, i)).collect();
         let num_locals = function.num_registers();
+        // Argument indices written by the body: reads and
+        // writes of those go to spill shadow slots (see
+        // InlinePlan::arg_shadow_mask). Spill layout: locals,
+        // missing-arg slots (num_locals..+8), arg shadows
+        // (num_locals+8..+16), receiver (num_locals+16),
+        // deferred snapshots (num_locals+17..+21), recursive
+        // VM/result/depth (num_locals+21..+24).
+        let written_args: std::cell::RefCell<std::collections::HashSet<u32>> =
+            Default::default();
         let loc = |signed: isize, write: bool| -> Option<InlineLoc> {
             if signed < 0 {
                 let index = (-1 - signed) as u32;
                 (index < num_locals).then_some(InlineLoc::Spill(index))
             } else if signed >= 9 {
                 let index = (signed - 9) as u32;
-                if (index as usize) < argc {
+                if index >= 8 {
+                    return None;
+                }
+                if write {
+                    written_args.borrow_mut().insert(index);
+                }
+                if written_args.borrow().contains(&index) {
+                    if (index as usize) < argc {
+                        Some(InlineLoc::Spill(num_locals + 8 + index))
+                    } else {
+                        Some(InlineLoc::Spill(num_locals + index))
+                    }
+                } else if (index as usize) < argc {
                     Some(InlineLoc::Arg(index))
-                } else if write {
-                    // Writing a missing argument: spill it.
-                    Some(InlineLoc::Spill(num_locals + index))
                 } else {
                     Some(InlineLoc::Const(Value::undefined().as_raw_bits() as i64))
                 }
@@ -3852,7 +3974,7 @@ mod x64 {
         });
         // This-properties with a deferred snapshot already taken;
         // later reads rewrite to the snapshot spill slot
-        // (num_locals + 9 + prop; num_locals + 8 holds the
+        // (num_locals + 17 + prop; num_locals + 16 holds the
         // receiver for multi-this-prop plans).
         let mut deferred_snapshot = [false; 4];
         let mut arg_prop_names: Vec<u64> = Vec::new();
@@ -3867,9 +3989,18 @@ mod x64 {
         // on a value loaded from one cannot fail.
         let mut stored_scope: Vec<(u32, u32)> = Vec::new();
         let mut last_scope_load: HashMap<(u8, u32), (u32, u32)> = HashMap::new();
-        // Destinations known to hold booleans (relational results),
-        // the only values JumpCond accepts.
-        let mut bool_locs: Vec<InlineLoc> = Vec::new();
+        // Locations proven to hold a boolean / number / SMI by
+        // an earlier instruction on every path to here (facts
+        // clear at jump targets and on rewrite). A proven
+        // operand makes the double-capable arithmetic, a
+        // boolean conditional jump, and SMI bitwise ops
+        // miss-free, so they may follow a side effect (the
+        // accumulator-callback shape: acc += x; return x + 1).
+        let mut bool_locs: std::collections::HashSet<InlineLoc> = Default::default();
+        let mut number_locs: std::collections::HashSet<InlineLoc> = Default::default();
+        let mut smi_locs: std::collections::HashSet<InlineLoc> = Default::default();
+        let mut seen_loop = false;
+        let mut seen_call_arg: Option<(u32, u32)> = None;
         let mut string_methods: u32 = 0;
         let mut has_builtin_call = false;
         // A delete/push BuiltinCall already executed in the
@@ -3921,6 +4052,61 @@ mod x64 {
         for (index, (instr, pc)) in raw.iter().enumerate() {
             let op = instr.opcode();
             let reg = |n: usize, write: bool| loc(instr.get_raw_operand_signed(n), write);
+            if jump_target_indices.contains(&index) {
+                // Facts are path-sensitive; a join may arrive
+                // from a path where they were never proven.
+                bool_locs.clear();
+                number_locs.clear();
+                smi_locs.clear();
+            }
+            // Proven-operand miss freedom (see fact state above).
+            let operand_proven = |set: &std::collections::HashSet<InlineLoc>, n: usize| {
+                reg(n, false).is_some_and(|operand| set.contains(&operand))
+            };
+            let proven_miss_free = match op {
+                OpCode::Add
+                | OpCode::Sub
+                | OpCode::Mul
+                | OpCode::Div
+                | OpCode::Rem
+                | OpCode::LessThan
+                | OpCode::LessThanOrEqual
+                | OpCode::GreaterThan
+                | OpCode::GreaterThanOrEqual => {
+                    operand_proven(&number_locs, 1) && operand_proven(&number_locs, 2)
+                }
+                OpCode::StrictEqual | OpCode::StrictNotEqual => {
+                    (operand_proven(&number_locs, 1) && operand_proven(&number_locs, 2))
+                        || instr.get_raw_operand_signed(1)
+                            == instr.get_raw_operand_signed(2)
+                }
+                OpCode::AddImm
+                | OpCode::SubImm
+                | OpCode::MulImm
+                | OpCode::DivImm
+                | OpCode::RemImm
+                | OpCode::Neg => operand_proven(&number_locs, 1),
+                OpCode::Inc | OpCode::Dec => operand_proven(&number_locs, 0),
+                OpCode::BitAnd | OpCode::BitOr | OpCode::BitXor => {
+                    operand_proven(&smi_locs, 1) && operand_proven(&smi_locs, 2)
+                }
+                OpCode::BitAndImm | OpCode::BitOrImm | OpCode::BitXorImm
+                | OpCode::BitNot => operand_proven(&smi_locs, 1),
+                OpCode::JumpTrue
+                | OpCode::JumpFalse
+                | OpCode::JumpToBooleanTrue
+                | OpCode::JumpToBooleanFalse => operand_proven(&bool_locs, 0),
+                // TDZ check on a value loaded from a scope slot
+                // this body already stored cannot fail (the
+                // CheckTdz arm emits a no-op for it).
+                OpCode::CheckTdz => match reg(0, false) {
+                    Some(InlineLoc::Spill(slot)) => last_scope_load
+                        .get(&(0, slot))
+                        .is_some_and(|slot_ref| stored_scope.contains(slot_ref)),
+                    _ => false,
+                },
+                _ => false,
+            };
             // Miss-capable operations must precede any side effect,
             // so the helper can re-execute the whole call.
             let miss_capable = matches!(
@@ -3952,7 +4138,39 @@ mod x64 {
                     | OpCode::Neg
                     | OpCode::BitNot
             );
-            if miss_capable && seen_side_effect {
+            if miss_capable && seen_side_effect && !proven_miss_free {
+                return None;
+            }
+            // Same rule for the non-arithmetic miss sources: a
+            // conditional jump on a pointer, an arg-prop shape
+            // guard, a TDZ check, a global load, or a builtin
+            // call can all miss to the helper, which re-executes
+            // the whole call -- unsound once a scope/this store
+            // or a side-effecting builtin has run. (This-prop
+            // access is exempt below: the entry shape guard
+            // makes it miss-free.) Bail/partial paths already
+            // require no side effect anywhere.
+            if seen_side_effect
+                && !proven_miss_free
+                && matches!(
+                    op,
+                    OpCode::JumpTrue
+                        | OpCode::JumpFalse
+                        | OpCode::JumpToBooleanTrue
+                        | OpCode::JumpToBooleanFalse
+                        | OpCode::CheckTdz
+                        | OpCode::LoadGlobal
+                        | OpCode::LoadGlobalOrUnresolved
+                        | OpCode::Call
+                        | OpCode::CallWithReceiver
+                )
+            {
+                return None;
+            }
+            if seen_side_effect
+                && op == OpCode::GetNamedProperty
+                && instr.get_raw_operand_signed(1) != 8
+            {
                 return None;
             }
             // After a non-idempotent builtin (push/delete) only
@@ -3968,6 +4186,7 @@ mod x64 {
                 if op == OpCode::GetNamedProperty { 1 } else { 0 },
             ) == 8;
             if seen_nonidempotent
+                && !proven_miss_free
                 && (miss_capable
                     || (!this_access
                         && matches!(
@@ -4082,7 +4301,7 @@ mod x64 {
                     };
                     let dest = reg(0, true)?;
                     if matches!(op, OpCode::LoadTrue | OpCode::LoadFalse) {
-                        bool_locs.push(dest);
+                        bool_locs.insert(dest);
                     }
                     instrs.push(InlineInstr::Mov {
                         dest,
@@ -4153,7 +4372,7 @@ mod x64 {
                         _ => InlineRelOp::Ge,
                     };
                     let dest = reg(0, true)?;
-                    bool_locs.push(dest);
+                    bool_locs.insert(dest);
                     instrs.push(InlineInstr::Rel {
                         op: rel,
                         dest,
@@ -4163,7 +4382,7 @@ mod x64 {
                 }
                 OpCode::StrictEqual | OpCode::StrictNotEqual => {
                     let dest = reg(0, true)?;
-                    bool_locs.push(dest);
+                    bool_locs.insert(dest);
                     instrs.push(InlineInstr::StrictEq {
                         dest,
                         l: reg(1, false)?,
@@ -4192,9 +4411,12 @@ mod x64 {
                     let target_pc = pc.checked_add_signed(delta)?;
                     let target = *pc_to_index.get(&target_pc)?;
                     if target <= index {
-                        // No backward jumps: execution stays bounded
-                        // and budget accounting stays trivial.
-                        return None;
+                        // Callee-internal loop: emission charges
+                        // the segment budget per backedge and
+                        // refills at a safepoint; purity is
+                        // enforced after the scan.
+                        seen_loop = true;
+                        seen_conditional = true;
                     }
                     if op == OpCode::Jump {
                         instrs.push(InlineInstr::Jump { target });
@@ -4313,8 +4535,8 @@ mod x64 {
                                                     }
                                                     Some(InlineInstr::Mov { src, .. }) => {
                                                         if let InlineLoc::Spill(slot) = src
-                                                            && *slot >= num_locals + 9
-                                                            && *slot < num_locals + 13
+                                                            && *slot >= num_locals + 17
+                                                            && *slot < num_locals + 21
                                                         {
                                                             return true;
                                                         }
@@ -4529,7 +4751,7 @@ mod x64 {
                             if deferred_snapshot[prop as usize] {
                                 instrs.push(InlineInstr::Mov {
                                     dest: reg(0, true)?,
-                                    src: InlineLoc::Spill(num_locals + 9 + prop),
+                                    src: InlineLoc::Spill(num_locals + 17 + prop),
                                 });
                             } else {
                                 instrs.push(InlineInstr::GetThis {
@@ -4732,16 +4954,7 @@ mod x64 {
                                 Value::undefined().as_raw_bits() as i64,
                             ));
                         }
-                        let signed = argv_signed - i as isize;
-                        if signed < 0 {
-                            ((-1 - signed) < num_locals as isize)
-                                .then_some(InlineLoc::Spill((-1 - signed) as u32))
-                        } else if signed >= 9 {
-                            ((signed - 9) < argc as isize)
-                                .then_some(InlineLoc::Arg((signed - 9) as u32))
-                        } else {
-                            None
-                        }
+                        loc(argv_signed - i as isize, false)
                     };
                     let dest = reg(0, true)?;
                     if !matches!(dest, InlineLoc::Spill(_) | InlineLoc::Arg(_)) {
@@ -4826,40 +5039,108 @@ mod x64 {
                     // the callee is not this function.
                     let call_argc = instr.get_raw_operand_unsigned(3);
                     let callee_signed = instr.get_raw_operand_signed(1);
+                    // Callback-argument call candidate: the
+                    // callee is one of this plan's arguments;
+                    // the bridge attaches the callback body as
+                    // a sub-plan (return-continuation transform).
+                    // No side effect may precede it, and marking
+                    // it as one makes the continuation miss-free
+                    // under the usual rules.
+                    if callee_signed >= 9
+                        && (callee_signed - 9) < argc as isize
+                        && call_argc <= 2
+                        && pending_builtin.is_none()
+                        && !seen_side_effect
+                        && !seen_nonidempotent
+                        && seen_call_arg.is_none()
+                        && !seen_recursive
+                    {
+                        let argv_signed = instr.get_raw_operand_signed(2);
+                        let arg_loc = |i: usize| -> Option<InlineLoc> {
+                            if i >= call_argc {
+                                return Some(InlineLoc::Const(
+                                    Value::undefined().as_raw_bits() as i64,
+                                ));
+                            }
+                            loc(argv_signed - i as isize, false)
+                        };
+                        let dest = reg(0, true);
+                        let (arg0, arg1) = (arg_loc(0), arg_loc(1));
+                        let (Some(dest), Some(arg0), Some(arg1)) = (dest, arg0, arg1)
+                        else {
+                            return None;
+                        };
+                        if !matches!(dest, InlineLoc::Spill(_) | InlineLoc::Arg(_)) {
+                            return None;
+                        }
+                        bool_locs.remove(&dest);
+                        number_locs.remove(&dest);
+                        smi_locs.remove(&dest);
+                        seen_call_arg =
+                            Some(((callee_signed - 9) as u32, call_argc as u32));
+                        seen_side_effect = true;
+                        instrs.push(InlineInstr::CallArg {
+                            dest,
+                            callee_arg: (callee_signed - 9) as u32,
+                            arg0,
+                            arg1,
+                            argc: call_argc as u32,
+                        });
+                        continue;
+                    }
+                    // Recursive target: 0 = this function
+                    // (Func provenance, own global name, or a
+                    // scope load outside mutual analysis),
+                    // 1 = mutual partner (partner global name,
+                    // or a scope load in mutual analysis -- the
+                    // emission identity guard decides).
+                    let name_eq = |bits: u64, other_bits: u64| -> bool {
+                        let (a, b) = (
+                            Value::from_raw_bits(bits),
+                            Value::from_raw_bits(other_bits),
+                        );
+                        a.is_string()
+                            && b.is_string()
+                            && a.as_string()
+                                .as_flat_if_available()
+                                .zip(b.as_string().as_flat_if_available())
+                                .is_some_and(|(a, b)| {
+                                    a.len() == b.len()
+                                        && (0..a.len())
+                                            .all(|i| a.code_unit_at(i) == b.code_unit_at(i))
+                                })
+                    };
+                    let recursive_target: Option<u32> = if callee_signed == 6 {
+                        Some(0)
+                    } else {
+                        match callee_regs.get(&callee_signed) {
+                            Some(None) => {
+                                Some(if mutual_name_bits.is_some() { 1 } else { 0 })
+                            }
+                            Some(Some(bits)) => {
+                                let own = function.name_ptr().is_some_and(|fname| {
+                                    name_eq(*bits, fname.as_ptr().addr() as u64)
+                                });
+                                if own {
+                                    Some(0)
+                                } else if mutual_name_bits
+                                    .is_some_and(|partner| name_eq(*bits, partner))
+                                {
+                                    Some(1)
+                                } else {
+                                    None
+                                }
+                            }
+                            None => None,
+                        }
+                    };
                     if pending_builtin.is_some()
                         || with_receiver
                         || seen_side_effect
                         || seen_nonidempotent
                         || call_argc != argc
                         || call_argc > 2
-                        || !(callee_signed == 6
-                            || callee_regs.get(&callee_signed).is_some_and(
-                                |name| match name {
-                                    None => true,
-                                    Some(bits) => {
-                                        let name = Value::from_raw_bits(*bits);
-                                        name.is_string()
-                                            && function.name().is_some_and(
-                                                |fname| {
-                                                    fname.as_flat_if_available()
-                                                        .zip(
-                                                            name.as_string()
-                                                                .as_flat_if_available(),
-                                                        )
-                                                        .is_some_and(|(a, b)| {
-                                                            a.len() == b.len()
-                                                                && (0..a.len()).all(
-                                                                    |i| {
-                                                                        a.code_unit_at(i)
-                                                                            == b.code_unit_at(i)
-                                                                    },
-                                                                )
-                                                        })
-                                                },
-                                            )
-                                    }
-                                },
-                            ))
+                        || recursive_target.is_none()
                     {
                         // Not a recursive candidate: partial
                         // inlining bails here, as before.
@@ -4877,16 +5158,7 @@ mod x64 {
                                 Value::undefined().as_raw_bits() as i64,
                             ));
                         }
-                        let signed = argv_signed - i as isize;
-                        if signed < 0 {
-                            ((-1 - signed) < num_locals as isize)
-                                .then_some(InlineLoc::Spill((-1 - signed) as u32))
-                        } else if signed >= 9 {
-                            ((signed - 9) < argc as isize)
-                                .then_some(InlineLoc::Arg((signed - 9) as u32))
-                        } else {
-                            None
-                        }
+                        loc(argv_signed - i as isize, false)
                     };
                     let dest = reg(0, true);
                     let callee = loc(callee_signed, false);
@@ -4911,6 +5183,7 @@ mod x64 {
                         arg0,
                         arg1,
                         argc: call_argc as u32,
+                        target: recursive_target.unwrap(),
                     });
                 }
                 OpCode::Ret => {
@@ -4937,6 +5210,149 @@ mod x64 {
                     instrs.push(InlineInstr::Bail);
                 }
             }
+            // Fact maintenance: a successful arithmetic op
+            // proves its operands and result numeric (the
+            // double path misses on non-numbers, including
+            // strings for Add); bitwise proves SMI; relational
+            // proves boolean. Any other write clears the
+            // destination's facts; Mov propagates them.
+            {
+                let writes = !matches!(
+                    op,
+                    OpCode::CheckTdz
+                        | OpCode::Jump
+                        | OpCode::JumpTrue
+                        | OpCode::JumpFalse
+                        | OpCode::JumpToBooleanTrue
+                        | OpCode::JumpToBooleanFalse
+                        | OpCode::Ret
+                        | OpCode::SetNamedProperty
+                        | OpCode::StoreToScope
+                        | OpCode::WidePrefix
+                        | OpCode::ExtraWidePrefix
+                );
+                if writes && let Some(dest) = reg(0, true) {
+                    let (was_bool, was_number, was_smi) = if op == OpCode::Mov {
+                        match reg(1, false) {
+                            Some(src) => (
+                                bool_locs.contains(&src),
+                                number_locs.contains(&src),
+                                smi_locs.contains(&src),
+                            ),
+                            None => (false, false, false),
+                        }
+                    } else {
+                        (false, false, false)
+                    };
+                    bool_locs.remove(&dest);
+                    number_locs.remove(&dest);
+                    smi_locs.remove(&dest);
+                    if was_bool {
+                        bool_locs.insert(dest);
+                    }
+                    if was_number {
+                        number_locs.insert(dest);
+                    }
+                    if was_smi {
+                        smi_locs.insert(dest);
+                    }
+                    match op {
+                        OpCode::Add
+                        | OpCode::Sub
+                        | OpCode::Mul
+                        | OpCode::Div
+                        | OpCode::Rem
+                        | OpCode::LessThan
+                        | OpCode::LessThanOrEqual
+                        | OpCode::GreaterThan
+                        | OpCode::GreaterThanOrEqual => {
+                            for n in [1, 2] {
+                                if let Some(operand) = reg(n, false) {
+                                    number_locs.insert(operand);
+                                }
+                            }
+                            if matches!(
+                                op,
+                                OpCode::LessThan
+                                    | OpCode::LessThanOrEqual
+                                    | OpCode::GreaterThan
+                                    | OpCode::GreaterThanOrEqual
+                            ) {
+                                bool_locs.insert(dest);
+                            } else {
+                                number_locs.insert(dest);
+                            }
+                        }
+                        OpCode::AddImm
+                        | OpCode::SubImm
+                        | OpCode::MulImm
+                        | OpCode::DivImm
+                        | OpCode::RemImm
+                        | OpCode::Neg => {
+                            if let Some(operand) = reg(1, false) {
+                                number_locs.insert(operand);
+                            }
+                            number_locs.insert(dest);
+                        }
+                        OpCode::Inc | OpCode::Dec => {
+                            number_locs.insert(dest);
+                        }
+                        OpCode::BitAnd
+                        | OpCode::BitOr
+                        | OpCode::BitXor => {
+                            for n in [1, 2] {
+                                if let Some(operand) = reg(n, false) {
+                                    smi_locs.insert(operand);
+                                    number_locs.insert(operand);
+                                }
+                            }
+                            smi_locs.insert(dest);
+                            number_locs.insert(dest);
+                        }
+                        OpCode::BitAndImm
+                        | OpCode::BitOrImm
+                        | OpCode::BitXorImm
+                        | OpCode::BitNot => {
+                            if let Some(operand) = reg(1, false) {
+                                smi_locs.insert(operand);
+                                number_locs.insert(operand);
+                            }
+                            smi_locs.insert(dest);
+                            number_locs.insert(dest);
+                        }
+                        OpCode::StrictEqual | OpCode::StrictNotEqual => {
+                            bool_locs.insert(dest);
+                        }
+                        OpCode::LoadImmediate => {
+                            smi_locs.insert(dest);
+                            number_locs.insert(dest);
+                        }
+                        OpCode::LoadConstant => {
+                            if let Some(table) = function.constant_table_ptr() {
+                                let value =
+                                    table.get_constant(instr.get_raw_operand_unsigned(1));
+                                if value.is_number() {
+                                    number_locs.insert(dest);
+                                    if value.is_smi() {
+                                        smi_locs.insert(dest);
+                                    }
+                                }
+                            }
+                        }
+                        OpCode::GetNamedProperty => {
+                            // arg.length result is a SMI.
+                            if matches!(
+                                instrs.last(),
+                                Some(InlineInstr::GetArgLength { .. })
+                            ) {
+                                smi_locs.insert(dest);
+                                number_locs.insert(dest);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
         }
         if !seen_ret || (partial && seen_side_effect) || pending_builtin.is_some() {
             return None;
@@ -4954,6 +5370,35 @@ mod x64 {
                 || string_methods != 0
                 || !this_prop_names.is_empty()
                 || with_receiver)
+        {
+            return None;
+        }
+        // Loop plans re-execute the whole call on any miss
+        // (guard or budget-refill epoch), so the body must be
+        // observably pure, like recursive plans. Scope loads
+        // and arg-prop reads are pure behind their guards.
+        if seen_loop
+            && (partial
+                || seen_side_effect
+                || has_scope_store
+                || has_builtin_call
+                || string_methods != 0
+                || !this_prop_names.is_empty()
+                || seen_recursive
+                || seen_call_arg.is_some())
+        {
+            return None;
+        }
+        // CallArg plans: the callback sub-plan is attached by
+        // the bridge; without it the plan cannot emit. Partial
+        // bail and recursion/loop combinations stay out (the
+        // continuation must be miss-free after the call, which
+        // the side-effect rules already enforce).
+        if seen_call_arg.is_some()
+            && (partial
+                || seen_recursive
+                || seen_loop
+                || !this_prop_names.is_empty())
         {
             return None;
         }
@@ -4999,10 +5444,7 @@ mod x64 {
         Some(InlinePlan {
             function: closure.function_ptr().as_ptr().addr(),
             instrs,
-            // Spill layout: locals, missing-arg writes
-            // (num_locals..+8), receiver (num_locals+8),
-            // deferred this-store snapshots (num_locals+9..+13).
-            num_spill: num_locals + 13 + if seen_recursive { 3 } else { 0 },
+            num_spill: num_locals + 21 + if seen_recursive { 3 } else { 0 },
             this_prop_names,
             this_prop_set_mask,
             arg_prop_names,
@@ -5014,6 +5456,16 @@ mod x64 {
             has_recursive_call: seen_recursive,
             uses_this,
             is_strict: function.is_strict(),
+            has_loop: seen_loop,
+            call_arg: None,
+            call_arg_pending: seen_call_arg,
+            mutual: None,
+            argc: argc as u32,
+            num_locals,
+            arg_shadow_mask: written_args
+                .borrow()
+                .iter()
+                .fold(0u32, |mask, index| mask | (1 << index)),
         })
     }
 
@@ -5028,11 +5480,111 @@ mod x64 {
         ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>,
         plan: &InlinePlan,
         pc: usize,
+        patch_key: usize,
         dest_off: InlineAddr,
-        function_off: i32,
+        function_off: InlineAddr,
         receiver_off: Option<InlineAddr>,
         argv_off: InlineAddr,
         successor: dynasmrt::DynamicLabel,
+        patch_sites: &mut Vec<(usize, u32, u32, u32, u32, u32)>,
+        pinned: bool,
+        state_off: Option<i32>,
+    ) {
+        // Recursive plans re-enter natively through a marker
+        // stack protocol (see emit_plan_body): the outermost
+        // entry pushes a zero marker; each recursive/mutual
+        // call pushes its return address there. Mutual plans
+        // emit both bodies behind their own entry labels; the
+        // partner body is reachable only through a target-1
+        // RecursiveCall.
+        let after_label = ops.new_dynamic_label();
+        if plan.has_recursive_call
+            && (!pinned
+                || matches!(dest_off, InlineAddr::Stack(_))
+                || matches!(argv_off, InlineAddr::Stack(_)))
+        {
+            // No segment budget/refill contract (stub/fusion
+            // drivers exclude recursive plans at recording;
+            // this is the defensive path).
+            dynasm!(ops ; jmp =>after_label);
+            dynasm!(ops ; =>after_label);
+            return;
+        }
+        let entry_self = ops.new_dynamic_label();
+        let entry_other = ops.new_dynamic_label();
+        if plan.has_recursive_call {
+            dynasm!(ops
+                ; sub rsp, 16
+                ; mov QWORD [rsp], BYTE 0
+                ; =>entry_self);
+        }
+        emit_plan_body(
+            ops,
+            plan,
+            pc,
+            patch_key,
+            dest_off,
+            function_off,
+            receiver_off,
+            argv_off,
+            successor,
+            after_label,
+            entry_self,
+            entry_other,
+            plan.mutual.as_ref().map(|partner| partner.function),
+            plan.mutual.as_ref().map_or(0, |partner| partner.instrs.len()),
+            patch_sites,
+            pinned,
+            state_off,
+        );
+        if let Some(partner) = &plan.mutual {
+            dynasm!(ops ; jmp =>after_label ; =>entry_other);
+            emit_plan_body(
+                ops,
+                partner,
+                pc,
+                patch_key,
+                dest_off,
+                function_off,
+                receiver_off,
+                argv_off,
+                successor,
+                after_label,
+                entry_other,
+                entry_self,
+                Some(plan.function),
+                plan.instrs.len(),
+                patch_sites,
+                pinned,
+                state_off,
+            );
+        }
+        dynasm!(ops ; =>after_label);
+    }
+
+    /// One plan body behind its entry label. `fallthrough` is
+    /// where an outermost miss lands (ordinary call emission);
+    /// `entry_other`/`other_function`/`other_len` describe the
+    /// mutual partner for target-1 RecursiveCalls.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_plan_body(
+        ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>,
+        plan: &InlinePlan,
+        pc: usize,
+        // Patch-site key base: pc plus (plan index << 48) at
+        // polymorphic sites, so each plan's shape/disp guards
+        // patch independently. Helper calls still use `pc`.
+        patch_key: usize,
+        dest_off: InlineAddr,
+        function_off: InlineAddr,
+        receiver_off: Option<InlineAddr>,
+        argv_off: InlineAddr,
+        successor: dynasmrt::DynamicLabel,
+        fallthrough: dynasmrt::DynamicLabel,
+        entry_self: dynasmrt::DynamicLabel,
+        entry_other: dynasmrt::DynamicLabel,
+        other_function: Option<usize>,
+        other_len: usize,
         patch_sites: &mut Vec<(usize, u32, u32, u32, u32, u32)>,
         // Whether the pinned registers (RBX/R12/R13/R14) hold
         // this activation's frame/VM/result/budget, as in a
@@ -5063,13 +5615,15 @@ mod x64 {
         // spill slots (last three) hold VM ptr, result ptr,
         // and recursion depth for the budget refill helper.
         let recursive = plan.has_recursive_call;
-        let entry_label = ops.new_dynamic_label();
-        let after_label = ops.new_dynamic_label();
         let (frame_lo, frame_hi) = if recursive {
-            match (dest_off, argv_off) {
-                (InlineAddr::Frame(dest), InlineAddr::Frame(argv)) => {
-                    let lo = function_off.min(argv - 8).min(dest);
-                    let hi = (function_off + 8).max(argv + 8).max(dest + 8);
+            match (dest_off, argv_off, function_off) {
+                (
+                    InlineAddr::Frame(dest),
+                    InlineAddr::Frame(argv),
+                    InlineAddr::Frame(function),
+                ) => {
+                    let lo = function.min(argv - 8).min(dest);
+                    let hi = (function + 8).max(argv + 8).max(dest + 8);
                     (lo, hi)
                 }
                 _ => (0, 0),
@@ -5077,36 +5631,53 @@ mod x64 {
         } else {
             (0, 0)
         };
-        if recursive
-            && (!pinned
-                || matches!(dest_off, InlineAddr::Stack(_))
-                || matches!(argv_off, InlineAddr::Stack(_)))
-        {
-            // No segment budget/refill contract (stub/fusion
-            // drivers exclude recursive plans at recording;
-            // this is the defensive path).
-            dynasm!(ops ; jmp =>after_label);
-        }
-        if recursive {
-            dynasm!(ops
-                ; sub rsp, 16
-                ; mov QWORD [rsp], BYTE 0
-                ; =>entry_label);
-        }
         dynasm!(ops ; sub rsp, spill ; cmp edx, BYTE 16 ; jl =>miss);
         // Function identity guard. ClosureObject layout:
         // shape/named/array/hash (32), function (32), scope (40).
         // The function slot must hold a pointer; a non-pointer
         // would fault on the load, so tag-check first.
         let function = plan.function as i64;
+        match function_off {
+            InlineAddr::Frame(off) => dynasm!(ops ; mov rax, QWORD [rcx+off]),
+            InlineAddr::Stack(off) => dynasm!(ops ; mov rax, QWORD [rsp+off]),
+        }
         dynasm!(ops
-            ; mov rax, QWORD [rcx+function_off]
             ; mov r9, rax ; shr r9, BYTE 48 ; test r9d, r9d ; jnz =>miss
             ; mov r9, QWORD [rax+32]
             ; mov r10, QWORD function
             ; cmp r9, r10 ; jne =>miss);
         if plan.uses_scope {
             dynasm!(ops ; mov r11, QWORD [rax+40]);
+        }
+        // Initialize written-argument shadow slots from argv
+        // (undefined for missing arguments) so body writes
+        // never touch the caller's argv / driver arg slots.
+        for index in 0..8u32 {
+            if plan.arg_shadow_mask & (1 << index) == 0 {
+                continue;
+            }
+            let shadow = ((plan.num_locals
+                + if index < plan.argc { 8 } else { 0 }
+                + index)
+                * 8) as i32;
+            if index < plan.argc {
+                match argv_off {
+                    InlineAddr::Frame(base) => {
+                        let off = base - (index * 8) as i32;
+                        dynasm!(ops ; mov rax, QWORD [rcx+off]
+                            ; mov QWORD [rsp+shadow], rax);
+                    }
+                    InlineAddr::Stack(base) => {
+                        let off = base + (index * 8) as i32;
+                        dynasm!(ops ; mov rax, QWORD [rsp+off]
+                            ; mov QWORD [rsp+shadow], rax);
+                    }
+                }
+            } else {
+                let undefined_bits = Value::undefined().as_raw_bits() as i64;
+                dynasm!(ops ; mov rax, QWORD undefined_bits
+                    ; mov QWORD [rsp+shadow], rax);
+            }
         }
         let vm_slot = ((plan.num_spill - 3) * 8) as i32;
         let result_slot = ((plan.num_spill - 2) * 8) as i32;
@@ -5153,7 +5724,7 @@ mod x64 {
             let shape_off = (ops.offset().0 - 8) as u32;
             dynasm!(ops ; cmp r9, r10 ; jne =>miss
                 ; mov QWORD [rsp+receiver_slot], rax);
-            patch_sites.push((pc, shape_off, 0, 0, 0, 0));
+            patch_sites.push((patch_key, shape_off, 0, 0, 0, 0));
         }
         macro_rules! load_loc {
             ($loc:expr, $reg:ident) => {
@@ -5183,13 +5754,32 @@ mod x64 {
                         }
                     }
                     InlineLoc::Func => {
-                        dynasm!(ops ; mov $reg, QWORD [rcx+function_off]);
+                        match function_off {
+                            InlineAddr::Frame(off) => {
+                                dynasm!(ops ; mov $reg, QWORD [rcx+off])
+                            }
+                            InlineAddr::Stack(off) => {
+                                dynasm!(ops ; mov $reg, QWORD [rsp+off])
+                            }
+                        }
                     }
                     InlineLoc::Const(bits) => {
                         dynasm!(ops ; mov $reg, QWORD bits);
                     }
                 }
             };
+        }
+        // Load an argument by index, through its shadow slot
+        // when the body writes that argument.
+        macro_rules! load_arg {
+            ($index:expr, $reg:ident) => {{
+                if plan.arg_shadow_mask & (1 << $index) != 0 {
+                    let off = ((plan.num_locals + 8 + $index) * 8) as i32;
+                    dynasm!(ops ; mov $reg, QWORD [rsp+off]);
+                } else {
+                    load_loc!(InlineLoc::Arg($index), $reg);
+                }
+            }};
         }
         macro_rules! store_loc {
             ($loc:expr, $reg:ident) => {
@@ -5342,6 +5932,55 @@ mod x64 {
                 _ => None,
             })
             .collect();
+        // Backedge budget charge + safepoint refill for loop
+        // plans, mirroring RecursiveCall: EDX is the segment
+        // budget; exhaustion refills through the helper, whose
+        // epoch/GC miss re-executes the pure call generically.
+        macro_rules! backedge_charge {
+            ($entry:expr, $target:expr, $index:expr) => {{
+                let charge = (($index - $target + 1).max(4)) as i32;
+                let check = ops.new_dynamic_label();
+                let refill = ops.new_dynamic_label();
+                dynasm!(ops ; =>$entry);
+                if !pinned {
+                    dynasm!(ops ; jmp =>miss);
+                } else {
+                    dynasm!(ops
+                        ; =>check
+                        ; cmp edx, charge + 16 ; jl =>refill
+                        ; sub edx, charge
+                        ; jmp =>labels[$target]
+                        ; =>refill);
+                    let refill_helper =
+                        jit_bridge::jit_recursive_refill as *const () as i64;
+                    let helper_remaining =
+                        jit_bridge::helper_remaining_offset();
+                    dynasm!(ops
+                        ; sub rsp, 64
+                        ; mov QWORD [rsp+32], rcx
+                        ; mov DWORD [rsp+40], edx
+                        ; mov QWORD [rsp+48], r11
+                        ; mov eax, edx
+                        ; test eax, eax ; jns >refill_rem
+                        ; xor eax, eax
+                        ; refill_rem:
+                        ; mov rcx, r12
+                        ; mov edx, pc as i32
+                        ; mov r8, r13
+                        ; mov DWORD [r8+helper_remaining], eax
+                        ; mov r9d, eax
+                        ; mov rax, QWORD refill_helper
+                        ; call rax
+                        ; mov rcx, QWORD [rsp+32]
+                        ; mov edx, DWORD [rsp+40]
+                        ; mov r11, QWORD [rsp+48]
+                        ; add rsp, 64
+                        ; test eax, eax ; jle =>miss
+                        ; mov edx, eax
+                        ; jmp =>check);
+                }
+            }};
+        }
         for (index, instr) in plan.instrs.iter().enumerate() {
             if jump_targets.contains(&index) {
                 known_double.clear();
@@ -5362,6 +6001,7 @@ mod x64 {
                 | InlineInstr::BuiltinCall { dest, .. }
                 | InlineInstr::LoadGlobal { dest, .. }
                 | InlineInstr::RecursiveCall { dest, .. }
+                | InlineInstr::CallArg { dest, .. }
                 | InlineInstr::LoadScope { dest, .. } => {
                     // Operand facts are read before this in arms
                     // that need them via l_known/r_known snapshots;
@@ -5673,7 +6313,12 @@ mod x64 {
                     store_smi_result!(dest);
                 }
                 InlineInstr::Jump { target } => {
-                    dynasm!(ops ; jmp =>labels[target]);
+                    if target <= index {
+                        let entry = ops.new_dynamic_label();
+                        backedge_charge!(entry, target, index);
+                    } else {
+                        dynasm!(ops ; jmp =>labels[target]);
+                    }
                 }
                 InlineInstr::JumpCond { src, target, if_true } => {
                     // General truthiness for primitive values
@@ -5706,7 +6351,19 @@ mod x64 {
                         ; test eax, eax ; jnz =>truthy
                         ; jmp =>falsy
                         ; =>truthy);
-                    if if_true {
+                    if target <= index {
+                        let entry = ops.new_dynamic_label();
+                        let after = ops.new_dynamic_label();
+                        if if_true {
+                            dynasm!(ops ; jmp =>entry ; =>falsy ; =>done
+                                ; jmp =>after);
+                        } else {
+                            dynasm!(ops ; jmp =>done ; =>falsy
+                                ; jmp =>entry ; =>done ; jmp =>after);
+                        }
+                        backedge_charge!(entry, target, index);
+                        dynasm!(ops ; =>after);
+                    } else if if_true {
                         dynasm!(ops ; jmp =>labels[target] ; =>falsy ; =>done);
                     } else {
                         dynasm!(ops ; jmp =>done ; =>falsy
@@ -5719,7 +6376,7 @@ mod x64 {
                         ; mov rax, QWORD [rax+256]);
                     let disp_off = (ops.offset().0 - 4) as u32;
                     patch_sites.push((
-                        pc + ((prop as usize + 1) << 40),
+                        patch_key + ((prop as usize + 1) << 40),
                         0,
                         disp_off,
                         0,
@@ -5732,7 +6389,7 @@ mod x64 {
                     // Shape/disp guard patched per distinct name;
                     // patch-site key encodes the property index
                     // above the call-site pc.
-                    load_loc!(InlineLoc::Arg(arg), rax);
+                    load_arg!(arg, rax);
                     dynasm!(ops
                         ; mov r9, rax ; shr r9, BYTE 48
                         ; test r9d, r9d ; jnz =>miss
@@ -5757,7 +6414,7 @@ mod x64 {
                         ; mov rax, QWORD [rax+r10]
                         ; =>done);
                     patch_sites.push((
-                        pc + ((prop as usize + 1) << 32),
+                        patch_key + ((prop as usize + 1) << 32),
                         shape_off,
                         disp_off,
                         0,
@@ -5774,7 +6431,7 @@ mod x64 {
                         crate::runtime::HeapItemKind::DenseArrayProperties as i8;
                     let array_path = ops.new_dynamic_label();
                     let done = ops.new_dynamic_label();
-                    load_loc!(InlineLoc::Arg(arg), rax);
+                    load_arg!(arg, rax);
                     dynasm!(ops
                         ; mov r9, rax ; shr r9, BYTE 48
                         ; test r9d, r9d ; jnz =>miss
@@ -5802,7 +6459,7 @@ mod x64 {
                     let state_slot = state_off.map(|off| off + spill + 64).unwrap_or(0);
                     // Receiver via R10: EDX still holds the
                     // segment budget until it is saved below.
-                    load_loc!(InlineLoc::Arg(arg), r10);
+                    load_arg!(arg, r10);
                     dynasm!(ops
                         ; sub rsp, 64
                         ; mov QWORD [rsp+32], rcx
@@ -5948,7 +6605,7 @@ mod x64 {
                             ; mov QWORD [r10+256], rax);
                         let disp_off = (ops.offset().0 - 4) as u32;
                         patch_sites.push((
-                            pc + ((prop as usize + 1) << 40),
+                            patch_key + ((prop as usize + 1) << 40),
                             0,
                             disp_off,
                             0,
@@ -6020,7 +6677,7 @@ mod x64 {
                             ; mov QWORD [r10+256], rax);
                         let disp_off = (ops.offset().0 - 4) as u32;
                         patch_sites.push((
-                            pc + ((prop as usize + 1) << 40),
+                            patch_key + ((prop as usize + 1) << 40),
                             0,
                             disp_off,
                             0,
@@ -6100,8 +6757,23 @@ mod x64 {
                         ; test rax, rax ; jz =>miss);
                     store_loc!(dest, rax);
                 }
-                InlineInstr::RecursiveCall { dest, callee, arg0, arg1, argc } => {
-                    let charge = (plan.instrs.len().max(8)) as i32;
+                InlineInstr::RecursiveCall { dest, callee, arg0, arg1, argc, target } => {
+                    let charge = (if target == 1 {
+                        other_len
+                    } else {
+                        plan.instrs.len()
+                    }
+                    .max(8)) as i32;
+                    let target_function = if target == 1 {
+                        other_function.unwrap_or(plan.function) as i64
+                    } else {
+                        function
+                    };
+                    let target_entry = if target == 1 {
+                        entry_other
+                    } else {
+                        entry_self
+                    };
                     let call_start = ops.new_dynamic_label();
                     let refill = ops.new_dynamic_label();
                     let empty_bits = Value::empty().as_raw_bits() as i64;
@@ -6149,7 +6821,7 @@ mod x64 {
                         ; mov r9, rax ; shr r9, BYTE 48
                         ; test r9d, r9d ; jnz =>miss
                         ; mov r9, QWORD [rax+32]
-                        ; mov r10, QWORD function
+                        ; mov r10, QWORD target_function
                         ; cmp r9, r10 ; jne =>miss
                         ; mov QWORD [rsp+receiver_slot], rax);
                     load_loc!(arg0, r9);
@@ -6160,7 +6832,10 @@ mod x64 {
                     if known_double.contains(&arg1) {
                         canonicalize_reg!(r10);
                     }
-                    let fn_buf = function_off - frame_lo;
+                    let fn_buf = match function_off {
+                        InlineAddr::Frame(off) => off - frame_lo,
+                        InlineAddr::Stack(_) => 0,
+                    };
                     let argv_buf = match argv_off {
                         InlineAddr::Frame(base) => base - frame_lo,
                         InlineAddr::Stack(_) => 0,
@@ -6187,7 +6862,7 @@ mod x64 {
                         ; lea rcx, [rsp-frame_lo]
                         ; sub edx, charge
                         ; sub rsp, 8
-                        ; call =>entry_label
+                        ; call =>target_entry
                         ; mov rcx, QWORD [rsp+frame_hi-frame_lo+24]
                         ; mov r11, QWORD [rsp+frame_hi-frame_lo+32]
                         ; mov rax, QWORD [rsp+dest_buf]
@@ -6232,6 +6907,96 @@ mod x64 {
                         ; =>after);
                     let _ = argc;
                 }
+                InlineInstr::CallArg { dest, callee_arg, arg0, arg1, argc } => {
+                    // Nested callback plan emission. A 48-byte
+                    // stack buffer holds the callee closure,
+                    // inner argv (ascending), inner dest, and
+                    // the saved scope base; the sub-plan's own
+                    // spill sits below it, so its Stack offsets
+                    // are spill + buffer offset. A sub-plan
+                    // miss falls through here and re-executes
+                    // the whole outer call through the helper
+                    // (no side effect precedes the call, and
+                    // the sub-plan misses before its own).
+                    let Some(sub) = &plan.call_arg else {
+                        dynasm!(ops ; jmp =>miss);
+                        continue;
+                    };
+                    let continuation = ops.new_dynamic_label();
+                    let sub_spill = ((sub.num_spill * 8 + 15) / 16 * 16) as i32;
+                    // Canonicalize delayed-double arguments
+                    // before they escape into the inner frame.
+                    macro_rules! canonicalize_reg {
+                        ($reg:ident) => {{
+                            let nan_store = ops.new_dynamic_label();
+                            let double_store = ops.new_dynamic_label();
+                            let smi_store = ops.new_dynamic_label();
+                            let done = ops.new_dynamic_label();
+                            let nan_bits =
+                                Value::number(f64::NAN).as_raw_bits() as i64;
+                            dynasm!(ops
+                                ; movq xmm0, $reg
+                                ; pcmpeqd xmm2, xmm2 ; xorpd xmm0, xmm2
+                                ; ucomisd xmm0, xmm0 ; jp =>nan_store
+                                ; cvttsd2si r8, xmm0
+                                ; cmp r8, 2147483647 ; jg =>double_store
+                                ; cmp r8, -2147483648 ; jl =>double_store
+                                ; cvtsi2sd xmm1, r8 ; ucomisd xmm0, xmm1
+                                ; jne =>double_store
+                                ; test r8, r8 ; jnz =>smi_store
+                                ; movq $reg, xmm0 ; test $reg, $reg
+                                ; js =>double_store
+                                ; =>smi_store ; mov r8d, r8d
+                                ; mov $reg, QWORD tag ; or $reg, r8
+                                ; jmp =>done
+                                ; =>nan_store ; mov $reg, QWORD nan_bits
+                                ; jmp =>done
+                                ; =>double_store ; movq $reg, xmm0
+                                ; not $reg
+                                ; =>done);
+                        }};
+                    }
+                    load_arg!(callee_arg, rax);
+                    load_loc!(arg0, r9);
+                    if known_double.contains(&arg0) {
+                        canonicalize_reg!(r9);
+                    }
+                    load_loc!(arg1, r10);
+                    if known_double.contains(&arg1) {
+                        canonicalize_reg!(r10);
+                    }
+                    dynasm!(ops
+                        ; sub rsp, 48
+                        ; mov QWORD [rsp], rax
+                        ; mov QWORD [rsp+8], r9
+                        ; mov QWORD [rsp+16], r10
+                        ; mov QWORD [rsp+32], r11);
+                    emit_inline_plan(
+                        ops,
+                        sub,
+                        pc,
+                        patch_key,
+                        InlineAddr::Stack(sub_spill + 24),
+                        InlineAddr::Stack(sub_spill),
+                        None,
+                        InlineAddr::Stack(sub_spill + 8),
+                        continuation,
+                        patch_sites,
+                        pinned,
+                        None,
+                    );
+                    // Sub-plan miss: release the buffer and take
+                    // the outer miss (outer spill still live).
+                    dynasm!(ops
+                        ; add rsp, 48
+                        ; jmp =>miss
+                        ; =>continuation
+                        ; mov rax, QWORD [rsp+24]
+                        ; mov r11, QWORD [rsp+32]
+                        ; add rsp, 48);
+                    store_loc!(dest, rax);
+                    let _ = argc;
+                }
                 InlineInstr::Bail => {
                     dynasm!(ops ; jmp =>miss);
                 }
@@ -6248,12 +7013,11 @@ mod x64 {
                 ; pop rax
                 ; add rsp, 8
                 ; test rax, rax
-                ; jz =>after_label
+                ; jz =>fallthrough
                 ; mov r9, QWORD empty_bits
                 ; mov QWORD [rcx+dest], r9
                 ; jmp rax);
         }
-        dynasm!(ops ; =>after_label);
     }
 
     /// Emit the callback fusion loop driver at a call site.
@@ -6268,11 +7032,12 @@ mod x64 {
     /// which continues the method in Rust from the materialized
     /// state (result/accumulator, length, index, result_index in
     /// driver stack slots above the Win64 shadow space). The
-    /// result array is unreachable from the callback, and
-    /// scope-store / this-prop callbacks are excluded at
-    /// recording time, so state slots cannot be aliased and the
-    /// callback body is side-effect free: a plan miss means the
-    /// callback has not observably run for this element.
+    /// result array is unreachable from the callback and
+    /// this-prop callbacks are excluded at recording time, so
+    /// state slots cannot be aliased; scope-store callbacks
+    /// keep every miss-capable op before the first store, so
+    /// a plan miss means the callback has not observably run
+    /// for this element.
     #[allow(clippy::too_many_arguments)]
     fn emit_fusion(
         ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>,
@@ -6499,8 +7264,9 @@ mod x64 {
             ops,
             plan,
             pc,
+            pc,
             InlineAddr::Stack(96 + spill),
-            argv_off,
+            InlineAddr::Frame(argv_off),
             Some(InlineAddr::Stack(88 + spill)),
             InlineAddr::Stack(56 + spill),
             handle,
@@ -7009,7 +7775,7 @@ mod x64 {
         id: u64,
         direct_link: bool,
         link_short_functions: bool,
-        inline_plans: &[(usize, std::rc::Rc<InlinePlan>)],
+        inline_plans: &[(usize, usize, std::rc::Rc<InlinePlan>)],
         fusion_plans: &[(usize, std::rc::Rc<FusionPlan>)],
     ) -> Option<Code> {
         // Environment switches are read once; checking them per
@@ -10361,32 +11127,47 @@ mod x64 {
                     if matches!(instr.opcode(), OpCode::Call | OpCode::CallWithReceiver)
                         && tier.is_none()
                         && !collect_stats
-                        && let Some((_, plan)) =
-                            inline_plans.iter().find(|(plan_pc, _)| *plan_pc == pc)
                         && let Some((_, successor_pc, _)) = instructions.get(index + 1)
                         && let Some(successor) = labels.get(successor_pc)
                     {
                         // Speculative small-callee inlining: expanded
                         // body behind identity/shape/SMI guards, miss
                         // falls through to the ordinary call below.
+                        // Polymorphic sites emit up to four plans in
+                        // frequency order; each identity-guard miss
+                        // falls into the next plan, and the last miss
+                        // reaches the ordinary call. A plan that
+                        // misses after its identity guard matched
+                        // (shape/type) also tries the remaining
+                        // plans, whose identity guards then miss
+                        // cheaply -- no side effect can have run
+                        // before a miss (analysis invariant).
                         let with_receiver = instr.opcode() == OpCode::CallWithReceiver;
-                        emit_inline_plan(
-                            &mut ops,
-                            plan,
-                            pc,
-                            InlineAddr::Frame(reg(0)?),
-                            reg(1)?,
-                            if with_receiver {
-                                Some(InlineAddr::Frame(reg(2)?))
-                            } else {
-                                None
-                            },
-                            InlineAddr::Frame(reg(if with_receiver { 3 } else { 2 })?),
-                            *successor,
-                            &mut patch_sites,
-                            true,
-                            None,
-                        );
+                        for (plan_pc, patch_key, plan) in inline_plans {
+                            if *plan_pc != pc {
+                                continue;
+                            }
+                            emit_inline_plan(
+                                &mut ops,
+                                plan,
+                                pc,
+                                *patch_key,
+                                InlineAddr::Frame(reg(0)?),
+                                InlineAddr::Frame(reg(1)?),
+                                if with_receiver {
+                                    Some(InlineAddr::Frame(reg(2)?))
+                                } else {
+                                    None
+                                },
+                                InlineAddr::Frame(
+                                    reg(if with_receiver { 3 } else { 2 })?,
+                                ),
+                                *successor,
+                                &mut patch_sites,
+                                true,
+                                None,
+                            );
+                        }
                     }
                     if instr.opcode() == OpCode::IteratorNext
                         && tier.is_none()
@@ -14812,6 +15593,7 @@ pub(super) use x64::{
     PLAN_BUILTIN_EXEC_COMPILED, PLAN_BUILTIN_TO_FIXED,
     PLAN_BUILTIN_TO_FIXED_NOARG, PLAN_BUILTIN_TO_STRING,
     PLAN_BUILTIN_TO_STRING_NOARG,
-    analyze_inline, compile, compile_comparator_stub, compile_for_each_stub,
+    analyze_inline, analyze_inline_mutual, compile, compile_comparator_stub,
+    compile_for_each_stub,
     repair_value_bits,
 };

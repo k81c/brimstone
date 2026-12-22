@@ -247,17 +247,33 @@ pub(super) struct LinkTransition {
 /// across a moving GC; if repair fails the plan is dropped and
 /// `stale_plan` asks recording to re-analyze (maturity is kept, so
 /// no re-warmup either way).
+/// One callee function recorded at an inline site. Sites keep
+/// up to four entries (polymorphic plans); a fifth distinct
+/// callee marks the site megamorphic and recording stops.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-pub(super) struct InlineSite {
+pub(super) struct InlineEntry {
     pub(super) closure: usize,
     pub(super) count: u32,
     pub(super) plan: Option<std::rc::Rc<super::super::jit::InlinePlan>>,
-    pub(super) mature: bool,
-    pub(super) stale_plan: bool,
-    /// Helper calls at a mature recursive-plan site: the plan
+    /// Helper calls at a mature recursive-plan entry: the plan
     /// missed (e.g. mutual recursion identity guard). Too
     /// many and the plan is dropped for good.
     pub(super) miss_streak: u32,
+    /// Plan could not be repaired across GC; re-analyze at the
+    /// next recording of this callee.
+    pub(super) stale_plan: bool,
+    /// This entry's plan is in the currently compiled caller
+    /// body (set when an eviction recompiles with it). A mature
+    /// site evicts again when a recorded entry not yet compiled
+    /// in reaches the admission count.
+    pub(super) compiled_in: bool,
+}
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(super) struct InlineSite {
+    pub(super) entries: Vec<InlineEntry>,
+    pub(super) mature: bool,
+    pub(super) megamorphic: bool,
 }
 
 /// Callback fusion site state, keyed like InlineSite. `plan: None`
@@ -852,15 +868,18 @@ impl JitState {
             .into_iter()
             .filter_map(|((base, pc), mut site)| {
                 let base = resolve_base(base)?;
-                site.closure = resolve(site.closure)?;
-                if let Some(plan) = &mut site.plan {
-                    let repaired = std::rc::Rc::get_mut(plan)
-                        .is_some_and(|plan| plan.repair_for_gc(resolve));
-                    if repaired {
-                        self.stats.gc_plans_repaired += 1;
-                    } else {
-                        site.plan = None;
-                        site.stale_plan = true;
+                for entry in &mut site.entries {
+                    entry.closure = resolve(entry.closure)?;
+                    if let Some(plan) = &mut entry.plan {
+                        let repaired = std::rc::Rc::get_mut(plan)
+                            .is_some_and(|plan| plan.repair_for_gc(resolve));
+                        if repaired {
+                            self.stats.gc_plans_repaired += 1;
+                        } else {
+                            entry.plan = None;
+                            entry.stale_plan = true;
+                            entry.compiled_in = false;
+                        }
                     }
                 }
                 Some(((base, pc), site))
