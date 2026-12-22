@@ -224,3 +224,17 @@ callbackPipeline 102/162 0.63x; TOTAL 5009/1924 2.60x (interp/jit ms).
 Largest jit absolutes: mapSetOps 288, templateLiteral 239,
 sortObjects 217, treeTraversal 213. Sub-parity in-suite:
 callbackPipeline/templateLiteral (heap/GC state, see NOTES).
+
+## PGO re-measure 2026-12-22 (jit/integrated fb7b135a, median of 5 interleaved)
+Non-PGO interp/jit -> PGO interp/jit (ms), checksums match:
+jsonTransform 198/145 -> 173/146; stringProcess 420/100 -> 304/88;
+arrayPipeline 566/40 -> 428/36; classInstances 114/42 -> 99/31;
+mapSetOps 513/224 -> 394/188; sortObjects 1332/150 -> 1119/139;
+treeTraversal 266/70 -> 209/68; destructuringSpread 258/57 -> 201/49;
+closureHandlers 194/31 -> 135/27; regexMatch 104/81 -> 78/65;
+numberFormat 152/100 -> 113/81; templateLiteral 167/98 -> 95/78;
+callbackPipeline 61/12 -> 52/11.
+TOTAL non-PGO 4345/1150 (3.78x) -> PGO 3400/1007 (3.38x);
+PGO jit -12.4%, PGO interp -21.7% vs non-PGO.
+Bench TOTAL non-PGO 1897/283 -> PGO 1545/276 (jit -2.5%).
+Recipe jit-bench/pgo_build.sh, build 19m36s, binary +3.6% size.

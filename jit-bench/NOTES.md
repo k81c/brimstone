@@ -2772,3 +2772,27 @@ constructors only; for-in indexed key strings still allocate per
 key and sparse indexed scan is O(capacity) per key; comparator
 TypedArray sort still uses the Value merge sort; scalar
 replacement / nursery revisit conditions as recorded in E2.
+
+## PGO re-measure 2026-12-22 (jit/integrated fb7b135a)
+Recipe jit-bench/pgo_build.sh: profile-generate build, train bench.js +
+realworld.js (interp + --jit, 3 rounds) + 20 empty-script runs, merge
+with llvm-profdata-23 (rustc LLVM 23.1.5), profile-use rebuild.
+Build wall time 19m36s on this VM. Binary size non-PGO 11,799,016 B,
+PGO 12,220,760 B (+3.6%).
+Median of 5 interleaved, checksums match across all four variants
+(non-PGO/PGO x interp/jit):
+- bench TOTAL: non-PGO interp 1897 / jit 283 (6.70x);
+  PGO interp 1545 (-18.6%) / jit 276 (-2.5%, 5.60x).
+  JIT kernels mostly flat (generated code dominates); gains in
+  doubleMath 34->30, propWrite 15->14, stringIndex/protoRead 16->15,
+  compareLoop 22->21; objectAlloc 8->9 (noise scale).
+- realworld TOTAL: non-PGO interp 4345 / jit 1150 (3.78x);
+  PGO interp 3400 (-21.7%) / jit 1007 (-12.4%, 3.38x).
+  Per-kernel PGO jit vs non-PGO jit: jsonTransform 145->146,
+  stringProcess 100->88, arrayPipeline 40->36, classInstances 42->31,
+  mapSetOps 224->188, sortObjects 150->139, treeTraversal 70->68,
+  destructuringSpread 57->49, closureHandlers 31->27,
+  regexMatch 81->65, numberFormat 100->81, templateLiteral 98->78,
+  callbackPipeline 12->11.
+PGO helps interpreter/helper-heavy paths most; pure generated-code
+kernels are unaffected, as expected.
