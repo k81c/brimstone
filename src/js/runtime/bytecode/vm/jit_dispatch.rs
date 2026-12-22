@@ -49,12 +49,98 @@ pub(super) struct Dispatch {
 
 impl Dispatch {
     pub(super) fn new(vm: &VM) -> Self {
-        let allow_calls = vm.cx().options.jit
-            && vm.cx().options.jit_read_tier.is_none()
+        // Call/return candidates stay gated on helper depth: a
+        // nested dispatch (builtin invoking a JS callback from a JIT
+        // helper) running on_call/on_return admission per bytecode
+        // cost more than it saved on per-element callbacks and
+        // getters. The entry candidate below shares that gate:
+        // nominating nested callbacks measured slower on
+        // forEach/getter micros (Dispatch::new work per element)
+        // while the depth-zero cases it keeps -- Promise reactions
+        // and other top-level builtin callbacks -- are where
+        // function entry pays. Nested callbacks still reach native
+        // code through OSR backedges and chain calls.
+        let jit_enabled = vm.cx().options.jit && vm.cx().options.jit_read_tier.is_none();
+        let allow_calls = jit_enabled
             && vm.jit.effectful_depth == 0
             && vm.jit.named_store_helper_depth == 0
             && vm.jit.method_call_depth == 0;
-        Self { candidate: None, allow_calls, enabled: vm.cx().options.jit, last_callee: [(0, 0, 0, 0); 2], last_branch: (0, 0, 0, 0), last_closure: (0, 0, 0, 0) }
+        // Builtin callback entry: the frame this dispatch was entered
+        // for (call_from_rust / construct_from_rust) never passed an
+        // on_call hook, so without an initial candidate it could only
+        // JIT at a loop backedge. Nominate it as a function entry
+        // when the published PC is the function start; generator and
+        // async resumes publish a mid-function PC (and are excluded
+        // by flag), and the top-level program function simply counts
+        // once toward the warmup threshold. A generation-fresh
+        // native entry admits immediately, mirroring on_call.
+        let candidate = if allow_calls && vm.jit.function_threshold != 0 && !vm.fp().is_null() {
+            let function = vm.stack_frame().closure().function_ptr();
+            let base = function.bytecode().as_ptr();
+            // Short callbacks (per-element Array callbacks, trivial
+            // getters) cannot pay for a segment entry per invocation
+            // and already reach native code through OSR or inline
+            // plans when they contain a loop; only nominate bodies
+            // large enough that function entry can win.
+            if vm.published_pc() == base
+                && function.bytecode().len() >= 40
+                && !function.is_generator()
+                && !function.is_async()
+                && function.runtime_function_id().is_none()
+            {
+                let (target, generation) = function.native_entry();
+                if target != 0 && generation == ((vm.jit.code_epoch + 1) & 0xffff) {
+                    if vm.jit.stats_enabled {
+                        vm.jit
+                            .native_entry_hits_pending
+                            .set(vm.jit.native_entry_hits_pending.get() + 1);
+                    }
+                    Some(Candidate::Enter(
+                        JitEntryOrigin::Function,
+                        false,
+                        Some((true, false)),
+                    ))
+                } else {
+                    if target != 0 {
+                        let mut stale = function;
+                        stale.clear_native_entry();
+                    }
+                    // Decide admission here, like on_call: counting,
+                    // rejected and cooling-down callbacks never reach
+                    // try_jit, so a short callback invoked per element
+                    // costs one direct-mapped slot check, not a
+                    // segment-entry attempt. The slot count reaching
+                    // the threshold is what lets a builtin-only
+                    // callback compile at all.
+                    use super::jit_state::Admission;
+                    match vm.jit.admission_check(
+                        base.addr(),
+                        u32::MAX,
+                        vm.jit.function_threshold,
+                        false,
+                    ) {
+                        Admission::Proceed(ready) => Some(Candidate::Enter(
+                            JitEntryOrigin::Function,
+                            false,
+                            Some((ready, false)),
+                        )),
+                        Admission::ProceedAfterCooldown => Some(Candidate::Enter(
+                            JitEntryOrigin::Function,
+                            false,
+                            Some((true, true)),
+                        )),
+                        Admission::Suppress
+                        | Admission::SuppressCounting
+                        | Admission::SuppressCooldown(_) => None,
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        Self { candidate, allow_calls, enabled: vm.cx().options.jit, last_callee: [(0, 0, 0, 0); 2], last_branch: (0, 0, 0, 0), last_closure: (0, 0, 0, 0) }
     }
 
     #[inline(always)]
@@ -293,7 +379,13 @@ impl Dispatch {
 
     #[inline(always)]
     pub(super) fn on_return(&mut self, vm: &VM, pc: *const u8) {
-        if !self.allow_calls || !vm.jit.code.may_resume_at(pc.addr()) {
+        // A return to the Rust runtime (builtin callback, getter)
+        // has no JS continuation to resume natively; skip the
+        // return-site lookup entirely on that hot path.
+        if !self.allow_calls
+            || vm.stack_frame().is_rust_caller()
+            || !vm.jit.code.may_resume_at(pc.addr())
+        {
             return;
         }
         use super::jit_state::Admission;
