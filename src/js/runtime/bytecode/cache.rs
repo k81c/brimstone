@@ -1133,6 +1133,16 @@ impl ConstructCache {
         self.receiver_shape
     }
 
+    #[inline]
+    pub fn proto(&self) -> HeapPtr<ObjectValue> {
+        self.proto
+    }
+
+    #[inline]
+    pub fn proto_location(&self) -> CachedPropertyLocation {
+        self.proto_location
+    }
+
     /// If the cache matches the given new.target's shape and prototype then return the shape to use
     /// for the receiver object. Otherwise return None.
     #[inline]

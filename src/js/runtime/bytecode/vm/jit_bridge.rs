@@ -241,16 +241,29 @@ fn fill_ic(
     guard_epoch: Option<(usize, u32)>,
 ) {
     let base = super::jit_state::ic_slot(code_id, pc) & !(ways - 1);
+    // Prefer the existing way for this key+shape, then a free
+    // way, and only then replace the last way. Picking the
+    // first way owned by a different site (the previous rule)
+    // made two sites sharing a group evict each other on every
+    // fill -- the two transition stores of a two-field
+    // constructor hash to one group, so each store missed to
+    // the helper and refilled forever (~200ns per construct
+    // instead of ~35ns).
     let mut slot = base + ways - 1;
+    let mut free = None;
     for way in 0..ways {
         let candidate = &vm.jit.ic_table[base + way];
         if candidate.key == entry.key && candidate.shape == entry.shape {
             slot = base + way;
+            free = None;
             break;
         }
-        if candidate.key != entry.key && slot == base + ways - 1 {
-            slot = base + way;
+        if candidate.key == 0 && free.is_none() {
+            free = Some(base + way);
         }
+    }
+    if let Some(free) = free {
+        slot = free;
     }
     let polymorphic = vm.jit.ic_table[base..base + ways]
         .iter()
@@ -5989,8 +6002,161 @@ fn jit_fill_chain_entry(vm: &mut VM, offset: u32, opcode: OpCode, caller_code_id
         bytecode_base: base,
         meta,
         code: Some(code),
+        ..CallEntry::default()
     };
     vm.jit.backoff_stats.chain_fills += 1;
+}
+
+/// Fill the chain-construct entry for a Construct site whose
+/// nested dispatch just completed (round E2). Admits only base
+/// constructors (ordinary functions and base classes) whose
+/// new.target is the constructor closure itself and whose
+/// receiver shape is already in the caller's ConstructCache --
+/// the interpreter filled it during this very construct, so the
+/// cached receiver shape, prototype, and prototype location are
+/// exact, and generated code re-guards closure shape + prototype
+/// value before bump-allocating the receiver inline. Anything
+/// else (derived constructors, subclass new.target, builtin or
+/// proxy constructors, map-mode receiver shapes, a dest register
+/// aliasing the function/new_target registers whose values the
+/// fill re-reads after execution) keeps the helper path. No
+/// allocation happens here, so the raw pointers read from the
+/// frame stay valid; the entry's raw addresses are cleared with
+/// the whole call table on every GC repair/invalidate.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn jit_fill_construct_entry<W: Width>(
+    vm: &mut VM,
+    offset: u32,
+    caller_code_id: u64,
+    operands: *const u8,
+) {
+    use super::jit_state::CallEntry;
+    if vm.jit.stats_enabled
+        || vm.jit.direct_link
+        || !super::super::jit::chain_enabled()
+        || caller_code_id >= 0xff_ffff
+    {
+        return;
+    }
+    // A guard miss may be only the allocation region running
+    // full or going stale at a collection, with a fresh entry
+    // already installed: re-carve before the keep/tombstone
+    // checks below return, or the guard would miss forever
+    // (the entry exists, so no later fill ever reserves).
+    jit_maybe_reserve_alloc_region(vm);
+    let instr = unsafe { operands.cast::<ConstructInstruction<W>>().read_unaligned() };
+    if instr.argc().value().to_usize() > 8
+        || instr.dest().value().to_isize() == instr.function().value().to_isize()
+        || instr.dest().value().to_isize() == instr.new_target().value().to_isize()
+    {
+        return;
+    }
+    let function_value = vm.read_register(instr.function());
+    let new_target_value = vm.read_register(instr.new_target());
+    if function_value.as_raw_bits() != new_target_value.as_raw_bits() {
+        return;
+    }
+    let Some(closure) = function_value.as_opt::<ClosureObject>() else {
+        return;
+    };
+    let function = closure.function_ptr();
+    if !function.is_base_constructor()
+        || function.is_generator()
+        || function.is_async()
+        || function.runtime_function_id().is_some()
+    {
+        return;
+    }
+    let num_registers = function.num_registers();
+    let num_parameters = function.num_parameters();
+    if num_registers > 4096 || num_parameters > 4096 {
+        return;
+    }
+    // The receiver layout the interpreter just used, from the
+    // caller's construct cache; try_match revalidates the
+    // closure shape and prototype value against this closure.
+    let Cache::Construct(cache) = vm.get_cache(instr.cache_index()) else {
+        return;
+    };
+    let Some(receiver_shape) = cache.try_match(closure.as_object()) else {
+        return;
+    };
+    let inline_capacity = receiver_shape.inline_properties_capacity();
+    let receiver_size = receiver_shape.object_byte_size();
+    if receiver_shape.kind() != HeapItemKind::OrdinaryObject
+        || receiver_shape.is_map_mode()
+        || inline_capacity > 32
+        || receiver_size > 512
+        || receiver_shape.inline_properties_offset() as usize
+            != crate::runtime::object_value::OBJECT_INLINE_PROPERTIES_OFFSET
+    {
+        return;
+    }
+    let (proto_offset, proto_external) = match cache.proto_location() {
+        CachedPropertyLocation::Inline { byte_offset } => (byte_offset, false),
+        CachedPropertyLocation::External { byte_offset } => (byte_offset, true),
+    };
+    let base = function.bytecode().as_ptr().addr();
+    let Some((code, target, callee_code_id, cooling)) = vm.jit.code.function_entry_pin(base)
+    else {
+        return;
+    };
+    if cooling || callee_code_id > u64::from(u32::MAX) {
+        return;
+    }
+    let key = (caller_code_id << 32) | u64::from(offset);
+    let slot = super::jit_state::call_slot(caller_code_id, offset as usize);
+    let existing = &vm.jit.call_table[slot];
+    if existing.key != 0 && existing.epoch == vm.jit.code_epoch {
+        if existing.key == key
+            && existing.function != 0
+            && existing.function != function.as_ptr().addr()
+        {
+            // Polymorphic construct site: tombstone like the
+            // chain-call fill, so every constructor keeps the
+            // helper path instead of chaining one and exiting
+            // at the others.
+            vm.jit.retire_call_entry(slot);
+            vm.jit.call_table[slot] = CallEntry {
+                key,
+                epoch: vm.jit.code_epoch,
+                ..CallEntry::default()
+            };
+            vm.jit.backoff_stats.chain_clears += 1;
+        }
+        return;
+    }
+    let meta = callee_code_id
+        | (u64::from(num_registers) << 32)
+        | (u64::from(num_parameters) << 45)
+        | (u64::from(function.is_strict()) << 58);
+    let new_target_local = function
+        .new_target_index()
+        .map_or(0, |index| u64::from(index) + 1);
+    let construct_meta = (receiver_size as u64)
+        | (u64::from(inline_capacity) << 16)
+        | (u64::from(proto_external) << 25)
+        | (u64::from(proto_offset) << 32)
+        | (new_target_local << 48);
+    vm.jit.retire_call_entry(slot);
+    vm.jit.call_table[slot] = CallEntry {
+        key,
+        function: function.as_ptr().addr(),
+        target: target.addr(),
+        receiver_bits: 0,
+        epoch: vm.jit.code_epoch,
+        bytecode_base: base,
+        meta,
+        code: Some(code),
+        receiver_shape: receiver_shape.as_ptr().addr(),
+        proto_bits: cache.proto().as_value().as_raw_bits(),
+        ctor_shape: closure.as_object().shape_ptr().as_ptr().addr(),
+        construct_meta,
+    };
+    vm.jit.backoff_stats.chain_fills += 1;
+    // The nested dispatch may have collected and staled the
+    // allocation region the inline receiver bump needs.
+    jit_maybe_reserve_alloc_region(vm);
 }
 
 pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_call_bytecode(
@@ -6054,6 +6220,29 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_call_bytecode(
             result.instruction_opcode = Some(decoded.opcode);
             result.origin = JitEffectOrigin::Bytecode;
             return JitExitKind::FrameHandoff as u32;
+        }
+        // A completed Construct ran its nested dispatch to the
+        // end and restored the caller frame; fill the
+        // chain-construct entry so the next execution allocates
+        // the receiver and pushes the frame in generated code.
+        // Operands are re-derived from the (possibly GC-moved)
+        // caller function.
+        #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+        if decoded.opcode == OpCode::Construct {
+            let caller_function = vm.stack_frame().closure().function_ptr();
+            let operands =
+                unsafe { caller_function.bytecode().as_ptr().add(decoded.opcode_index + 1) };
+            match decoded.width {
+                WidthEnum::Narrow => {
+                    jit_fill_construct_entry::<Narrow>(vm, offset, result.code_id, operands)
+                }
+                WidthEnum::Wide => {
+                    jit_fill_construct_entry::<Wide>(vm, offset, result.code_id, operands)
+                }
+                WidthEnum::ExtraWide => {
+                    jit_fill_construct_entry::<ExtraWide>(vm, offset, result.code_id, operands)
+                }
+            }
         }
     }
     let outcome = jit_finish_effect(

@@ -456,6 +456,14 @@ struct Backoff {
     last: Option<(usize, u32)>,
     streak: u8,
     cooldown: u32,
+    /// Refusal window for chain/link fill only, imposed by
+    /// short/guard-exit streaks. Trial demotion does not set it:
+    /// demotion prices segment entry, which linked entries do
+    /// not pay, so a demoted tiny callee (the construct shape)
+    /// must stay chainable or the chain entry can never fill
+    /// during the long demotion cooldown. Consumed one per
+    /// fill attempt (see cooling()).
+    link_cooldown: u32,
     delay: u32,
     probe: bool,
     generation: u64,
@@ -635,21 +643,30 @@ impl Backoff {
 
     /// Linked (chain/direct) entries pay no segment-entry cost,
     /// so they neither count toward a trial window nor can be
-    /// demoted by one; they only reset the trial cadence. A
-    /// cooling site refuses links; once the cooldown expires a
-    /// demoted site may link again while its re-trial probe
-    /// remains pending for ordinary dispatch.
+    /// demoted by one; they only reset the trial cadence. Only
+    /// the guard-exit link cooldown refuses links: trial
+    /// demotion prices segment entry, which linked entries do
+    /// not pay, so a demoted site may link while its re-trial
+    /// probe remains pending for ordinary dispatch. Each
+    /// refused attempt consumes one link-cooldown count.
     fn enter_link(&mut self) -> bool {
-        if self.cooldown != 0 {
+        if self.link_cooldown != 0 {
+            self.link_cooldown -= 1;
             return false;
         }
         self.entries_since_trial = 0;
         true
     }
 
-    fn cooling(&self) -> bool {
-        self.cooldown != 0
-            || self.phase == TrialPhase::Demoted
+    /// Whether chain/link fill must refuse this site right now,
+    /// consuming one link-cooldown count per refused attempt
+    /// (matching enter_link).
+    fn cooling(&mut self) -> bool {
+        if self.link_cooldown != 0 {
+            self.link_cooldown -= 1;
+            return true;
+        }
+        false
     }
 
     fn exit(
@@ -670,11 +687,11 @@ impl Backoff {
                 return;
             }
             self.generation = self.generation.wrapping_add(1);
-        } else if self.phase == TrialPhase::Demoted && self.cooldown != 0 {
-            // An outer activation finishing after a demotion
-            // began must not shorten it.
-            return;
         }
+        // Short-exit streaks keep counting while demoted so a
+        // linked activation that guard-exits imposes the link
+        // cooldown; the streak branches below only ever raise
+        // the main cooldown (max), never shorten a demotion.
         let boundary = reason == JitExitKind::FrameHandoff as u32
             || reason == JitExitKind::DispatchReturn as u32;
         let progress = if boundary {
@@ -691,7 +708,8 @@ impl Backoff {
             let same = self.last == Some(key);
             if adaptive && retry && same {
                 self.delay = self.delay.saturating_mul(2).clamp(1024, 8192);
-                self.cooldown = self.delay;
+                self.cooldown = self.cooldown.max(self.delay);
+                self.link_cooldown = self.delay;
                 self.probe = true;
                 return;
             }
@@ -710,16 +728,29 @@ impl Backoff {
                 self.streak = 0;
                 if adaptive {
                     self.delay = 512;
-                    self.cooldown = self.delay;
+                    self.cooldown = self.cooldown.max(self.delay);
+                    self.link_cooldown = self.delay;
                     self.probe = true;
                 } else if self.phase == TrialPhase::Normal && self.profitable_stretch == 0 {
                     // First suppression is plain cooldown; the
                     // probe after it runs the measured trial.
                     self.delay = 512;
-                    self.cooldown = self.delay;
+                    self.cooldown = self.cooldown.max(self.delay);
+                    self.link_cooldown = self.delay;
                     self.probe = true;
                     self.phase = TrialPhase::Demoted;
                     self.trial_short = true;
+                } else if self.phase == TrialPhase::Demoted {
+                    // A demoted site linked again (linked entries
+                    // pay no segment cost) but keeps
+                    // guard-exiting: impose the link cooldown so
+                    // chain/link fill refuses it again instead of
+                    // cycling fill -> chain -> guard exit. The
+                    // main demotion cooldown is never shortened.
+                    self.delay = 512;
+                    self.cooldown = self.cooldown.max(self.delay);
+                    self.link_cooldown = self.delay;
+                    self.probe = true;
                 }
                 // Inside a native trial window or a proven
                 // profitable stretch, short exits are recorded
@@ -929,12 +960,12 @@ mod x64 {
             self.active.get()
         }
 
-        /// Whether the site is in short-exit cooldown, without
-        /// consuming an attempt. Chain-call fill refuses cooling
-        /// sites so a repeatedly guard-exiting callee is not
-        /// re-entered natively on every call.
+        /// Whether chain/link fill must refuse this site,
+        /// consuming one link-cooldown count per refused
+        /// attempt. Trial demotion alone does not refuse:
+        /// linked entries pay no segment-entry cost.
         pub fn cooling(&self) -> bool {
-            self.backoff.borrow().cooling()
+            self.backoff.borrow_mut().cooling()
         }
 
         /// Profitability trial counters for --jit-stats:
@@ -7840,6 +7871,23 @@ mod x64 {
     /// stack traces see exact frames. Budget (EDX) is shared
     /// across the chain; the successor label charges its own
     /// instruction on return.
+    ///
+    /// With `construct_new_target_off` set this is a chain
+    /// construct at a Construct site (round E2): the entry must be
+    /// a construct entry (see CallEntry), new.target must be the
+    /// constructor closure itself, the closure shape and its
+    /// prototype value must match the entry, and the receiver is
+    /// bump-allocated inline with the cached receiver shape
+    /// (alloc-region epoch and space checked before any state
+    /// changes, exactly like the inline-allocation sites) before
+    /// the frame push. The pushed chain word carries a construct
+    /// flag in bit 63 so the chained Ret substitutes the receiver
+    /// when the constructor returns a non-object, mirroring
+    /// execute_generic_construct for base constructors (the fill
+    /// only admits base constructors). The new.target local, when
+    /// the callee reads it, is written after the locals fill from
+    /// a stash in R14 (budget spill, restored from EDX before the
+    /// jump, so no miss path can observe the clobber).
     #[allow(clippy::too_many_arguments)]
     fn emit_chain_call(
         ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>,
@@ -7848,6 +7896,7 @@ mod x64 {
         dest_off: i32,
         function_off: i32,
         receiver_off: Option<i32>,
+        construct_new_target_off: Option<i32>,
         argv_off: i32,
         argc: i32,
         successor: dynasmrt::DynamicLabel,
@@ -7859,7 +7908,7 @@ mod x64 {
         };
         let miss = ops.new_dynamic_label();
         let slot = jit_bridge::call_slot(id, pc);
-        let entry_off = (slot * 64) as i32;
+        let entry_off = (slot * 96) as i32;
         let table_off = jit_bridge::call_table_offset();
         let epoch_off = jit_bridge::code_epoch_offset();
         let sp_off = jit_bridge::vm_sp_offset();
@@ -7896,8 +7945,36 @@ mod x64 {
             ; cmp BYTE [r8+16], closure_kind ; jne =>miss
             ; mov r8, QWORD [rax+closure_function_off]
             ; cmp QWORD [r9+8], r8 ; jne =>miss);
-        // Receiver into R11.
-        match receiver_off {
+        // Receiver into R11. A construct receiver is allocated
+        // after the stack check below; here only its guards run.
+        if let Some(new_target_off) = construct_new_target_off {
+            let named_field =
+                crate::runtime::object_value::OBJECT_NAMED_PROPERTIES_OFFSET as i32;
+            let cx_off = jit_bridge::cx_offset();
+            let gc_epoch_off = jit_bridge::gc_epoch_offset();
+            let alloc_epoch_off = jit_bridge::alloc_epoch_offset();
+            let proto_inline = ops.new_dynamic_label();
+            let proto_loaded = ops.new_dynamic_label();
+            dynasm!(ops
+                ; cmp QWORD [r9+88], 0 ; je =>miss
+                ; mov rax, QWORD [rcx+function_off]
+                ; cmp rax, QWORD [rcx+new_target_off] ; jne =>miss
+                ; mov r8, QWORD [rax]
+                ; cmp QWORD [r9+80], r8 ; jne =>miss
+                ; mov r8d, DWORD [r9+92] ; and r8d, 0xffff
+                ; test BYTE [r9+91], BYTE 2 ; jz =>proto_inline
+                ; mov rax, QWORD [rax+named_field]
+                ; mov rax, QWORD [rax+r8]
+                ; jmp =>proto_loaded
+                ; =>proto_inline
+                ; mov rax, QWORD [rax+r8]
+                ; =>proto_loaded
+                ; cmp QWORD [r9+72], rax ; jne =>miss
+                ; mov rax, QWORD [r12+cx_off]
+                ; mov rax, QWORD [rax+gc_epoch_off]
+                ; cmp QWORD [r12+alloc_epoch_off], rax ; jne =>miss);
+        } else {
+            match receiver_off {
             None => {
                 dynasm!(ops ; mov r11, QWORD [r9+24]);
             }
@@ -7925,6 +8002,7 @@ mod x64 {
                     ; mov r11, QWORD [r9+24]
                     ; =>receiver_ok);
             }
+            }
         }
         // Frame size and stack-overflow check. R10 = new frame
         // pointer, R8 = new stack pointer; nothing is written
@@ -7944,10 +8022,62 @@ mod x64 {
             ; cmp r8, QWORD [r12+limit_off] ; jb =>miss
             ; mov rax, r10 ; shr rax, BYTE 32 ; and eax, 0x1fff
             ; lea r10, [r8+rax*8]);
+        if construct_new_target_off.is_some() {
+            // Bump-allocate and initialize the receiver (shape
+            // first, then header defaults and undefined inline
+            // slots, exactly init_object_fields for the cached
+            // array-mode shape). No safepoint runs before the
+            // frame slot below roots it. R8 holds the new stack
+            // pointer from the frame check and must survive; R14
+            // is the slot counter, then stashes new.target (==
+            // the constructor closure) across the locals fill,
+            // which clobbers RCX.
+            let cur_off = jit_bridge::alloc_current_offset();
+            let limit_off = jit_bridge::alloc_limit_offset();
+            let named_off = jit_bridge::alloc_default_named_offset();
+            let array_off = jit_bridge::alloc_default_array_offset();
+            let named_field =
+                crate::runtime::object_value::OBJECT_NAMED_PROPERTIES_OFFSET as i32;
+            let array_field =
+                crate::runtime::object_value::OBJECT_ARRAY_PROPERTIES_OFFSET as i32;
+            let hash_field =
+                crate::runtime::object_value::OBJECT_HASH_CODE_OFFSET as i32;
+            let inline_base =
+                crate::runtime::object_value::OBJECT_INLINE_PROPERTIES_OFFSET as i32;
+            let slots_done = ops.new_dynamic_label();
+            let slots_loop = ops.new_dynamic_label();
+            dynasm!(ops
+                ; mov r11, QWORD [r12+cur_off]
+                ; mov eax, DWORD [r9+88] ; and eax, 0xffff
+                ; lea rax, [r11+rax]
+                ; cmp rax, QWORD [r12+limit_off] ; ja =>miss
+                ; mov QWORD [r12+cur_off], rax
+                ; mov rax, QWORD [r9+64]
+                ; mov QWORD [r11], rax
+                ; mov rax, QWORD [r12+named_off]
+                ; mov QWORD [r11+named_field], rax
+                ; mov rax, QWORD [r12+array_off]
+                ; mov QWORD [r11+array_field], rax
+                ; mov QWORD [r11+hash_field], 0
+                ; mov r14d, DWORD [r9+88] ; shr r14d, BYTE 16 ; and r14d, 0xff
+                ; test r14d, r14d ; jz =>slots_done
+                ; mov rax, QWORD undefined_bits
+                ; =>slots_loop
+                ; dec r14d
+                ; mov QWORD [r11+r14*8+inline_base], rax
+                ; jnz =>slots_loop
+                ; =>slots_done
+                ; mov r14, QWORD [rcx+function_off]);
+        }
         // Commit: header slots, then arguments. Caller slots are
         // read before the destination slot is ever written (the
         // return value lands there in the chained Ret), so dest
-        // may alias the function/receiver/argv slots.
+        // may alias the function/receiver/argv slots. A construct
+        // tags the return-value address with bit 0 (frame slots
+        // are 8-aligned): if the constructor segment exits and
+        // the VM executes the Ret, return_from_frame substitutes
+        // the receiver for a non-object return exactly like the
+        // chained Ret does.
         dynasm!(ops
             ; mov QWORD [r12+sp_off], r8
             ; mov QWORD [r10], rcx
@@ -7955,7 +8085,11 @@ mod x64 {
             ; mov rax, QWORD [rax+closure_function_off]
             ; lea rax, [rax+return_pc_disp]
             ; mov QWORD [r10+8], rax
-            ; lea rax, [rcx+dest_off]
+            ; lea rax, [rcx+dest_off]);
+        if construct_new_target_off.is_some() {
+            dynasm!(ops ; or rax, BYTE 1);
+        }
+        dynasm!(ops
             ; mov QWORD [r10+16], rax
             ; mov rax, QWORD [rcx+function_off]
             ; mov QWORD [r10+48], rax
@@ -8006,6 +8140,18 @@ mod x64 {
             ; add r8, BYTE 8
             ; dec ecx ; jnz =>regs_loop
             ; =>regs_done);
+        if construct_new_target_off.is_some() {
+            // Write the new.target local (index + 1 in the entry
+            // meta, zero when unread) after the undefined fill.
+            let no_new_target = ops.new_dynamic_label();
+            dynasm!(ops
+                ; mov rax, QWORD [r9+88] ; shr rax, BYTE 48
+                ; test eax, eax ; jz =>no_new_target
+                ; neg rax
+                ; lea r8, [r10+rax*8]
+                ; mov QWORD [r8], r14
+                ; =>no_new_target);
+        }
         // Publish the callee frame, save the caller's code id and
         // chain slot on the native stack (16 bytes per level with
         // the hardware return address, preserving helper-call
@@ -8018,7 +8164,13 @@ mod x64 {
             ; mov eax, DWORD [r13+code_id_off]
             ; mov r8d, DWORD [r13+last_slot_off]
             ; shl r8, BYTE 32
-            ; or rax, r8
+            ; or rax, r8);
+        if construct_new_target_off.is_some() {
+            // Construct flag for the chained Ret (bit 63 of the
+            // pushed chain word; code id and slot stay below it).
+            dynasm!(ops ; bts rax, 63);
+        }
+        dynasm!(ops
             ; push rax
             ; inc DWORD [r13+depth_off]
             ; mov DWORD [r13+last_slot_off], slot_imm
@@ -8039,7 +8191,11 @@ mod x64 {
     /// vm.fp/sp/published_pc and the helper result's code id), and
     /// jump to the hardware return address at the caller's
     /// successor. Falls through to the ordinary packed exit when
-    /// the chain depth is zero.
+    /// the chain depth is zero. When the pushed chain word
+    /// carries the construct flag (bit 63, below the hardware
+    /// return address at [rsp+8]) and the return value is not an
+    /// object, the receiver in the frame's this slot is the
+    /// result instead -- base-constructor construct semantics.
     fn emit_chain_return(ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>, ret_off: i32) {
         use crate::runtime::bytecode::function::{
             CLOSURE_FUNCTION_OFFSET, FUNCTION_NUM_REGISTERS_OFFSET,
@@ -8053,10 +8209,22 @@ mod x64 {
         let published_off = jit_bridge::vm_published_pc_offset();
         let closure_function_off = CLOSURE_FUNCTION_OFFSET as i32;
         let num_registers_off = FUNCTION_NUM_REGISTERS_OFFSET as i32;
+        let shape_kind = crate::runtime::HeapItemKind::Shape as i8;
+        let result_ready = ops.new_dynamic_label();
+        let use_receiver = ops.new_dynamic_label();
         dynasm!(ops
             ; cmp DWORD [r13+depth_off], 0 ; je =>ordinary
             ; mov rax, QWORD [rcx+ret_off]
+            ; test BYTE [rsp+15], BYTE -128 ; jz =>result_ready
+            ; mov r8, rax ; shr r8, BYTE 48
+            ; test r8d, r8d ; jnz =>use_receiver
+            ; mov r8, QWORD [rax]
+            ; cmp BYTE [r8+16], shape_kind ; jb =>result_ready
+            ; =>use_receiver
+            ; mov rax, QWORD [rcx+64]
+            ; =>result_ready
             ; mov r8, QWORD [rcx+16]
+            ; and r8, BYTE -8
             ; mov QWORD [r8], rax
             ; mov r8, QWORD [rcx+8]
             ; mov QWORD [r12+published_off], r8
@@ -8397,8 +8565,10 @@ mod x64 {
                 // 6 = loop register cache (RBP/RSI/RDI/R15 saved in
                 // the pinned prologue, multi-slot loop contracts);
                 // 7 = feedback word in BytecodeFunction (bytecode
-                // offset shifted by eight).
-                7,
+                // offset shifted by eight); 8 = chain construct
+                // (96-byte call-table stride, construct flag in
+                // the pushed chain word).
+                8,
                 exe.0,
                 exe.1,
             ];
@@ -12335,24 +12505,32 @@ mod x64 {
                             ; =>slow);
                     }
                     if route == Route::GeneralCall
-                        && matches!(instr.opcode(), OpCode::Call | OpCode::CallWithReceiver)
+                        && matches!(
+                            instr.opcode(),
+                            OpCode::Call | OpCode::CallWithReceiver | OpCode::Construct
+                        )
                         && tier.is_none()
                         && !collect_stats
                         && !direct_link
                         && super::chain_enabled()
+                        && (instr.opcode() != OpCode::Construct || inline_alloc_enabled())
                         && id < 0xff_ffff
                         && let Some((_, successor_pc, _)) = instructions.get(index + 1)
                         && let Some(successor) = labels.get(successor_pc)
                     {
-                        // Chain call: inline frame push + native
-                        // jump to the resident callee body on a
-                        // call-table hit; miss falls through to
+                        // Chain call/construct: inline frame push +
+                        // native jump to the resident callee body on
+                        // a call-table hit; miss falls through to
                         // the helper call below, which fills the
-                        // entry after pushing the frame itself.
+                        // entry (for construct, after the nested
+                        // dispatch completes). Construct operands:
+                        // dest, function, new_target, argv, argc.
                         let with_receiver =
                             instr.opcode() == OpCode::CallWithReceiver;
-                        let argc = instr
-                            .get_raw_operand_unsigned(if with_receiver { 4 } else { 3 });
+                        let is_construct = instr.opcode() == OpCode::Construct;
+                        let argc = instr.get_raw_operand_unsigned(
+                            if with_receiver || is_construct { 4 } else { 3 },
+                        );
                         if argc <= 8 {
                             emit_chain_call(
                                 &mut ops,
@@ -12361,7 +12539,8 @@ mod x64 {
                                 reg(0)?,
                                 reg(1)?,
                                 if with_receiver { Some(reg(2)?) } else { None },
-                                reg(if with_receiver { 3 } else { 2 })?,
+                                if is_construct { Some(reg(2)?) } else { None },
+                                reg(if with_receiver || is_construct { 3 } else { 2 })?,
                                 argc as i32,
                                 *successor,
                                 *successor_pc,

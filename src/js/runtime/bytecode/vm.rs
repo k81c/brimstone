@@ -3345,7 +3345,20 @@ impl VM {
     #[inline(always)]
     fn return_from_frame(&mut self, value: Value) -> (*const u8, bool) {
         let return_value_address = self.get_return_value_address();
-        unsafe { *return_value_address = value };
+        // A chain-construct frame (JIT inline frame push for a
+        // base constructor) tags the return-value address with
+        // bit 0; frame slots are 8-aligned so the tag is free.
+        // Construct semantics: a non-object return value yields
+        // the receiver instead. The chained Ret in generated
+        // code does the same substitution; this covers segment
+        // exits that hand the Ret to the VM.
+        let tagged = return_value_address as usize;
+        let value = if tagged & 1 != 0 && !value.is_object() {
+            self.stack_frame().receiver()
+        } else {
+            value
+        };
+        unsafe { *((tagged & !1) as *mut Value) = value };
         let is_rust_caller = self.stack_frame().is_rust_caller();
         (self.pop_stack_frame(), is_rust_caller)
     }

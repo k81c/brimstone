@@ -153,10 +153,12 @@ pub(super) fn alloc_slot(code_id: u64, pc: usize) -> usize {
     (mixed ^ (mixed >> 29)) as usize & (ALLOC_SLOTS - 1)
 }
 
-/// One chain-call cache entry for a Call/CallWithReceiver site,
-/// keyed by (caller code id, bytecode pc) packed into `key` like
-/// `IcEntry`. Generated code reads the first 56 bytes directly;
-/// keep field offsets stable. On a hit (key, code epoch, closure
+/// One chain-call cache entry for a Call/CallWithReceiver site
+/// (or a Construct site, see the construct fields below), keyed
+/// by (caller code id, bytecode pc) packed into `key` like
+/// `IcEntry`. Generated code reads the entry directly at a
+/// 96-byte stride; keep field offsets stable. On a hit (key,
+/// code epoch, closure
 /// kind, and callee function identity all match) generated code
 /// pushes the callee frame inline -- arguments, receiver, scope,
 /// constants, caches -- and jumps to `target`, the callee body's
@@ -174,6 +176,19 @@ pub(super) fn alloc_slot(code_id: u64, pc: usize) -> usize {
 /// outermost segment exits. Raw heap addresses are guarded by
 /// `epoch`: every eviction/GC-repair path bumps the code epoch,
 /// and repair/invalidate clear the table outright.
+///
+/// Construct entries (round E2) reuse the same table at Construct
+/// sites: generated code additionally guards new.target identity
+/// with the constructor closure, the closure shape
+/// (`ctor_shape`), and the prototype value at the cached location
+/// (`proto_bits`), then bump-allocates the receiver with
+/// `receiver_shape` inline before pushing the frame exactly like
+/// a chain call. `construct_meta` packs the receiver byte size
+/// (bits 0..16), inline property capacity (bits 16..24), the
+/// prototype-location external flag (bit 25), the prototype byte
+/// offset (bits 32..48), and the new.target local register index
+/// plus one (bits 48..64; zero means the callee never reads
+/// new.target). It is zero for plain call entries.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 #[repr(C)]
 pub(super) struct CallEntry {
@@ -185,6 +200,10 @@ pub(super) struct CallEntry {
     pub(super) bytecode_base: usize,
     pub(super) meta: u64,
     pub(super) code: Option<std::rc::Rc<super::super::jit::Code>>,
+    pub(super) receiver_shape: usize,
+    pub(super) proto_bits: u64,
+    pub(super) ctor_shape: usize,
+    pub(super) construct_meta: u64,
 }
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -199,6 +218,10 @@ impl Default for CallEntry {
             bytecode_base: 0,
             meta: 0,
             code: None,
+            receiver_shape: 0,
+            proto_bits: 0,
+            ctor_shape: 0,
+            construct_meta: 0,
         }
     }
 }
