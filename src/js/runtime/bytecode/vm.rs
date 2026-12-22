@@ -3423,10 +3423,12 @@ impl VM {
         // Return slice directly over the dense properties of the array
         let array_properties = self.read_register(array).as_object().array_properties();
 
-        // Return slice over populated slice of array
+        // Return slice over populated slice of array. This forces the
+        // elements kind to Elements (in place, unobservable) so the raw
+        // slots are Values.
         debug_assert!(array_properties.is_dense());
-        let dense_properties = array_properties.as_dense();
-        let slice = &dense_properties.as_slice()[..(dense_properties.len() as usize)];
+        let mut dense_properties = array_properties.as_dense();
+        let slice = dense_properties.as_value_slice();
 
         // Break the lifetime since slice is over a slice of the managed heap
         unsafe { std::mem::transmute(slice) }

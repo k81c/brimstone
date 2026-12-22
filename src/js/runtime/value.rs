@@ -676,12 +676,19 @@ impl Eq for ValueCollectionKey {}
 impl hash::Hash for ValueCollectionKey {
     fn hash<H: hash::Hasher>(&self, state: &mut H) {
         if self.0.is_number() {
-            // Make sure that -0 has the same hash as +0
-            return if self.0.is_negative_zero() {
-                Value::smi(0).as_raw_bits().hash(state);
-            } else {
-                self.0.as_raw_bits().hash(state);
-            };
+            // Hash the canonical form of the number so that equal numbers
+            // hash equally regardless of representation: -0 hashes as +0,
+            // and a non-canonical integral double (as produced by double
+            // elements-kind arrays and delayed double canonicalization)
+            // hashes as the corresponding SMI.
+            if self.0.is_smi() {
+                return self.0.as_raw_bits().hash(state);
+            }
+            let number = self.0.as_number();
+            if number == 0.0 {
+                return Value::smi(0).as_raw_bits().hash(state);
+            }
+            return Value::number(number).as_raw_bits().hash(state);
         }
 
         if self.0.is_pointer() {

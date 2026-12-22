@@ -2727,7 +2727,9 @@ mod x64 {
     /// bounds-checked unsigned against the hoisted length so
     /// negative indices miss. Result bits in RAX and R8 (the
     /// block-local element fact), stored to `dest`. Holes and
-    /// out-of-bounds branch to `miss` before any store.
+    /// out-of-bounds branch to `miss` before any store. Slots use
+    /// the Value encoding in every elements kind, so the load needs
+    /// no kind dispatch.
     fn emit_dense_hoist_elem(
         ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>,
         elem: CacheReg,
@@ -7131,6 +7133,7 @@ mod x64 {
         let true_bits = Value::bool(true).as_raw_bits() as i64;
         let false_bits = Value::bool(false).as_raw_bits() as i64;
         let tag = Value::raw_smi(0).as_raw_bits() as i64;
+        let smi_tag = (Value::raw_smi(0).as_raw_bits() >> 48) as i32;
         let charge = (plan.instrs.len() as i32).max(4);
         // Method identity guard (builtin closure function ptr).
         let method_function = fusion.method_function as i64;
@@ -7230,14 +7233,15 @@ mod x64 {
             ; cmp eax, DWORD [r10+8] ; jae =>resume
             ; mov r8, QWORD [r10+rax*8+24]
             ; mov r9, r8 ; shr r9, BYTE 48
-            ; cmp r9d, empty_tag);
+            ; cmp r9d, empty_tag ; jne >have_value
+            ; hole_elem:);
         if method.visits_holes() {
             // find/findIndex get holes as undefined.
-            dynasm!(ops ; jne >have_value
-                ; mov r8, QWORD undefined_bits
+            dynasm!(ops ; mov r8, QWORD undefined_bits
                 ; have_value:);
         } else {
-            dynasm!(ops ; je =>resume);
+            dynasm!(ops ; jmp =>resume
+                ; have_value:);
         }
         // Callback arguments. Value in R8; index SMI; src last.
         if method.is_reduce() {
@@ -7295,22 +7299,62 @@ mod x64 {
         }
         match method {
             FusionMethod::Map => {
+                // Result store validates the value against the
+                // result array's elements kind (a SMI fits every
+                // kind; a double fits Double/Elements; anything
+                // else fits only Elements), bumping the kind field
+                // inline when the value widens it. A transition is
+                // only that field write -- slots keep the Value
+                // encoding in every kind and nothing allocates or
+                // runs user code between the bump and the store --
+                // so no helper call is needed even though the
+                // callback already ran and resuming is impossible.
                 dynasm!(ops
                     ; mov rax, QWORD [rsp+32]
                     ; mov r10, QWORD [rax+16]
                     ; mov r9, QWORD [rsp+48]
                     ; mov rax, QWORD [rsp+96]
+                    ; mov r8, rax ; shr r8, BYTE 48
+                    ; cmp r8d, smi_tag ; je >map_store
+                    ; test r8d, r8d ; jz >map_nonnumber
+                    ; cmp r8d, 0x8002 ; jb >map_double_val
+                    ; cmp r8d, 0x8006 ; jbe >map_nonnumber
+                    ; map_double_val:
+                    ; cmp BYTE [r10+12], 0 ; jne >map_store
+                    ; mov DWORD [r10+12], 1
+                    ; jmp >map_store
+                    ; map_nonnumber:
+                    ; cmp BYTE [r10+12], 2 ; je >map_store
+                    ; mov DWORD [r10+12], 2
+                    ; map_store:
                     ; mov QWORD [r10+r9*8+24], rax
                     ; jmp =>next);
             }
             FusionMethod::Filter => {
+                // Same elements-kind store validation as map; the
+                // length increment happens after the store on every
+                // path.
                 dynasm!(ops
                     ; =>truthy
                     ; mov rax, QWORD [rsp+32]
                     ; mov r10, QWORD [rax+16]
                     ; mov r9, QWORD [rsp+120]
                     ; mov rax, QWORD [rsp+56]
+                    ; mov r8, rax ; shr r8, BYTE 48
+                    ; cmp r8d, smi_tag ; je >filter_store
+                    ; test r8d, r8d ; jz >filter_nonnumber
+                    ; cmp r8d, 0x8002 ; jb >filter_double_val
+                    ; cmp r8d, 0x8006 ; jbe >filter_nonnumber
+                    ; filter_double_val:
+                    ; cmp BYTE [r10+12], 0 ; jne >filter_store
+                    ; mov DWORD [r10+12], 1
+                    ; jmp >filter_store
+                    ; filter_nonnumber:
+                    ; cmp BYTE [r10+12], 2 ; je >filter_store
+                    ; mov DWORD [r10+12], 2
+                    ; filter_store:
                     ; mov QWORD [r10+r9*8+24], rax
+                    ; filter_stored:
                     ; inc DWORD [r10+8]
                     ; inc QWORD [rsp+120]
                     ; =>falsy
@@ -11235,6 +11279,7 @@ mod x64 {
                             ; mov r11, QWORD [r10+r9*8+24]
                             ; mov r8, QWORD empty_bits
                             ; cmp r11, r8 ; je =>slow
+                            ; have_elem:
                             ; inc QWORD [rax+index_off]
                             ; mov QWORD [rcx+value], r11
                             ; mov rax, QWORD false_bits
@@ -11356,7 +11401,21 @@ mod x64 {
                             ; cmp QWORD [r9+24], BYTE 0 ; jne =>slow
                             ; cmp r11, QWORD [r10+16] ; jae =>slow
                             ; mov rax, QWORD [rcx+argv]
+                            ; mov r8, rax ; shr r8, BYTE 48
+                            ; cmp r8d, smi_tag ; je >push_store
+                            ; test r8d, r8d ; jz >push_nonnumber
+                            ; cmp r8d, 0x8002 ; jb >push_double_val
+                            ; cmp r8d, 0x8006 ; jbe >push_nonnumber
+                            ; push_double_val:
+                            ; cmp BYTE [r10+12], 0 ; jne >push_store
+                            ; mov DWORD [r10+12], 1
+                            ; jmp >push_store
+                            ; push_nonnumber:
+                            ; cmp BYTE [r10+12], 2 ; je >push_store
+                            ; mov DWORD [r10+12], 2
+                            ; push_store:
                             ; mov QWORD [r10+r11*8+24], rax
+                            ; push_stored:
                             ; inc DWORD [r10+8]
                             ; lea r11d, [r11+1]
                             ; mov rax, QWORD tag ; or rax, r11
@@ -11370,6 +11429,7 @@ mod x64 {
                             ; mov rax, QWORD [r10+r11*8+24]
                             ; mov r8, QWORD empty_bits
                             ; cmp rax, r8 ; je =>slow
+                            ; pop_have:
                             ; mov DWORD [r10+8], r11d
                             ; mov QWORD [r10+r11*8+24], r8
                             ; mov QWORD [rcx+dest], rax
@@ -12037,12 +12097,36 @@ mod x64 {
                         ; mov r10, QWORD [rax+16]
                         ; mov r11, QWORD [r10]
                         ; cmp BYTE [r11+16], dense_kind ; jne =>miss_save);
+                    // Elements-kind validation, value first: a SMI
+                    // fits every kind, a double fits Double and
+                    // Elements, anything else fits only Elements. A
+                    // value that widens the kind bumps the kind
+                    // field inline before the store (a transition is
+                    // only that write; slots keep the Value encoding
+                    // in every kind and nothing allocates in
+                    // between), so type-changing stores never take
+                    // an effectful bytecode miss. All other guards
+                    // (receiver, key, denseness, bounds, hole) miss
+                    // to the generic helper exactly as before.
                     if is_append {
                         // Array literal append: index == len < cap.
                         dynasm!(ops
                             ; cmp r9d, DWORD [r10+8] ; jne =>miss_save
                             ; cmp r9, QWORD [r10+16] ; jae =>miss_save
                             ; mov rax, QWORD [rcx+value]
+                            ; mov r11, rax ; shr r11, BYTE 48
+                            ; cmp r11d, smi_tag ; je >append_store
+                            ; test r11d, r11d ; jz >append_nonnumber
+                            ; cmp r11d, 0x8002 ; jb >append_double_val
+                            ; cmp r11d, 0x8006 ; jbe >append_nonnumber
+                            ; append_double_val:
+                            ; cmp BYTE [r10+12], 0 ; jne >append_store
+                            ; mov DWORD [r10+12], 1
+                            ; jmp >append_store
+                            ; append_nonnumber:
+                            ; cmp BYTE [r10+12], 2 ; je >append_store
+                            ; mov DWORD [r10+12], 2
+                            ; append_store:
                             ; mov QWORD [r10+r9*8+24], rax
                             ; inc DWORD [r10+8]
                             ; jmp =>labels[&successor_pc]);
@@ -12053,6 +12137,19 @@ mod x64 {
                             ; mov r11, QWORD empty_bits
                             ; cmp rax, r11 ; je =>miss_save
                             ; mov rax, QWORD [rcx+value]
+                            ; mov r11, rax ; shr r11, BYTE 48
+                            ; cmp r11d, smi_tag ; je >store_store
+                            ; test r11d, r11d ; jz >store_nonnumber
+                            ; cmp r11d, 0x8002 ; jb >store_double_val
+                            ; cmp r11d, 0x8006 ; jbe >store_nonnumber
+                            ; store_double_val:
+                            ; cmp BYTE [r10+12], 0 ; jne >store_store
+                            ; mov DWORD [r10+12], 1
+                            ; jmp >store_store
+                            ; store_nonnumber:
+                            ; cmp BYTE [r10+12], 2 ; je >store_store
+                            ; mov DWORD [r10+12], 2
+                            ; store_store:
                             ; mov QWORD [r10+r9*8+24], rax
                             ; jmp =>labels[&successor_pc]);
                     }

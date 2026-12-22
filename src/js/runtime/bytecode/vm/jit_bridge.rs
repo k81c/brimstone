@@ -4719,6 +4719,16 @@ fn fusion_prepare(
         return 0;
     }
     let length = object.array_properties_length();
+    // The result array adopts the source elements kind: callback
+    // results usually have the same numeric shape as the source, and
+    // adopting up front avoids a transition scan over the preset
+    // holes on the first store. A wider result still transitions
+    // through the result-store helper.
+    let source_kind = object
+        .array_properties()
+        .as_dense_opt()
+        .map(|dense| dense.elements_kind())
+        .unwrap_or(crate::runtime::array_properties::ElementsKind::Elements);
     // Root thisArg across result allocation and write it back
     // below: driver state[7] is not a GC root, so a collection
     // here would otherwise leave it stale. Receiver/callback
@@ -4732,6 +4742,9 @@ fn fusion_prepare(
             let Ok(result_array) = array_create(cx, u64::from(length), None) else {
                 return 0;
             };
+            if let Some(mut dense) = result_array.as_object().array_properties().as_dense_opt() {
+                dense.set_fresh_kind(source_kind);
+            }
             (result_array.as_object().as_value().as_raw_bits(), 0)
         }
         FusionMethod::Filter => {
@@ -4740,6 +4753,9 @@ fn fusion_prepare(
             else {
                 return 0;
             };
+            if let Some(mut dense) = result_array.as_object().array_properties().as_dense_opt() {
+                dense.set_fresh_kind(source_kind);
+            }
             (result_array.as_object().as_value().as_raw_bits(), 0)
         }
         FusionMethod::Reduce | FusionMethod::ReduceRight => {
@@ -7482,6 +7498,11 @@ fn jit_regexp_op_inner(
             let array =
                 crate::runtime::array_object::array_create(cx, ranges.len() as u64, None)
                     .ok()?;
+            if let Some(mut dense) = array.as_object().array_properties().as_dense_opt() {
+                dense.set_fresh_kind(
+                    crate::runtime::array_properties::ElementsKind::Elements,
+                );
+            }
             // Root the result across substring allocations; the
             // dense storage is re-fetched per element because a
             // substring allocation may GC and move it.
@@ -8454,6 +8475,7 @@ fn jit_split_op(
         let receiver_handle = receiver.to_handle(cx);
         let array = array_create(cx, 1, None).ok()?;
         let mut dense = array.as_object().array_properties().as_dense_opt()?;
+        dense.set_fresh_kind(crate::runtime::array_properties::ElementsKind::Elements);
         dense.set_unchecked(0, *receiver_handle.as_string().as_value());
         return Some(*array.as_object().as_value());
     }
@@ -8507,6 +8529,9 @@ fn jit_split_op(
         jit_split_scan(text.as_two_byte_slice(), &sep_units, limit, &mut pieces);
     }
     let array = array_create(cx, pieces.len() as u64, None).ok()?;
+    if let Some(mut dense) = array.as_object().array_properties().as_dense_opt() {
+        dense.set_fresh_kind(crate::runtime::array_properties::ElementsKind::Elements);
+    }
     for (index, &(start, end)) in pieces.iter().enumerate() {
         let value = if start == end {
             *cx.names.empty_string().as_string().as_value()
@@ -8574,11 +8599,13 @@ fn jit_join_op(
         Static(&'static str),
         Empty,
     }
-    let elements = &dense.as_slice()[..length as usize];
     let mut segments: Vec<Segment> = Vec::with_capacity(length as usize);
     let mut total: u64 = u64::from(separator.len()) * u64::from(length - 1);
     let mut two_byte = separator.width() == StringWidth::TwoByte;
-    for &element in elements {
+    for index in 0..length {
+        // Nothing allocates in this loop, so the dense pointer stays
+        // valid.
+        let element = dense.get_unchecked(index);
         let segment = if element.is_nullish() {
             Segment::Empty
         } else if element.is_string() {
@@ -8693,6 +8720,9 @@ fn jit_object_own_op(vm: &mut VM, arg: Value, op: usize) -> Option<Value> {
         ));
     }
     let array = array_create(cx, entries.len() as u64, None).ok()?;
+    if let Some(mut dense) = array.as_object().array_properties().as_dense_opt() {
+        dense.set_fresh_kind(crate::runtime::array_properties::ElementsKind::Elements);
+    }
     for (index, (key, value)) in entries.into_iter().enumerate() {
         let element = match op {
             3 => *value,
@@ -8700,6 +8730,8 @@ fn jit_object_own_op(vm: &mut VM, arg: Value, op: usize) -> Option<Value> {
             _ => {
                 let pair = array_create(cx, 2, None).ok()?;
                 let mut pair_dense = pair.as_object().array_properties().as_dense_opt()?;
+                pair_dense
+                    .set_fresh_kind(crate::runtime::array_properties::ElementsKind::Elements);
                 pair_dense.set_unchecked(0, *key);
                 pair_dense.set_unchecked(1, *value);
                 *pair.as_object().as_value()

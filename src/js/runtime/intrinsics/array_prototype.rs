@@ -1,10 +1,10 @@
 use std::cmp::Ordering;
 
 use crate::{
-    common::numeric::MAX_SAFE_INTEGER_U64,
+    common::{numeric::MAX_SAFE_INTEGER_U64, string::StringWidth},
     intrinsic_methods, must, must_a,
     runtime::{
-        Arguments, Context, EvalResult, Handle, PropertyFlags, Value,
+        Arguments, Context, EvalResult, Handle, HeapPtr, PropertyFlags, Value,
         abstract_operations::{
             call, call_object, create_data_property_or_throw, delete_property_or_throw,
             has_property, invoke, length_of_array_like, set,
@@ -14,7 +14,7 @@ use crate::{
             ArrayCreateShape, array_create, array_create_in_realm, array_species_create,
             create_dense_data_property, is_fast_dense_array,
         },
-        array_properties::MAX_DENSE_ARRAY_LENGTH,
+        array_properties::{DenseArrayProperties, ElementsKind, MAX_DENSE_ARRAY_LENGTH},
         error::{range_error, type_error},
         get,
         intrinsic_builder::IntrinsicBuilder,
@@ -28,10 +28,10 @@ use crate::{
         property::Property,
         property_key::PropertyKey,
         realm::Realm,
-        string_value::StringValue,
+        string_value::{FlatString, StringValue},
         to_string,
         type_utilities::{
-            is_array, is_callable, is_less_than, is_strictly_equal,
+            is_array, is_callable, is_less_than, is_strictly_equal, number_to_string,
             resolve_relative_index_argument, same_value_zero, to_boolean, to_integer_or_infinity,
             to_number, to_object,
         },
@@ -250,6 +250,14 @@ impl ArrayPrototype {
 
         let mut count = count as u64;
 
+        // Fast path: raw slot copy on a fast dense array. Holes copy
+        // as holes (deleting the target), which the raw copy does
+        // exactly; the prototype chain cannot intercept either side.
+        if let Some(mut dense) = fast_dense_properties(*object, length) {
+            dense.copy_within(from_index as u32, to_index as u32, count as u32);
+            return Ok(object.as_value());
+        }
+
         // Property keys are shared between iterations
         let mut from_key = PropertyKey::uninit().to_handle(cx);
         let mut to_key = PropertyKey::uninit().to_handle(cx);
@@ -356,6 +364,11 @@ impl ArrayPrototype {
         } else {
             length
         };
+
+        if let Some(mut dense) = fast_dense_properties(*object, length) {
+            dense.fill_range(start_index as u32, end_index as u32, *value);
+            return Ok(object.as_value());
+        }
 
         // Property key is shared between iterations
         let mut key = PropertyKey::uninit().to_handle(cx);
@@ -689,6 +702,14 @@ impl ArrayPrototype {
         let n_arg = arguments.get(cx, 1);
         let start_index = resolve_relative_index_argument(cx, n_arg, length)?;
 
+        if let Some(dense) = fast_dense_properties(*object, length) {
+            if let Some(found) =
+                dense_search(dense, *search_element, start_index, length, true, false)
+            {
+                return Ok(cx.bool(found.is_some()));
+            }
+        }
+
         // Property key is shared between iterations
         let mut key = PropertyKey::uninit().to_handle(cx);
 
@@ -719,6 +740,17 @@ impl ArrayPrototype {
         let n_arg = arguments.get(cx, 1);
         let start_index = resolve_relative_index_argument(cx, n_arg, length)?;
 
+        if let Some(dense) = fast_dense_properties(*object, length) {
+            if let Some(found) =
+                dense_search(dense, *search_element, start_index, length, false, false)
+            {
+                return Ok(match found {
+                    Some(index) => cx.number(index),
+                    None => cx.negative_one(),
+                });
+            }
+        }
+
         // Property key is shared between iterations
         let mut key = PropertyKey::uninit().to_handle(cx);
 
@@ -747,6 +779,35 @@ impl ArrayPrototype {
         } else {
             to_string(cx, separator)?
         };
+
+        // Fast path: numeric dense array with a flat one-byte
+        // separator. Number formatting is ASCII, holes are empty
+        // segments, and nothing can run user code.
+        if let Some(dense) = fast_dense_properties(*object, length) {
+            if dense.elements_kind() != ElementsKind::Elements {
+                if let Some(separator_flat) = (*separator).as_flat_if_available() {
+                    if separator_flat.width() == StringWidth::OneByte {
+                        let separator_bytes = separator_flat.as_one_byte_slice().to_vec();
+                        let mut buf = Vec::new();
+                        for (index, &slot) in dense.raw_slots().iter().enumerate() {
+                            if index > 0 {
+                                buf.extend_from_slice(&separator_bytes);
+                            }
+                            let element = Value::from_raw_bits(slot);
+                            if element.is_smi() {
+                                buf.extend_from_slice(element.as_smi().to_string().as_bytes());
+                            } else if !element.is_empty() {
+                                buf.extend_from_slice(
+                                    number_to_string(element.as_number()).as_bytes(),
+                                );
+                            }
+                        }
+                        let joined = FlatString::from_one_byte_slice(cx, &buf)?;
+                        return Ok(joined.as_string().to_handle().as_value());
+                    }
+                }
+            }
+        }
 
         let mut joined = cx.names.empty_string().as_string();
 
@@ -810,6 +871,17 @@ impl ArrayPrototype {
         } else {
             length - 1
         };
+
+        if let Some(dense) = fast_dense_properties(*object, length) {
+            if let Some(found) =
+                dense_search(dense, *search_element, 0, start_index + 1, false, true)
+            {
+                return Ok(match found {
+                    Some(index) => cx.number(index),
+                    None => cx.negative_one(),
+                });
+            }
+        }
 
         // Property key is shared between iterations
         let mut key = PropertyKey::uninit().to_handle(cx);
@@ -1124,6 +1196,11 @@ impl ArrayPrototype {
         let object = to_object(cx, this_value)?;
         let length = length_of_array_like(cx, object)?;
 
+        if let Some(mut dense) = fast_dense_properties(*object, length) {
+            dense.reverse_slots();
+            return Ok(object.as_value());
+        }
+
         let middle = length / 2;
         let mut lower = 0;
         // Safe to wrap as this only occurs when length is 0 and loop will be skipped
@@ -1272,9 +1349,12 @@ impl ArrayPrototype {
         let start_index = start_index as u32;
         let count = count as u32;
 
-        // Copy the sliced elements to the result array, excluding holes
+        // Copy the sliced elements to the result array, excluding holes.
+        // The result adopts the source elements kind so the copy never
+        // pays a transition scan over its preset holes.
         let source_properties = source.array_properties().as_dense();
         let mut result_properties = result_array.array_properties().as_dense();
+        result_properties.adopt_fresh_kind(source_properties.elements_kind());
         for i in 0..count {
             let value = source_properties.get_unchecked(start_index + i);
             if !value.is_empty() {
@@ -1365,6 +1445,23 @@ impl ArrayPrototype {
 
         let object = to_object(cx, this_value)?;
         let length = length_of_array_like(cx, object)?;
+
+        // Fast path: default (string) sort of a numeric dense array.
+        // Precompute each element's string once and stable-sort by
+        // it, instead of reconverting on every comparison. Holes
+        // move to the tail; undefined cannot occur in a numeric kind.
+        if compare_function_arg.is_undefined() {
+            if let Some(mut dense) = fast_dense_properties(*object, length) {
+                if dense.elements_kind() != ElementsKind::Elements {
+                    let sorted = sorted_numeric_slots(dense);
+                    let hole = Value::empty().as_raw_bits();
+                    let slots = dense.raw_slots_mut();
+                    slots[..sorted.len()].copy_from_slice(&sorted);
+                    slots[sorted.len()..].fill(hole);
+                    return Ok(object.as_value());
+                }
+            }
+        }
 
         let sorted_values = sort_indexed_properties::<IGNORE_HOLES, REGULAR_ARRAY>(
             cx,
@@ -1487,9 +1584,11 @@ impl ArrayPrototype {
         let insert_count = splice_arguments.insert_count as u32;
         let delete_count = delete_count as u32;
 
-        // Move deleted elements to the result array, excluding holes
+        // Move deleted elements to the result array, excluding holes.
+        // The result adopts the source elements kind (see slice).
         let source_properties = object.array_properties().as_dense();
         let mut result_properties = result_array.array_properties().as_dense();
+        result_properties.adopt_fresh_kind(source_properties.elements_kind());
         for i in 0..delete_count {
             let value = source_properties.get_unchecked(start_index + i);
             if !value.is_empty() {
@@ -1643,6 +1742,28 @@ impl ArrayPrototype {
         let object = to_object(cx, this_value)?;
         let length = length_of_array_like(cx, object)?;
 
+        // Fast path: hole-free fast dense array copies raw slots in
+        // reverse and adopts the source kind. With holes the result
+        // must contain undefined instead, so stay generic.
+        if let Some(dense) = fast_dense_properties(*object, length) {
+            if dense.count_non_hole() == length as usize {
+                let kind = dense.elements_kind();
+                let array = array_create(cx, length, None)?;
+                // Re-fetch after allocation (the source may have moved).
+                if let (Some(dense), Some(mut result)) = (
+                    fast_dense_properties(*object, length),
+                    array.as_object().array_properties().as_dense_opt(),
+                ) {
+                    if result.len() as u64 == length {
+                        result.set_fresh_kind(kind);
+                        result.raw_slots_mut().copy_from_slice(dense.raw_slots());
+                        result.reverse_slots();
+                        return Ok(array.as_value());
+                    }
+                }
+            }
+        }
+
         let array = array_create(cx, length, None)?;
 
         // Key is shared between iterations
@@ -1668,6 +1789,35 @@ impl ArrayPrototype {
 
         let object = to_object(cx, this_value)?;
         let length = length_of_array_like(cx, object)?;
+
+        // Fast path: default sort of a numeric dense array, as in
+        // sort. Holes become trailing undefined in the result, which
+        // forces the Elements kind when any hole is present.
+        if compare_function_arg.is_undefined() {
+            if let Some(dense) = fast_dense_properties(*object, length) {
+                if dense.elements_kind() != ElementsKind::Elements {
+                    let kind = dense.elements_kind();
+                    let sorted = sorted_numeric_slots(dense);
+                    let sorted_array = array_create(cx, length, None)?;
+                    if let Some(mut result) =
+                        sorted_array.as_object().array_properties().as_dense_opt()
+                    {
+                        if result.len() as u64 == length {
+                            if sorted.len() as u64 == length {
+                                result.set_fresh_kind(kind);
+                            } else {
+                                result.set_fresh_kind(ElementsKind::Elements);
+                            }
+                            let undefined = Value::undefined().as_raw_bits();
+                            let slots = result.raw_slots_mut();
+                            slots[..sorted.len()].copy_from_slice(&sorted);
+                            slots[sorted.len()..].fill(undefined);
+                            return Ok(sorted_array.as_value());
+                        }
+                    }
+                }
+            }
+        }
 
         let sorted_array = array_create(cx, length, None)?;
 
@@ -1902,6 +2052,115 @@ pub const TYPED_ARRAY: bool = true;
 pub const REGULAR_ARRAY: bool = false;
 
 /// SortIndexedProperties (https://tc39.es/ecma262/#sec-sortindexedproperties)
+/// Dense properties of a fast dense array whose dense length still
+/// matches the length snapshot read by the caller. The prototype
+/// chain cannot intercept indexed reads/writes (see
+/// `is_fast_dense_array`), so kernels may scan and rewrite raw slots
+/// directly. Returns None for anything else, including frozen/sealed
+/// arrays and arrays whose length changed during argument conversion.
+fn fast_dense_properties(
+    object: HeapPtr<ObjectValue>,
+    length: u64,
+) -> Option<HeapPtr<DenseArrayProperties>> {
+    if !is_fast_dense_array(object) {
+        return None;
+    }
+    let dense = object.array_properties().as_dense_opt()?;
+    if dense.len() as u64 != length {
+        return None;
+    }
+    Some(dense)
+}
+
+/// Non-hole slots of a numeric (Smi/Double kind) dense array, stable
+/// sorted by their default-sort string conversion. The strings are
+/// computed once per element instead of once per comparison.
+fn sorted_numeric_slots(dense: HeapPtr<DenseArrayProperties>) -> Vec<u64> {
+    let empty = Value::empty().as_raw_bits();
+    let mut keyed: Vec<(String, u64)> = dense
+        .raw_slots()
+        .iter()
+        .filter(|&&slot| slot != empty)
+        .map(|&slot| {
+            let value = Value::from_raw_bits(slot);
+            let text = if value.is_smi() {
+                value.as_smi().to_string()
+            } else {
+                number_to_string(value.as_number())
+            };
+            (text, slot)
+        })
+        .collect();
+    // Vec::sort_by is stable, matching the spec's sort stability.
+    // Number strings are ASCII, so byte order is code-unit order.
+    keyed.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    keyed.into_iter().map(|(_, slot)| slot).collect()
+}
+
+/// Scan dense slots in `[start, end)` for `search`. Returns
+/// `Some(Some(index))` / `Some(None)` when the scan decides the
+/// result, or `None` to fall back to the generic path (search values
+/// whose equality is not decidable from raw slots: strings, objects,
+/// symbols, bigints). `same_value_zero` selects includes semantics
+/// (NaN matches, holes read as undefined) over strict equality
+/// (indexOf/lastIndexOf: NaN never matches, holes are skipped).
+fn dense_search(
+    dense: HeapPtr<DenseArrayProperties>,
+    search: Value,
+    start: u64,
+    end: u64,
+    same_value_zero: bool,
+    reverse: bool,
+) -> Option<Option<u64>> {
+    if !search.is_number()
+        && !search.is_bool()
+        && !search.is_null()
+        && !search.is_undefined()
+    {
+        return None;
+    }
+
+    let empty = Value::empty().as_raw_bits();
+    let undefined = Value::undefined().as_raw_bits();
+    let search_number = if search.is_number() {
+        Some(search.as_number())
+    } else {
+        None
+    };
+    let slots = dense.raw_slots();
+
+    let matches = |slot: u64| -> bool {
+        if slot == empty {
+            return same_value_zero && search.is_undefined();
+        }
+        if let Some(search_number) = search_number {
+            let element = Value::from_raw_bits(slot);
+            if !element.is_number() {
+                return false;
+            }
+            let element_number = element.as_number();
+            element_number == search_number
+                || (same_value_zero && element_number.is_nan() && search_number.is_nan())
+        } else {
+            slot == search.as_raw_bits()
+                || (same_value_zero && slot == undefined && search.is_undefined())
+        }
+    };
+
+    if reverse {
+        (start..end)
+            .rev()
+            .find(|&index| matches(slots[index as usize]))
+            .map(Some)
+            .or(Some(None))
+    } else {
+        (start..end)
+            .find(|&index| matches(slots[index as usize]))
+            .map(Some)
+            .or(Some(None))
+    }
+}
+
 pub fn sort_indexed_properties<const IGNORE_HOLES: bool, const IS_TYPED_ARRAY: bool>(
     cx: Context,
     object: Handle<ObjectValue>,

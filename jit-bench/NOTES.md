@@ -2238,3 +2238,100 @@ Remaining: loop plans with side effects (needs committed
 refill), CallArg with helper/builtin/arg-prop sub-plans or
 multiple callback calls, mutual plans with arg-props,
 megamorphic (>4) plan sets, register-cached plan loops.
+
+## Round D1 integrated: elements-kind lattice (2026-12-22, local unpushed)
+
+Survey item 8. Dense arrays carry an elements kind in the former
+padding word at +12 of DenseArrayProperties (header size unchanged):
+Smi (0) -> Double (1) -> Elements (2), one-way only. Empty arrays
+adopt the first stored value's kind; fusion map/filter results and
+slice/splice results adopt the source kind; split/regex-match/
+object-own-op results adopt Elements. GC visit_pointers skips
+Smi/Double slots entirely.
+
+Encoding decision (measured, deviates from the survey sketch):
+slots are eight bytes in every kind and keep the Value encoding
+(tagged SMI payload in the low 32 bits; double = negated f64 bits;
+hole = empty in all kinds). The kind is a guarantee about element
+types, not a different slot format. Two alternatives were built
+and measured interleaved vs parent 06d20a8f first:
+- Raw payload slots (sign-extended i32 / raw f64 bits, sentinel
+  holes): every generated-code load needed kind dispatch + decode.
+  Numeric kernels regressed 10-39% (smiMap 1.22x, dblMap 1.39x,
+  dblLiteral 1.33x, smiStore 1.10x); bench TOTAL 1.03x, realworld
+  1.01-1.04x. Rejected.
+- Value-encoded slots with strict double kind (SMI stores convert
+  to double encoding): loads back to parent speed, but store-side
+  kind dispatch still taxed dblMap 1.43x, dblStore 1.18x.
+Final form relaxes Double to "all numbers, SMI slots allowed", so
+a SMI store fits every kind and generated-code stores validate
+value-first (SMI: tag check only; double: classification + kind;
+other: kind == Elements), bumping the kind field inline before the
+store instead of taking an effectful miss. A transition is only
+that field write: it never allocates and never rewrites slots, and
+nothing runs between the bump and the store, so no helper call is
+needed on any store path (push, append, existing-element store,
+fusion map/filter result store). Result arrays created by
+array_create adopt their kind with a direct field write
+(set_fresh_kind); only species results (slice/splice) pay the
+has_non_hole scan (adopt_fresh_kind). An earlier form scanned and
+refilled holes on every fusion/split result, which taxed arrayMap
+1.46x and stringProcess 1.23x; removing it brought both to ~1.00x. Memory is NOT halved for SMI arrays (no 4-byte
+packing; that would make transitions reallocating and every store
+path, including fusion result store, would need GC-rooted realloc
+handling). ValueCollectionKey hashing now canonicalizes numbers so
+an integral double element equals the SMI Map/Set key (incl. -0).
+
+Store tax that remains (baseline JIT store was one mov; final
+interleaved best-of-3 vs parent 06d20a8f, checksums equal):
+smiStore 1.05x, dblStore 1.10x, smiMap 1.03x, dblMap 1.04x,
+smiLiteral 1.17x, dblLiteral 1.24x; loads flat (arraySum 1.00x,
+smiSum 1.02x, forOf ~1.01-1.04x), smiPushPop 0.98x. Bench TOTAL
+jit 276 -> 276 (1.000x), arrayMap 12 -> 13; realworld TOTAL
+1126 -> 1156 (1.027x) in that window but 1153 -> 1148 (0.996x)
+on a best-of-5 rerun (stringProcess is bimodal/noisy: parent
+105-124ms across runs; best-of-5 parent 105, new 107);
+arrayPipeline 39 -> 40, sortObjects 146 -> 149-150. Interp bench
+TOTAL 1962 -> 1932 (0.985x, no regression). Explicit GC over a
+live 1M-element SMI array (gc.run() x100): 106 -> 50ms (0.47x)
+from the visit skip.
+
+Kernel fast paths the kind guarantee enables (VM builtins, interp
++ JIT, fast-dense + length-snapshot guarded; frozen/sealed/species
+fall back to generic): default sort/toSorted for numeric kinds
+(precompute number strings once, stable sort by bytes, holes to
+tail / undefined tail), reverse/toReversed raw slot copy,
+indexOf/includes/lastIndexOf raw scan (NaN/-0/hole rules per
+SameValueZero vs strict; string/object search stays generic),
+join for numeric kinds with flat one-byte separator, fill and
+copyWithin raw. Micro vs parent: smiSortDefault 1659 -> 126
+(0.076x), dblSortDefault 2854 -> 210, smiReverse 475 -> 17,
+smiIndexOf 636 -> 40, dblIncludes 392 -> 47, smiFill 1265 -> 8,
+smiCopyWithin 960 -> 5; sort-with-comparator kernels also gain
+via their reverse() setup (0.54x). Join flat under JIT (the JIT
+join op was already fast); the builtin path helps interp.
+
+Tests: 126/126 JIT integration (125 + elements_kind_lattice) +
+24/24 core JIT unit. An extra strict-mode edge script (non-writable
+and accessor elements vs fill/reverse/sort/copyWithin, sealed
+holes, non-writable length, proto-filled search/join/reverse,
+-0/+0 sort stability, subclass toSorted/toReversed, search-value
+types, separator/fromIndex mutation, species with preinstalled
+elements, frozen reads) matches Node exactly under interp, --jit,
+and --jit-gc-stress. Caution learned: dynasm local labels are
+forward-only; a backward `jmp >label` silently fails assembly and
+the function falls back to interp with correct results -- always
+sanity-check bench TOTAL after emission-layout changes. micro/elements_kind_correct.js (transitions,
+extremes, -0/NaN/Infinity, holes in every kind, length grow/
+shrink, sort/iterator/spread/varargs/fusion, Map/Set numeric keys,
+frozen/sealed/defineProperty, species, proto hole fill, kernel
+fast paths incl. frozen sort throw) ok under interp, --jit,
+--jit-gc-stress, --jit-direct-gc-stress; all *_correct micros ok
+under --jit and --jit-gc-stress. Windows msvc type-check passes
+incl. tests (link/runtime unverified).
+
+Remaining: 4-byte packed SMI slots (needs reallocating
+transitions), kind-specialized fusion driver loops / proven-number
+result fact to remove the store classification, flat() raw copy,
+comparator sort gather/writeback already dense-aware via
+get_unchecked/set_unchecked.

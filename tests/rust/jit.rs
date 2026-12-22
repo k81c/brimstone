@@ -8247,3 +8247,140 @@ fn inline_bump_allocation_shapes_and_gc() {
         },
     );
 }
+
+#[test]
+fn elements_kind_lattice() {
+    // PACKED_SMI -> PACKED_DOUBLE -> PACKED_ELEMENTS one-way
+    // transitions with holes, -0/NaN, length/species/frozen
+    // semantics, kernel fast paths (default sort, reverse, search,
+    // join, fill, copyWithin), and GC tracing that must not treat
+    // numeric slots as pointers. Run interp, JIT, and JIT GC-stress.
+    let script = r##"
+        function check(name, cond) {
+            if (!cond) throw Error("elements kind: " + name);
+        }
+        function eqArr(name, a, b) {
+            check(name + " length", a.length === b.length);
+            for (let i = 0; i < b.length; i++) {
+                check(name + " has " + i, (i in a) === (i in b));
+                if (i in b) check(name + " [" + i + "]", Object.is(a[i], b[i]));
+            }
+        }
+        function exercise(n) {
+            let s = 0;
+            for (let r = 0; r < n; r++) {
+                const smi = [];
+                for (let i = 0; i < 64; i++) smi.push(i - 32);
+                const dbl = smi.map(x => x * 1.5);
+                const mixed = dbl.filter(x => x % 3 === 0);
+                smi[0] = 0.5; // SMI -> double
+                dbl.push("x"); // double -> elements
+                s += smi[63] + dbl[64].length + mixed.length;
+                const lit = [1, 2, 3, 4, 5, 6, 7, 8];
+                for (let i = 0; i < lit.length; i++) lit[i] = lit[i] * 2;
+                s += lit[7];
+                const dlit = [1.5, 2.5, 3.5];
+                dlit[0] = 10;
+                s += dlit[0];
+            }
+            return s;
+        }
+        check("exercise", exercise(2000) === exercise(2000));
+
+        const a = [1, 2, 3];
+        a.push(4); a[0] = -2147483648; a[1] = 2147483647;
+        eqArr("smi extremes", a, [-2147483648, 2147483647, 3, 4]);
+        a.push(1.5);
+        a[2] = 2.0; a.push(-0); a.push(NaN); a.push(Infinity);
+        check("double -0", Object.is(a[5], -0));
+        check("double NaN", Number.isNaN(a[6]));
+        a.push("x");
+        eqArr("to elements", a,
+            [-2147483648, 2147483647, 2, 4, 1.5, -0, NaN, Infinity, "x"]);
+
+        const h = [1, , 3.5, , 5];
+        eqArr("holes", h, [1, , 3.5, , 5]);
+        h.length = 8;
+        check("grow length", h.length === 8 && h[4] === 5 && !(7 in h));
+        h.length = 2;
+        eqArr("shrink", h, [1, ,]);
+        check("pop hole", [1, ,].pop() === undefined);
+        check("includes hole", [,].includes(undefined) === true);
+        check("indexOf hole", [,].indexOf(undefined) === -1);
+        check("indexOf NaN", [1, NaN].indexOf(NaN) === -1);
+        check("includes NaN", [1, NaN].includes(NaN) === true);
+        check("indexOf -0", [-0].indexOf(0) === 0);
+
+        const sorted = [10, 9, 80, 100, 2];
+        sorted.sort();
+        eqArr("sort default", sorted, [10, 100, 2, 80, 9]);
+        const dsorted = [1.5, 10.25, 2.5, -0, 0, NaN, Infinity, -Infinity];
+        dsorted.sort();
+        check("sort double", dsorted.map(String).join("|") ===
+            "-Infinity|0|0|1.5|10.25|2.5|Infinity|NaN");
+        const hs = [3, , 1, , 2];
+        hs.sort();
+        check("sort holes", hs[0] === 1 && hs[2] === 3 && !(3 in hs) && !(4 in hs));
+        eqArr("toSorted holes", [3, , 1].toSorted(), [1, 3, undefined]);
+        const rev = [1, , 3];
+        rev.reverse();
+        check("reverse holes", rev[0] === 3 && !(1 in rev) && rev[2] === 1);
+        eqArr("toReversed holes", [1, , 3].toReversed(), [3, undefined, 1]);
+        check("join", [1, , 3.5].join("-") === "1--3.5");
+        const filled = [1, 2, 3];
+        filled.fill(0.5, 1);
+        eqArr("fill transition", filled, [1, 0.5, 0.5]);
+        const cw = [1, 2, 3, 4];
+        cw.copyWithin(1, 0, 3);
+        eqArr("copyWithin", cw, [1, 1, 2, 3]);
+
+        class Sub extends Array {}
+        const sub = new Sub(1, 2, 3);
+        const mapped = sub.map(x => x * 2);
+        check("species", mapped instanceof Sub && mapped[2] === 6);
+        const sliced = sub.slice(1);
+        check("species slice", sliced instanceof Sub && sliced[0] === 2);
+
+        const frozen = Object.freeze([3, 1, 2]);
+        check("frozen indexOf", frozen.indexOf(1) === 1);
+        let threw = false;
+        try { frozen.sort(); } catch (e) { threw = e instanceof TypeError; }
+        check("frozen sort throws", threw);
+
+        const map = new Map();
+        map.set(2, "smi");
+        check("map integral double key", map.get(2.0) === "smi");
+        const dblArr = [2.5, 3.5];
+        dblArr[0] = 2;
+        check("map key from double array", map.get(dblArr[0]) === "smi");
+        check("set -0", new Set([-0]).has(0));
+
+        // Live numeric arrays across allocation churn: GC must skip
+        // SMI/double slots and still trace elements-kind pointers.
+        const liveSmi = [];
+        const liveDbl = [];
+        const liveObj = [];
+        for (let i = 0; i < 1000; i++) {
+            liveSmi.push(i);
+            liveDbl.push(i + 0.5);
+            liveObj.push({ v: i });
+        }
+        let churn = 0;
+        for (let i = 0; i < 20000; i++) {
+            const t = [i, i + 0.5, { v: i }, "s" + i];
+            churn += t[0] + t[2].v;
+        }
+        check("live smi", liveSmi[999] === 999);
+        check("live dbl", liveDbl[999] === 999.5);
+        check("live obj", liveObj[999].v === 999);
+        check("churn", churn > 0);
+    "##;
+    run(script, false, false);
+    run(script, true, false);
+    with_test_context(
+        OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(true),
+        |mut cx| {
+            eval_checked(cx, script);
+        },
+    );
+}
