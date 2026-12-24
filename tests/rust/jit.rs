@@ -8615,3 +8615,39 @@ fn builtin_plan_get_does_not_pop_array() {
         );
     });
 }
+
+#[test]
+fn dynamic_store_miss_inside_nested_dispatch_is_not_dropped() {
+    // Regression (V8 Web Tooling Benchmark prepack/lebab): a
+    // dynamic string-key store whose transition needs external
+    // array growth misses to the effectful helper. When the
+    // segment runs inside a nested dispatch (constructor reached
+    // through a call helper from an OSR-compiled caller loop),
+    // the helper returns PreflightMiss without executing; the
+    // StoreMiss exit must retry at the store pc instead of
+    // resuming at the successor, or the store is silently lost.
+    with_test_context(OptionsBuilder::new().jit(true).jit_stats(false), |cx| {
+        eval_checked(
+            cx,
+            r#"
+            const names = ["a","b","c","d","e","f","g","h"];
+            class C {
+                constructor() { this.setup(); }
+                setup() {
+                    for (let p of names) this[p + "_binding"] = p;
+                }
+            }
+            let s = 0;
+            for (let i = 0; i < 200; i++) {
+                const o = new C();
+                if (Object.keys(o).length !== 8)
+                    throw Error("keys " + i + " " + Object.keys(o).join(","));
+                if (o.e_binding !== "e" || o.h_binding !== "h")
+                    throw Error("values " + i);
+                s += Object.keys(o).length;
+            }
+            if (s !== 1600) throw Error("sum " + s);
+            "#,
+        );
+    });
+}
