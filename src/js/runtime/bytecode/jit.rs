@@ -8191,7 +8191,12 @@ mod x64 {
     /// vm.fp/sp/published_pc and the helper result's code id), and
     /// jump to the hardware return address at the caller's
     /// successor. Falls through to the ordinary packed exit when
-    /// the chain depth is zero. When the pushed chain word
+    /// the chain depth is zero. The construct flag is cleared
+    /// from the popped chain word before restoring the caller's
+    /// chain slot: leaking it into `chain_last_slot` would make
+    /// the next chain call push it again, and that call's return
+    /// would wrongly substitute its receiver for a non-object
+    /// result. When the pushed chain word
     /// carries the construct flag (bit 63, below the hardware
     /// return address at [rsp+8]) and the return value is not an
     /// object, the receiver in the frame's this slot is the
@@ -8240,6 +8245,7 @@ mod x64 {
             ; dec DWORD [r13+depth_off]
             ; pop r10
             ; pop rax
+            ; btr rax, 63
             ; mov r8, rax ; shr r8, BYTE 32
             ; mov DWORD [r13+last_slot_off], r8d
             ; mov eax, eax

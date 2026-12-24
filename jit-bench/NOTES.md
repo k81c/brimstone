@@ -2831,3 +2831,34 @@ source-map failed once minSamples=1 (Invalid mapping,
 generated.column null) then passed. Both pass on interpreter
 (integrated interp and main). Not yet minimized; profitability
 trial timing is the suspected nondeterminism source.
+
+Root cause (lebab, fixed 2026-12-25): the chain-construct flag
+(bit 63 of the pushed chain word) leaked into the restored
+`chain_last_slot` on the chained return: the return extracted
+bits 32..64 of the popped word as the caller's slot, flag
+included. The next chain call in the same segment pushed that
+word again, so its chained return substituted the receiver for
+a non-object result -- in strict code, undefined instead of the
+callee's boolean. In estraverse's traverse, `isNode(candidate)`
+read falsy right after a chained `new Element(...)`, so child
+nodes stopped being pushed; lebab's hoist traverse then never
+registered the variables (findFunctionScoped false), and
+transforms were silently dropped even on passing runs (output
+length varied per run; the earlier "passing" lebab scores were
+partially untransformed). Disabling either chain calls or chain
+constructs hid it, which is why it looked nondeterministic: it
+needed a resident constructor body plus a following chain call
+in one segment, gated by short-function compile timing. Fix:
+clear bit 63 (`btr rax, 63`) before restoring the slot in
+emit_chain_return; regression test
+chain_construct_flag_does_not_leak_into_next_chain_call (strict
+predicate after a chained construct; pre-fix total 209752 vs
+2475000). Chain construct is integrated-only (round E2), so
+jit/perf is unaffected. After fix: lebab single-workload
+minSamples=20 completes 6/6 (0.53-0.74 runs/s under heavy
+machine throttling; standalone all-transform output total
+matches Node/interpreter exactly), source-map minSamples=1
+completes 3/3 (0.94-0.98 runs/s; the earlier one-off Invalid
+mapping failure is consistent with the same dropped-effect
+class, not separately reproduced). Tests: 131/131 JIT
+integration, 24/24 core unit.
