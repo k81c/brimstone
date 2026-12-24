@@ -1142,3 +1142,41 @@ objectAlloc 55/46, compareLoop 264/38. TOTAL 1898/402 = 4.72x.
 Weakest ratios: objectAlloc 1.20x, fib 2.15x, arraySum 2.48x,
 doubleMath 2.78x. Largest jit absolutes: doubleMath 54,
 objectAlloc 46, compareLoop 38.
+
+## Web Tooling Benchmark semantic bugs 2026-12-24 (jit/integrated aae0ae1b)
+V8 Web Tooling Benchmark v0.5.3: integrated --jit aborted at prepack
+(TypeError: undefined has no properties, binding.descriptor.value)
+in 2/3 runs and lebab (TypeError: expected a function,
+blockVar.isDeclared) in 1/3; main interpreter completes 18/18
+(geomean 0.90 runs/s, 1 run, 17m52s; Node 9.75 median of 3).
+
+Root cause (prepack, fixed): ColdBlock::StoreMiss passed
+retry_pc=None to emit_effect_exit. When a dynamic string-key
+store miss reached jit_effectful_bytecode from a segment running
+inside a nested dispatch (effectful_depth != 0, e.g. a
+constructor reached through a call helper from an OSR-compiled
+caller loop), the helper returned PreflightMiss without
+executing, and the exit resumed at after_pc, silently dropping
+the store. Minimal repro: class constructor calling a method
+that stores this[p+"_binding"] for 8 names in a loop; iterations
+32..63 lost e..h (sum 670 vs 800). Also reproduces on jit/perf
+2b8b1efb (528), so pre-existing in the JIT, not integrated-only;
+main has no JIT and is unaffected. Fix: pass Some(pc) as
+retry_pc, mirroring NumericMiss; regression test
+dynamic_store_miss_inside_nested_dispatch_is_not_dropped.
+After fix prepack completes single-workload minSamples=20
+(0.67 runs/s); prettier/terser/typescript/uglify-js complete
+minSamples=1 (0.55/1.01/0.34/0.38).
+
+Remaining nondeterministic JIT bug: lebab still fails ~1/6
+single-workload minSamples=20 runs (findFunctionScoped returns
+false for a hoisted var/param: ns/options/preact observed;
+register read-back check never fired, so the loss is in hoist
+traverse/register call/scope chain, not the store itself), and
+source-map failed once minSamples=1 (Invalid mapping,
+generated.column null) then passed. Both pass on interpreter
+(integrated interp and main). Not yet minimized; profitability
+trial timing is the suspected nondeterminism source.
+(Cherry-picked to jit/perf 2026-12-25; the lebab bug above was
+later fixed on jit/integrated only -- chain construct is
+integrated-only, jit/perf unaffected.)

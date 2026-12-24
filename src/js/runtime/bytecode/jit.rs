@@ -9491,7 +9491,22 @@ mod x64 {
                             dynasm!(ops
                             ; mov edx, DWORD [rsp+48]);
                     }
-                    emit_effect_exit(&mut ops, successor, None, after_pc, None, None);
+                    // The effectful helper returns PreflightMiss
+                    // without executing the store when this segment
+                    // runs inside a nested dispatch (effectful_depth
+                    // != 0, e.g. a constructor reached through a
+                    // call helper). Retry at the store pc so the
+                    // interpreter re-executes it; without the retry
+                    // pc the exit carried after_pc and the store was
+                    // silently dropped.
+                    emit_effect_exit(
+                        &mut ops,
+                        successor,
+                        Some(pc as u32),
+                        after_pc,
+                        None,
+                        None,
+                    );
                     // emit_effect_exit always exits or resumes at the
                     // successor; this point is unreachable.
                     match after {
