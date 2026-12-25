@@ -9933,7 +9933,7 @@ impl VM {
                 if admission_ready {
                     // Threshold already met in the admission table.
                 } else if is_function {
-                    if self.jit.function_hot.len() >= 256
+                    if self.jit.function_hot.len() >= 4096
                         && !self.jit.function_hot.contains_key(&base)
                     {
                         self.jit.function_hot.clear();
@@ -9965,7 +9965,7 @@ impl VM {
                         _ => {}
                     }
                 } else {
-                    if self.jit.hot.len() >= 256 && !self.jit.hot.contains_key(&key) {
+                    if self.jit.hot.len() >= 4096 && !self.jit.hot.contains_key(&key) {
                         self.jit.hot.clear();
                     }
                     let count = self.jit.hot.entry(key).or_default();

@@ -338,7 +338,7 @@ pub(super) struct StrKeyEntry {
 }
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-pub(super) const STRKEY_SLOTS: usize = 1024;
+pub(super) const STRKEY_SLOTS: usize = 4096;
 
 /// Cached prototype-method location for InlinePlan BuiltinCall
 /// identity validation: shape lookup on a prototype is a linear
@@ -377,7 +377,7 @@ impl Default for ShortStringEntry {
     fn default() -> Self { Self { flat: None, len: 0, bytes: [0; 16] } }
 }
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-pub(super) const SHORT_STRING_SLOTS: usize = 1024;
+pub(super) const SHORT_STRING_SLOTS: usize = 4096;
 
 pub(super) struct JitState {
     /// Snapshot of options.jit_stats at VM creation (the opcode-stats
