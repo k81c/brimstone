@@ -3028,3 +3028,49 @@ variants (Maglev-lite), trial inlining, register pinning/TOS cache,
 helper ABI/fast-path inlining, entry/exit resume, validity-cell
 epoch replacement, interpreter dispatch/quickening, string/regexp
 builtin fast paths (jshint), Maglev-class SSA tier long-term.
+
+## Remaining candidates round (2026-12-26, local unpushed)
+
+Kept (on e908e003):
+- 66695780 plan-maturation invalidation localized: evict_caller_for_plan
+  no longer clears the whole call table or bumps code/admission epochs;
+  only chain entries targeting the evicted body are retired. Inline/
+  fusion site caps 128 -> 1024, maturation cap 32 -> 512.
+- 2f69ca0e validity-cell resume: plan-evicted code ids are recorded in
+  plan_invalidated; can_resume refuses native resume for those bodies
+  only. Without this the in-flight segment kept resuming into the old
+  body and fusion plans never installed (callback_fusion_budget_refill
+  refills 0; with it the caller recompiles, refills restored). Other
+  epoch-keyed state (chain/native entries, admission verdicts) survives
+  a maturation now.
+- 1bb2ba60 admission_epoch no longer bumped per compilation (dispatch
+  verdict caches stay valid; GC/invalidate still bump), and large-program
+  admission priced 16x (work 16384, cap 1024 calls). 32x measured neutral.
+- 7185794d helper-density profitability gate: past 128 compilations, a
+  function with >1/3 call/property-boundary instructions (and >=16
+  instructions) is rejected for function entry; OSR still compiles.
+
+A/B interleaved 2 rounds, median score base e908e003 -> HEAD:
+typescript 1.225 -> 1.265, terser 1.36 -> 1.46, babel 0.83 -> 0.825
+(wall 11.75 -> 11.02), prepack 0.835 -> 0.835 (wall 5.21 -> 5.05),
+source-map 1.005 -> 0.915 (the one regression; density gate or
+admission pricing likely). Internal: bench jit TOTAL 286 -> 278,
+realworld jit 1217 -> 1160 (interp drifted too). Machine throttling
+large; ratios within phase only.
+
+Discarded: dispatch verdict caches 8 -> 64 slots (neutral on
+typescript/terser/babel/prepack); budget quantum 8192 -> 16384
+(neutral-positive within noise, safepoint cost not worth it);
+admission 32x (neutral on top of 16x).
+
+Tests: JIT integration 132/133 in debug parallel run, the one failure
+(callback_fusion_budget_refill_large_array) was the missing validity
+check above and passes after 2f69ca0e (release single-test ok, incl.
+its GC-stress variant); core unit 25/25; Windows msvc type-check pass
+(link/runtime unverified). Full debug suite not re-run after the fix.
+
+Remaining: per-function feedback vector, direct chain-call native
+completion, feedback-specialized stencil variants (Maglev-lite),
+trial inlining, register pinning/TOS cache, helper ABI reduction,
+interpreter dispatch/quickening, string/regexp builtin fast paths
+(jshint), source-map regression attribution, Maglev-class SSA tier.
