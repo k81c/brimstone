@@ -10198,7 +10198,11 @@ impl VM {
                         let feedback = function.feedback().record_compile();
                         function.set_feedback(feedback);
                     }
-                    self.jit.admission_epoch = self.jit.admission_epoch.wrapping_add(1);
+                    // No admission_epoch bump on compile: verdict caches
+                    // (last-callee/branch/callback countdowns) stay valid;
+                    // bumping per compilation invalidated every dispatch
+                    // verdict in large programs. GC repair and cache
+                    // invalidation still bump it.
                     self.jit.next_code_id = self.jit.next_code_id.saturating_add(1);
                     self.jit.stats.compilations += 1;
                     self.jit.stats.function_compilations += u64::from(is_function);
