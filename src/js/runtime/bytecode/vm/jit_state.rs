@@ -67,7 +67,7 @@ pub(super) const ADMISSION_AWAITING_LINK: u8 = 4;
 pub(super) const ADMISSION_COOLDOWN: u8 = 5;
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-const ADMISSION_SLOTS: usize = 1024;
+const ADMISSION_SLOTS: usize = 8192;
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) enum Admission {
@@ -105,7 +105,7 @@ pub(super) struct IcEntry {
 }
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-pub(super) const IC_SLOTS: usize = 1024;
+pub(super) const IC_SLOTS: usize = 8192;
 
 /// One JIT inline-allocation cache entry for an allocation site
 /// (NewObject/NewArray/NewClosure/PushLexicalScope/...), keyed by
@@ -145,7 +145,7 @@ pub(super) const ALLOC_KIND_SCOPE: u32 = 4;
 pub(super) const ALLOC_KIND_DUP_SCOPE: u32 = 5;
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-pub(super) const ALLOC_SLOTS: usize = 512;
+pub(super) const ALLOC_SLOTS: usize = 4096;
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) fn alloc_slot(code_id: u64, pc: usize) -> usize {
@@ -227,7 +227,7 @@ impl Default for CallEntry {
 }
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-pub(super) const CALL_SLOTS: usize = 512;
+pub(super) const CALL_SLOTS: usize = 4096;
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) fn call_slot(code_id: u64, pc: usize) -> usize {
