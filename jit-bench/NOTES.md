@@ -2862,3 +2862,55 @@ completes 3/3 (0.94-0.98 runs/s; the earlier one-off Invalid
 mapping failure is consistent with the same dropped-effect
 class, not separately reproduced). Tests: 131/131 JIT
 integration, 24/24 core unit.
+
+## IC kind-bit audit (2026-12-25): primitive entry matched prototype object
+
+Same-class audit after the prepack (exit resume) and lebab
+(flag-bit leak) fixes found a third bug. The GetNamedProperty
+object IC walk matched entries on shape+key without checking
+location bit 31 (primitive-receiver entry). A primitive entry's
+shape is the intrinsic prototype's shape and its proto field
+holds method value bits, so once a site was polymorphic,
+Number.prototype / Boolean.prototype as receiver matched the
+primitive entry and the walk returned the method function
+object's shape pointer bits as a Value -- silent wrong result,
+potential type confusion. Deterministic repro (number, plain
+objects, Number.prototype, bool, Boolean.prototype through one
+site): interp bad 0, --jit bad 51/20000 (first at i=12,
+recurring after GC cleared/refilled the IC). Fix: object walk
+skips bit-31 entries (`cmp DWORD [r9+32], 0; jl second`).
+Regression test
+`primitive_ic_entry_does_not_match_prototype_object_receiver`
+with GC-stress variant. Pre-existing: same walk on jit/perf,
+fix applied there too.
+
+Sibling walks audited and found safe, with reasons:
+- Primitive scan (same site): requires bit 31 set and bit 30
+  matching receiver kind; object receivers never reach it
+  (tag check routes them to the object walk / helper).
+- Epoch preludes: Prim form checks the receiver tag (bool tag
+  exact / number tag range excluding pointer) before returning
+  method bits; Own/Proto forms compare shape immediate only
+  and are only patched from non-primitive entries
+  (fill_ic variant selection branches on bit 31 first).
+- Store 8-way walk: key is the store pc; primitive entries are
+  only filled under a GetNamedProperty pc, so no same-key
+  primitive entry can exist; other sites' entries in the group
+  fail the key compare.
+- Single-slot walks (typeof bit 21, global bit 19,
+  IteratorNext bit 23, builtin-call bits 20/24-30, global
+  number-call bit 30): each checks key plus its own kind bit;
+  a primitive entry (bit 31, optionally bit 30 for bool) can
+  only share the key if the same pc filled it, which only
+  GetNamedProperty does. The bool primitive entry's bit 30
+  therefore cannot alias the number-call walk (different pc,
+  key mismatch).
+- Effect-exit / PreflightMiss sites: re-audited 2026-12-25,
+  all resume with retry at the operation pc; no remaining
+  drop-on-preflight site.
+Tests after fix (debug profile, standard): 132/132 JIT
+integration (131 + new regression), 24/24 core unit. Release
+profile shows 3 pre-existing failures at c1ff6090 without this
+change (adaptive_backoff_recovers, repeated_short_unsupported,
+string_key_prototype_lookup -- profitability-timing sensitive
+stats assertions); not introduced by the IC fix.

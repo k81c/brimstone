@@ -8651,3 +8651,51 @@ fn dynamic_store_miss_inside_nested_dispatch_is_not_dropped() {
         );
     });
 }
+
+#[test]
+fn primitive_ic_entry_does_not_match_prototype_object_receiver() {
+    // Regression: a GetNamedProperty site that sees number/bool
+    // primitives fills primitive-receiver IC entries (location
+    // bit 31) whose shape is Number.prototype's /
+    // Boolean.prototype's. Once the site is polymorphic, the
+    // object IC walk must skip those entries: the prototype
+    // object itself matches shape+key, but the entry's proto
+    // field holds method value bits, not a holder object, so
+    // the walk returned the method function's shape pointer
+    // bits as a Value (silent wrong result / type confusion).
+    // GC-stress variant included: collections clear and refill
+    // the IC, which is when the bad reads recurred.
+    for gc_stress in [false, true] {
+        with_test_context(
+            OptionsBuilder::new()
+                .jit(true)
+                .jit_stats(false)
+                .jit_gc_stress(gc_stress),
+            |cx| {
+                eval_checked(
+                    cx,
+                    r#"
+                    function get(o) { return o.toString; }
+                    const objs = [
+                        { toString: 1 },
+                        { toString: 2, x: 1 },
+                        { toString: 3, x: 1, y: 2 },
+                    ];
+                    let bad = 0;
+                    for (let i = 0; i < 5000; i++) {
+                        if (get(i * 1.5) !== Number.prototype.toString) bad++;
+                        if (get(objs[i % 3]) !== (i % 3) + 1) bad++;
+                        if (get(Number.prototype) !== Number.prototype.toString) bad++;
+                        if (get(true) !== Boolean.prototype.toString) bad++;
+                        if (get(Boolean.prototype) !== Boolean.prototype.toString) bad++;
+                        // Allocation churn so GC-stress refills the IC.
+                        const churn = { a: i, b: [i, i + 1] };
+                        if (churn.b[1] !== i + 1) bad++;
+                    }
+                    if (bad !== 0) throw Error("bad " + bad);
+                    "#,
+                );
+            },
+        );
+    }
+}
