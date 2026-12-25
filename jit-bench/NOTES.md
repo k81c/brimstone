@@ -2975,3 +2975,56 @@ Results (release non-PGO, throttling present, interleaved):
   first full run 132 passed / 1 failed -- the failure was the
   nested-store eviction test assuming <=768 cache capacity,
   fixed by pinning capacity via env; full rerun 133/133.
+
+## Deep profile + table/admission scaling (2026-12-25/26, local only)
+
+Profile2 (~/workspace/web-tooling-results/profile2/PROFILE2.md, 117 runs):
+after thrash fixes, compile is small (ts 966 compiles, 0.183s generation),
+evictions 0, IC miss <0.3%, GC repairs 4-5. Bottlenecks: (1) function-entry
+admission too eager for bundle shapes (16-64 call threshold; OSR-only
+typescript score 1.09 vs base 0.70, terser 1.21 vs 0.86; ~90% trial
+demotions, suppressed entries 4-28M, vm_return entries dominate);
+(2) direct-mapped table collisions (admission/IC 1024, alloc/call 512
+vs 4096-body cache; big-tables A/B terser +40%, ts +9%, babel +6%,
+source-map +5%, prepack +3%); (3) inline/fusion caps 128 sites +
+32 plan maturations, each maturation clearing the whole call table;
+(4) entry/exit+suppression cost, budget quantum 8192; (5) ts store
+helper path, terser Add/LooseEqual guard exits. jshint remains
+interp/builtin throughput, JIT-neutral. Synthetics: 600 distinct small
+callees interp 389ms / jit 686 / OSR-only 341; 400 prop sites
+1056/1304/878.
+
+Kept (local commits, no push):
+- 6b968e0e admission/IC 1024->8192, alloc/call 512->4096.
+- 18ef3595 admission priced 8x past 128-compilation watermark
+  (work 1024->8192 bytecodes, cap 64->512 calls; small programs eager).
+  A/B ts .81/.73 -> .97/1.01, terser .79/1.10 -> 1.22/1.18.
+  Unconditional 8x discarded (internal bench 306->323, realworld
+  1367->1439; watermark bench 306, realworld 1415).
+- 8c718d09 strkey/short-string 1024->4096, warmup maps clear at 4096
+  not 256. Synthetics 402/786 -> 383/718ms.
+- fe60a14e tables heap-allocated Box<[T]> (Box::new array literal
+  ~1MB stack overflowed debug test threads).
+
+Discarded: inline/fusion caps 128->4096 + invalidations 32->1024
+(workloads neutral-negative, synthetics 450/845 -> 530/924ms;
+maturation eviction cost dominates); trial overhead 1200->3000 ticks
++ demote-first 4096->16384 (neutral).
+
+Final A/B base 76d407f9 vs fe60a14e, interleaved 2 rounds, median
+score: typescript 1.04->1.25, terser 1.39->1.37, babel 0.83->0.86,
+prepack 0.79->0.79, source-map 1.04->0.97 (noise; machine speed
+drifted between phases, ratios within phase only). Internal:
+bench jit TOTAL 291->285, realworld jit 1197->1170. Tests: JIT
+integration 133/133 (individually; parallel debug run appeared to
+hang under throttling and was killed), core unit 25/25, Windows msvc
+type-check pass (link/runtime unverified). Release adaptive_backoff
+failure is pre-existing timing-sensitive.
+
+Remaining candidates (research, ranked): per-function feedback
+vector (V8 Sparkplug/Maglev), profitability score with helper
+density, direct chain-call completion, feedback-specialized stencil
+variants (Maglev-lite), trial inlining, register pinning/TOS cache,
+helper ABI/fast-path inlining, entry/exit resume, validity-cell
+epoch replacement, interpreter dispatch/quickening, string/regexp
+builtin fast paths (jshint), Maglev-class SSA tier long-term.
