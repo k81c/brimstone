@@ -821,7 +821,14 @@ impl JitState {
         // body executes most of them; branches execute a subset,
         // which the branch adjustment below partly prices.
         let work_per_call = (bytecode_len / 5).clamp(4, 512) as u32;
-        let mut work = 1_024u32;
+        // Large-program watermark: once hundreds of bodies exist,
+        // the program is bundle-shaped (many distinct functions,
+        // few cycles each) and eager function entry loses to the
+        // interpreter (entry/trial churn, ~90% trial demotions on
+        // Web Tooling workloads); price admission 8x there while
+        // small hot programs keep the eager threshold.
+        let large_program = self.stats.compilations >= 128;
+        let mut work = if large_program { 8_192u32 } else { 1_024u32 };
         if feedback.signature_stable() {
             work /= 2;
         } else if feedback.argc_varying()
@@ -835,7 +842,7 @@ impl JitState {
         if taken >= 8 && not_taken >= 8 {
             work = work * 3 / 2;
         }
-        let mut threshold = (work / work_per_call).clamp(16, 64);
+        let mut threshold = (work / work_per_call).clamp(16, if large_program { 512 } else { 64 });
         // The credit multiplier applies after the cap: a drained
         // bucket must actually defer cold compiles past the
         // ordinary threshold, not merely reach the same cap.
