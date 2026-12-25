@@ -6523,6 +6523,16 @@ mod x64 {
                                 ; =>check
                                 ; cmp QWORD [r9+8], r8 ; jne =>second
                                 ; cmp QWORD [r9], r10 ; jne =>second
+                                // Skip primitive-receiver entries
+                                // (location bit 31): their shape is
+                                // the intrinsic prototype's, so that
+                                // prototype object itself matches
+                                // shape+key here, but proto holds
+                                // method value bits, not a holder
+                                // object -- treating it as one
+                                // returns the method's shape
+                                // pointer bits as a Value.
+                                ; cmp DWORD [r9+32], BYTE 0 ; jl =>second
                                 ; cmp QWORD [r9+24], BYTE 0 ; je =>own
                                 ; mov r10, QWORD [r9+24]
                                 ; mov r11, QWORD true_bits
