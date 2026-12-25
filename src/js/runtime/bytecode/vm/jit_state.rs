@@ -488,13 +488,13 @@ pub(super) struct JitState {
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) auto_link: bool,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-    admission: Box<[std::cell::Cell<AdmissionSlot>; ADMISSION_SLOTS]>,
+    admission: Box<[std::cell::Cell<AdmissionSlot>]>,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-    pub(super) ic_table: Box<[IcEntry; IC_SLOTS]>,
+    pub(super) ic_table: Box<[IcEntry]>,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-    pub(super) alloc_table: Box<[AllocEntry; ALLOC_SLOTS]>,
+    pub(super) alloc_table: Box<[AllocEntry]>,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-    pub(super) call_table: Box<[CallEntry; CALL_SLOTS]>,
+    pub(super) call_table: Box<[CallEntry]>,
     /// Callee bodies unpinned from the call table while a segment
     /// was active: a chained activation may still be executing (or
     /// returning into) one, so the Rc is only dropped when the
@@ -538,11 +538,11 @@ pub(super) struct JitState {
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) inline_invalidations: u32,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-    pub(super) strkey_table: Box<[StrKeyEntry; STRKEY_SLOTS]>,
+    pub(super) strkey_table: Box<[StrKeyEntry]>,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) plan_builtin_cache: [PlanBuiltinCacheEntry; 32],
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-    pub(super) short_strings: Box<[ShortStringEntry; SHORT_STRING_SLOTS]>,
+    pub(super) short_strings: Box<[ShortStringEntry]>,
 }
 
 impl JitState {
@@ -626,13 +626,16 @@ impl JitState {
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             auto_link: link == "auto",
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-            admission: Box::new(std::array::from_fn(|_| std::cell::Cell::default())),
+            // Tables are heap-allocated slices, not Box::new([..; N]):
+            // at bundle scale the array literal would be built on
+            // the stack (~1MB) and overflow small test threads.
+            admission: (0..ADMISSION_SLOTS).map(|_| std::cell::Cell::default()).collect::<Vec<_>>().into_boxed_slice(),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-            ic_table: Box::new([IcEntry::default(); IC_SLOTS]),
+            ic_table: vec![IcEntry::default(); IC_SLOTS].into_boxed_slice(),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-            alloc_table: Box::new([AllocEntry::default(); ALLOC_SLOTS]),
+            alloc_table: vec![AllocEntry::default(); ALLOC_SLOTS].into_boxed_slice(),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-            call_table: Box::new(std::array::from_fn(|_| CallEntry::default())),
+            call_table: (0..CALL_SLOTS).map(|_| CallEntry::default()).collect::<Vec<_>>().into_boxed_slice(),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             call_graveyard: Vec::new(),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -656,11 +659,11 @@ impl JitState {
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             inline_invalidations: 0,
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-            strkey_table: Box::new([StrKeyEntry::default(); STRKEY_SLOTS]),
+            strkey_table: vec![StrKeyEntry::default(); STRKEY_SLOTS].into_boxed_slice(),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             plan_builtin_cache: [PlanBuiltinCacheEntry::default(); 32],
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-            short_strings: Box::new([ShortStringEntry::default(); SHORT_STRING_SLOTS]),
+            short_strings: vec![ShortStringEntry::default(); SHORT_STRING_SLOTS].into_boxed_slice(),
         }
     }
 
