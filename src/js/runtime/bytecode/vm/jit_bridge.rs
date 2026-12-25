@@ -10179,12 +10179,17 @@ impl VM {
                     if self.cx().options.jit_read_tier.is_none() && !self.jit.stats_enabled {
                         seed_ic_from_caches(self, function, code.id, &code.seeds);
                     }
-                    if let Some(old) = self.jit.code.insert(base, code, &mut self.jit.stats) {
-                        // A discarded entry must warm up again. An active caller
-                        // retains its Rc and will check the epoch before resuming.
-                        self.jit.hot.retain(|(base, _), _| *base != old);
-                        self.jit.function_hot.remove(&old);
-                        self.jit.admission_clear_base(old);
+                    let victims = self.jit.code.insert(base, code, &mut self.jit.stats);
+                    if !victims.is_empty() {
+                        // Discarded entries must warm up again (at
+                        // the steep re-earn price). An active caller
+                        // retains its Rc and will check the epoch
+                        // before resuming.
+                        for old in victims {
+                            self.jit.hot.retain(|(base, _), _| *base != old);
+                            self.jit.function_hot.remove(&old);
+                            self.jit.admission_clear_base(old);
+                        }
                         self.jit.code_epoch = self.jit.code_epoch.wrapping_add(1);
                     }
                     self.jit.admission_record(base, admission_offset, ADMISSION_READY, 0);

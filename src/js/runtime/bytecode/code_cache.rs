@@ -6,6 +6,7 @@
 
 use std::{
     cell::Cell,
+    collections::VecDeque,
     rc::{Rc, Weak},
 };
 
@@ -17,9 +18,16 @@ type Key = usize;
 type Activation = (Rc<Code>, bool, u64, *const u8);
 type LinkedActivation = (Rc<Code>, bool, u64, *const u8, bool);
 
-const DEFAULT_LIMIT: usize = 256;
-const MAX_LIMIT: usize = 384;
-const AUTO_LIMIT: usize = 768;
+// Thousands of bodies: large programs (bundled tooling) warm
+// thousands of distinct functions, and a 256-body cache thrashed
+// against them -- compile, evict, recompile -- costing more than
+// the interpreter it was meant to beat. The byte budget bounds
+// retained code (average body ~10KB at the old peak) so the
+// entry limit alone cannot retain unbounded code.
+const DEFAULT_LIMIT: usize = 4_096;
+const MAX_LIMIT: usize = 16_384;
+const AUTO_LIMIT: usize = DEFAULT_LIMIT;
+const DEFAULT_BYTE_BUDGET: usize = 48 * 1024 * 1024;
 const LINK_SLOTS: usize = 256;
 const AUTO_LINK_HITS: u8 = 8;
 
@@ -133,14 +141,14 @@ struct CachedBody {
 
 impl CachedBody {
     fn admit(&self, clock: &mut u64, shift: u32) {
-        // Usage only feeds eviction priority; sampling the touch keeps
-        // the ordering approximate without a Cell round-trip per entry.
+        // Usage feeds clock-eviction second chances; with
+        // thousands of resident bodies the victim choice needs
+        // real recency, not a 1-in-16 sample (a body entered a
+        // handful of times must outrank one entered once).
         *clock = clock.saturating_add(1);
-        if *clock & 15 == 0 {
-            let mut usage = self.usage.get();
-            usage.touch(*clock, shift);
-            self.usage.set(usage);
-        }
+        let mut usage = self.usage.get();
+        usage.touch(*clock, shift);
+        self.usage.set(usage);
     }
 
     fn link(&self, clock: &mut u64, shift: u32) -> Option<Activation> {
@@ -209,6 +217,15 @@ struct LastEntry {
 
 pub(super) struct CodeCache {
     entries: FxHashMap<Key, Rc<CachedBody>>,
+    /// Code id -> key, so guard patching is O(1) instead of a
+    /// scan over thousands of resident bodies per IC fill.
+    by_id: FxHashMap<u64, Key>,
+    /// Insertion-order clock queue for eviction: (key, code id)
+    /// pairs, stale ones skipped by id mismatch. Eviction pops
+    /// from the front and gives recently-hot bodies a second
+    /// chance at the back, so victim choice is amortized O(1)
+    /// instead of an O(n) priority scan per insert.
+    clock_queue: VecDeque<(Key, u64)>,
     last_entries: [Option<LastEntry>; 4],
     link_hints: Option<Box<[Option<LinkHint>; LINK_SLOTS]>>,
     link_opportunities: Option<Box<[LinkOpportunity; LINK_SLOTS]>>,
@@ -222,6 +239,7 @@ pub(super) struct CodeCache {
     clock: u64,
     bytes: usize,
     limit: usize,
+    byte_budget: usize,
     return_call_limit: u32,
 }
 
@@ -239,6 +257,13 @@ impl CodeCache {
             .filter(|n| (1..=max).contains(n))
             .unwrap_or(default);
         let mut cache = Self::with_limit(limit);
+        if let Some(budget) = std::env::var("BRIMSTONE_JIT_CACHE_BYTES")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .filter(|n| (1024..=1024 * 1024 * 1024).contains(n))
+        {
+            cache.byte_budget = budget;
+        }
         cache.link_hints = direct_link.then(|| Box::new(std::array::from_fn(|_| None)));
         if auto_link {
             cache.link_opportunities = Some(Box::new([LinkOpportunity::default(); LINK_SLOTS]));
@@ -252,9 +277,15 @@ impl CodeCache {
     }
 
     pub fn with_limit(limit: usize) -> Self {
-        assert!((1..=AUTO_LIMIT).contains(&limit));
+        Self::with_limits(limit, DEFAULT_BYTE_BUDGET)
+    }
+
+    pub fn with_limits(limit: usize, byte_budget: usize) -> Self {
+        assert!((1..=MAX_LIMIT).contains(&limit));
         Self {
             entries: FxHashMap::default(),
+            by_id: FxHashMap::default(),
+            clock_queue: VecDeque::new(),
             last_entries: [None, None, None, None],
             link_hints: None,
             link_opportunities: None,
@@ -265,45 +296,41 @@ impl CodeCache {
             clock: 0,
             bytes: 0,
             limit,
+            byte_budget,
             return_call_limit: 0,
         }
     }
 
+    fn body_by_id(&self, id: u64) -> Option<&Rc<CachedBody>> {
+        let key = self.by_id.get(&id)?;
+        let body = self.entries.get(key)?;
+        // The id check guards against a stale index entry ever
+        // patching a different body that reused the key.
+        (body.code.id == id).then_some(body)
+    }
+
     pub fn patch_guard(&self, id: u64, pc: usize, shape: usize, disp: i32) {
-        for body in self.entries.values() {
-            if body.code.id == id {
-                body.code.patch_guard(pc, shape, disp);
-                return;
-            }
+        if let Some(body) = self.body_by_id(id) {
+            body.code.patch_guard(pc, shape, disp);
         }
     }
 
     pub fn patch_guard_key(&self, id: u64, key: usize, shape: usize, disp: i32) {
-        for body in self.entries.values() {
-            if body.code.id == id {
-                body.code.patch_guard_key(key, shape, disp);
-                return;
-            }
+        if let Some(body) = self.body_by_id(id) {
+            body.code.patch_guard_key(key, shape, disp);
         }
     }
 
     /// Rewrite a read prelude to an epoch variant; false when the
     /// body has no epoch site at `pc`.
     pub fn patch_epoch_variant(&self, id: u64, pc: usize, variant: EpochVariant) -> bool {
-        for body in self.entries.values() {
-            if body.code.id == id {
-                return body.code.patch_epoch_variant(pc, variant);
-            }
-        }
-        false
+        self.body_by_id(id)
+            .is_some_and(|body| body.code.patch_epoch_variant(pc, variant))
     }
 
     pub fn flip_guard_to_ic(&self, id: u64, pc: usize) {
-        for body in self.entries.values() {
-            if body.code.id == id {
-                body.code.flip_guard_to_ic(pc);
-                return;
-            }
+        if let Some(body) = self.body_by_id(id) {
+            body.code.flip_guard_to_ic(pc);
         }
     }
 
@@ -317,36 +344,76 @@ impl CodeCache {
             .is_some_and(|body| body.code.entry_target(pc, is_function).is_some())
     }
 
-    pub fn insert(&mut self, key: Key, code: Code, stats: &mut JitStats) -> Option<Key> {
-        debug_assert!(!self.contains_key(&key));
-        let victim = if self.entries.len() >= self.limit {
-            let (&old, _) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, body)| body.usage.get().priority(self.clock, self.usage_shift))
-                .unwrap();
-            let removed = self.entries.remove(&old).unwrap();
-            for &(pc, _) in removed.code.continuations() {
-                let addr = old + pc;
-                if self
-                    .returns
-                    .get(&addr)
-                    .is_some_and(|site| site.owner == old)
-                {
-                    self.returns.remove(&addr);
-                }
-            }
-            self.bytes -= removed.code.size();
-            stats.cache_evictions += 1;
-            for last in &mut self.last_entries {
-                if last.as_ref().is_some_and(|last| last.base == old) {
-                    *last = None;
-                }
-            }
-            Some(old)
-        } else {
-            None
+    /// Remove one resident body and its return sites; returns
+    /// false when absent. The clock-queue entry is left stale
+    /// and skipped later by code-id mismatch.
+    fn remove_body(&mut self, key: Key) -> bool {
+        let Some(removed) = self.entries.remove(&key) else {
+            return false;
         };
+        self.by_id.remove(&removed.code.id);
+        for &(pc, _) in removed.code.continuations() {
+            let addr = key + pc;
+            if self.returns.get(&addr).is_some_and(|site| site.owner == key) {
+                self.returns.remove(&addr);
+            }
+        }
+        self.bytes -= removed.code.size();
+        for last in &mut self.last_entries {
+            if last.as_ref().is_some_and(|last| last.base == key) {
+                *last = None;
+            }
+        }
+        true
+    }
+
+    /// Evict one victim by clock order: pop from the front,
+    /// skipping stale entries, and give a body with recent
+    /// repeated use a second chance at the back (usage reset,
+    /// so it must re-earn protection). Bounded by one full
+    /// rotation; if every resident body is hot, the front body
+    /// goes anyway. Amortized O(1) per eviction.
+    fn evict_one(&mut self, stats: &mut JitStats) -> Option<Key> {
+        let mut rotations = self.clock_queue.len() + 1;
+        loop {
+            let (key, id) = self.clock_queue.pop_front()?;
+            let Some(body) = self.entries.get(&key) else {
+                continue;
+            };
+            if body.code.id != id {
+                continue;
+            }
+            let (hits, _) = body.usage.get().priority(self.clock, self.usage_shift);
+            if hits >= 2 && rotations > 0 {
+                rotations -= 1;
+                body.usage.set(Usage::default());
+                self.clock_queue.push_back((key, id));
+                continue;
+            }
+            self.remove_body(key);
+            stats.cache_evictions += 1;
+            return Some(key);
+        }
+    }
+
+    /// Insert a body, evicting clock victims until both the
+    /// entry limit and the byte budget have room. Returns the
+    /// evicted keys so the caller can clear their admission
+    /// state. A single body larger than the budget is still
+    /// admitted (evicting everything else) rather than never
+    /// compiling.
+    pub fn insert(&mut self, key: Key, code: Code, stats: &mut JitStats) -> Vec<Key> {
+        debug_assert!(!self.contains_key(&key));
+        let mut victims = Vec::new();
+        while !self.entries.is_empty()
+            && (self.entries.len() >= self.limit
+                || self.bytes + code.size() > self.byte_budget)
+        {
+            match self.evict_one(stats) {
+                Some(victim) => victims.push(victim),
+                None => break,
+            }
+        }
         self.bytes += code.size();
         for &(pc, offset) in code.continuations() {
             let addr = key + pc;
@@ -368,13 +435,26 @@ impl CodeCache {
         let function_entry = code
             .entry_target_indexed(0, true)
             .map(|(index, _, target)| (index, target));
+        let id = code.id;
+        self.by_id.insert(id, key);
+        self.clock_queue.push_back((key, id));
+        // Bound stale queue growth from explicit evictions
+        // between clock rotations; rebuild is rare and O(n).
+        if self.clock_queue.len() > self.limit * 4 + 1024 {
+            self.clock_queue = self
+                .entries
+                .iter()
+                .map(|(&key, body)| (key, body.code.id))
+                .collect();
+            self.clock_queue.push_back((key, id));
+        }
         self.entries.insert(
             key,
             Rc::new(CachedBody { code: Rc::new(code), usage: Cell::default(), function_entry }),
         );
         stats.cache_peak_entries = stats.cache_peak_entries.max(self.entries.len());
         stats.cache_peak_code_bytes = stats.cache_peak_code_bytes.max(self.bytes);
-        victim
+        victims
     }
 
     // Outer None means cold or unavailable; inner Err is a site in cooldown,
@@ -703,22 +783,7 @@ impl CodeCache {
     /// owned by the body are removed; an active segment keeps its
     /// Rc and is kept out by the caller's epoch bump.
     pub fn evict(&mut self, key: Key) -> bool {
-        let Some(removed) = self.entries.remove(&key) else {
-            return false;
-        };
-        for &(pc, _) in removed.code.continuations() {
-            let addr = key + pc;
-            if self.returns.get(&addr).is_some_and(|site| site.owner == key) {
-                self.returns.remove(&addr);
-            }
-        }
-        self.bytes -= removed.code.size();
-        for last in &mut self.last_entries {
-            if last.as_ref().is_some_and(|last| last.base == key) {
-                *last = None;
-            }
-        }
-        true
+        self.remove_body(key)
     }
 
     /// Moving-GC weak repair. `resolve_base` maps a bytecode base
@@ -761,6 +826,18 @@ impl CodeCache {
                 None => evicted += 1,
             }
         }
+        // Rebuild the id index and clock queue from survivors
+        // (keys moved; stale queue entries would all mismatch).
+        self.by_id = self
+            .entries
+            .iter()
+            .map(|(&key, body)| (body.code.id, key))
+            .collect();
+        self.clock_queue = self
+            .entries
+            .iter()
+            .map(|(&key, body)| (key, body.code.id))
+            .collect();
         // Return sites: rekey by owner remap, drop the rest. The
         // site address is owner base + pc; pc is recoverable from
         // the old address.
@@ -808,6 +885,8 @@ impl CodeCache {
             stats.cache_invalidations += 1;
         }
         self.entries.clear();
+        self.by_id.clear();
+        self.clock_queue.clear();
         self.last_entries = [None, None, None, None];
         if let Some(hints) = &mut self.link_hints {
             hints.fill_with(|| None);

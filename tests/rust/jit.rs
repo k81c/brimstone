@@ -3251,7 +3251,26 @@ fn named_store_resume_uses_after_pc_when_successful_setter_collects() {
 
 #[test]
 fn named_store_resume_is_invalidated_by_nested_jit_cache_eviction() {
-    // Exceed even the largest experimental cache capacity during one setter.
+    // Pin the cache capacity in a child process (the default is
+    // now thousands of bodies) and exceed it during one setter.
+    const CHILD: &str = "BRIMSTONE_TEST_STORE_EVICTION_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "rust::jit::named_store_resume_is_invalidated_by_nested_jit_cache_eviction",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("BRIMSTONE_JIT_CACHE_LIMIT", "256")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "eviction child failed: {stdout}\n{stderr}");
+        assert!(stdout.contains("1 passed"), "child test did not run: {stdout}\n{stderr}");
+        return;
+    }
     const WORKERS: u64 = 769;
     let mut script = String::from(
         r#"
