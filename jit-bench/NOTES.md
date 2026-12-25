@@ -2914,3 +2914,64 @@ profile shows 3 pre-existing failures at c1ff6090 without this
 change (adaptive_backoff_recovers, repeated_short_unsupported,
 string_key_prototype_lookup -- profitability-timing sensitive
 stats assertions); not introduced by the IC fix.
+
+## Code-cache thrash fixes 1+2 (2026-12-25, jit/integrated, local only)
+
+Diagnosis (web-tooling-results/PROFILE.md): 256-body code cache
+thrashed against thousands of warm functions; typescript
+compiled 60,774 bodies (5.17s generation, ~95% of JIT-vs-interp
+gap), geomean 0.68 vs main-interp 0.90.
+
+Fix 1 (509b97f7): evicted bodies re-earn admission at 16x the
+ordinary threshold after first eviction, doubling per further
+compile (persisted in feedback compiles/calls_at_compile);
+residency checked exactly -- the bloom filter saturates in
+large programs and silently skipped re-earn; drained compile
+credit defers first compiles 8x instead of 2x. Regression test
+evicted_bodies_do_not_thrash_recompile (48 warm functions,
+8-entry cache: evictions happen, compilations <= 96, exact sum).
+Typescript single-workload (minSamples=1) compiles fell
+46,249 -> 1,772, generation ~0.22s.
+
+Fix 2 (ee48e22e): default cache 256 -> 4096 bodies, 48MiB code
+byte budget (BRIMSTONE_JIT_CACHE_BYTES, entry override to
+16384); eviction amortized O(1) clock order with second chance
+for recently hot bodies (was O(n) priority scan per insert);
+guard patching by code-id index (was full scan per IC fill);
+exact usage touches; GC repair rebuilds id index + clock queue
+from survivors. Byte-budget unit test added; the nested-store
+eviction test now pins capacity via env in a child process.
+Audit notes: OSR admission has no re-earn (OSR compiles were
+~0.2% of typescript compilations; revisit if loop-heavy large
+programs thrash); plan-maturation/GC evictions keep admission
+READY by design (recompile with plans, not thrash); admission
+slots (1024) and IC table (1024) / call table (512) are now
+smaller than the body cache and are the next scaling suspects.
+
+Results (release non-PGO, throttling present, interleaved):
+- Single workload minSamples=1, 2 rounds, new/old/interp:
+  typescript 0.88-0.90 / 0.37-0.41 / 1.36-1.55;
+  terser 1.41-1.42 / 0.93-1.04 / 1.54-1.59;
+  prepack 0.78-0.80 / 0.58 / 0.88;
+  buble 0.91-0.92 / 0.90-0.93 / 1.09-1.29;
+  source-map 1.01-1.03 / 0.99-1.00 / 1.03-1.18.
+  (Wall times are near interp parity; benchmark.js period
+  scores still trail interp -- native quality, fix 5 in
+  PROFILE.md, is the remaining gap.)
+- Full Web Tooling Benchmark, 1 run (first attempt killed by a
+  service restart at 9/18; rerun complete): 18/18, wall 1228s,
+  geomean 0.78 runs/s vs 0.68 before (median of 3, wall ~1345s)
+  and main-interp 0.90 (1 run). typescript 0.51 -> 1.16,
+  terser 1.09 -> 1.47, prepack 0.70 -> 1.04,
+  babel-minify 0.72 -> 1.04, coffeescript 0.63 -> 0.79;
+  jshint unchanged 0.11 (not a JIT problem). RSS peaked
+  ~1.57GB during the run (larger retained cache + heap).
+- Internal suites A/B old vs new binary: bench jit TOTAL
+  283 -> 282ms (RUNS=3 best), realworld jit TOTAL
+  1141 -> 1157ms (+1.4%, interp drifted similarly; noise).
+  No clear regression.
+- Tests: core unit 25/25 (24 + byte-budget), Windows msvc
+  type-check pass (link/runtime unverified). JIT integration:
+  first full run 132 passed / 1 failed -- the failure was the
+  nested-store eviction test assuming <=768 cache capacity,
+  fixed by pinning capacity via env; full rerun 133/133.
