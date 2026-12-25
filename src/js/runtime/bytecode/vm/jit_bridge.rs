@@ -9991,6 +9991,38 @@ impl VM {
                         return None;
                     }
                 } else {
+                    // Helper-density profitability gate: in a large
+                    // program, a function whose bytecode is mostly
+                    // call/property boundaries spends its native
+                    // segment in helpers and entry/exit churn; the
+                    // trial demotes ~90% of these after paying for
+                    // them. Reject function entry up front (OSR
+                    // loops in the same body still compile).
+                    if is_function && self.jit.stats.compilations >= 128 {
+                        use super::super::instruction::InstructionIterator;
+                        let mut total = 0usize;
+                        let mut boundary = 0usize;
+                        for (instr, _) in InstructionIterator::new(bytes) {
+                            total += 1;
+                            if matches!(
+                                instr.opcode(),
+                                OpCode::Call
+                                    | OpCode::CallWithReceiver
+                                    | OpCode::CallVarargs
+                                    | OpCode::Construct
+                                    | OpCode::GetNamedProperty
+                                    | OpCode::SetNamedProperty
+                                    | OpCode::GetProperty
+                                    | OpCode::SetProperty
+                            ) {
+                                boundary += 1;
+                            }
+                        }
+                        if total >= 16 && boundary * 3 > total {
+                            self.jit.reject_entry(bytes, offset, is_function);
+                            return None;
+                        }
+                    }
                     self.jit.spend_compile_credit();
                     let Some(code) = super::super::jit::compile(
                         function,
