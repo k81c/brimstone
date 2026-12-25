@@ -2301,8 +2301,9 @@ impl JitEffectActivation {
         }
     }
 
-    fn can_resume(self, vm: &VM, epoch: u64, after_pc: usize) -> bool {
+    fn can_resume(self, vm: &VM, epoch: u64, code_id: u64, after_pc: usize) -> bool {
         vm.jit.code_epoch == epoch
+            && !vm.jit.plan_invalidated.contains(&code_id)
             && vm.fp().addr() == self.fp
             && vm.sp().addr() == self.sp
             && vm.published_pc().addr() == after_pc
@@ -2352,7 +2353,7 @@ fn jit_finish_effect(
                 if (vm.instructions_since_safepoint + u64::from(result.helper_remaining)
                     < DEFAULT_SAFEPOINT_INTERVAL
                     || !vm.control.requires_poll())
-                    && activation.can_resume(vm, result.code_epoch, after_pc) =>
+                    && activation.can_resume(vm, result.code_epoch, result.code_id, after_pc) =>
             {
                 return JitEffectOutcome::Resume;
             }

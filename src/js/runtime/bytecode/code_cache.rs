@@ -334,6 +334,10 @@ impl CodeCache {
         }
     }
 
+    pub fn code_id_of(&self, key: &Key) -> Option<u64> {
+        self.entries.get(key).map(|body| body.code.id)
+    }
+
     pub fn contains_key(&self, key: &Key) -> bool {
         self.entries.contains_key(key)
     }

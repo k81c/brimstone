@@ -537,6 +537,14 @@ pub(super) struct JitState {
     /// inline plans; capped so plan churn cannot thrash the cache.
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) inline_invalidations: u32,
+    /// Code ids evicted for plan maturation: in-flight segments
+    /// of these bodies must not resume natively after a helper
+    /// (they would finish in the old body and the plan would
+    /// never install), but every other body's epoch-keyed state
+    /// stays valid. Bounded by the maturation cap; cleared on
+    /// GC repair/invalidate with the epoch bump.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) plan_invalidated: rustc_hash::FxHashSet<u64>,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) strkey_table: Box<[StrKeyEntry]>,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -658,6 +666,8 @@ impl JitState {
             fusion_sites: rustc_hash::FxHashMap::default(),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             inline_invalidations: 0,
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+            plan_invalidated: rustc_hash::FxHashSet::default(),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             strkey_table: vec![StrKeyEntry::default(); STRKEY_SLOTS].into_boxed_slice(),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -967,6 +977,9 @@ impl JitState {
     /// and every other body/IC/warmup state survives.
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) fn evict_caller_for_plan(&mut self, base: usize) {
+        if let Some(id) = self.code.code_id_of(&base) {
+            self.plan_invalidated.insert(id);
+        }
         self.code.evict(base);
         // Localized invalidation (validity-cell style): no epoch
         // bump, no whole-table clear. An in-flight segment holds
@@ -1194,6 +1207,7 @@ impl JitState {
         // native target; the epoch bump alone would miss them, but
         // clearing also releases the pinned callee bodies.
         self.clear_call_table();
+        self.plan_invalidated.clear();
         self.code_epoch = self.code_epoch.wrapping_add(1);
         self.admission_epoch = self.admission_epoch.wrapping_add(1);
     }
@@ -1253,6 +1267,7 @@ impl JitState {
         self.strkey_table.fill(StrKeyEntry::default());
         self.plan_builtin_cache.fill(PlanBuiltinCacheEntry::default());
         self.short_strings.fill(ShortStringEntry::default());
+        self.plan_invalidated.clear();
         self.code_epoch = self.code_epoch.wrapping_add(1);
         self.admission_epoch = self.admission_epoch.wrapping_add(1);
     }
