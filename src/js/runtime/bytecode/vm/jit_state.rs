@@ -963,20 +963,33 @@ impl JitState {
     /// A plan just matured (or was dropped) at a call site in the
     /// caller at `base`: evict only that body so its next entry
     /// recompiles with the plan expanded. Admission stays READY
-    /// and every other body/IC/warmup state survives; the epoch
-    /// bump keeps the in-flight segment from resuming into the
-    /// evicted body. (This used to clear the whole cache.)
+    /// and every other body/IC/warmup state survives.
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) fn evict_caller_for_plan(&mut self, base: usize) {
         self.code.evict(base);
-        self.clear_call_table();
+        // Localized invalidation (validity-cell style): no epoch
+        // bump, no whole-table clear. An in-flight segment holds
+        // its Rc<Code>, so finishing in the evicted body is
+        // correct (plans are guarded optimizations); the next
+        // entry recompiles with the plan. Only chain entries
+        // targeting this body as callee are retired, or a
+        // chain-called caller would keep executing the pinned
+        // old body and never recompile. Native entries and
+        // admission verdicts for other bodies stay valid. This
+        // is what makes raising the inline/fusion site caps
+        // (128 -> 1024, maturations 32 -> 512) affordable: the
+        // previous whole-cache invalidation per maturation cost
+        // more than the plans earned at bundle scale.
+        for slot in 0..self.call_table.len() {
+            if self.call_table[slot].bytecode_base == base {
+                self.retire_call_entry(slot);
+            }
+        }
         self.link_call_cache = None;
         self.link_return_cache = None;
         self.link_recorded_entry = None;
         self.link_recorded_return = None;
         self.inline_invalidations += 1;
-        self.code_epoch = self.code_epoch.wrapping_add(1);
-        self.admission_epoch = self.admission_epoch.wrapping_add(1);
     }
 
     /// Moving-GC weak-table repair, called by the collector after

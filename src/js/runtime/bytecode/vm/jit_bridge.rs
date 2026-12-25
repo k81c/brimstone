@@ -3659,7 +3659,7 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
                         if !site.mature
                             && site.plan.is_some()
                             && site.count >= mature_at
-                            && vm.jit.inline_invalidations < 32
+                            && vm.jit.inline_invalidations < 512
                         {
                             site.mature = true;
                             just_matured = true;
@@ -3678,7 +3678,7 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
                         }
                     }
                     None => {
-                        if vm.jit.fusion_sites.len() < 128 {
+                        if vm.jit.fusion_sites.len() < 1024 {
                             let plan = fusion_plan_for(method, closure_addr, callback_closure);
                             // Feedback-seeded formation can mature
                             // on first recording; the chain/fusion
@@ -3688,7 +3688,7 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
                                     callback_closure.function_ptr().feedback(),
                                     callback_closure.function_ptr().bytecode().len(),
                                 ) <= 1
-                                && vm.jit.inline_invalidations < 32;
+                                && vm.jit.inline_invalidations < 512;
                             just_matured = mature;
                             vm.jit.fusion_sites.insert(
                                 key,
@@ -3723,7 +3723,7 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
     let mut entry_index = usize::MAX;
     {
         if !vm.jit.inline_sites.contains_key(&key) {
-            if vm.jit.inline_sites.len() >= 128 {
+            if vm.jit.inline_sites.len() >= 1024 {
                 return;
             }
             vm.jit.inline_sites.insert(
@@ -3763,7 +3763,7 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
                 // site stops paying plan-entry overhead. The
                 // entry stays planless; analysis is not repeated.
                 entry.miss_streak = entry.miss_streak.saturating_add(1);
-                if entry.miss_streak >= 512 && vm.jit.inline_invalidations < 32 {
+                if entry.miss_streak >= 512 && vm.jit.inline_invalidations < 512 {
                     entry.plan = None;
                     entry.compiled_in = false;
                     just_matured = true;
@@ -3776,7 +3776,7 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
             if !site.mature
                 && entry.plan.is_some()
                 && entry.count >= mature_at
-                && vm.jit.inline_invalidations < 32
+                && vm.jit.inline_invalidations < 512
             {
                 site.mature = true;
                 just_matured = true;
@@ -3784,7 +3784,7 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
                 && !entry.compiled_in
                 && entry.plan.is_some()
                 && entry.count >= 4
-                && vm.jit.inline_invalidations < 32
+                && vm.jit.inline_invalidations < 512
             {
                 just_matured = true;
             }
@@ -3806,7 +3806,7 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
                     closure.function_ptr().feedback(),
                     closure.function_ptr().bytecode().len(),
                 ) <= 1
-                && vm.jit.inline_invalidations < 32
+                && vm.jit.inline_invalidations < 512
             {
                 site.mature = true;
                 just_matured = true;
