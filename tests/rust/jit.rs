@@ -8699,3 +8699,65 @@ fn primitive_ic_entry_does_not_match_prototype_object_receiver() {
         );
     }
 }
+
+#[test]
+fn evicted_bodies_do_not_thrash_recompile() {
+    // Regression (code-cache thrash): with far more warm
+    // functions than cache slots, evicted bodies used to
+    // recompile after only a few dozen extra calls -- and the
+    // resident check trusted the saturating bloom filter, so
+    // re-earn was often skipped entirely. Recompilation must
+    // now cost orders of magnitude more calls than first
+    // admission, persisted in feedback across eviction.
+    const CHILD: &str = "BRIMSTONE_TEST_THRASH_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "rust::jit::evicted_bodies_do_not_thrash_recompile",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("BRIMSTONE_JIT_CACHE_LIMIT", "8")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "thrash child failed: {stdout}\n{stderr}");
+        assert!(stdout.contains("1 passed"), "child test did not run: {stdout}\n{stderr}");
+        return;
+    }
+    let mut script = String::new();
+    for index in 0..48 {
+        script.push_str(&format!(
+            "function f{index}(x) {{ let a = x + {index}; a = a * 3 - x; a = a + (a >> 1); return a - {index}; }}\n"
+        ));
+    }
+    script.push_str("const fns = [");
+    for index in 0..48 {
+        script.push_str(&format!("f{index},"));
+    }
+    script.push_str(
+        r#"];
+        let sum = 0;
+        for (let round = 0; round < 300; round++) {
+            for (let i = 0; i < fns.length; i++) sum += fns[i](round);
+        }
+        let expected = 0;
+        for (let round = 0; round < 300; round++) {
+            for (let i = 0; i < 48; i++) {
+                let a = round + i; a = a * 3 - round; a = a + (a >> 1);
+                expected += a - i;
+            }
+        }
+        if (sum !== expected) throw Error("sum " + sum + " != " + expected);
+        "#,
+    );
+    let stats = run(&script, true, false);
+    assert!(stats.cache_evictions > 0, "no eviction happened: {stats:?}");
+    assert!(stats.native_entries > 0, "optimized path never ran: {stats:?}");
+    assert!(
+        stats.compilations <= 96,
+        "evicted bodies recompiled thrashily: {stats:?}"
+    );
+}

@@ -791,10 +791,21 @@ impl JitState {
     /// varying argc / non-numeric argument classes / varying
     /// receiver shape doubles it, an unpredictable sampled branch
     /// mix raises it by half. Recompiles after cache eviction
-    /// must re-earn funding past the call count at the last
-    /// compile, doubling per compile, and a drained compile
-    /// credit bucket multiplies the price. The result is a call
-    /// count compared against the feedback warmup counter.
+    /// must re-earn funding far past the call count at the last
+    /// compile (16x the ordinary threshold after the first
+    /// eviction, doubling per further compile): an evicted body
+    /// proved the cache cannot hold the working set, so buying
+    /// it back cheaply just evicts another body and thrashes
+    /// (Web Tooling Benchmark typescript compiled 60k bodies
+    /// into a 256-entry cache when re-earn cost only ~2-32x a
+    /// 16-64 call threshold and the resident check trusted the
+    /// saturating bloom filter). A drained compile credit
+    /// bucket defers first compiles 8x; very hot functions still
+    /// compile and their native work refills the bucket. The
+    /// result is a call count compared against the feedback
+    /// warmup counter. `resident` must be exact, not a bloom
+    /// hint, or re-earn is silently skipped once the filter
+    /// saturates.
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) fn function_admission_threshold(
         &self,
@@ -828,19 +839,41 @@ impl JitState {
         // The credit multiplier applies after the cap: a drained
         // bucket must actually defer cold compiles past the
         // ordinary threshold, not merely reach the same cap.
-        if self.compile_credit == 0 {
-            threshold *= 2;
+        // 8x (128-512 calls) still admits genuinely hot
+        // functions, whose native work refills the bucket;
+        // doubling alone let cold phases keep compiling.
+        if self.compile_credit == 0 && feedback.compiles() == 0 {
+            threshold *= 8;
         }
         // Re-earn funding only when the compiled body is gone
         // (evicted); a resident body that survived GC must not
         // re-warmup just because the admission slot was cleared.
         if feedback.compiles() > 0 && !resident {
+            let shift = (feedback.compiles() + 3).min(10);
             let reearn = feedback
                 .calls_at_compile()
-                .saturating_add(threshold << feedback.compiles().min(4));
+                .saturating_add(threshold << shift);
             threshold = threshold.max(reearn);
         }
         threshold
+    }
+
+    /// Exact residency for re-earn pricing. The bloom filter is
+    /// only a negative hint: in a large program it saturates and
+    /// reports every evicted body as resident, which used to
+    /// skip re-earn entirely. The hash lookup is paid only for
+    /// previously compiled functions that reach admission
+    /// pricing (resident hot bodies take the native-entry /
+    /// last-callee fast paths before this).
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) fn body_resident(
+        &self,
+        feedback: super::super::function::FunctionFeedback,
+        base: usize,
+    ) -> bool {
+        feedback.compiles() > 0
+            && self.code.may_enter_function(base)
+            && self.code.contains_key(&base)
     }
 
     /// Work-weighted OSR admission: the same funding argument

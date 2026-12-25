@@ -9835,7 +9835,7 @@ impl VM {
             let admission_offset = if is_function { u32::MAX } else { offset as u32 };
             let threshold = if is_function {
                 self.jit
-                    .function_admission_threshold(function.feedback(), bytes.len(), self.jit.code.may_enter_function(base))
+                    .function_admission_threshold(function.feedback(), bytes.len(), self.jit.body_resident(function.feedback(), base))
             } else {
                 self.jit.osr_admission_threshold(bytes.len())
             };

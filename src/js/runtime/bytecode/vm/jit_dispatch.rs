@@ -236,7 +236,7 @@ impl Dispatch {
                         let threshold = vm.jit.function_admission_threshold(
                             feedback,
                             function.bytecode().len(),
-                            vm.jit.code.may_enter_function(base.addr()),
+                            vm.jit.body_resident(feedback, base.addr()),
                         );
                         match vm.jit.admission_check_seeded(
                             base.addr(),
@@ -495,7 +495,7 @@ impl Dispatch {
         let threshold = vm.jit.function_admission_threshold(
             feedback,
             function.bytecode().len(),
-            vm.jit.code.may_enter_function(base),
+            vm.jit.body_resident(feedback, base),
         );
         self.candidate = match vm.jit.admission_check_seeded(
             base,
