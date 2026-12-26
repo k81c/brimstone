@@ -78,6 +78,7 @@ fn jit_map_set_iterator_next(
     }
     let cx = vm.cx();
     let _scope = JitHelperHandleScope::new(cx, std::ptr::null_mut());
+    let epoch = current_epoch(vm);
     let iterator_handle = iterator_value.to_handle(cx);
     let write_result = |vm: &mut VM, value: Value, done: bool| {
         let fp = vm.fp() as *mut u8;
@@ -168,7 +169,8 @@ fn jit_map_set_iterator_next(
         *key_handle
     };
     write_result(vm, result, false);
-    1
+    // Only the pair allocation can collect.
+    jit_done_status(vm, epoch)
 }
 
 /// Fast path for IteratorNext over a dense array with the intrinsic
@@ -414,14 +416,15 @@ pub(super) fn jit_map_set_op(
 
 /// Generated-code entry for the Map/Set builtin inline cache.
 /// offsets1 packs dest|receiver frame byte offsets, offsets2 packs
-/// argv offset and the op. Returns 1 when handled (result written to
-/// dest), 0 to fall through to the generic call.
+/// argv offset and the op. Returns 0 to fall through to the generic
+/// call, else jit_done_status (result written to dest).
 pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_map_set_call(
     vm: *mut VM,
     offsets1: u64,
     offsets2: u64,
 ) -> u32 {
     let vm = unsafe { &mut *vm };
+    let epoch = current_epoch(vm);
     let fp = vm.fp() as *mut u8;
     let read = |offset: u64| unsafe { *(fp.offset(offset as u32 as i32 as isize) as *const Value) };
     let receiver = read(offsets1 >> 32);
@@ -437,7 +440,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_map_set_call(
             unsafe {
                 *(fp.offset(offsets1 as u32 as i32 as isize) as *mut Value) = result;
             }
-            1
+            jit_done_status(vm, epoch)
         }
         None => 0,
     }

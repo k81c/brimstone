@@ -428,16 +428,15 @@ unsafe fn read_args(fp: *const u8, argv: isize, argc: usize) -> [Value; 2] {
 /// Generated-code entry for the builtin operation cache (bit 23).
 ///
 /// `offsets1` packs dest|receiver, `offsets2` packs argv and the cached word
-/// (OPS index | argument count << 8). Returns 0 for the generic call, 1 when
-/// done, and 2 when done but a collection cleared the code cache. Addresses in
-/// the running body are stale then, so it must exit after the call.
+/// (OPS index | argument count << 8). Returns 0 for the generic call, else
+/// jit_done_status.
 pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_builtin_op_call(
     vm: *mut VM,
     offsets1: u64,
     offsets2: u64,
 ) -> u32 {
     let vm = unsafe { &mut *vm };
-    let epoch = vm.jit.code_epoch;
+    let epoch = current_epoch(vm);
     let fp = vm.fp() as *mut u8;
     let receiver =
         unsafe { *(fp.offset((offsets1 >> 32) as u32 as i32 as isize) as *const Value) };
@@ -451,7 +450,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_builtin_op_call(
     // Collections update frame slots in place without moving the frame.
     let fp = vm.fp() as *mut u8;
     unsafe { *(fp.offset(offsets1 as u32 as i32 as isize) as *mut Value) = result };
-    if vm.jit.code_epoch == epoch { 1 } else { 2 }
+    jit_done_status(vm, epoch)
 }
 
 /// First-call path: run the operation and fill the cache for later calls.

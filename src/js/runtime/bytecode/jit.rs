@@ -5521,8 +5521,9 @@ mod x64 {
                 op: i32,
                 after: Option<dynasmrt::DynamicLabel>,
                 // Add with a string operand takes the dedicated
-                // concat helper before the numeric slow path.
-                string_add: bool,
+                // concat helper before the numeric slow path. Holds
+                // the exit for a concat that collected.
+                string_add: Option<dynasmrt::DynamicLabel>,
                 // Result feeds the next Add (template chain):
                 // rope instead of short flat copy.
                 string_chain: bool,
@@ -6385,6 +6386,15 @@ mod x64 {
                 None
             };
             let miss_target = numeric_miss.unwrap_or(fallback);
+            // Exit after a helper that finished this instruction but
+            // collected (status 2, see jit_bridge::jit_done_status).
+            // Created by the paths that call such a helper.
+            let mut collected: Option<dynasmrt::DynamicLabel> = None;
+            macro_rules! collected {
+                () => {
+                    *collected.get_or_insert_with(|| ops.new_dynamic_label())
+                };
+            }
             // Delayed-canonicalization escape points: anything that
             // can run a helper/JS, store to the heap, compare for
             // equality, or leave the segment sees canonical slots.
@@ -6772,6 +6782,7 @@ mod x64 {
                                     ; add r9, BYTE 40 ; jmp =>prim_check
                                     ; =>prim_helper);
                             }
+                            let collected = collected!();
                             dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
                                 ; mov rcx, QWORD [rsp+32] ; mov edx, dest ; mov r8d, object
                                 ; mov r9, QWORD packed
@@ -6790,6 +6801,7 @@ mod x64 {
                                 ; test eax, eax ; jz =>read_miss_restore
                                 ; =>done_restore
                                 ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
+                                ; cmp eax, BYTE 1 ; ja =>collected
                                 ; jmp =>done
                                 ; =>read_miss_restore
                                 ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
@@ -7027,9 +7039,10 @@ mod x64 {
                             ; mov r8d, object ; mov r9d, key
                             );
                             call_helper!(helper);
+                            let collected = collected!();
                             dynasm!(ops
                             ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
-                            ; test eax, eax ; jz =>read_miss
+                            ; cmp eax, BYTE 1 ; jb =>read_miss ; ja =>collected
                             ; =>done);
                         // Helper miss (getter, proto accessor, coercion,
                         // ...): execute the single bytecode via the
@@ -7120,6 +7133,10 @@ mod x64 {
                         }
                         if codegen != Codegen::C {
                             dynasm!(ops ; jz =>read_miss);
+                        }
+                        if instr.opcode() == OpCode::GetProperty {
+                            let collected = collected!();
+                            dynasm!(ops ; cmp eax, BYTE 1 ; ja =>collected);
                         }
                         cold.push(ColdBlock::Packed { label: read_miss, kind: 4, pc, refund: 0 });
                     }
@@ -7356,9 +7373,11 @@ mod x64 {
                             ; mov r9, QWORD site
                             );
                             call_helper!(helper);
+                            let collected = collected!();
                             dynasm!(ops
                             ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
-                            ; test eax, eax ; jnz =>labels[&successor_pc]);
+                            ; cmp eax, BYTE 1
+                            ; je =>labels[&successor_pc] ; ja =>collected);
                     }
                     if instr.opcode() == OpCode::CallWithReceiver
                         && instr.get_raw_operand_unsigned(4) <= 2
@@ -7392,7 +7411,7 @@ mod x64 {
                         let number_path = ops.new_dynamic_label();
                         let array_path = ops.new_dynamic_label();
                         let builtin_op_path = ops.new_dynamic_label();
-                        let builtin_op_collected = ops.new_dynamic_label();
+                        let collected = collected!();
                         let pop_empty = ops.new_dynamic_label();
                         let slot = jit_bridge::ic_slot(id, pc) as i32;
                         let entry_off = slot * 40;
@@ -7566,8 +7585,9 @@ mod x64 {
                         call_helper!(mapset_helper);
                         dynasm!(ops
                             ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
-                            ; test eax, eax ; jz =>slow
-                            ; jmp =>labels[&successor_pc]
+                            ; cmp eax, BYTE 1
+                            ; je =>labels[&successor_pc] ; ja =>collected
+                            ; jmp =>slow
                             ; =>literal_path
                             ; mov rax, QWORD [rcx+function]
                             ; cmp QWORD [r9+16], rax ; jne =>slow
@@ -7582,8 +7602,9 @@ mod x64 {
                         call_helper!(literal_helper);
                         dynasm!(ops
                             ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
-                            ; test eax, eax ; jz =>slow
-                            ; jmp =>labels[&successor_pc]
+                            ; cmp eax, BYTE 1
+                            ; je =>labels[&successor_pc] ; ja =>collected
+                            ; jmp =>slow
                             ; =>splitjoin_path
                             ; mov rax, QWORD [rcx+function]
                             ; cmp QWORD [r9+16], rax ; jne =>slow
@@ -7598,8 +7619,9 @@ mod x64 {
                         call_helper!(splitjoin_helper);
                         dynasm!(ops
                             ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
-                            ; test eax, eax ; jz =>slow
-                            ; jmp =>labels[&successor_pc]
+                            ; cmp eax, BYTE 1
+                            ; je =>labels[&successor_pc] ; ja =>collected
+                            ; jmp =>slow
                             ; =>regexp_path
                             ; mov rax, QWORD [rcx+function]
                             ; cmp QWORD [r9+16], rax ; jne =>slow
@@ -7614,8 +7636,9 @@ mod x64 {
                         call_helper!(regexp_helper);
                         dynasm!(ops
                             ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
-                            ; test eax, eax ; jz =>slow
-                            ; jmp =>labels[&successor_pc]
+                            ; cmp eax, BYTE 1
+                            ; je =>labels[&successor_pc] ; ja =>collected
+                            ; jmp =>slow
                             ; =>number_path
                             ; mov rax, QWORD [rcx+function]
                             ; cmp QWORD [r9+16], rax ; jne =>slow
@@ -7630,8 +7653,9 @@ mod x64 {
                         call_helper!(number_helper);
                         dynasm!(ops
                             ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
-                            ; test eax, eax ; jz =>slow
-                            ; jmp =>labels[&successor_pc]
+                            ; cmp eax, BYTE 1
+                            ; je =>labels[&successor_pc] ; ja =>collected
+                            ; jmp =>slow
                             // Math, String and Array operations (bit 23,
                             // operation and argument count in guard).
                             ; =>builtin_op_path
@@ -7649,17 +7673,8 @@ mod x64 {
                         dynasm!(ops
                             ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
                             ; cmp eax, BYTE 1
-                            ; je =>labels[&successor_pc]
-                            ; ja =>builtin_op_collected
+                            ; je =>labels[&successor_pc] ; ja =>collected
                             ; =>slow);
-                        // The call is done, so leave between instructions
-                        // like a budget exit does.
-                        cold.push(ColdBlock::Packed {
-                            label: builtin_op_collected,
-                            kind: 2,
-                            pc: successor_pc,
-                            refund: 0,
-                        });
                     }
                     if instr.opcode() == OpCode::Call
                         && matches!(instr.get_raw_operand_unsigned(3), 1 | 2)
@@ -7698,10 +7713,11 @@ mod x64 {
                         let number_helper =
                             jit_bridge::jit_number_call as *const () as i64;
                         call_helper!(number_helper);
+                        let collected = collected!();
                         dynasm!(ops
                             ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
-                            ; test eax, eax ; jz =>slow
-                            ; jmp =>labels[&successor_pc]
+                            ; cmp eax, BYTE 1
+                            ; je =>labels[&successor_pc] ; ja =>collected
                             ; =>slow);
                     }
                     if instr.opcode() == OpCode::ToString
@@ -7736,9 +7752,11 @@ mod x64 {
                             );
                         let helper = jit_bridge::jit_to_string_fast as *const () as i64;
                         call_helper!(helper);
+                        let collected = collected!();
                         dynasm!(ops
                             ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
-                            ; test eax, eax ; jnz =>labels[&successor_pc]
+                            ; cmp eax, BYTE 1
+                            ; je =>labels[&successor_pc] ; ja =>collected
                             ; =>slow);
                     }
                     if instr.opcode() == OpCode::ToObject
@@ -7886,9 +7904,11 @@ mod x64 {
                             ; mov r8d, key ; mov r9d, value
                             );
                             call_helper!(set_helper);
+                            let collected = collected!();
                             dynasm!(ops
                             ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
-                            ; test eax, eax ; jnz =>labels[&successor_pc]);
+                            ; cmp eax, BYTE 1
+                            ; je =>labels[&successor_pc] ; ja =>collected);
                     }
                     dynasm!(ops ; jmp =>miss);
                     cold.push(ColdBlock::StoreMiss {
@@ -9172,7 +9192,7 @@ mod x64 {
                     fallback: miss_target,
                     dest: reg(0)?,
                     lhs: reg(1)?,
-                    string_add: op == 3 && numeric_miss.is_some(),
+                    string_add: (op == 3 && !immediate && numeric_miss.is_some()).then(|| collected!()),
                     string_chain: op == 3
                         && instructions.get(index + 1).is_some_and(
                             |(next, _, _)| {
@@ -9471,6 +9491,12 @@ mod x64 {
                     }
                 }
             }
+            if let Some(label) = collected {
+                // The instruction is done, so leave between instructions
+                // like a budget exit does.
+                let successor_pc = instructions[index + 1].1;
+                cold.push(ColdBlock::Packed { label, kind: 2, pc: successor_pc, refund });
+            }
             cold.push(ColdBlock::Packed { label: fallback, kind: 1, pc, refund });
             if route == Route::Vm {
                 cold.push(ColdBlock::Packed { label: unsupported, kind: 3, pc, refund });
@@ -9540,7 +9566,9 @@ mod x64 {
                 }
                 ColdBlock::Numeric { label, fallback, dest, lhs, rhs, op, after, string_add, string_chain } => {
                     dynasm!(ops ; =>label);
-                    if string_add && let Err(rhs_slot) = rhs {
+                    if let Some(collected) = string_add
+                        && let Err(rhs_slot) = rhs
+                    {
                         // String concatenation (template chains,
                         // `s += ...`): the SMI stencil already
                         // missed, so this check costs numeric code
@@ -9583,7 +9611,7 @@ mod x64 {
                         call_helper!(helper);
                         dynasm!(ops
                             ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
-                            ; test eax, eax ; jz =>numeric_path);
+                            ; cmp eax, BYTE 1 ; jb =>numeric_path ; ja =>collected);
                         match after {
                             Some(after) => dynasm!(ops ; jmp =>after),
                             None => dynasm!(ops ; jmp =>trap),
