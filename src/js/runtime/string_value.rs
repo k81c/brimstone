@@ -235,6 +235,32 @@ impl HeapPtr<StringValue> {
         }
     }
 
+    /// The contiguous flat storage backing this string as
+    /// (parent, start, len) in code units, when it has one
+    /// without flattening: flat strings, forwarded concat/sliced
+    /// nodes, and live slices (parent storage at an offset).
+    /// None for unflattened concat ropes. Callers must not
+    /// allocate on the GC heap while holding the parent pointer.
+    #[inline]
+    pub fn contiguous_range(&self) -> Option<(HeapPtr<FlatString>, u32, u32)> {
+        if self.is_flat() {
+            Some((self.as_flat(), 0, self.len()))
+        } else if let Some(concat) = self.as_concat_opt() {
+            if concat.right.is_none() {
+                Some((concat.left.as_flat(), 0, self.len()))
+            } else {
+                None
+            }
+        } else {
+            let sliced = self.as_sliced();
+            if sliced.is_forwarded() {
+                Some((sliced.parent, 0, self.len()))
+            } else {
+                Some((sliced.parent, sliced.offset, self.len()))
+            }
+        }
+    }
+
     #[inline]
     pub fn as_sliced(&self) -> HeapPtr<SlicedString> {
         self.cast()
@@ -388,8 +414,11 @@ impl Handle<StringValue> {
     /// must be make sure to only pass an after index that is less than or equal to the length of
     /// the string.
     pub fn find(&self, search_string: Handle<StringValue>, after: u32) -> AllocResult<Option<u32>> {
-        // First flatten so that we do not allocate while iterating
-        search_string.flatten()?;
+        // Flatten concat ropes first so iteration does not
+        // allocate; flat/sliced search strings iterate in place.
+        if (*search_string).contiguous_range().is_none() {
+            search_string.flatten()?;
+        }
 
         let mut string_code_units = self.iter_slice_code_units(after, self.len())?;
         let mut search_string_code_units = search_string.iter_code_units()?;
@@ -449,8 +478,11 @@ impl Handle<StringValue> {
             return Ok(None);
         }
 
-        // First flatten so that we do not allocate while iterating
-        search_string.flatten()?;
+        // Flatten concat ropes first so iteration does not
+        // allocate; flat/sliced search strings iterate in place.
+        if (*search_string).contiguous_range().is_none() {
+            search_string.flatten()?;
+        }
 
         let mut string_code_units = self.iter_slice_code_units(0, end_index)?;
         let mut search_string_code_units = search_string.iter_code_units()?;
@@ -750,15 +782,24 @@ impl Handle<StringValue> {
         start: u32,
         end: u32,
     ) -> AllocResult<UnsafeCodeUnitIterator> {
-        let flat_string = self.flatten()?;
+        // Sliced strings iterate over the parent storage in
+        // place instead of flattening (copying) the remainder.
+        let (flat_string, offset, _) = match (**self).contiguous_range() {
+            Some(range) => range,
+            None => (self.flatten()?, 0, self.len()),
+        };
 
         match flat_string.width() {
-            StringWidth::OneByte => {
-                Ok(UnsafeCodeUnitIterator::from_one_byte_slice(flat_string, start, end))
-            }
-            StringWidth::TwoByte => {
-                Ok(UnsafeCodeUnitIterator::from_two_byte_slice(flat_string, start, end))
-            }
+            StringWidth::OneByte => Ok(UnsafeCodeUnitIterator::from_one_byte_slice(
+                flat_string,
+                offset + start,
+                offset + end,
+            )),
+            StringWidth::TwoByte => Ok(UnsafeCodeUnitIterator::from_two_byte_slice(
+                flat_string,
+                offset + start,
+                offset + end,
+            )),
         }
     }
 
@@ -769,26 +810,31 @@ impl Handle<StringValue> {
         start: u32,
         end: u32,
     ) -> AllocResult<UnsafeCodePointIterator> {
-        let flat_string = self.flatten()?;
+        let (flat_string, offset, _) = match (**self).contiguous_range() {
+            Some(range) => range,
+            None => (self.flatten()?, 0, self.len()),
+        };
 
         match flat_string.width() {
-            StringWidth::OneByte => {
-                Ok(UnsafeCodePointIterator::from_one_byte_slice(flat_string, start, end))
-            }
-            StringWidth::TwoByte => {
-                Ok(UnsafeCodePointIterator::from_two_byte_slice(flat_string, start, end))
-            }
+            StringWidth::OneByte => Ok(UnsafeCodePointIterator::from_one_byte_slice(
+                flat_string,
+                offset + start,
+                offset + end,
+            )),
+            StringWidth::TwoByte => Ok(UnsafeCodePointIterator::from_two_byte_slice(
+                flat_string,
+                offset + start,
+                offset + end,
+            )),
         }
     }
 
     pub fn iter_code_units(&self) -> AllocResult<UnsafeCodeUnitIterator> {
-        let flat_string = self.flatten()?;
-        Ok(flat_string.iter_code_units())
+        self.iter_slice_code_units(0, self.len())
     }
 
     pub fn iter_code_points(&self) -> AllocResult<UnsafeCodePointIterator> {
-        let flat_string = self.flatten()?;
-        Ok(flat_string.iter_code_points())
+        self.iter_slice_code_points(0, self.len())
     }
 
     pub fn equals(&self, other: &Self) -> AllocResult<bool> {

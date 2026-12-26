@@ -1259,24 +1259,35 @@ pub fn run_matcher(
 ) -> EvalResult<Option<Match>> {
     let _native_guard = crate::runtime::native_guard::NativeGuard::new(cx)?;
 
-    // May allocate, after this point no more allocations can occur
-    let flat_string = target_string.flatten()?;
-
+    // May allocate (flattening a concat rope), after this point
+    // no more GC allocations can occur. Flat and sliced strings
+    // match over their contiguous storage in place: a sliced
+    // remainder-of-line input is not copied per exec.
+    let (flat_string, offset, len) = match (*target_string).contiguous_range() {
+        Some(range) => range,
+        None => (target_string.flatten()?, 0, target_string.len()),
+    };
     let regexp = *regexp;
+    let start = offset as usize;
+    let end = start + len as usize;
 
     let result = match flat_string.width() {
         StringWidth::OneByte => {
-            let lexer_stream = HeapOneByteLexerStream::new(flat_string.as_one_byte_slice());
+            let lexer_stream =
+                HeapOneByteLexerStream::new(&flat_string.as_one_byte_slice()[start..end]);
             match_lexer_stream(cx, lexer_stream, regexp, start_index, search)
         }
         StringWidth::TwoByte => {
             if regexp.flags.has_any_unicode_flag() {
-                let lexer_stream =
-                    HeapTwoByteCodePointLexerStream::new(flat_string.as_two_byte_slice());
+                let lexer_stream = HeapTwoByteCodePointLexerStream::new(
+                    &flat_string.as_two_byte_slice()[start..end],
+                );
                 match_lexer_stream(cx, lexer_stream, regexp, start_index, search)
             } else {
-                let lexer_stream =
-                    HeapTwoByteCodeUnitLexerStream::new(flat_string.as_two_byte_slice(), None);
+                let lexer_stream = HeapTwoByteCodeUnitLexerStream::new(
+                    &flat_string.as_two_byte_slice()[start..end],
+                    None,
+                );
                 match_lexer_stream(cx, lexer_stream, regexp, start_index, search)
             }
         }
