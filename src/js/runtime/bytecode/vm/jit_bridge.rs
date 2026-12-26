@@ -10197,20 +10197,25 @@ impl VM {
                         return None;
                     }
                 } else {
-                    // Helper-density profitability gate: in a large
-                    // program, a function whose bytecode is mostly
-                    // call/property boundaries spends its native
-                    // segment in helpers and entry/exit churn; the
-                    // trial demotes ~90% of these after paying for
-                    // them. Reject function entry up front (OSR
-                    // loops in the same body still compile). The
-                    // bar is >1/2 boundaries in a >=32-instruction
-                    // body: the original >1/3 in >=16 rejected
-                    // profitable bodies and regressed source-map
-                    // (1.005 -> 0.915); disabling the gate also
-                    // won typescript/terser in one phase, and the
-                    // stricter bar recovered source-map/babel
-                    // without giving those back.
+                    // Helper-density profitability pricing: in a
+                    // large program, a function whose bytecode is
+                    // mostly call/property boundaries spends its
+                    // native segment in helpers and entry/exit
+                    // churn; the trial demotes ~90% of these after
+                    // paying for them. P1 counters: the
+                    // density>1/3 & >=32-instruction pool is
+                    // 271 demoted : 32 promoted verdicts, but
+                    // static separability is ~baseline, so this
+                    // prices admission instead of hard-rejecting
+                    // (the original >1/3 hard reject regressed
+                    // source-map 1.005 -> 0.915; the later >1/2
+                    // hard reject also churned: a rejected hot
+                    // function re-entered try_jit per call when
+                    // its admission slot collided, 6656 density
+                    // rejects on prepack). Defer via the
+                    // admission cooldown until the feedback call
+                    // count proves the body hot enough to fund a
+                    // trial; OSR loops still compile.
                     if is_function && self.jit.stats.compilations >= 128 {
                         use super::super::instruction::InstructionIterator;
                         let mut total = 0usize;
@@ -10231,10 +10236,29 @@ impl VM {
                                 boundary += 1;
                             }
                         }
-                        if total >= 32 && boundary * 2 > total {
-                            super::super::p1::record_density_reject();
-                            self.jit.reject_entry(bytes, offset, is_function);
-                            return None;
+                        if total >= 32 && boundary * 3 > total {
+                            let bar = if boundary * 2 > total {
+                                16_384
+                            } else {
+                                4_096
+                            };
+                            let calls = function.feedback().calls();
+                            if calls < bar {
+                                super::super::p1::record_density_reject();
+                                self.jit.admission_record(
+                                    base,
+                                    u32::MAX,
+                                    ADMISSION_COOLDOWN,
+                                    (bar - calls).min(4_096),
+                                );
+                                // Drop any native entry so on_call
+                                // suppresses through the cooldown
+                                // mirror instead of re-entering
+                                // try_jit (and rescanning) per call.
+                                let mut function = function;
+                                function.clear_native_entry();
+                                return None;
+                            }
                         }
                     }
                     self.jit.spend_compile_credit();
