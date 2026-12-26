@@ -236,6 +236,18 @@ pub fn record_compile(id: u64, features: Features) {
     }
 }
 
+static ARG_REP_ELIGIBLE: AtomicU64 = AtomicU64::new(0);
+static ARG_REP_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+pub fn arg_rep_compile(eligible: bool) {
+    if enabled() {
+        ARG_REP_TOTAL.fetch_add(1, Ordering::Relaxed);
+        if eligible {
+            ARG_REP_ELIGIBLE.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 pub fn record_density_reject() {
     if enabled() {
         STATE.with(|state| state.borrow_mut().density_gate_rejects += 1);
@@ -570,6 +582,11 @@ pub fn dump(chain_calls: u64, chain_returns: u64, return_vm: u64, return_jit: u6
         return;
     }
     eprintln!("p1 begin");
+    eprintln!(
+        "p1 arg_rep_eligible_compiles={} arg_rep_total_compiles={}",
+        ARG_REP_ELIGIBLE.load(Ordering::Relaxed),
+        ARG_REP_TOTAL.load(Ordering::Relaxed)
+    );
     STATE.with(|state| {
         let state = state.borrow();
         eprintln!(

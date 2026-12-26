@@ -10261,6 +10261,20 @@ impl VM {
                             }
                         }
                     }
+                    {
+                        let feedback = function.feedback();
+                        let eligible = is_function
+                            && offset == 0
+                            && feedback.signature_stable()
+                            && (0..4).any(|i| {
+                                matches!(
+                                    feedback.arg_rep(i),
+                                    super::super::function::FunctionFeedback::REP_SMI
+                                        | super::super::function::FunctionFeedback::REP_NUMBER
+                                )
+                            });
+                        super::super::p1::arg_rep_compile(eligible);
+                    }
                     self.jit.spend_compile_credit();
                     let Some(code) = super::super::jit::compile(
                         function,
