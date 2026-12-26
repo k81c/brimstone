@@ -3136,3 +3136,62 @@ exact totals, chain counters asserted). Note the emission
 gate in compile() also capped argc at 8; raising only the
 fill caps left chain_calls at 0, caught by the counter
 assertion.
+
+# jshint round (from a6f3a56a, local commits, no push)
+Candidates in order, each measured interleaved on line-based
+ablation micros (peek/charAt/keyword/exec/identifier/bind/
+add-eq/arraylit/computed-const/indexof/token), kept Pros only:
+1. 24e66cf1 charAt single-char cache + protocol bypass
+   (interp charAt/charCodeAt/at fast subset, JIT bit-20 IC
+   guard 1 = charAt via string_units, plan builtin charAt).
+   charat interp/jit 164/280 -> 105/111ms, peek 345/607 ->
+   214/285. NOTE: this commit accidentally renamed a holder
+   load to r14 in the GetNamedProperty IC walk (stale r10
+   deref, segfault on jshint --jit); fixed in e6c8270a.
+2. a9debac7 lightweight bind/bound call (empty bound args as
+   undefined, dense bound-arg read, VM bound-call dispatch,
+   bind length/name direct). bind 531/533 -> 266/314,
+   identifier 1273/1489 -> 845/1043.
+3. 7e0dd38f sliced flatten avoidance (contiguous_range;
+   regexp matcher + string iterators + find/rfind read sliced
+   storage in place). exec interp 385 -> 248.
+4. 10d9e77e interp string Add (flat <= 4, else rope; larger
+   flat thresholds regressed identifier building) +
+   StrictEqual fast path. add-eq interp 221/225 -> 162/163.
+5. b96da806 computed string literal key -> named access
+   (read/write/update/reference/super read).
+   computed-const interp 589/613 -> 207/209, jit 525/489 ->
+   328/262.
+6. 1c4da271 protocol bypass exec/slice/indexOf
+   (try_fast_builtin_call returns EvalResult so errors are
+   not retried generically). indexof interp 198/225 ->
+   152/147, peek 191/196 -> 160/175.
+7. 97173e3a NewArrayFromTemplate clone for >=8 primitive-
+   constant array literals (template in constant table,
+   generator realm, never exposed; clone in current realm).
+   keyword interp 695/722 -> 511/490, jit 808/943 -> 573/630.
+After 1-7 jshint was still 0.11-0.12 runs/s (wall ~21s):
+gprofng showed Array.prototype.shift at ~75% inclusive --
+the parser lookahead queue shifts per token through the
+generic get/has/set/delete protocol.
+8. 92045847 dense fast path for Array.prototype.shift
+   (memmove dense slots, mirroring pop). jshint --jit
+   0.11/0.12 -> 1.33/1.44 runs/s (wall 21 -> 4.7/5.0s),
+   interp 1.57 runs/s. Node reference 12.85.
+Representative bundles base -> head (1 round, score):
+typescript 1.28 -> 1.31, terser 1.42 -> 1.49, source-map
+1.27 -> 1.46, babel 0.86 -> 0.88, prepack 0.82 -> 0.79
+(wall down, noise). RSS jshint ~783MB both (heap A/B flat).
+Internal: bench interp 1828 jit 282 (base 1890/281);
+realworld interp 4309 jit 1135 (3.80x). Checksums ok.
+Tests: JIT integration release 132 passed / 3 failed (the
+3 pre-existing timing-sensitive stats failures: adaptive
+backoff x2, string_key prototype lookup map-own counter);
+core unit 37/37; correctness script (charAt/bind/exec/Add/
+computed-key/array-template/shift areas) interp/jit/
+gc-stress/direct-gc-stress all match Node; Windows msvc
+type-check pass (link/runtime unverified).
+Remaining: jshint still ~9x behind Node; profile now diffuse
+(dispatch/helper density, parser). Candidates: shift-style
+dense fast paths for unshift/splice, peek/lexer call density
+(inline small method calls), string index IC use in lexer.
