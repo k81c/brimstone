@@ -16,8 +16,8 @@
 2. **次は integrated で実証済みの「上流由来ファイル改変 0 行」の技法の移植。** ループレジスタキャッシュ
    (bench −22%)とインラインプラン拡張が大きい〔記録〕。添付 MATRIX で ■(境界外)とされた
    callee-saved pinning も改変 0 行だった。
-3. **どちらのブランチにもない新規候補**のうち、TypedArray 要素 inline は実装済み。Math/String/Array 組み込みの追加も実装済み。残りは 
-   getter・`call`/`apply` の展開、RegExp JIT、ループピーリングの順に有望。
+3. **どちらのブランチにもない新規候補**のうち、TypedArray 要素 inline は実装済み。Math/String/Array 組み込みの追加も実装済み。
+   残りは getter・`call`/`apply` の展開、RegExp JIT、ループピーリングの順に有望。
 4. **1 ソースから両 tier を作る統合手法**は jit/integrated 向け。最初の一歩は「命令定義の共有生成」(4.2 節)。
 5. IC の読み取り命令を数個削る類の最適化は、もう追わない。文献でも jit/perf の実測でも効果が出ていない(5 節)。
 
@@ -135,8 +135,8 @@ WeakRef や FinalizationRegistry の回収も遅れ得るので、embed API の�
 
 | 順 | 手法 | 分類 | 現状の計測〔実測〕 | 見込み〔推定〕 | 出典・参考 |
 |---:|---|---|---|---|---|
-| 済 | TypedArray 要素の inline 読み書き、`length` | A(上流改変 0 行) | 対 interp で約 4〜6x、修正前 JIT 比で約 4〜7x。`i < a.length` ループは 95→17ms | 実装済み(2026-12-26、jit/perf のみ)。詳細は NOTES | JSC は typed array 用の IC handler を持つ [W1] |
-| 済 | 組み込みの追加: Math 8 種、`fromCharCode`、String 7 種、Array 4 種(計 20) | A(上流改変 0 行) | 対 interp で約 2〜8x。Array slice のみ約 1.4x | 実装済み(2026-12-26、jit/perf のみ)。詳細は NOTES |
+| 済 | TypedArray 要素の inline 読み書き、`length` | A(上流改変 0 行) | 対 interp で約 4〜6x、修正前 JIT 比で約 4〜7x。`i < a.length` ループは 95→17ms | 実装済み(2026-12-26、jit/integrated には 650b7c5 で移植)。詳細は NOTES | JSC は typed array 用の IC handler を持つ [W1] |
+| 済 | 組み込みの追加: Math 8 種、`fromCharCode`、String 7 種、Array 4 種(計 20) | A(上流改変 0 行) | 対 interp で約 2〜8x。Array slice のみ約 1.4x | 実装済み(2026-12-26、jit/integrated には 650b7c5 で移植)。詳細は NOTES |
 | 3 | `f.call` / `f.apply` を直接呼び出しとして inline plan に渡す | A | 1.0x (42ms) | 中〜高。通常の小関数なら plan 化で大きく縮む形 | — |
 | 4 | getter/setter を inline plan で展開 | A | 1.0〜1.3x | 中。class 中心のコードに効く | V8/JSC では一般的。JSC は組み込み getter を共通 thunk 化 [W1] |
 | 5 | private field (`#x`) と `instanceof` の IC | A | 0.8〜1.0x / 0.8〜1.5x | 中。megamorphic でも崩れない | JSC は private get の megamorphic 化で 2.35x〔文献〕[W2] |
