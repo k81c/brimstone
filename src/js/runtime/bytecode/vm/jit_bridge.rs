@@ -4,6 +4,8 @@
 use super::*;
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+mod builtin_op;
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 mod direct_link;
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 mod map_set;
@@ -18,6 +20,7 @@ pub(in crate::runtime::bytecode) mod typed_array;
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(in crate::runtime::bytecode) use self::{
+    builtin_op::jit_builtin_op_call,
     direct_link::jit_direct_link,
     map_set::{jit_map_set_call, jit_try_iterator_next},
     number::jit_number_call,
@@ -26,6 +29,7 @@ pub(in crate::runtime::bytecode) use self::{
 };
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 use self::{
+    builtin_op::{jit_try_builtin_op, op_index},
     map_set::{jit_map_set_op, jit_try_map_set},
     number::{jit_number_op, jit_number_to_string_value, jit_try_number_global, jit_try_number_method},
     regexp::{
@@ -2901,6 +2905,8 @@ enum BuiltinFastPath {
     SplitJoin,
     NumberMethod,
     NumberGlobal,
+    /// Operations listed in the builtin_op module.
+    BuiltinOp,
 }
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -3014,7 +3020,10 @@ impl BuiltinFastPath {
     #[inline]
     fn for_id(id: RuntimeFunctionId) -> Self {
         static TABLE: [BuiltinFastPath; BuiltinFastPath::LEN] = BuiltinFastPath::TABLE;
-        TABLE.get(usize::from(id)).copied().unwrap_or(Self::None)
+        match TABLE.get(usize::from(id)) {
+            None | Some(Self::None) if op_index(id).is_some() => Self::BuiltinOp,
+            path => path.copied().unwrap_or(Self::None),
+        }
     }
 }
 
@@ -5453,6 +5462,7 @@ unsafe fn jit_execute_call_bytecode<W: Width>(
                 BuiltinFastPath::RegExp => jit_try_regexp(vm, &instr, code_id, pc),
                 BuiltinFastPath::SplitJoin => jit_try_split_join(vm, &instr, code_id, pc),
                 BuiltinFastPath::NumberMethod => jit_try_number_method(vm, &instr, code_id, pc),
+                BuiltinFastPath::BuiltinOp => jit_try_builtin_op(vm, &instr, code_id, pc),
             };
             if handled {
                 Ok(after)
@@ -7066,7 +7076,7 @@ mod builtin_fast_path_tests {
         }
         assert!(
             BuiltinFastPath::for_id(RuntimeFunction::MathObject_sqrt.to_id())
-                == BuiltinFastPath::None
+                == BuiltinFastPath::BuiltinOp
         );
         // Host functions are registered past the builtin IDs.
         assert!(BuiltinFastPath::for_id(RuntimeFunctionId::MAX) == BuiltinFastPath::None);

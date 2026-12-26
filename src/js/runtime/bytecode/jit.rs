@@ -7361,7 +7361,7 @@ mod x64 {
                             ; test eax, eax ; jnz =>labels[&successor_pc]);
                     }
                     if instr.opcode() == OpCode::CallWithReceiver
-                        && matches!(instr.get_raw_operand_unsigned(4), 0 | 1 | 2)
+                        && instr.get_raw_operand_unsigned(4) <= 2
                         && tier.is_none()
                         && !collect_stats
                         && id < 0xff_ffff
@@ -7391,6 +7391,8 @@ mod x64 {
                         let regexp_path = ops.new_dynamic_label();
                         let number_path = ops.new_dynamic_label();
                         let array_path = ops.new_dynamic_label();
+                        let builtin_op_path = ops.new_dynamic_label();
+                        let builtin_op_collected = ops.new_dynamic_label();
                         let pop_empty = ops.new_dynamic_label();
                         let slot = jit_bridge::ic_slot(id, pc) as i32;
                         let entry_off = slot * 40;
@@ -7425,11 +7427,14 @@ mod x64 {
                             ; test DWORD [r9+32], 0x40000000 ; jnz =>number_path
                             ; test DWORD [r9+32], 0x1000000 ; jnz =>array_path);
                         if instr.get_raw_operand_unsigned(4) != 1 {
-                            dynasm!(ops ; jmp =>slow);
+                            dynasm!(ops
+                                ; test DWORD [r9+32], 0x800000 ; jnz =>builtin_op_path
+                                ; jmp =>slow);
                         }
                         dynasm!(ops
                             ; test DWORD [r9+32], 0x2000000 ; jnz =>math_path
                             ; test DWORD [r9+32], 0x100000 ; jnz =>char_path
+                            ; test DWORD [r9+32], 0x800000 ; jnz =>builtin_op_path
                             ; jmp =>slow
                             ; =>array_path
                             ; mov rax, QWORD [rcx+function]
@@ -7627,7 +7632,34 @@ mod x64 {
                             ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
                             ; test eax, eax ; jz =>slow
                             ; jmp =>labels[&successor_pc]
+                            // Math, String and Array operations (bit 23,
+                            // operation and argument count in guard).
+                            ; =>builtin_op_path
+                            ; mov rax, QWORD [rcx+function]
+                            ; cmp QWORD [r9+16], rax ; jne =>slow
+                            ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
+                            ; mov r8, QWORD [r9+24] ; shl r8, BYTE 32
+                            ; mov eax, argv ; or r8, rax
+                            ; mov edx, receiver ; shl rdx, BYTE 32
+                            ; mov eax, dest ; or rdx, rax
+                            ; mov rcx, QWORD [rsp+32]);
+                        let builtin_op_helper =
+                            jit_bridge::jit_builtin_op_call as *const () as i64;
+                        call_helper!(builtin_op_helper);
+                        dynasm!(ops
+                            ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
+                            ; cmp eax, BYTE 1
+                            ; je =>labels[&successor_pc]
+                            ; ja =>builtin_op_collected
                             ; =>slow);
+                        // The call is done, so leave between instructions
+                        // like a budget exit does.
+                        cold.push(ColdBlock::Packed {
+                            label: builtin_op_collected,
+                            kind: 2,
+                            pc: successor_pc,
+                            refund: 0,
+                        });
                     }
                     if instr.opcode() == OpCode::Call
                         && matches!(instr.get_raw_operand_unsigned(3), 1 | 2)

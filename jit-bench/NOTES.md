@@ -1268,3 +1268,42 @@ with DataView; a separate differential run without Float16 matched Node
 22. Windows msvc type-check passes (runtime unverified).
 Not done: typed array ops inside inline plans and fusion, and port to
 jit/integrated.
+
+## Math, String and Array builtin operations (2026-12-26)
+Twenty builtins that had no cache now run in a dedicated helper behind
+the per-site identity guard (IC bit 23, OPS index and argument count in
+guard; vm/jit_bridge/builtin_op.rs): Math sqrt/round/sign/clz32/imul/
+max/min/random, String.fromCharCode, String.prototype charAt/indexOf/
+includes/startsWith/endsWith/slice/substring, Array.isArray and
+Array.prototype indexOf/includes/slice. JIT-side files only.
+- Only arguments that need no user-visible conversion are accepted
+  (numbers for Math, flat strings, SMI or undefined positions, dense
+  arrays). Everything else returns before any side effect, so coercion
+  order, exceptions, holes, species and overrides stay generic.
+- Single-unit results reuse the VM's unit strings. Short searches check
+  first-byte candidates before preparing a memmem search.
+- An operation that allocates can collect, which clears the code cache
+  while the body still runs. The helper reports that and the segment
+  leaves after the call.
+Numbers (micro/builtin_op.js, 1M calls, best of 4, one run, ms; interp /
+before / after; ratios vary with the machine's two speeds): sqrt
+73/83/17, max 51/49/17, imul 44/41/14, fromCharCode 60/57/17, charAt
+92/80/24, indexOf 70/149/19, includes 75/122/17, slice 75/121/29,
+isArray 48/71/13, Array indexOf 140/206/16, Array slice 129/161/93.
+Array slice still spends about a third of its time on species lookups
+and the rest mostly on allocation.
+Instruction counts: bench.js and realworld.js +0.29%. The hot kernels
+are unchanged; the difference is rustc no longer inlining a hash map
+lookup into ShapeRegistry::get_root_object_shape.
+Tests: core 31/31, integration 149 passed with the same two snapshot
+failures as before. micro/builtin_op_correct.js compares every hot call
+with Reflect.apply (also passes on Node 22). Windows msvc type-check
+passes (runtime unverified).
+
+Open question: the older helper caches that can allocate (string
+literal, split/join, regexp, number format, Map/Set, string Add) resume
+the running body without checking for a collection. After two
+collections in one segment a patched guard could in theory match a
+different shape at a reused address. Two targeted scripts did not
+reproduce it; the new helper's exit is the pattern to apply if it is
+confirmed.

@@ -8132,3 +8132,27 @@ fn typed_array_elements_and_length() {
         );
     }
 }
+
+#[test]
+fn builtin_operations_match_generic_calls() {
+    // Every hot call is compared with Reflect.apply, which always runs
+    // the generic builtin. The small heap collects inside the allocating
+    // operations, so segments have to leave after them.
+    for (gc_stress, stats, heap) in [
+        (false, false, None),
+        (true, false, None),
+        (false, true, None),
+        (false, false, Some(8 * 1024 * 1024)),
+    ] {
+        let mut options = OptionsBuilder::new()
+            .jit(true)
+            .jit_stats(stats)
+            .jit_gc_stress(gc_stress);
+        if let Some(size) = heap {
+            options = options.min_heap_size(size).max_heap_size(size);
+        }
+        with_test_context(options, |cx| {
+            eval_checked(cx, include_str!("../../jit-bench/micro/builtin_op_correct.js"));
+        });
+    }
+}
