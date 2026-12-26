@@ -3217,6 +3217,30 @@ before (three release-only stats tests, two snapshot tests); correctness
 micros match the interpreter under --jit, --jit-gc-stress and
 --jit-direct-gc-stress. Windows msvc type-check passes (runtime unverified).
 
+## f.call, f.apply and getters, ported from jit/perf (2026-12-26)
+Same design as on jit/perf (see its NOTES). Differences here:
+- Plans survive a moving GC, so repair_for_gc also moves the address of
+  Function.prototype.call/apply that a plan holds. A site can hold up to four
+  targets, getters included; each plan has its own patch keys.
+- cache.rs: a closure whose length/name/prototype are not created yet could
+  not cache any property read. `f.call` therefore missed on every use, left
+  generated code, and never reached the call helper. Names the closure does
+  not own are now cached on the prototype chain as for other objects. Own
+  lazy properties are handled as before.
+
+Bug fixed: a sloppy function that used `this` was inlined without converting
+a primitive receiver ((5).method() saw a number, not a Number object).
+
+Numbers (micro/reflective_getter.js, 500k operations, best of 4, one run,
+ms; interp / before / after; the machine alternates between two speeds):
+call 94/105/4, call with this 77/106/4, apply 87/115/4, apply with an array
+literal 150/149/13, getter 92/67/3, double getter 95/67/6, own getter
+88/63/3. A target without a plan: call_scope 74/95/76.
+Instruction counts: realworld.js +0.01%. bench.js wall time is within noise.
+Tests: core 40/40; integration 160 passed with the same five failures as
+before. All correctness micros match the interpreter under --jit and
+--jit-gc-stress. Windows msvc type-check passes (runtime unverified).
+
 ## Running bodies after a collection (2026-12-26)
 Port of the jit/perf fix (a5ef608). A helper that allocates can collect
 while its segment runs. Bodies without plans are repaired in place, but
@@ -3235,13 +3259,14 @@ the old semispace. After two, a patched shape can match another shape.
 - current_epoch reads the epoch volatile. The collector writes it behind the
   helper's `&mut VM`, and on jit/perf a release build folded a plain
   before/after comparison to "unchanged".
+- f.call, f.apply and getter plans need nothing extra: a plan helper that
+  collects misses, and the ordinary call or read then leaves the body.
 Results with a 4MB heap, gc_exit_correct.js split into one file per path:
-9 of 20 crash at 650b7c5, none now. With BRIMSTONE_JIT_GC_SURVIVE=0, 17 of
-20 crash there and gc_swapped_shapes_correct.js reads wrong slots, none now.
-By default that last script also passes at 650b7c5, since its body has no
+9 of 23 crash at 028f898, none now. With BRIMSTONE_JIT_GC_SURVIVE=0, 17 of
+23 crash there and gc_swapped_shapes_correct.js reads wrong slots, none now.
+By default that last script also passes at 028f898, since its body has no
 plans and is repaired.
-Tests: core 40/40, integration 166 passed. Correctness micros match the
-interpreter under --jit, --jit-gc-stress, --jit-direct-gc-stress and a 4MB
-heap (chain, regcache and typedarray_sort run out of memory at 4MB, also in
-the interpreter). Instruction counts: bench.js unchanged (57.874G; one of
-three runs of 650b7c5 took 60.4G, so repeat it), realworld.js +0.17% (one run).
+Tests: core 40/40, integration 168 passed. Correctness micros match the
+interpreter under --jit, --jit-gc-stress, --jit-direct-gc-stress and a 16MB
+heap. Instruction counts: bench.js unchanged (57.874G in most runs, up to
+60.4G in single runs of either build, so repeat it), realworld.js +0.18%.

@@ -26,15 +26,21 @@ const paths = {
   chain: ['t = "a" + i + tail;', i => ["a", i, tail].join("")],
   template: ['t = `${i * 1.37}`;', i => Reflect.apply(String, null, [i * 1.37])],
   slice: ['t = csv.slice(1, 800).length;', () => 799],
+  // Inlined bodies whose own helper collects: a getter, f.call and f.apply.
+  getter: ['t = holder.upper.length;', () => 640],
+  call: ['t = upper.call(holder).length;', () => 640],
+  apply: ['t = upper.apply(holder, args).length;', () => 640],
   map: ['t = numbers.map(v => v + 1).length;', () => 600],
   // An empty array finishes without a callback, whose address guard would miss.
   empty: ['t = none.filter(keep).length;', () => 0],
   filter: ['t = numbers.filter(v => v > 9).length;', () => 590],
 };
+const holder = { text: "abcdefgh".repeat(80), get upper() { return this.text.toUpperCase(); } };
+function upper() { return this.text.toUpperCase(); }
 const counts = { regexp: 30000, empty: 90000, string: 100000, fixed: 100000, template: 100000, mapset: 200000, setadd: 200000, exec: 20000, split: 1500, join: 4000, map: 3000, filter: 3000, literal: 6000, slice: 9000 };
 for (const name in paths) {
   const [body, want] = paths[name];
-  const run = new Function("n", "want", "none", "keep", "subject", "short", "csv", "list", "numbers", "tail", "regexp", "first", "point",
+  const run = new Function("n", "want", "none", "keep", "subject", "short", "csv", "list", "numbers", "tail", "regexp", "first", "point", "holder", "upper", "args",
     `let t, m, bad = 0;
      for (let i = 0; i < n; i++) {
        ${body}
@@ -42,7 +48,7 @@ for (const name in paths) {
        if ((i & 63) === 0 && t !== want(i)) bad++;
      }
      return bad;`);
-  const bad = run(counts[name] || 60000, want, [], v => v > 9, subject, short, csv, list, numbers, tail, regexp, first, { a: 1, b: 2, c: 3 });
+  const bad = run(counts[name] || 60000, want, [], v => v > 9, subject, short, csv, list, numbers, tail, regexp, first, { a: 1, b: 2, c: 3 }, holder, upper, []);
   expect(bad === 0, name + " " + bad);
 }
 // Map and Set iteration allocates one pair per step.
