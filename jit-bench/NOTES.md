@@ -3270,3 +3270,45 @@ Tests: JIT integration release 133 passed / 3 failed (the 3
 pre-existing timing-sensitive: adaptive_backoff x2, string_key
 prototype lookup), core unit 37/37, Windows msvc type-check
 pass (link/runtime unverified).
+
+# Unresolved risks resolved (2026-12-27, local commits, no push)
+1. GetComputed hang (51f6a2e5): root cause was not GetComputed.
+   analyze_inline_mutual loc() routed only reads after the first
+   write of an arg through the shadow spill; loop plans read stale
+   caller argv on later iterations, so a written-arg loop condition
+   never changed and budget refill hung. GetComputed only made
+   while(i<n){s+=a[i];i++} loop-plan-formable. Restriction was
+   unnecessary (recursive/CallArg/fusion-no-loop re-create argv)
+   and insufficient (fusion callback while(i<3){i++} hangs on
+   d55d30c6 without GetComputed, timeout 124, interp correct).
+   Fix: pre-scan written_args, all reads via shadow; GetComputed
+   restrictions removed (miss-before-side-effect audited).
+   Typescript fixed 6/6 complete; synthetic shapes interp/Node/
+   GC-stress match; release JIT 134 pass / 3 pre-existing
+   timing-sensitive fail.
+2. jshint P1 segfault (acbd9e7d): reproduced (~3/110 P1, ~3/68
+   plain; CACHE_LIMIT=64 5-10%/run). Root cause: stale
+   instruction-operand read across moving GC in
+   execute_generic_call -- instr.dest() re-read after allocating
+   try_fast_builtin_call (slice/exec/charAt, 24e66cf1/1c4da271);
+   dest decoded as slot 0 (saved-FP), frame corrupted, later
+   segfault. P1 not required. Fix: write via return_value_address
+   captured pre-call. Post-fix small-cache 124/124 clean, plain/
+   P1/GC variants 20/20 each; base a6f3a56a clean. ASAN not run.
+   Suspects noted: plan-prototype cache loc 16-bit truncation,
+   indexOf len as i32 >2GB, stale closure_ptr on alloc-then-miss,
+   call-table meta registers/params >=8192 cap.
+3. hotpath-rs evaluated throwaway only (web-tooling-results/
+   hotpath/REPORT.md): generated code is blind spot, alloc
+   conflicts jemalloc, P1/TIMING/perf already cover; do not commit
+   dependency. Revisit if Rust builtin/GC attribution unresolved.
+4. Remote jit/integrated 3f289317 (user fixes): hang NOT fixed
+   there, 51f6a2e5 still needed and applies clean to merged tree;
+   segfault class also matches 2cabca53 collection-exit (helper
+   collects -> leave running body) as candidate, but acbd9e7d is
+   a distinct proven cause in local-only code. Trial merge
+   conflicts: NOTES append-append + jit_bridge charAt dispatch
+   (local native IC vs remote BuiltinFastPath; A/B before choosing).
+   Recommended: merge 3f289317 whole, then these fixes, full
+   integration + jshint soak; perf 4006ab16 private-elements port
+   after. Merge NOT done pending user decision.
