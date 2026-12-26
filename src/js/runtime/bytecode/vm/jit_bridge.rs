@@ -3412,7 +3412,11 @@ fn fusion_plan_for(
     // accumulator shape has no exact resume point there.
     // Stub plans have no VM pointer, so string-method and
     // builtin-call ops (helper calls) are excluded there.
-    if plan.has_recursive_call
+    if plan
+        .instrs
+        .iter()
+        .any(|instr| matches!(instr, InlineInstr::GetComputed { .. }))
+        || plan.has_recursive_call
         || plan.call_arg_pending.is_some()
         || (plan.has_loop && method.is_stub_driver())
         || (plan.has_scope_store && method == FusionMethod::Sort)
@@ -3444,6 +3448,8 @@ fn fusion_plan_for(
                 }
                 InlineInstr::GetArgProp { .. }
                 | InlineInstr::GetArgLength { .. }
+                | InlineInstr::GetComputed { .. }
+                | InlineInstr::LogNot { .. }
                 | InlineInstr::CheckTdz { .. }
                 | InlineInstr::LoadGlobal { .. }
                 | InlineInstr::BuiltinCall { .. }
@@ -3562,7 +3568,11 @@ fn analyze_entry(
     if let Some((callee_arg, inner_argc)) = plan.call_arg_pending {
         let callback = argv(callee_arg).as_opt::<ClosureObject>()?;
         let sub = super::super::jit::analyze_inline(callback, inner_argc as usize, false)?;
-        if sub.partial
+        if sub
+            .instrs
+            .iter()
+            .any(|instr| matches!(instr, super::super::jit::InlineInstr::GetComputed { .. }))
+            || sub.partial
             || sub.has_recursive_call
             || sub.has_loop
             || sub.call_arg_pending.is_some()

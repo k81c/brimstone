@@ -389,6 +389,14 @@ fn supported(op: OpCode) -> bool {
             | OpCode::Dec
             | OpCode::Neg
             | OpCode::BitNot
+            | OpCode::LogNot
+            | OpCode::GetProperty
+            | OpCode::ShiftLeft
+            | OpCode::ShiftRightArithmetic
+            | OpCode::ShiftRightLogical
+            | OpCode::ShiftLeftImm
+            | OpCode::ShiftRightArithmeticImm
+            | OpCode::ShiftRightLogicalImm
             | OpCode::Jump
             | OpCode::JumpTrue
             | OpCode::JumpFalse
@@ -433,8 +441,8 @@ pub fn classify_reject(
     if function.num_parameters() > 8 {
         return "header_params_gt8".into();
     }
-    if function.num_registers() > 8 {
-        return "header_registers_gt8".into();
+    if function.num_registers() > 16 {
+        return "header_registers_gt16".into();
     }
     if argc > 8 {
         return "argc_gt8".into();
@@ -462,7 +470,7 @@ pub fn classify_reject(
         ) && get_jump_offset(function, *instr)
             .is_some_and(|delta| delta < 0 && pc.checked_add_signed(delta).is_some())
     });
-    let cap = if has_backward { 40 } else { 24 };
+    let cap = if has_backward { 64 } else { 40 };
     if raw.len() > cap {
         return format!(
             "instr_gt{cap}_{}",

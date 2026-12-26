@@ -3615,6 +3615,9 @@ mod x64 {
         And,
         Or,
         Xor,
+        Shl,
+        Sar,
+        Shr,
     }
 
     #[derive(Clone, Copy, PartialEq, Debug)]
@@ -3635,6 +3638,14 @@ mod x64 {
         IncDec { loc: InlineLoc, delta: i32 },
         Neg { dest: InlineLoc, src: InlineLoc },
         BitNot { dest: InlineLoc, src: InlineLoc },
+        /// Logical not: primitive truthiness decided inline
+        /// (same classification as JumpCond); pointers miss.
+        LogNot { dest: InlineLoc, src: InlineLoc },
+        /// Computed read `object[key]`: dense-array element
+        /// with SMI key inline; every other shape (string
+        /// index, getter, hole, coercion) misses before any
+        /// side effect, re-executing the whole call.
+        GetComputed { dest: InlineLoc, object: InlineLoc, key: InlineLoc },
         Jump { target: usize },
         JumpCond { src: InlineLoc, target: usize, if_true: bool },
         /// Own data property read on `this` (`prop` indexes
@@ -3988,8 +3999,14 @@ mod x64 {
                     | InlineInstr::CheckTdz { src: l }
                     | InlineInstr::Ret { src: l } => loc(l, resolve),
                     InlineInstr::Neg { dest, src }
-                    | InlineInstr::BitNot { dest, src } => {
+                    | InlineInstr::BitNot { dest, src }
+                    | InlineInstr::LogNot { dest, src } => {
                         loc(dest, resolve) && loc(src, resolve)
+                    }
+                    InlineInstr::GetComputed { dest, object, key } => {
+                        loc(dest, resolve)
+                            && loc(object, resolve)
+                            && loc(key, resolve)
                     }
                     InlineInstr::JumpCond { src, .. } => loc(src, resolve),
                     InlineInstr::GetThis { dest, .. }
@@ -4241,7 +4258,7 @@ mod x64 {
             || function.new_target_index().is_some()
             || function.exception_handlers_ptr().is_some()
             || function.num_parameters() > 8
-            || function.num_registers() > 8
+            || function.num_registers() > 16
             || argc > 8
         {
             return None;
@@ -4251,8 +4268,11 @@ mod x64 {
             return None;
         }
         let raw: Vec<_> = InstructionIterator::new(bytes).collect();
-        // Callee-internal loops get a larger instruction budget;
-        // straight-line plans stay at 24.
+        // Callee-internal loops get a larger instruction budget.
+        // P1 counters: the 25-40 straight-line bucket and
+        // registers>8 were ~24% of non-builtin planless dyn;
+        // caps raised 24->40 / 40->64 / registers 8->16 (the
+        // spill layout is generic in num_locals).
         let has_backward_jump = raw.iter().any(|(instr, pc)| {
             matches!(
                 instr.opcode(),
@@ -4264,7 +4284,7 @@ mod x64 {
             ) && get_jump_offset(function, *instr)
                 .is_some_and(|delta| delta < 0 && pc.checked_add_signed(delta).is_some())
         });
-        if raw.is_empty() || raw.len() > if has_backward_jump { 40 } else { 24 } {
+        if raw.is_empty() || raw.len() > if has_backward_jump { 64 } else { 40 } {
             return None;
         }
         let pc_to_index: HashMap<usize, usize> =
@@ -4448,7 +4468,16 @@ mod x64 {
                     operand_proven(&smi_locs, 1) && operand_proven(&smi_locs, 2)
                 }
                 OpCode::BitAndImm | OpCode::BitOrImm | OpCode::BitXorImm
-                | OpCode::BitNot => operand_proven(&smi_locs, 1),
+                | OpCode::BitNot
+                | OpCode::ShiftLeftImm
+                | OpCode::ShiftRightArithmeticImm
+                | OpCode::ShiftRightLogicalImm => operand_proven(&smi_locs, 1),
+                OpCode::ShiftLeft
+                | OpCode::ShiftRightArithmetic
+                | OpCode::ShiftRightLogical => {
+                    operand_proven(&smi_locs, 1) && operand_proven(&smi_locs, 2)
+                }
+                OpCode::LogNot => operand_proven(&bool_locs, 1),
                 OpCode::JumpTrue
                 | OpCode::JumpFalse
                 | OpCode::JumpToBooleanTrue
@@ -4494,6 +4523,14 @@ mod x64 {
                     | OpCode::Dec
                     | OpCode::Neg
                     | OpCode::BitNot
+                    | OpCode::LogNot
+                    | OpCode::GetProperty
+                    | OpCode::ShiftLeft
+                    | OpCode::ShiftRightArithmetic
+                    | OpCode::ShiftRightLogical
+                    | OpCode::ShiftLeftImm
+                    | OpCode::ShiftRightArithmeticImm
+                    | OpCode::ShiftRightLogicalImm
             );
             if miss_capable && seen_side_effect && !proven_miss_free {
                 return None;
@@ -4682,7 +4719,10 @@ mod x64 {
                     });
                 }
                 OpCode::Add | OpCode::Sub | OpCode::Mul | OpCode::Div | OpCode::Rem
-                | OpCode::BitAnd | OpCode::BitOr | OpCode::BitXor => {
+                | OpCode::BitAnd | OpCode::BitOr | OpCode::BitXor
+                | OpCode::ShiftLeft
+                | OpCode::ShiftRightArithmetic
+                | OpCode::ShiftRightLogical => {
                     let bin = match op {
                         OpCode::Add => InlineBinOp::Add,
                         OpCode::Sub => InlineBinOp::Sub,
@@ -4691,7 +4731,10 @@ mod x64 {
                         OpCode::Rem => InlineBinOp::Rem,
                         OpCode::BitAnd => InlineBinOp::And,
                         OpCode::BitOr => InlineBinOp::Or,
-                        _ => InlineBinOp::Xor,
+                        OpCode::BitXor => InlineBinOp::Xor,
+                        OpCode::ShiftLeft => InlineBinOp::Shl,
+                        OpCode::ShiftRightArithmetic => InlineBinOp::Sar,
+                        _ => InlineBinOp::Shr,
                     };
                     instrs.push(InlineInstr::Bin {
                         op: bin,
@@ -4702,7 +4745,10 @@ mod x64 {
                 }
                 OpCode::AddImm | OpCode::SubImm | OpCode::MulImm | OpCode::DivImm
                 | OpCode::RemImm | OpCode::BitAndImm | OpCode::BitOrImm
-                | OpCode::BitXorImm => {
+                | OpCode::BitXorImm
+                | OpCode::ShiftLeftImm
+                | OpCode::ShiftRightArithmeticImm
+                | OpCode::ShiftRightLogicalImm => {
                     let bin = match op {
                         OpCode::AddImm => InlineBinOp::Add,
                         OpCode::SubImm => InlineBinOp::Sub,
@@ -4711,7 +4757,10 @@ mod x64 {
                         OpCode::RemImm => InlineBinOp::Rem,
                         OpCode::BitAndImm => InlineBinOp::And,
                         OpCode::BitOrImm => InlineBinOp::Or,
-                        _ => InlineBinOp::Xor,
+                        OpCode::BitXorImm => InlineBinOp::Xor,
+                        OpCode::ShiftLeftImm => InlineBinOp::Shl,
+                        OpCode::ShiftRightArithmeticImm => InlineBinOp::Sar,
+                        _ => InlineBinOp::Shr,
                     };
                     instrs.push(InlineInstr::BinImm {
                         op: bin,
@@ -4758,6 +4807,15 @@ mod x64 {
                 OpCode::BitNot => instrs.push(InlineInstr::BitNot {
                     dest: reg(0, true)?,
                     src: reg(1, false)?,
+                }),
+                OpCode::LogNot => instrs.push(InlineInstr::LogNot {
+                    dest: reg(0, true)?,
+                    src: reg(1, false)?,
+                }),
+                OpCode::GetProperty => instrs.push(InlineInstr::GetComputed {
+                    dest: reg(0, true)?,
+                    object: reg(1, false)?,
+                    key: reg(2, false)?,
                 }),
                 OpCode::Jump
                 | OpCode::JumpTrue
@@ -5657,6 +5715,24 @@ mod x64 {
                         OpCode::Inc | OpCode::Dec => {
                             number_locs.insert(dest);
                         }
+                        OpCode::ShiftLeft
+                        | OpCode::ShiftRightArithmetic
+                        | OpCode::ShiftRightLogical => {
+                            for n in [1, 2] {
+                                if let Some(operand) = reg(n, false) {
+                                    smi_locs.insert(operand);
+                                    number_locs.insert(operand);
+                                }
+                            }
+                            // Shr can exceed i32: number, not SMI.
+                            if op != OpCode::ShiftRightLogical {
+                                smi_locs.insert(dest);
+                            }
+                            number_locs.insert(dest);
+                        }
+                        OpCode::LogNot => {
+                            bool_locs.insert(dest);
+                        }
                         OpCode::BitAnd
                         | OpCode::BitOr
                         | OpCode::BitXor => {
@@ -5667,6 +5743,18 @@ mod x64 {
                                 }
                             }
                             smi_locs.insert(dest);
+                            number_locs.insert(dest);
+                        }
+                        OpCode::ShiftLeftImm
+                        | OpCode::ShiftRightArithmeticImm
+                        | OpCode::ShiftRightLogicalImm => {
+                            if let Some(operand) = reg(1, false) {
+                                smi_locs.insert(operand);
+                                number_locs.insert(operand);
+                            }
+                            if op != OpCode::ShiftRightLogicalImm {
+                                smi_locs.insert(dest);
+                            }
                             number_locs.insert(dest);
                         }
                         OpCode::BitAndImm
@@ -5715,6 +5803,19 @@ mod x64 {
             }
         }
         if !seen_ret || (partial && seen_side_effect) || pending_builtin.is_some() {
+            return None;
+        }
+        // GetComputed is ordinary-plan only: with it in loop /
+        // recursive / CallArg plans the typescript bundle
+        // intermittently hangs (attributed by bisection;
+        // ordinary straight-line plans and the fusion/sub-plan
+        // exclusions in the bridge are clean). Keep the bound
+        // until the interaction is understood.
+        if (seen_loop || seen_recursive || seen_call_arg.is_some())
+            && instrs
+                .iter()
+                .any(|instr| matches!(instr, InlineInstr::GetComputed { .. }))
+        {
             return None;
         }
         // Recursive plans re-execute the whole call on any
@@ -5786,8 +5887,11 @@ mod x64 {
                     *l == InlineLoc::This || *r == InlineLoc::This
                 }
                 InlineInstr::BinImm { l, .. } => *l == InlineLoc::This,
-                InlineInstr::Neg { src, .. } | InlineInstr::BitNot { src, .. } => {
-                    *src == InlineLoc::This
+                InlineInstr::Neg { src, .. }
+                | InlineInstr::BitNot { src, .. }
+                | InlineInstr::LogNot { src, .. } => *src == InlineLoc::This,
+                InlineInstr::GetComputed { object, key, .. } => {
+                    *object == InlineLoc::This || *key == InlineLoc::This
                 }
                 InlineInstr::JumpCond { src, .. } | InlineInstr::CheckTdz { src } => {
                     *src == InlineLoc::This
@@ -6354,6 +6458,8 @@ mod x64 {
                 | InlineInstr::StrictEq { dest, .. }
                 | InlineInstr::Neg { dest, .. }
                 | InlineInstr::BitNot { dest, .. }
+                | InlineInstr::LogNot { dest, .. }
+                | InlineInstr::GetComputed { dest, .. }
                 | InlineInstr::GetThis { dest, .. }
                 | InlineInstr::GetArgProp { dest, .. }
                 | InlineInstr::GetArgLength { dest, .. }
@@ -6425,6 +6531,41 @@ mod x64 {
                                 _ => dynasm!(ops ; xor r9d, r10d),
                             }
                             store_smi_result!(dest);
+                        }
+                        InlineBinOp::Shl | InlineBinOp::Sar | InlineBinOp::Shr => {
+                            // SMI operands only (miss otherwise);
+                            // count masked to 5 bits by hardware.
+                            // RCX holds the frame: save/restore
+                            // around the CL shift. Delayed-double
+                            // bits can alias the SMI tag, so a
+                            // known-double operand misses outright.
+                            if known_double.contains(&l)
+                                || known_double.contains(&r)
+                            {
+                                dynasm!(ops ; jmp =>miss);
+                            }
+                            load_smi_loc!(l, r9);
+                            load_smi_loc!(r, r10);
+                            dynasm!(ops ; push rcx ; mov ecx, r10d);
+                            match op {
+                                InlineBinOp::Shl => dynasm!(ops ; shl r9d, cl),
+                                InlineBinOp::Sar => dynasm!(ops ; sar r9d, cl),
+                                _ => dynasm!(ops ; shr r9d, cl),
+                            }
+                            dynasm!(ops ; pop rcx);
+                            if op == InlineBinOp::Shr {
+                                // Result is u32: canonicalize via
+                                // double when it exceeds i32.
+                                let done = ops.new_dynamic_label();
+                                dynasm!(ops ; test r9d, r9d ; jns =>done
+                                    ; mov r9d, r9d ; cvtsi2sd xmm0, r9);
+                                store_canonical!(dest);
+                                dynasm!(ops ; jmp >shr_done ; =>done);
+                                store_smi_result!(dest);
+                                dynasm!(ops ; shr_done:);
+                            } else {
+                                store_smi_result!(dest);
+                            }
                         }
                         InlineBinOp::Div => {
                             if l_known { load_known_double!(l, xmm0); } else { load_num_loc!(l, xmm0); }
@@ -6509,6 +6650,29 @@ mod x64 {
                                 _ => dynasm!(ops ; xor r9d, imm),
                             }
                             store_smi_result!(dest);
+                        }
+                        InlineBinOp::Shl | InlineBinOp::Sar | InlineBinOp::Shr => {
+                            if known_double.contains(&l) {
+                                dynasm!(ops ; jmp =>miss);
+                            }
+                            load_smi_loc!(l, r9);
+                            let count = (imm & 31) as i8;
+                            match op {
+                                InlineBinOp::Shl => dynasm!(ops ; shl r9d, count),
+                                InlineBinOp::Sar => dynasm!(ops ; sar r9d, count),
+                                _ => dynasm!(ops ; shr r9d, count),
+                            }
+                            if op == InlineBinOp::Shr {
+                                let done = ops.new_dynamic_label();
+                                dynasm!(ops ; test r9d, r9d ; jns =>done
+                                    ; mov r9d, r9d ; cvtsi2sd xmm0, r9);
+                                store_canonical!(dest);
+                                dynasm!(ops ; jmp >shr_done ; =>done);
+                                store_smi_result!(dest);
+                                dynasm!(ops ; shr_done:);
+                            } else {
+                                store_smi_result!(dest);
+                            }
                         }
                         InlineBinOp::Div => {
                             if l_known { load_known_double!(l, xmm0); } else { load_num_loc!(l, xmm0); }
@@ -6671,6 +6835,94 @@ mod x64 {
                     load_smi_loc!(src, r9);
                     dynasm!(ops ; not r9d);
                     store_smi_result!(dest);
+                }
+                InlineInstr::LogNot { dest, src } => {
+                    // Primitive truthiness, same classification
+                    // as JumpCond; pointers miss (empty string
+                    // falsy / objects truthy not decided here).
+                    let truthy = ops.new_dynamic_label();
+                    let falsy = ops.new_dynamic_label();
+                    let dbl = ops.new_dynamic_label();
+                    let done = ops.new_dynamic_label();
+                    if known_double.contains(&src) {
+                        // Delayed-double bits are not canonical;
+                        // decide from the double directly.
+                        load_known_double!(src, xmm0);
+                        dynasm!(ops
+                            ; xorpd xmm1, xmm1
+                            ; ucomisd xmm0, xmm1 ; jp =>falsy ; je =>falsy
+                            ; jmp =>truthy);
+                    }
+                    load_loc!(src, rax);
+                    dynasm!(ops
+                        ; mov r9, rax ; shr r9, BYTE 48
+                        ; cmp r9d, 0x8001 ; je >payload
+                        ; cmp r9d, 0x8003 ; je >payload
+                        ; cmp r9d, 0x8004 ; je =>falsy
+                        ; cmp r9d, 0x8006 ; je =>falsy
+                        ; cmp r9d, 0x8007 ; je =>falsy
+                        ; test r9d, r9d ; jz =>miss
+                        ; cmp r9d, 0x8002 ; jb =>dbl
+                        ; cmp r9d, 0x8006 ; jbe =>miss
+                        ; =>dbl
+                        ; movq xmm0, rax
+                        ; pcmpeqd xmm2, xmm2 ; xorpd xmm0, xmm2
+                        ; xorpd xmm1, xmm1
+                        ; ucomisd xmm0, xmm1 ; jp =>falsy ; je =>falsy
+                        ; jmp =>truthy
+                        ; payload:
+                        ; test eax, eax ; jnz =>truthy
+                        ; jmp =>falsy
+                        ; =>truthy
+                        ; mov rax, QWORD bool_tag
+                        ; jmp =>done
+                        ; =>falsy
+                        ; mov rax, QWORD bool_tag ; or rax, BYTE 1
+                        ; =>done);
+                    store_loc!(dest, rax);
+                }
+                InlineInstr::GetComputed { dest, object, key } => {
+                    // Dense-array element read only (layout as
+                    // in the main GetProperty inline path:
+                    // shape@0 kind@16, array_properties@16,
+                    // dense len@8 data@24). Holes and every
+                    // other shape miss before side effects.
+                    // Operands loaded before dest store, so
+                    // dest may alias object/key. R11/RCX/EDX
+                    // preserved.
+                    let array_kind =
+                        crate::runtime::HeapItemKind::ArrayObject as i8;
+                    let dense_kind =
+                        crate::runtime::HeapItemKind::DenseArrayProperties as i8;
+                    let empty_bits = Value::empty().as_raw_bits() as i64;
+                    if known_double.contains(&object)
+                        || known_double.contains(&key)
+                    {
+                        // Delayed-double bits can alias the SMI
+                        // tag (key) -- miss to re-execute.
+                        dynasm!(ops ; jmp =>miss);
+                    }
+                    load_loc!(object, rax);
+                    load_loc!(key, r9);
+                    // Scratch is RAX/R9/R10 only: R8 may hold a
+                    // caller loop-cached element across the plan.
+                    dynasm!(ops
+                        ; mov r10, rax ; shr r10, BYTE 48
+                        ; test r10d, r10d ; jnz =>miss
+                        ; mov r10, QWORD [rax]
+                        ; cmp BYTE [r10+16], array_kind ; jne =>miss
+                        ; mov r10, r9 ; shr r10, BYTE 48
+                        ; cmp r10d, smi_tag ; jne =>miss
+                        ; test r9d, r9d ; js =>miss
+                        ; mov r9d, r9d
+                        ; mov r10, QWORD [rax+16]
+                        ; mov rax, QWORD [r10]
+                        ; cmp BYTE [rax+16], dense_kind ; jne =>miss
+                        ; cmp r9d, DWORD [r10+8] ; jae =>miss
+                        ; mov rax, QWORD [r10+r9*8+24]
+                        ; mov r10, QWORD empty_bits
+                        ; cmp rax, r10 ; je =>miss);
+                    store_loc!(dest, rax);
                 }
                 InlineInstr::Jump { target } => {
                     if target <= index {
