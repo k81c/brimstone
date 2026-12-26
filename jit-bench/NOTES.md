@@ -1329,8 +1329,8 @@ call and expand its inline plan. JIT-side files only.
 Bug fixed on the way: a sloppy function that used `this` was inlined without
 converting a primitive receiver, so (5).method() saw a number instead of a
 Number object, and null would not have become the global object. Plans of
-sloppy functions that use `this` now require an object receiver. The bug is
-also present on jit/integrated.
+sloppy functions that use `this` now require an object receiver. The bug was
+also present on jit/integrated and is fixed there in 028f898.
 
 Numbers (micro/reflective_getter.js, 500k operations, best of 4, one run,
 ms; interp / before / after; the machine alternates between two speeds):
