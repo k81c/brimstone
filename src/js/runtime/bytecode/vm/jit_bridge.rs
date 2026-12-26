@@ -67,6 +67,30 @@ impl Drop for JitHelperHandleScope {
     }
 }
 
+/// Status of a helper that finished an operation which may have allocated:
+/// 1 when done, 2 when done but a collection cleared the code cache since
+/// `epoch` was read. The running body is orphaned then. Its patched shape and
+/// global property addresses are never updated again and point into the old
+/// semispace, so generated code must leave at the next instruction.
+/// A helper that returns 0 needs no check: every such path ends in an exit or
+/// in an effectful helper, which compares the epoch of the whole segment.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+#[inline(always)]
+fn jit_done_status(vm: &VM, epoch: u64) -> u32 {
+    if current_epoch(vm) == epoch { 1 } else { 2 }
+}
+
+/// Read the code epoch for a comparison across an allocation or a call.
+/// The collector reaches the VM through the context and bumps the epoch while
+/// the helper holds `&mut VM`. The compiler may assume that no such write
+/// happens and fold a plain before/after comparison to "unchanged" (it did in
+/// `jit_try_iterator_next`), so both reads must be volatile.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+#[inline(always)]
+fn current_epoch(vm: &VM) -> u64 {
+    unsafe { std::ptr::read_volatile(&raw const vm.jit.code_epoch) }
+}
+
 /// Slot of a GetNamedProperty site in the JIT inline-cache table.
 /// Generated code embeds the slot; the helper fills the same slot.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -496,8 +520,10 @@ fn seed_ic_from_caches(
 /// would exit to the interpreter forever. This helper derives the
 /// own data-property location directly from the receiver shape,
 /// fills the eight-way JIT inline cache, and serves the value.
-/// No allocation and no JS entry; anything else returns 0 and the
-/// interpreter executes the original instruction.
+/// No JS entry; anything else returns 0 and the interpreter
+/// executes the original instruction. Only the primitive receiver
+/// path allocates (its validity guard), and it returns 2 if that
+/// collected (see jit_done_status).
 /// site = pc | code_id << 20; slots = dest | object << 32 (i32s);
 /// name_bits is the property-key constant value.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -542,6 +568,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_get_named_property
             return 0;
         }
         let location = ObjectValue::cached_location(def.location);
+        let epoch = current_epoch(vm);
         let Ok(guard) = prototype.request_own_validity_guard(cx) else {
             return 0;
         };
@@ -572,7 +599,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_get_named_property
             Some((shape.as_ptr().addr(), shape.validity_epoch())),
         );
         unsafe { *(fp.offset(dest as isize) as *mut Value) = value };
-        return 1;
+        return jit_done_status(vm, epoch);
     }
     let receiver = receiver.as_object();
     let shape = receiver.shape_ptr();
@@ -1055,6 +1082,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_to_string_fast(
 ) -> u32 {
     let vm = unsafe { &mut *vm };
     let _scope = JitHelperHandleScope::new(vm.cx(), std::ptr::null_mut());
+    let epoch = current_epoch(vm);
     let fp = vm.fp().cast::<u8>();
     let value = unsafe { *(fp.offset(source as isize) as *const Value) };
     let Some(result) = jit_primitive_to_string_value(vm, value) else {
@@ -1063,7 +1091,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_to_string_fast(
     // Allocation may have moved the frame; re-read fp before writing.
     let fp = vm.fp().cast::<u8>();
     unsafe { *(fp.offset(dest as isize) as *mut Value) = result };
-    1
+    jit_done_status(vm, epoch)
 }
 
 /// Short one-byte concatenation built directly as a flat string
@@ -1189,6 +1217,7 @@ unsafe fn jit_string_add_inner(
     let vm = unsafe { &mut *vm };
     let cx = vm.cx();
     let _scope = JitHelperHandleScope::new(cx, std::ptr::null_mut());
+    let epoch = current_epoch(vm);
     let fp = vm.fp().cast::<u8>();
     let left = unsafe { *(fp.offset(lhs as isize) as *const Value) };
     let right = unsafe { *(fp.offset(rhs as isize) as *const Value) };
@@ -1231,7 +1260,7 @@ unsafe fn jit_string_add_inner(
     if !prefer_rope {
         jit_maybe_reserve_alloc_region(vm);
     }
-    1
+    jit_done_status(vm, epoch)
 }
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -1528,13 +1557,14 @@ unsafe extern "win64" fn jit_get_index_or_string<const STATS: bool, const STRING
     }
     // Interning inside the chain walk allocates and creates handles;
     // the returned raw value is written to the dest slot immediately.
+    let epoch = current_epoch(state);
     let value = {
         let _scope = JitHelperHandleScope::new(state.cx(), std::ptr::null_mut());
         try_get_string_property_chain::<STATS>(state, receiver, key_value.as_string())
     };
     if let Some(value) = value {
         unsafe { *(fp.offset(dest as isize) as *mut Value) = value };
-        1
+        jit_done_status(state, epoch)
     } else {
         if STATS {
             state.jit.backoff_stats.native_string_own_misses += 1;
@@ -1687,6 +1717,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_set_element(
     // never interned and the cache could never fill. Interning
     // may allocate/GC, so re-read receiver and value from frame
     // slots afterwards (moving GC updates the slots in place).
+    let epoch = current_epoch(state);
     let name = match crate::runtime::interned_strings::InternedStrings::get(state.cx(), flat) {
         Ok(name) => name,
         Err(_) => return 0,
@@ -1704,7 +1735,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_set_element(
     let value = unsafe { *(fp.offset(value_slot as isize) as *const Value) };
     let key = PropertyKey::from_raw_value(name.as_string().into());
     let Some(def) = shape.lookup_own_property(key) else {
-        return strkey_transition_fill(state, receiver, shape, name, key, object, value_slot);
+        return strkey_transition_fill(state, receiver, shape, name, key, object, value_slot, epoch);
     };
     if def.attributes.is_accessor() || !def.attributes.is_writable() {
         return 0;
@@ -1718,7 +1749,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_set_element(
         strkey_location_bits(location),
         true,
     );
-    1
+    jit_done_status(state, epoch)
 }
 
 /// Perform a cached transition store. No allocation: the external
@@ -1776,6 +1807,7 @@ fn strkey_transition_fill(
     key: PropertyKey,
     object_slot: i32,
     value_slot: i32,
+    epoch: u64,
 ) -> u32 {
     use crate::runtime::shape::DefinePropertyLocation;
 
@@ -1918,7 +1950,7 @@ fn strkey_transition_fill(
         guard,
         transition: true,
     };
-    1
+    jit_done_status(state, epoch)
 }
 
 // Walk only ordinary objects, without calling JS (key interning may allocate). Digit-leading
@@ -2328,7 +2360,7 @@ impl JitEffectActivation {
     }
 
     fn can_resume(self, vm: &VM, epoch: u64, code_id: u64, after_pc: usize) -> bool {
-        vm.jit.code_epoch == epoch
+        current_epoch(vm) == epoch
             && !vm.jit.plan_invalidated.contains(&code_id)
             && vm.fp().addr() == self.fp
             && vm.sp().addr() == self.sp
@@ -4293,7 +4325,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_string_method
     if state.is_null() && !fusion_string_methods_intact(cx, 1 << op) {
         return 0;
     }
-    let epoch = vm.jit.code_epoch;
+    let epoch = current_epoch(vm);
     let rooted_state = (!state.is_null()).then(|| {
         (
             Value::from_raw_bits(unsafe { *state }).to_handle(cx),
@@ -4315,7 +4347,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_string_method
             *state.add(7) = this_arg.as_raw_bits();
         }
     }
-    if vm.jit.code_epoch != epoch {
+    if current_epoch(vm) != epoch {
         return u64::MAX;
     }
     match result {
@@ -4459,7 +4491,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_builtin_call(
     let arg1_handle = Value::from_raw_bits(arg1_bits).to_handle(cx);
     let receiver = *receiver_handle;
     let arg0 = *arg0_handle;
-    let epoch = vm.jit.code_epoch;
+    let epoch = current_epoch(vm);
     let rooted_state: Vec<(usize, Handle<Value>)> = if state.is_null() {
         Vec::new()
     } else {
@@ -4903,7 +4935,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_builtin_call(
     for (i, value) in rooted_state {
         unsafe { *state.add(i) = value.as_raw_bits() };
     }
-    if vm.jit.code_epoch != epoch {
+    if current_epoch(vm) != epoch {
         return u64::MAX;
     }
     match result {
@@ -5001,6 +5033,7 @@ fn fusion_prepare(
     // here would otherwise leave it stale. Receiver/callback
     // are re-read from caller frame slots by the driver.
     let this_arg_handle = this_arg.to_handle(cx);
+    let epoch = current_epoch(vm);
     // Allocation may GC; receiver/callback/accumulator
     // are rooted in caller frame slots, result handles root
     // themselves.
@@ -5063,6 +5096,12 @@ fn fusion_prepare(
         }
         _ => (Value::undefined().as_raw_bits(), 0),
     };
+    if current_epoch(vm) != epoch {
+        // The driver embeds the callback address and patched shape
+        // guards, and jumps to the successor when done. Nothing has
+        // happened yet, so let the generic call run and exit.
+        return 0;
+    }
     unsafe {
         *state = result_bits;
         *state.add(1) = u64::from(length);
@@ -5307,7 +5346,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_recursive_refill(
     let _scope = JitHelperHandleScope::new(unsafe { &*vm }.cx(), result);
     let vm = unsafe { &mut *vm };
     let result = unsafe { &mut *result };
-    let epoch = vm.jit.code_epoch;
+    let epoch = current_epoch(vm);
     let remaining = result.helper_remaining.min(result.segment.budget);
     let completed = result.segment.budget - remaining;
     vm.instructions_since_safepoint += u64::from(completed - result.accounted);
@@ -5329,7 +5368,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_recursive_refill(
         vm.jit.stats.gc_safepoints += 1;
         return 0;
     }
-    if vm.jit.code_epoch != epoch {
+    if current_epoch(vm) != epoch {
         return 0;
     }
     let target = if vm.control.requires_poll() {
@@ -5559,7 +5598,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_sort(
         let stub = plan.stub.clone().expect("checked above");
         let stub_fn: unsafe extern "win64" fn(u64, u64, u64, *mut u64) -> u32 =
             unsafe { std::mem::transmute(stub.stub_entry()) };
-        let epoch = vm.jit.code_epoch;
+        let epoch = current_epoch(vm);
         let mut stub_enabled = true;
         let mut comparisons: u64 = 0;
         vm.jit.effectful_depth += 1;
@@ -5661,7 +5700,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_sort(
                     };
                     if hit != 0 {
                         result_value = Some(Value::from_raw_bits(out).to_handle(cx));
-                    } else if vm.jit.code_epoch == epoch {
+                    } else if current_epoch(vm) == epoch {
                         // Patch arg-prop shape guards from the
                         // operands and retry once.
                         for (prop, &name_bits) in
@@ -5729,7 +5768,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_sort(
                             cx.undefined(),
                             &[a, b],
                         )?;
-                        if vm.jit.code_epoch != epoch {
+                        if current_epoch(vm) != epoch {
                             stub_enabled = false;
                         }
                         value
@@ -5742,7 +5781,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_sort(
                     result_value.as_number()
                 } else {
                     let converted = to_number(cx, result_value)?;
-                    if vm.jit.code_epoch != epoch {
+                    if current_epoch(vm) != epoch {
                         stub_enabled = false;
                     }
                     converted.as_number()
@@ -5917,7 +5956,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_map_set_for
         let stub = plan.stub.clone().expect("checked above");
         let stub_fn: unsafe extern "win64" fn(u64, *const u64, u64, *mut u64) -> u32 =
             unsafe { std::mem::transmute(stub.stub_entry()) };
-        let epoch = vm.jit.code_epoch;
+        let epoch = current_epoch(vm);
         let mut stub_enabled = true;
         let mut entries: u64 = 0;
         // Share key/value handles during iteration, like the
@@ -5970,7 +6009,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_map_set_for
                     if hit != 0 {
                         return Ok(());
                     }
-                    if vm.jit.code_epoch == epoch
+                    if current_epoch(vm) == epoch
                         && !plan.callback.arg_prop_names.is_empty()
                     {
                         // Patch arg-prop shape guards from the
@@ -6029,7 +6068,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_map_set_for
                     }
                 }
                 call_object(cx, callback.as_object(), this_arg, &[value, key, receiver])?;
-                if vm.jit.code_epoch != epoch {
+                if current_epoch(vm) != epoch {
                     stub_enabled = false;
                 }
                 Ok(())
@@ -6103,7 +6142,7 @@ fn jit_pick_chain_slot(
 ) -> Option<usize> {
     use super::jit_state::CallEntry;
     let group = super::jit_state::call_slot(caller_code_id, offset as usize) & !1;
-    let epoch = vm.jit.code_epoch;
+    let epoch = current_epoch(vm);
     let fresh = |slot: usize| {
         let entry = &vm.jit.call_table[slot];
         entry.key != 0 && entry.epoch == epoch
@@ -6233,7 +6272,7 @@ fn jit_fill_chain_entry(vm: &mut VM, offset: u32, opcode: OpCode, caller_code_id
         function: function.as_ptr().addr(),
         target: target.addr(),
         receiver_bits,
-        epoch: vm.jit.code_epoch,
+        epoch: current_epoch(vm),
         bytecode_base: base,
         meta,
         code: Some(code),
@@ -6368,7 +6407,7 @@ fn jit_fill_construct_entry<W: Width>(
         function: function.as_ptr().addr(),
         target: target.addr(),
         receiver_bits: 0,
-        epoch: vm.jit.code_epoch,
+        epoch: current_epoch(vm),
         bytecode_base: base,
         meta,
         code: Some(code),
@@ -6698,6 +6737,7 @@ fn jit_map_set_iterator_next(
     }
     let cx = vm.cx();
     let _scope = JitHelperHandleScope::new(cx, std::ptr::null_mut());
+    let epoch = current_epoch(vm);
     let iterator_handle = iterator_value.to_handle(cx);
     let write_result = |vm: &mut VM, value: Value, done: bool| {
         let fp = vm.fp() as *mut u8;
@@ -6795,7 +6835,8 @@ fn jit_map_set_iterator_next(
         *key_handle
     };
     write_result(vm, result, false);
-    1
+    // Only the pair allocation can collect.
+    jit_done_status(vm, epoch)
 }
 
 /// Fast path for IteratorNext over a dense array with the intrinsic
@@ -7049,8 +7090,8 @@ fn jit_map_set_op(
 
 /// Generated-code entry for the Map/Set builtin inline cache.
 /// offsets1 packs dest|receiver frame byte offsets, offsets2 packs
-/// argv offset and the op. Returns 1 when handled (result written to
-/// dest), 0 to fall through to the generic call.
+/// argv offset and the op. Returns 0 to fall through to the generic
+/// call, else jit_done_status (result written to dest).
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_map_set_call(
     vm: *mut VM,
@@ -7058,6 +7099,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_map_set_call(
     offsets2: u64,
 ) -> u32 {
     let vm = unsafe { &mut *vm };
+    let epoch = current_epoch(vm);
     let fp = vm.fp() as *mut u8;
     let read = |offset: u64| unsafe {
         *(fp.offset(offset as u32 as i32 as isize) as *const Value)
@@ -7075,7 +7117,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_map_set_call(
             unsafe {
                 *(fp.offset(offsets1 as u32 as i32 as isize) as *mut Value) = result;
             }
-            1
+            jit_done_status(vm, epoch)
         }
         None => 0,
     }
@@ -7686,7 +7728,8 @@ fn jit_string_literal_execute(
 
 /// Generated-code entry for the literal string/regexp inline cache
 /// (bit 27). offsets1 packs dest|receiver, offsets2 packs argv and
-/// the op. Returns 1 when handled, 0 for the generic call.
+/// the op. Returns 0 for the generic call, else
+/// jit_done_status.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_string_literal_call(
     vm: *mut VM,
@@ -7694,6 +7737,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_string_literal_cal
     offsets2: u64,
 ) -> u32 {
     let vm = unsafe { &mut *vm };
+    let epoch = current_epoch(vm);
     let fp = vm.fp() as *mut u8;
     let read = |offset: u64| unsafe { *(fp.offset(offset as u32 as i32 as isize) as *const Value) };
     let receiver = read(offsets1 >> 32);
@@ -7708,7 +7752,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_string_literal_cal
             unsafe {
                 *(fp.offset(offsets1 as u32 as i32 as isize) as *mut Value) = result;
             }
-            1
+            jit_done_status(vm, epoch)
         }
         None => 0,
     }
@@ -8318,7 +8362,8 @@ fn jit_regexp_compiled_op(
 
 /// Generated-code entry for the general RegExp inline cache
 /// (bit 29). offsets1 packs dest|receiver, offsets2 packs argv
-/// and the op. Returns 1 when handled, 0 for the generic call.
+/// and the op. Returns 0 for the generic call, else
+/// jit_done_status.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_regexp_call(
     vm: *mut VM,
@@ -8328,6 +8373,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_regexp_call(
     let _scope =
         JitHelperHandleScope::new(unsafe { &*vm }.cx(), std::ptr::null_mut());
     let vm = unsafe { &mut *vm };
+    let epoch = current_epoch(vm);
     let fp = vm.fp() as *mut u8;
     let read = |offset: u64| unsafe { *(fp.offset(offset as u32 as i32 as isize) as *const Value) };
     let receiver = read(offsets1 >> 32);
@@ -8342,7 +8388,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_regexp_call(
             unsafe {
                 *(fp.offset(offsets1 as u32 as i32 as isize) as *mut Value) = result;
             }
-            1
+            jit_done_status(vm, epoch)
         }
         None => 0,
     }
@@ -8761,7 +8807,8 @@ fn jit_number_op(vm: &mut VM, receiver: Value, arg0: Value, arg1: Value, op: usi
 
 /// Generated-code entry for the number/global inline cache
 /// (bit 30). offsets1 packs dest|receiver, offsets2 packs argv
-/// and the op. Returns 1 when handled, 0 for the generic call.
+/// and the op. Returns 0 for the generic call, else
+/// jit_done_status.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_number_call(
     vm: *mut VM,
@@ -8771,6 +8818,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_number_call(
     let _scope =
         JitHelperHandleScope::new(unsafe { &*vm }.cx(), std::ptr::null_mut());
     let vm = unsafe { &mut *vm };
+    let epoch = current_epoch(vm);
     let fp = vm.fp() as *mut u8;
     let read = |offset: u64| unsafe { *(fp.offset(offset as u32 as i32 as isize) as *const Value) };
     let receiver = read(offsets1 >> 32);
@@ -8785,7 +8833,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_number_call(
             unsafe {
                 *(fp.offset(offsets1 as u32 as i32 as isize) as *mut Value) = result;
             }
-            1
+            jit_done_status(vm, epoch)
         }
         None => 0,
     }
@@ -9366,7 +9414,8 @@ fn jit_object_own_op(vm: &mut VM, arg: Value, op: usize) -> Option<Value> {
 
 /// Generated-code entry for the split/join inline cache (bit 28).
 /// offsets1 packs dest|receiver, offsets2 packs argv and the op.
-/// Returns 1 when handled, 0 for the generic call.
+/// Returns 0 for the generic call, else
+/// jit_done_status.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_split_join_call(
     vm: *mut VM,
@@ -9374,6 +9423,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_split_join_call(
     offsets2: u64,
 ) -> u32 {
     let vm = unsafe { &mut *vm };
+    let epoch = current_epoch(vm);
     let fp = vm.fp() as *mut u8;
     let read = |offset: u64| unsafe { *(fp.offset(offset as u32 as i32 as isize) as *const Value) };
     let receiver = read(offsets1 >> 32);
@@ -9394,7 +9444,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_split_join_call(
             unsafe {
                 *(fp.offset(offsets1 as u32 as i32 as isize) as *mut Value) = result;
             }
-            1
+            jit_done_status(vm, epoch)
         }
         None => 0,
     }
@@ -11080,7 +11130,7 @@ impl VM {
         if decoded.kind == JitExitKind::Guard
             && let Some((head, slot)) = code.dense_loop
             && head == next
-            && helper_result.code_epoch == self.jit.code_epoch
+            && helper_result.code_epoch == current_epoch(self)
             && bytes.as_ptr().addr() == base
             && let object = unsafe {
                 *((self.fp() as *const u8).offset(slot as isize) as *const Value)

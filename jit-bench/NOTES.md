@@ -3216,3 +3216,32 @@ Tests: core 40/40; integration 158 passed with the same five failures as
 before (three release-only stats tests, two snapshot tests); correctness
 micros match the interpreter under --jit, --jit-gc-stress and
 --jit-direct-gc-stress. Windows msvc type-check passes (runtime unverified).
+
+## Running bodies after a collection (2026-12-26)
+Port of the jit/perf fix (a5ef608). A helper that allocates can collect
+while its segment runs. Bodies without plans are repaired in place, but
+bodies with plans, and all bodies under BRIMSTONE_JIT_GC_SURVIVE=0, are
+dropped while they still run. Nothing updates the addresses patched into them
+any more. After one collection a patched global property pointer leads into
+the old semispace. After two, a patched shape can match another shape.
+- Helpers that finish an operation which may allocate return
+  jit_done_status, 1 or 2 (2 = collected). Generated code leaves at the
+  successor on 2, also from a chained callee. Covered: string literal,
+  regexp, split/join, number and Map/Set calls, Map/Set iterator pairs,
+  string Add, ToString, element read and write with a string key, and method
+  fetch on a primitive receiver. Fusion prepare misses instead.
+- The exit is taken for repaired bodies too. The epoch does not tell them
+  apart, and effectful helpers already do the same.
+- current_epoch reads the epoch volatile. The collector writes it behind the
+  helper's `&mut VM`, and on jit/perf a release build folded a plain
+  before/after comparison to "unchanged".
+Results with a 4MB heap, gc_exit_correct.js split into one file per path:
+9 of 20 crash at 650b7c5, none now. With BRIMSTONE_JIT_GC_SURVIVE=0, 17 of
+20 crash there and gc_swapped_shapes_correct.js reads wrong slots, none now.
+By default that last script also passes at 650b7c5, since its body has no
+plans and is repaired.
+Tests: core 40/40, integration 166 passed. Correctness micros match the
+interpreter under --jit, --jit-gc-stress, --jit-direct-gc-stress and a 4MB
+heap (chain, regcache and typedarray_sort run out of memory at 4MB, also in
+the interpreter). Instruction counts: bench.js unchanged (57.874G; one of
+three runs of 650b7c5 took 60.4G, so repeat it), realworld.js +0.17% (one run).

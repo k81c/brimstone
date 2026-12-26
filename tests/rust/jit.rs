@@ -8915,3 +8915,38 @@ fn dense_loop_recompiles_for_typed_arrays() {
         );
     }
 }
+
+fn run_with_small_heap(stats: bool, script: &str) {
+    let size = 4 * 1024 * 1024;
+    let options = OptionsBuilder::new()
+        .jit(true)
+        .jit_stats(stats)
+        .min_heap_size(size)
+        .max_heap_size(size);
+    with_test_context(options, |cx| eval_checked(cx, script));
+}
+
+// Global property and shape addresses patched into a running body are stale
+// after a collection. The 4MB heap makes every allocating helper collect
+// inside native segments, so the body has to exit after each of them.
+const GC_EXIT: &str = include_str!("../../jit-bench/micro/gc_exit_correct.js");
+
+#[test]
+fn segments_exit_after_a_helper_collects() {
+    run_with_small_heap(false, GC_EXIT);
+}
+
+#[test]
+fn segments_exit_after_a_helper_collects_stats() {
+    // Stats mode patches no addresses, but reads elements through a separate
+    // code path that has to accept the status of a helper that collected.
+    run_with_small_heap(true, GC_EXIT);
+}
+
+#[test]
+fn stale_shape_guard_does_not_match_another_shape() {
+    run_with_small_heap(
+        false,
+        include_str!("../../jit-bench/micro/gc_swapped_shapes_correct.js"),
+    );
+}
