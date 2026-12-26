@@ -4604,28 +4604,66 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_builtin_call(
                 jit_number_op(vm, *receiver_handle, *arg0_handle, *arg1_handle, number_op)
             }
         }
-        PLAN_BUILTIN_CHAR_CODE_AT => {
-            if !receiver.is_string()
-                || !arg0.is_smi()
-                || arg0.as_smi() < 0
-                || !plan_proto_method_intact(
-                    vm,
-                    cx,
-                    Intrinsic::StringPrototype,
+        PLAN_BUILTIN_CHAR_CODE_AT | PLAN_BUILTIN_CHAR_AT | PLAN_BUILTIN_CHAR_AT_NOARG => {
+            let is_char_at = op != PLAN_BUILTIN_CHAR_CODE_AT;
+            let (name, runtime) = if is_char_at {
+                (
+                    cx.names.char_at(),
+                    RuntimeFunction::StringPrototype_char_at,
+                )
+            } else {
+                (
                     cx.names.char_code_at(),
                     RuntimeFunction::StringPrototype_char_code_at,
                 )
+            };
+            if !receiver.is_string()
+                || (op != PLAN_BUILTIN_CHAR_AT_NOARG
+                    && (!arg0.is_smi() || arg0.as_smi() < 0))
+                || !plan_proto_method_intact(vm, cx, Intrinsic::StringPrototype, name, runtime)
             {
                 None
             } else {
-                let index = arg0.as_smi() as u32;
+                let index = if op == PLAN_BUILTIN_CHAR_AT_NOARG {
+                    0
+                } else {
+                    arg0.as_smi() as u32
+                };
                 let string = receiver.as_string();
                 if index >= string.len() {
                     None
                 } else {
-                    string
-                        .as_flat_if_available()
-                        .map(|flat| Value::smi(i32::from(flat.code_unit_at(index))))
+                    let unit = if let Some(flat) = string.as_flat_if_available() {
+                        Some(flat.code_unit_at(index))
+                    } else if string.as_sliced_opt().is_some() {
+                        Some(crate::runtime::string_value::string_code_unit_at(
+                            string, index,
+                        ))
+                    } else {
+                        None
+                    };
+                    unit.and_then(|unit| {
+                        if !is_char_at {
+                            Some(Value::smi(i32::from(unit)))
+                        } else if let Some(cached) = vm
+                            .jit
+                            .string_units
+                            .get(unit as usize)
+                            .and_then(|slot| *slot)
+                        {
+                            Some(Value::from(cached.as_string()))
+                        } else {
+                            let mut cx = vm.cx();
+                            let string = cx.single_char_string(unit).ok()?;
+                            if (unit as usize) < vm.jit.string_units.len()
+                                && string.is_flat()
+                            {
+                                vm.jit.string_units[unit as usize] =
+                                    Some(*string.as_flat());
+                            }
+                            Some(*string.as_value())
+                        }
+                    })
                 }
             }
         }
@@ -6416,7 +6454,7 @@ unsafe fn jit_execute_call_bytecode<W: Width>(
                 unsafe { operands.add(std::mem::size_of::<CallWithReceiverInstruction<W>>()) };
             let vm = unsafe { &mut *vm };
             vm.publish_pc(after);
-            if jit_try_char_code_at(vm, &instr, code_id, pc)
+            if jit_try_char_at_or_code(vm, &instr, code_id, pc)
                 || jit_try_array_push(vm, &instr, code_id, pc)
                 || jit_try_array_pop(vm, &instr, code_id, pc)
                 || jit_try_math(vm, &instr, code_id, pc)
@@ -9489,9 +9527,16 @@ fn jit_try_math<W: Width>(
     true
 }
 
-/// Execute only the allocation-free, coercion-free subset of the builtin call.
+/// Execute only the coercion-free subset of charAt/charCodeAt
+/// and fill the bit-20 inline cache (guard 0 = charCodeAt,
+/// guard 1 = charAt; generated code revalidates method identity,
+/// receiver representation, and bounds, and reads the charAt
+/// result from the string_units single-char cache). charAt
+/// allocates only on a cache miss, after the receiver has been
+/// reduced to a code unit; frame registers are re-read after
+/// that allocation.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-fn jit_try_char_code_at<W: Width>(
+fn jit_try_char_at_or_code<W: Width>(
     vm: &mut VM,
     instr: &CallWithReceiverInstruction<W>,
     code_id: u64,
@@ -9502,11 +9547,16 @@ fn jit_try_char_code_at<W: Width>(
     if vm.cx().options.jit_read_tier.is_some() {
         return false;
     }
-    if instr.argc().value().to_usize() != 1 {
+    let argc = instr.argc().value().to_usize();
+    if argc > 1 {
         return false;
     }
     let receiver = vm.read_register(instr.receiver());
-    let index = vm.read_register(instr.argv());
+    let index = if argc == 1 {
+        vm.read_register(instr.argv())
+    } else {
+        Value::smi(0)
+    };
     if !receiver.is_string() || !index.is_smi() || index.as_smi() < 0 {
         return false;
     }
@@ -9525,27 +9575,51 @@ fn jit_try_char_code_at<W: Width>(
     } else {
         return false;
     };
-    if !is_builtin_function(
-        vm.read_register(instr.function()),
+    let function = vm.read_register(instr.function());
+    let realm = Some(vm.closure().realm_ptr());
+    let guard = if is_builtin_function(
+        function,
         RuntimeFunction::StringPrototype_char_code_at,
-        Some(vm.closure().realm_ptr()),
+        realm,
     ) {
+        0
+    } else if is_builtin_function(function, RuntimeFunction::StringPrototype_char_at, realm) {
+        1
+    } else {
         return false;
-    }
-    // Fill the inline cache keyed by this call site; generated code
-    // revalidates method identity, receiver representation, and bounds.
+    };
+    let result = if guard == 0 {
+        Value::smi(i32::from(code_unit))
+    } else if let Some(cached) = vm
+        .jit
+        .string_units
+        .get(code_unit as usize)
+        .and_then(|slot| *slot)
+    {
+        Value::from(cached.as_string())
+    } else {
+        let mut cx = vm.cx();
+        let Ok(string) = cx.single_char_string(code_unit) else {
+            return false;
+        };
+        if (code_unit as usize) < vm.jit.string_units.len() && string.is_flat() {
+            vm.jit.string_units[code_unit as usize] = Some(*string.as_flat());
+        }
+        *string.as_value()
+    };
+    // Fill the inline cache keyed by this call site.
     if code_id < 0xff_ffff {
         let slot = super::jit_state::ic_slot(code_id, pc as usize);
         vm.jit.ic_table[slot] = super::jit_state::IcEntry {
             key: (code_id << 32) | u64::from(pc),
             shape: 0,
             proto: vm.read_register(instr.function()).as_raw_bits() as usize,
-            guard: 0,
+            guard,
             location: 1 << 20,
             _pad: 0,
         };
     }
-    vm.write_register(instr.dest(), Value::smi(i32::from(code_unit)));
+    vm.write_register(instr.dest(), result);
     if vm.jit.stats_enabled {
         vm.jit.backoff_stats.native_char_code_at_hits += 1;
     }

@@ -137,7 +137,7 @@ use crate::{
             intrinsics::Intrinsic,
             native_error::{ReferenceError, TypeError},
             regexp_object::RegExpObject,
-            rust_runtime::RuntimeFunctionId,
+            rust_runtime::{RuntimeFunction, RuntimeFunctionId},
             typed_array_fast::{typed_array_fast_get, typed_array_fast_set},
         },
         iterator::{IteratorHint, get_iterator, iterator_complete, iterator_value},
@@ -2922,6 +2922,16 @@ impl VM {
 
         // Check if this is a call to a function in the Rust runtime
         if let Some(function_id) = function_ptr.runtime_function_id() {
+            // Protocol bypass for hot builtins with primitive
+            // receiver/arguments: no frame push, no receiver
+            // coercion, no Arguments materialization. A miss
+            // (None) falls through to the generic runtime call
+            // with full semantics; the fast subset is chosen so
+            // it cannot throw or run user code.
+            if let Some(result) = self.try_fast_builtin_call(function_id, receiver, &args) {
+                self.write_register(instr.dest(), result);
+                return Ok(self.published_pc());
+            }
             self.execute_generic_call_rust_runtime(
                 closure_ptr,
                 function_id,
@@ -2952,6 +2962,91 @@ impl VM {
 
             // Continue in dispatch loop, executing the first instruction of the function
             Ok(new_pc)
+        }
+    }
+
+    /// Fast subset of builtin calls executed directly in the
+    /// dispatch loop (see execute_generic_call). Returns None to
+    /// take the generic path. Arguments are read from registers
+    /// before any allocation; values needed across an allocation
+    /// are re-derived from handles or reduced to plain data
+    /// (code units, indices) first.
+    fn try_fast_builtin_call<W: Width>(
+        &mut self,
+        function_id: RuntimeFunctionId,
+        receiver: Option<Value>,
+        args: &GenericCallArgs<W>,
+    ) -> Option<Value> {
+        let GenericCallArgs::Stack { argv, argc } = *args else {
+            return None;
+        };
+        let argc = argc.value().to_usize();
+        let arg = |vm: &Self, index: usize| -> Value {
+            if index >= argc {
+                Value::undefined()
+            } else {
+                // Argument registers descend from argv.
+                let offset = argv.value().to_isize() - index as isize;
+                unsafe { *(vm.fp_offset(offset) as *const Value) }
+            }
+        };
+        match function_id {
+            id if id == RuntimeFunction::StringPrototype_char_at.to_id()
+                || id == RuntimeFunction::StringPrototype_char_code_at.to_id()
+                || id == RuntimeFunction::StringPrototype_at.to_id() =>
+            {
+                let receiver = receiver?;
+                if !receiver.is_string() || argc > 1 {
+                    return None;
+                }
+                let index_arg = arg(self, 0);
+                let index = if index_arg.is_undefined() {
+                    0i64
+                } else if index_arg.is_smi() {
+                    i64::from(index_arg.as_smi())
+                } else {
+                    return None;
+                };
+                let string = receiver.as_string();
+                let len = i64::from(string.len());
+                let index = if id == RuntimeFunction::StringPrototype_at.to_id() && index < 0 {
+                    len + index
+                } else {
+                    index
+                };
+                if index < 0 || index >= len {
+                    return Some(
+                        if id == RuntimeFunction::StringPrototype_char_at.to_id() {
+                            *self.cx().names.empty_string().as_string().as_value()
+                        } else if id == RuntimeFunction::StringPrototype_at.to_id() {
+                            Value::undefined()
+                        } else {
+                            Value::nan()
+                        },
+                    );
+                }
+                // Flat/sliced read in O(1) without allocating;
+                // concat ropes take the generic path (which
+                // flattens small ropes, qualifying next time).
+                let unit = if let Some(flat) = string.as_flat_if_available() {
+                    flat.code_unit_at(index as u32)
+                } else if string.as_sliced_opt().is_some() {
+                    crate::runtime::string_value::string_code_unit_at(string, index as u32)
+                } else {
+                    return None;
+                };
+                if id == RuntimeFunction::StringPrototype_char_code_at.to_id() {
+                    Some(Value::smi(i32::from(unit)))
+                } else {
+                    // Allocation happens only here, after the
+                    // receiver has been reduced to a code unit.
+                    let mut cx = self.cx();
+                    cx.single_char_string(unit)
+                        .ok()
+                        .map(|string| *string.as_value())
+                }
+            }
+            _ => None,
         }
     }
 

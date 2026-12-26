@@ -177,6 +177,15 @@ pub struct ContextCell {
     /// serialization.
     pub for_in_enum_cache: Vec<ForInEnumCacheEntry>,
 
+    /// Canonical single-code-unit strings for Latin-1 code units,
+    /// filled lazily by charAt/at. Lexer-style code materializes a
+    /// fresh one-char string per character otherwise; string
+    /// identity is unobservable, so sharing one instance per code
+    /// unit is exact. Entries are GC roots (visited in
+    /// visit_post_initialization_roots) and cleared before heap
+    /// serialization.
+    pub single_char_strings: [Option<HeapPtr<FlatString>>; 256],
+
     /// If set, this is the unix time in nanoseconds.
     mocked_unix_time_nanos: Option<u128>,
 
@@ -236,6 +245,7 @@ impl Context {
             regexp_match_engine_cache: MatchEngineCache::default(),
             regexp_compile_cache: Vec::new(),
             for_in_enum_cache: Vec::new(),
+            single_char_strings: [None; 256],
             mocked_unix_time_nanos: None,
             temporal_provider: CompiledTzdbProvider::default(),
             embed_main: None,
@@ -774,6 +784,30 @@ impl Context {
         Handle::<Value>::from_fixed_non_heap_ptr(&self.nan)
     }
 
+    /// The canonical one-code-unit string for `code_unit`, from
+    /// the Latin-1 cache when possible. Allocates (and caches) on
+    /// first use of a code unit.
+    pub fn single_char_string(
+        &mut self,
+        code_unit: u16,
+    ) -> AllocResult<Handle<StringValue>> {
+        if let Some(cached) = self
+            .single_char_strings
+            .get(code_unit as usize)
+            .and_then(|slot| *slot)
+        {
+            return Ok(cached.as_string().to_handle());
+        }
+        let string = FlatString::from_code_unit(*self, code_unit)?;
+        if (code_unit as usize) < self.single_char_strings.len() {
+            // Re-read through self after the allocation: the cache
+            // lives in the (unmoving) ContextCell, and `string` is
+            // handle-rooted, so storing its current pointer is safe.
+            self.single_char_strings[code_unit as usize] = Some(*string);
+        }
+        Ok(string.as_string())
+    }
+
     #[inline]
     pub fn smi<T: Numeric>(&self, value: T) -> Handle<Value> {
         Value::smi(value).to_handle(*self)
@@ -805,6 +839,7 @@ impl Context {
         // survives a serialize/deserialize cycle.
         self.regexp_compile_cache.clear();
         self.for_in_enum_cache.clear();
+        self.single_char_strings.fill(None);
         self.visit_common_roots(visitor);
         self.visit_permanent_roots(visitor);
 
@@ -852,6 +887,12 @@ impl Context {
 
         for entry in &mut self.for_in_enum_cache {
             entry.visit_roots(visitor);
+        }
+
+        for slot in &mut self.single_char_strings {
+            if let Some(string) = slot {
+                visitor.visit_pointer(string);
+            }
         }
     }
 

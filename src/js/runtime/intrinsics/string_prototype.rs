@@ -175,9 +175,8 @@ impl StringPrototype {
             return Ok(cx.undefined());
         }
 
-        let code_unit_string = FlatString::from_code_unit(cx, string.code_unit_at(index as u32)?)?;
-
-        Ok(code_unit_string.as_value())
+        let code_unit = string.code_unit_at(index as u32)?;
+        Ok(cx.single_char_string(code_unit)?.as_value())
     }}
 
     runtime_fn! {
@@ -193,9 +192,8 @@ impl StringPrototype {
             return Ok(cx.names.empty_string().as_string().as_value());
         }
 
-        let char_string = FlatString::from_code_unit(cx, string.code_unit_at(position as u32)?)?;
-
-        Ok(char_string.as_value())
+        let code_unit = string.code_unit_at(position as u32)?;
+        Ok(cx.single_char_string(code_unit)?.as_value())
     }}
 
     runtime_fn! {

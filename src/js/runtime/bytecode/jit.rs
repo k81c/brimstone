@@ -3748,6 +3748,8 @@ mod x64 {
     pub const PLAN_BUILTIN_TO_STRING: u32 = 26;
     pub const PLAN_BUILTIN_TO_STRING_NOARG: u32 = 27;
     pub const PLAN_BUILTIN_POP: u32 = 28;
+    pub const PLAN_BUILTIN_CHAR_AT: u32 = 29;
+    pub const PLAN_BUILTIN_CHAR_AT_NOARG: u32 = 30;
 
     pub struct InlinePlan {
         /// BytecodeFunction address guard: distinct closures of the
@@ -4814,6 +4816,7 @@ mod x64 {
                                         ("push", PLAN_BUILTIN_PUSH),
                                         ("pop", PLAN_BUILTIN_POP),
                                         ("charCodeAt", PLAN_BUILTIN_CHAR_CODE_AT),
+                                        ("charAt", PLAN_BUILTIN_CHAR_AT),
                                         ("match", PLAN_BUILTIN_MATCH),
                                         ("exec", PLAN_BUILTIN_EXEC),
                                         ("toFixed", PLAN_BUILTIN_TO_FIXED),
@@ -4908,6 +4911,7 @@ mod x64 {
                                                 next.get_raw_operand_unsigned(4);
                                             let argc_ok = match name_op {
                                                 PLAN_BUILTIN_JOIN
+                                                | PLAN_BUILTIN_CHAR_AT
                                                 | PLAN_BUILTIN_TO_FIXED
                                                 | PLAN_BUILTIN_TO_STRING => {
                                                     call_argc <= 1
@@ -5302,6 +5306,7 @@ mod x64 {
                         (PLAN_BUILTIN_TO_FIXED, 0) => PLAN_BUILTIN_TO_FIXED_NOARG,
                         (PLAN_BUILTIN_TO_STRING, 0) => PLAN_BUILTIN_TO_STRING_NOARG,
                         (PLAN_BUILTIN_SPLIT, 0) => PLAN_BUILTIN_SPLIT_NOARG,
+                        (PLAN_BUILTIN_CHAR_AT, 0) => PLAN_BUILTIN_CHAR_AT_NOARG,
                         (PLAN_BUILTIN_SPLIT, 2) => PLAN_BUILTIN_SPLIT_LIMIT,
                         (name_op, _) => name_op,
                     };
@@ -11029,7 +11034,7 @@ mod x64 {
                                 // pointer bits as a Value.
                                 ; cmp DWORD [r9+32], BYTE 0 ; jl =>second
                                 ; cmp QWORD [r9+24], BYTE 0 ; je =>own
-                                ; mov r10, QWORD [r9+24]
+                                ; mov r14, QWORD [r9+24]
                                 ; mov r11, QWORD true_bits
                                 ; cmp QWORD [r10+8], r11 ; jne =>slow
                                 ; mov rax, QWORD [r9+16]
@@ -11792,6 +11797,7 @@ mod x64 {
                             crate::runtime::HeapItemKind::DenseArrayProperties as i8;
                         let empty_bits = Value::empty().as_raw_bits() as i64;
                         let undefined_bits = Value::undefined().as_raw_bits() as i64;
+                        let units_off = jit_bridge::string_units_offset();
                         let true_bits = Value::bool(true).as_raw_bits() as i64;
                         let false_bits = Value::bool(false).as_raw_bits() as i64;
                         let array_off = ARRAY_ITERATOR_ARRAY_OFFSET as i32;
@@ -11917,6 +11923,7 @@ mod x64 {
                             crate::runtime::array_object::ARRAY_LENGTH_WRITABLE_OFFSET as i32;
                         let empty_bits = Value::empty().as_raw_bits() as i64;
                         let undefined_bits = Value::undefined().as_raw_bits() as i64;
+                        let units_off = jit_bridge::string_units_offset();
                         dynasm!(ops
                             ; mov r9, QWORD [r12+table_off]
                             ; lea r9, [r9+entry_off]
@@ -12045,6 +12052,7 @@ mod x64 {
                             ; =>char_path
                             ; mov rax, QWORD [rcx+function]
                             ; cmp QWORD [r9+16], rax ; jne =>slow
+                            ; mov r14, QWORD [r9+24]
                             ; mov rax, QWORD [rcx+receiver]
                             ; mov r8, rax ; shr r8, BYTE 48
                             ; test r8d, r8d ; jnz =>slow
@@ -12077,7 +12085,15 @@ mod x64 {
                             ; char_sliced_two:
                             ; movzx eax, WORD [rax+r9*2+data_off]
                             ; unit_done:
+                            ; test r14, r14 ; jnz >char_at_result
                             ; mov r10d, eax ; mov rax, QWORD tag ; or rax, r10
+                            ; mov QWORD [rcx+dest], rax
+                            ; jmp =>labels[&successor_pc]
+                            ; char_at_result:
+                            ; cmp eax, 256 ; jae =>slow
+                            ; mov r9, r12
+                            ; mov rax, QWORD [r9+rax*8+units_off]
+                            ; test rax, rax ; jz =>slow
                             ; mov QWORD [rcx+dest], rax
                             ; jmp =>labels[&successor_pc]
                             ; =>mapset_path
@@ -12402,6 +12418,7 @@ mod x64 {
                             scope_off + 8
                         };
                         let undefined_bits = Value::undefined().as_raw_bits() as i64;
+                        let units_off = jit_bridge::string_units_offset();
                         dynasm!(ops
                             ; mov r10, QWORD [r12+table_off]
                             ; lea r10, [r10+entry_off]
@@ -16313,7 +16330,7 @@ mod x64 {
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) use x64::{
     Code, EpochVariant, FusionMethod, FusionPlan, InlineInstr, InlinePlan,
-    PLAN_BUILTIN_CHAR_CODE_AT,
+    PLAN_BUILTIN_CHAR_AT, PLAN_BUILTIN_CHAR_AT_NOARG, PLAN_BUILTIN_CHAR_CODE_AT,
     PLAN_BUILTIN_DELETE, PLAN_BUILTIN_HAS, PLAN_BUILTIN_JOIN, PLAN_BUILTIN_JOIN_NOARG,
     PLAN_BUILTIN_MAP_GET, PLAN_BUILTIN_MAP_SET, PLAN_BUILTIN_POP, PLAN_BUILTIN_PUSH,
     PLAN_BUILTIN_REPLACE, PLAN_BUILTIN_REPLACE_ALL, PLAN_BUILTIN_REPLACE_ALL_COMPILED,
