@@ -114,6 +114,19 @@ pub(super) fn ic_slot(code_id: u64, pc: usize) -> usize {
     (mixed ^ (mixed >> 29)) as usize & (IC_SLOTS - 1)
 }
 
+/// Way of one IC group that `entry` should occupy: the way that already holds
+/// its key and shape, then a free way, then the last way. Taking the first way
+/// owned by another site instead would make two sites that share a group evict
+/// each other on every fill, even with free ways left.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(super) fn ic_way(group: &[IcEntry], entry: &IcEntry) -> usize {
+    group
+        .iter()
+        .position(|way| way.key == entry.key && way.shape == entry.shape)
+        .or_else(|| group.iter().position(|way| way.key == 0))
+        .unwrap_or(group.len() - 1)
+}
+
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) enum FunctionWarmup {
     Counting(u32),
@@ -612,5 +625,35 @@ impl VM {
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+mod tests {
+    use super::{IcEntry, ic_way};
+
+    fn entry(key: u64, shape: usize) -> IcEntry {
+        IcEntry { key, shape, ..IcEntry::default() }
+    }
+
+    #[test]
+    fn ic_way_keeps_other_sites_while_ways_are_free() {
+        let mut group = [IcEntry::default(); 8];
+        // Eight sites that share a group must all fit.
+        for key in 1..=8 {
+            let new = entry(key, 100);
+            group[ic_way(&group, &new)] = new;
+        }
+        for key in 1..=8 {
+            assert!(group.iter().any(|way| way.key == key), "site {key} was evicted");
+        }
+        // A refill reuses its own way, and a full group replaces the last.
+        assert_eq!(ic_way(&group, &entry(3, 100)), 2);
+        assert_eq!(ic_way(&group, &entry(3, 200)), 7);
+        assert_eq!(ic_way(&group, &entry(9, 100)), 7);
+        // An existing entry wins over an earlier free way.
+        group[0] = IcEntry::default();
+        assert_eq!(ic_way(&group, &entry(3, 100)), 2);
+        assert_eq!(ic_way(&group, &entry(9, 100)), 0);
     }
 }

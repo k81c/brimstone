@@ -1,6 +1,6 @@
 # JIT 高速化手法サーベイ (2026-12-26)
 
-対象: `jit/perf` a7da1fe、`jit/integrated` a6f3a56。
+対象: `jit/perf` a7da1fe(1 章の修正を除く)、`jit/integrated` a6f3a56。
 目的: 論文・他実装の手法を集め、jit/perf の制約下で実装できるかを分類し、見込み順に並べる。
 
 **根拠の印**: 〔実測〕= 今回この環境で計測 / 〔記録〕= 両ブランチの NOTES.md の計測値 /
@@ -8,10 +8,11 @@
 
 ## 0. 結論
 
-1. **最優先は新手法ではなく、既存 JIT の性能バグ 2 件の修正。** どちらも JIT 側ファイルだけで直せる。
+1. **最優先だった既存 JIT の性能バグ 2 件は修正済み**(2026-12-26、JIT 側ファイルのみ)。
    - IC group 衝突: プロトタイプ読み取りサイトが多いループで、JIT がインタプリタの 2.5〜15 倍遅くなる。
-     数行の修正で最大 27 倍改善した〔実測〕。integrated では修正済みで、jit/perf に未移植。
-   - 専用 IC のない組み込み呼び出し: JIT 有効時に 1.2〜1.9 倍遅くなる〔実測〕。両ブランチに該当コードがある。
+     修正で最大 27 倍改善した〔実測〕。integrated では以前から修正済み。
+   - 専用 IC のない組み込み呼び出し: JIT 有効時に 1.2〜1.9 倍遅くなる〔実測〕。jit/perf のみ修正し、
+     integrated には同じコードが残っている。
 2. **次は integrated で実証済みの「上流由来ファイル改変 0 行」の技法の移植。** ループレジスタキャッシュ
    (bench −22%)とインラインプラン拡張が大きい〔記録〕。添付 MATRIX で ■(境界外)とされた
    callee-saved pinning も改変 0 行だった。
@@ -37,18 +38,18 @@ origin/main に対して持つ。
 embed API への影響は分類とは別に見る。A でも `ExecutionControl` の safepoint/budget 会計と、
 ネスト dispatch の深さ制限は守る必要がある。
 
-## 1. 今回見つかった性能バグ(最優先・分類 A)
+## 1. 今回見つかった性能バグ(修正済み・分類 A)
 
 ### 1.1 `fill_ic` が空き way を使わず、他サイトを追い出す
 
 場所: `vm/jit_bridge.rs` の `fill_ic`。
-現在の way 選択は「自分と key が違う最初の way」を選ぶ。空き way があっても、先頭 way を持つ別サイトを
+修正前の way 選択は「自分と key が違う最初の way」を選ぶ。空き way があっても、先頭 way を持つ別サイトを
 追い出すため、同じ group に入った 2 サイトが交互にミスし続ける。IC 表は 1024 エントリ = 8-way × 128 group
 なので、サイト数が増えると必ず衝突する。単相の own 読み取りは guard repatching で IC を通らず、影響を受けない。
 
 `N` 個のプロトタイプ読み取りを 1 ループに並べた計測(ms、5 回中の最良を 3 プロセスで取り、その最小)〔実測〕:
 
-| サイト数 | interp | jit 現状 | jit 修正版 |
+| サイト数 | interp | jit 修正前 | jit 修正後 |
 |---:|---:|---:|---:|
 | 4 | 68 | 17 | 22 |
 | 16 | 48 | **146** | 20 |
@@ -57,7 +58,7 @@ embed API への影響は分類とは別に見る。A でも `ExecutionControl` 
 | 96 | 39 | **599** | 22 |
 
 - 修正: 同じ key+shape の way → 空き way → 最後の way、の順に選ぶ(integrated の eda3dfe と同じ規則)。
-- 確認: 修正版で JIT 統合テスト 124/124 通過(release)。
+- 確認: way 選択の単体テストと、1 group を超える読み取りサイトの統合テストを追加。
 - `bench.js` / `realworld.js` への効果は**判定できなかった**。マシン速度が約 1.22 倍の幅で二値的に変動し、
   A/B の差と区別がつかない。4 サイト以下の差もこの変動の範囲。
 - 再現: `micro/ic_group_collision.js`(コード生成の形が表の計測と違い、32 サイト以上で発生。96 サイトで 516→44ms、interp 71ms)。
@@ -66,30 +67,44 @@ embed API への影響は分類とは別に見る。A でも `ExecutionControl` 
 ### 1.2 専用 IC のない組み込みで、毎回すべての候補を空振りする
 
 場所: `jit_execute_call_bytecode` と `record_inline_site`。
-組み込み呼び出しは、fusion 対象 12 種との照合と最大 9 個の `jit_try_*` を順に試し、すべて外れてから汎用呼び出しに入る。
+修正前の組み込み呼び出しは、fusion 対象 12 種との照合と最大 9 個の `jit_try_*` を順に試し、すべて外れてから汎用呼び出しに入る。
 統計では segment からの離脱は予算切れだけで、遅さの原因は区間の出入りではない。
 
-最良値(ms、30 万回)〔実測〕。「ID ゲート」は対応済み関数 ID の表を 1 回引くだけの試作。
+修正: 関数 ID から試すべき fast path を 1 回で決める表(`BuiltinFastPath`)に置き換えた。各 helper の identity・realm
+検査はそのまま残る。embed API で登録されたホスト関数の ID は表の範囲外で、従来どおり汎用呼び出しに入る。
 
-| 操作 | interp | jit 現状 | ID ゲート試作 |
+最良値(ms、30 万回)〔実測〕:
+
+| 操作 | interp | 修正前 | 修正後 |
 |---|---:|---:|---:|
-| `Array.isArray` | 12 | 21 | 12 |
-| `str.indexOf` | 20 | 27 | 19 |
-| `str.startsWith` | 20 | 25 | 19 |
-| `str.slice` | 23 | 29 | 22 |
-| `arr.indexOf` | 43 | 54 | 41 |
-| `arr.includes` | 35 | 43 | 33 |
-| `arr.slice` | 31 | 46 | 35 |
-| `Math.random` | 16 | 21 | 17 |
-| `Math.sqrt` | 14 | 23 | 22 |
-| `Math.max` | 16 | 27 | 25 |
-| `Math.imul` | 14 | 20 | 19 |
-| `Math.round` | 15 | 24 | 23 |
-| `String.fromCharCode` | 21 | 27 | 26 |
+| `Math.sqrt` | 13 | 23 | 13 |
+| `Math.max` | 15 | 22 | 14 |
+| `Math.imul` | 13 | 20 | 12 |
+| `Math.round` | 14 | 22 | 13 |
+| `Math.random` | 12 | 16 | 13 |
+| `Array.isArray` | 11 | 21 | 12 |
+| `String.fromCharCode` | 15 | 27 | 17 |
+| `str.indexOf` | 14 | 27 | 18 |
+| `str.startsWith` | 14 | 25 | 16 |
+| `str.slice` | 17 | 29 | 21 |
+| `arr.indexOf` | 33 | 53 | 41 |
+| `arr.includes` | 26 | 42 | 32 |
+| `arr.slice` | 29 | 44 | 35 |
 
-- 上の 8 件はほぼ同等まで戻る。下の 5 件は戻らず、**別の要因が残っている(未特定)**。
-- 修正方針: `runtime_function_id` で 1 回だけ分岐し、該当する 1 個の fast path を試す。表は関数 ID で引くため GC の影響を受けない。
-- 試作はテスト未実施。再現: `micro/builtin_gap.js`。
+速度変動の影響を受けない命令数(1 反復あたり、callgrind):
+
+| 操作 | interp | 修正前 | 修正後 |
+|---|---:|---:|---:|
+| `Math.sqrt` | 740 | 1322 | 804 |
+| `Math.max` | 839 | 1318 | 869 |
+| `Array.isArray` | 762 | 1236 | 743 |
+| `String.fromCharCode` | 872 | 1421 | 903 |
+| `str.indexOf` | 1078 | 1649 | 1160 |
+
+- 遅さはほぼ解消したが、同等になっただけで速くはない。上回るには専用 fast path が必要(2.2-2)。
+- 計測の注意: JIT は RW 別名からコードを書き換えるため、valgrind には `--smc-check=all` が必須。
+  付けないと guard repatching が反映されず、存在しない IC ミスが見える。
+- 再現: `micro/builtin_gap.js`。
 
 ## 2. jit/perf で実装できる手法(見込み順)
 
@@ -121,7 +136,7 @@ WeakRef や FinalizationRegistry の回収も遅れ得るので、embed API の�
 | 順 | 手法 | 分類 | 現状の計測〔実測〕 | 見込み〔推定〕 | 出典・参考 |
 |---:|---|---|---|---|---|
 | 1 | TypedArray 要素の inline 読み書き | A | read 0.88x、write 0.56x(対 interp) | 高。毎回 helper を呼ぶ構造で、ループでは数倍の余地 | JSC は typed array 用の IC handler を持つ [W1] |
-| 2 | 組み込みの追加: Math (sqrt/min/max/imul/round/random)、`fromCharCode`、String indexOf/slice/startsWith、Array indexOf/includes/slice/isArray | A | 0.5〜0.8x | 高。Math は数命令、他は確保なし helper。1.2 の後に行う | go-quickjs は文字列 indexOf/includes を native routine 化 [G1] |
+| 2 | 組み込みの追加: Math (sqrt/min/max/imul/round/random)、`fromCharCode`、String indexOf/slice/startsWith、Array indexOf/includes/slice/isArray | A | 1.2 の修正後で約 0.8〜1.1x | 高。Math は数命令、他は確保なし helper | go-quickjs は文字列 indexOf/includes を native routine 化 [G1] |
 | 3 | `f.call` / `f.apply` を直接呼び出しとして inline plan に渡す | A | 1.0x (42ms) | 中〜高。通常の小関数なら plan 化で大きく縮む形 | — |
 | 4 | getter/setter を inline plan で展開 | A | 1.0〜1.3x | 中。class 中心のコードに効く | V8/JSC では一般的。JSC は組み込み getter を共通 thunk 化 [W1] |
 | 5 | private field (`#x`) と `instanceof` の IC | A | 0.8〜1.0x / 0.8〜1.5x | 中。megamorphic でも崩れない | JSC は private get の megamorphic 化で 2.35x〔文献〕[W2] |
@@ -146,14 +161,14 @@ RegExp JIT の補足: 既存 matcher には memchr による開始位置フィ�
 
 ### 2.4 推奨する順序
 
-1. 1.1 と 1.2 を修正し、micro を回帰計測に加える。
+1. (完了)1.1 と 1.2 の修正。1.2 は integrated にも移す。
 2. 2.2-1 と 2.2-2(TypedArray、組み込み追加)。独立していて、効果を個別に測れる。
 3. 2.1-4 と 2.1-5(無効化の限定、cache の拡張)。大規模プログラムの安定化。
 4. 2.1-2 → 2.1-1 → 2.1-3(pinning → レジスタキャッシュ → plan 拡張)。
 5. B 分類(chain call、GC をまたぐ維持)を入れるか判断する。
 6. RegExp JIT、ピーリング、BBV は、事前プロファイルで余地を確かめてから。
 
-手順 1 の前に計測環境を整えたい。今回の環境では 2 割未満の差を判定できなかった。命令数での比較を併用するのがよい。
+今回の環境では 2 割未満の時間差を判定できなかった。callgrind の命令数比較(1.2 節の注意を参照)を併用するのがよい。
 
 ## 3. 添付 MATRIX.md からの更新
 
@@ -275,4 +290,4 @@ heap 成長と JSON は JIT と独立しており、上流への提案候補に�
 その他に確認したもの: Extending BBV with Typed Object Shapes (https://arxiv.org/abs/1507.02437)、
 Copy-and-Patch (https://arxiv.org/abs/2011.13127)、YJIT 3.4 (https://railsatscale.com/2025-01-10-yjit-3-4-even-faster-and-more-memory-efficient/)、
 Boa の Cranelift 試作 (https://github.com/boa-dev/boa/discussions/4487)。Boa の試作は NavierStokes 2.16x の一方で
-RayTrace 0.86x・EarleyBoyer 0.91x と悪化しており、helper 呼び出しが増えると JIT が負ける点は 1.2 節と同じ構図になる。
+RayTrace 0.86x・EarleyBoyer 0.91x と悪化しており、helper 呼び出しが増えると JIT が負ける点は、修正前の 1.2 節と同じ構図になる。
