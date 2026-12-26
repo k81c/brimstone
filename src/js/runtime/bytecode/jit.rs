@@ -1672,6 +1672,10 @@ mod x64 {
         /// bodies contain no movable heap pointers besides the
         /// recorded patch-site immediates and survive.
         pub has_plans: bool,
+        /// Head and array slot of a loop compiled for a dense array. The
+        /// bridge recompiles without that assumption when the loop fails its
+        /// guard on a typed array. Not kept in the persistent cache.
+        pub dense_loop: Option<(usize, i32)>,
     }
 
     impl Code {
@@ -2494,6 +2498,166 @@ mod x64 {
         if fallthrough {
             dynasm!(ops ; =>after);
         }
+    }
+
+    /// Shared entry of the typed array subroutines.
+    ///
+    /// In: RAX receiver, R8 its shape, R9 key value. Out: R8D kind minus the
+    /// first typed array kind, R9 index, R11 address of element zero. Jumps to
+    /// `miss` unless the receiver is a fixed-length typed array and the index
+    /// is in bounds of a live buffer. Clobbers RAX.
+    fn emit_typed_array_address(
+        ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>,
+        miss: dynasmrt::DynamicLabel,
+    ) {
+        use crate::runtime::HeapItemKind;
+        use jit_bridge::typed_array as layout;
+        let first = HeapItemKind::Int8ArrayObject as i32;
+        let last = HeapItemKind::Float64ArrayObject as i32 - first;
+        let buffer = layout::BUFFER_OFFSET as i32;
+        let byte_length = layout::BYTE_LENGTH_VALUE_OFFSET as i32;
+        let length_tag = layout::ARRAY_LENGTH_TAG_OFFSET as i32;
+        let length = layout::ARRAY_LENGTH_VALUE_OFFSET as i32;
+        let byte_offset = layout::BYTE_OFFSET_OFFSET as i32;
+        let buffer_length = layout::BUFFER_BYTE_LENGTH_OFFSET as i32;
+        let buffer_data = layout::BUFFER_DATA_OFFSET as i32;
+        let bytes = layout::BYTE_ARRAY_DATA_OFFSET as i32;
+        dynasm!(ops
+            ; movzx r8d, BYTE [r8+16]
+            ; sub r8d, first ; cmp r8d, last ; ja =>miss
+            ; mov r11, r9 ; shr r11, BYTE 48
+            ; cmp r11d, 0x8001 ; jne =>miss
+            // A negative index becomes a large unsigned one.
+            ; mov r9d, r9d
+            ; cmp QWORD [rax+length_tag], BYTE 0 ; je =>miss
+            ; cmp r9, QWORD [rax+length] ; jae =>miss
+            ; mov r11, QWORD [rax+buffer]
+            // A resizable buffer may have shrunk below the array's end,
+            // which makes every index invalid.
+            ; mov r11, QWORD [r11+buffer_length]
+            ; sub r11, QWORD [rax+byte_offset] ; jb =>miss
+            ; cmp r11, QWORD [rax+byte_length] ; jb =>miss
+            ; mov r11, QWORD [rax+buffer]
+            ; mov r11, QWORD [r11+buffer_data]
+            ; test r11, r11 ; jz =>miss
+            ; add r11, QWORD [rax+byte_offset]
+            ; add r11, bytes);
+    }
+
+    /// Kind relative to the first typed array kind, as left in R8D.
+    fn typed_array_kind(kind: crate::runtime::HeapItemKind) -> i8 {
+        kind as i8 - crate::runtime::HeapItemKind::Int8ArrayObject as i8
+    }
+
+    /// Subroutine: read a typed array element.
+    ///
+    /// In: RAX receiver, R8 its shape, R9 key value. Out: RAX the canonical
+    /// value with carry clear, or carry set to take the helper. BigInt
+    /// elements allocate and Float16 is rare, so both take the helper.
+    /// Preserves RCX (frame) and EDX (budget).
+    fn emit_typed_array_get(
+        ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>,
+        entry: dynasmrt::DynamicLabel,
+    ) {
+        use crate::runtime::HeapItemKind::*;
+        let kind = typed_array_kind;
+        let miss = ops.new_dynamic_label();
+        let tag = Value::raw_smi(0).as_raw_bits() as i64;
+        let nan_bits = Value::number(f64::NAN).as_raw_bits() as i64;
+        dynasm!(ops ; =>entry);
+        emit_typed_array_address(ops, miss);
+        dynasm!(ops
+            ; cmp r8b, kind(Float64ArrayObject) ; je >f64
+            ; cmp r8b, kind(UInt8ArrayObject) ; je >u8
+            ; cmp r8b, kind(Int32ArrayObject) ; je >i32
+            ; cmp r8b, kind(Float32ArrayObject) ; je >f32
+            ; cmp r8b, kind(UInt32ArrayObject) ; je >u32
+            ; cmp r8b, kind(UInt16ArrayObject) ; je >u16
+            ; cmp r8b, kind(UInt8ClampedArrayObject) ; je >u8
+            ; cmp r8b, kind(Int16ArrayObject) ; je >i16
+            ; cmp r8b, kind(Int8ArrayObject) ; je >i8
+            ; =>miss ; stc ; ret
+            ; i8: ; movsx eax, BYTE [r11+r9] ; jmp >smi
+            ; i16: ; movsx eax, WORD [r11+r9*2] ; jmp >smi
+            ; u16: ; movzx eax, WORD [r11+r9*2] ; jmp >smi
+            ; u32: ; mov eax, DWORD [r11+r9*4] ; test eax, eax ; jns >smi
+            ; xorps xmm0, xmm0 ; cvtsi2sd xmm0, rax ; jmp >double
+            ; i32: ; mov eax, DWORD [r11+r9*4] ; jmp >smi
+            ; u8: ; movzx eax, BYTE [r11+r9]
+            ; smi: ; mov r8, QWORD tag ; or rax, r8 ; clc ; ret
+            ; f32: ; xorps xmm0, xmm0 ; cvtss2sd xmm0, DWORD [r11+r9*4] ; jmp >number
+            ; f64: ; movsd xmm0, QWORD [r11+r9*8]
+            // Canonicalize like Value::number: NaN has one encoding and
+            // integral i32 values except -0 are SMIs.
+            ; number:
+            ; ucomisd xmm0, xmm0 ; jp >nan
+            ; cvttsd2si eax, xmm0
+            ; xorps xmm1, xmm1 ; cvtsi2sd xmm1, eax
+            ; ucomisd xmm0, xmm1 ; jne >double
+            ; test eax, eax ; jnz <smi
+            ; movq r8, xmm0 ; test r8, r8 ; jns <smi
+            ; double: ; movq rax, xmm0 ; not rax ; clc ; ret
+            ; nan: ; mov rax, QWORD nan_bits ; clc ; ret);
+    }
+
+    /// Subroutine: store a number to a typed array element.
+    ///
+    /// In: RAX receiver, R8 its shape, R9 key value, R10 value. Carry clear if
+    /// stored, set to take the helper. The helper handles everything that is
+    /// not a plain in bounds number store, including clamping a double and
+    /// doubles outside the i64 range. Preserves RCX (frame) and EDX (budget).
+    fn emit_typed_array_set(
+        ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>,
+        entry: dynasmrt::DynamicLabel,
+    ) {
+        use crate::runtime::HeapItemKind::*;
+        let kind = typed_array_kind;
+        let miss = ops.new_dynamic_label();
+        dynasm!(ops ; =>entry);
+        emit_typed_array_address(ops, miss);
+        dynasm!(ops
+            ; mov rax, r10 ; shr rax, BYTE 48
+            ; cmp eax, 0x8001 ; je >smi
+            // Pointers, bool, null, empty and undefined are not numbers.
+            // NaN (0x8007) decodes like any double.
+            ; test eax, eax ; jz =>miss
+            ; cmp eax, 0x8002 ; jb >decode
+            ; cmp eax, 0x8006 ; jbe =>miss
+            ; decode:
+            ; not r10 ; movq xmm0, r10
+            ; cmp r8b, kind(Float64ArrayObject) ; je >f64
+            ; cmp r8b, kind(Float32ArrayObject) ; je >f32
+            ; cmp r8b, kind(UInt8ClampedArrayObject) ; je =>miss
+            // Modular conversion keeps the low bits of the truncated value.
+            // Out of range and NaN give i64::MIN.
+            ; cvttsd2si r10, xmm0
+            ; mov rax, QWORD i64::MIN ; cmp r10, rax ; je =>miss
+            ; jmp >integer
+            ; smi:
+            ; cmp r8b, kind(Float64ArrayObject) ; je >smi_float
+            ; cmp r8b, kind(Float32ArrayObject) ; je >smi_float
+            ; cmp r8b, kind(UInt8ClampedArrayObject) ; jne >integer
+            ; xor eax, eax
+            ; test r10d, r10d ; cmovs r10d, eax
+            ; mov eax, 255
+            ; cmp r10d, eax ; cmovg r10d, eax
+            ; jmp >store8
+            ; smi_float:
+            ; xorps xmm0, xmm0 ; cvtsi2sd xmm0, r10d
+            ; cmp r8b, kind(Float32ArrayObject) ; je >f32
+            ; f64: ; movsd QWORD [r11+r9*8], xmm0 ; clc ; ret
+            ; f32: ; cvtsd2ss xmm0, xmm0 ; movss DWORD [r11+r9*4], xmm0 ; clc ; ret
+            ; integer:
+            ; cmp r8b, kind(UInt8ArrayObject) ; je >store8
+            ; cmp r8b, kind(Int8ArrayObject) ; je >store8
+            ; cmp r8b, kind(Int32ArrayObject) ; je >store32
+            ; cmp r8b, kind(UInt32ArrayObject) ; je >store32
+            ; cmp r8b, kind(UInt16ArrayObject) ; je >store16
+            ; cmp r8b, kind(Int16ArrayObject) ; je >store16
+            ; =>miss ; stc ; ret
+            ; store8: ; mov BYTE [r11+r9], r10b ; clc ; ret
+            ; store16: ; mov WORD [r11+r9*2], r10w ; clc ; ret
+            ; store32: ; mov DWORD [r11+r9*4], r10d ; clc ; ret);
     }
 
     /// Canonicalize frame slots that may hold a non-canonical double
@@ -8329,6 +8493,7 @@ mod x64 {
         link_short_functions: bool,
         inline_plans: &[(usize, usize, std::rc::Rc<InlinePlan>)],
         fusion_plans: &[(usize, std::rc::Rc<FusionPlan>)],
+        dense_loops: bool,
     ) -> Option<Code> {
         // Environment switches are read once; checking them per
         // compile would tax the startup path they measure.
@@ -8543,7 +8708,7 @@ mod x64 {
             jit_number_binary as *const () as i64,
             jit_bridge::jit_direct_link as *const () as i64,
             jit_bridge::jit_effectful_bytecode as *const () as i64,
-            jit_bridge::jit_set_string_property as *const () as i64,
+            jit_bridge::jit_set_element as *const () as i64,
             jit_bridge::jit_map_set_call as *const () as i64,
             jit_bridge::jit_string_literal_call as *const () as i64,
             jit_bridge::jit_split_join_call as *const () as i64,
@@ -8595,6 +8760,7 @@ mod x64 {
                 u64::from(link_short_functions),
                 codegen as u64,
                 u64::from(regcache_enabled),
+                u64::from(dense_loops),
                 // Generated-code ABI version: 2 = pinned callee-saved
                 // registers (RBX/R12/R13/R14) in helper-tier bodies;
                 // 3 = epoch read preludes (reserved regions);
@@ -8606,8 +8772,9 @@ mod x64 {
                 // 7 = feedback word in BytecodeFunction (bytecode
                 // offset shifted by eight); 8 = chain construct
                 // (96-byte call-table stride, construct flag in
-                // the pushed chain word).
-                8,
+                // the pushed chain word); 9 = typed array subroutines
+                // and builtin operation calls.
+                9,
                 exe.0,
                 exe.1,
             ];
@@ -8827,6 +8994,10 @@ mod x64 {
             },
         }
         let mut cold: Vec<ColdBlock> = Vec::new();
+        // Subroutines for typed array elements, emitted once per body when a
+        // dynamic read or store needs them.
+        let mut typed_get: Option<dynasmrt::DynamicLabel> = None;
+        let mut typed_set: Option<dynasmrt::DynamicLabel> = None;
         let trap = ops.new_dynamic_label();
         if nonleaf {
             // Every activation shares this prologue, including return
@@ -9259,7 +9430,8 @@ mod x64 {
                     && elem_sites.is_empty()
                 {
                     None
-                } else if !length_sites.is_empty()
+                } else if dense_loops
+                    && !length_sites.is_empty()
                     && !elem_sites.is_empty()
                     && length_sites
                         .iter()
@@ -11344,13 +11516,15 @@ mod x64 {
                         let slice_parent_off =
                             crate::runtime::string_value::SLICED_PARENT_OFFSET as i32;
                         let units_off = jit_bridge::string_units_offset();
+                        let not_array = ops.new_dynamic_label();
+                        let typed = *typed_get.get_or_insert_with(|| ops.new_dynamic_label());
                         dynasm!(ops
                             ; mov rax, QWORD [rcx+object]
                             ; mov r8, rax ; shr r8, BYTE 48
                             ; test r8d, r8d ; jnz =>slow
                             ; mov r8, QWORD [rax]
                             ; cmp BYTE [r8+16], string_kind ; je =>string_path
-                            ; cmp BYTE [r8+16], array_kind ; jne =>slow
+                            ; cmp BYTE [r8+16], array_kind ; jne =>not_array
                             ; mov r9, QWORD [rcx+key]
                             ; mov r11, r9 ; shr r11, BYTE 48
                             ; cmp r11d, smi_tag ; jne =>slow
@@ -11363,6 +11537,10 @@ mod x64 {
                             ; mov rax, QWORD [r10+r9*8+24]
                             ; mov r11, QWORD empty_bits
                             ; cmp rax, r11 ; je =>slow
+                            ; mov QWORD [rcx+dest], rax ; jmp =>done
+                            ; =>not_array
+                            ; mov r9, QWORD [rcx+key]
+                            ; call =>typed ; jc =>slow
                             ; mov QWORD [rcx+dest], rax ; jmp =>done
                             ; =>string_path
                             ; mov r9, QWORD [rcx+key]
@@ -11889,6 +12067,8 @@ mod x64 {
                         let regexp_path = ops.new_dynamic_label();
                         let number_path = ops.new_dynamic_label();
                         let array_path = ops.new_dynamic_label();
+                        let builtin_op_path = ops.new_dynamic_label();
+                        let builtin_op_collected = ops.new_dynamic_label();
                         let pop_empty = ops.new_dynamic_label();
                         let slot = jit_bridge::ic_slot(id, pc) as i32;
                         let entry_off = slot * 40;
@@ -11929,11 +12109,14 @@ mod x64 {
                             ; test DWORD [r9+32], 0x40000000 ; jnz =>number_path
                             ; test DWORD [r9+32], 0x1000000 ; jnz =>array_path);
                         if instr.get_raw_operand_unsigned(4) != 1 {
-                            dynasm!(ops ; jmp =>slow);
+                            dynasm!(ops
+                                ; test DWORD [r9+32], 0x800000 ; jnz =>builtin_op_path
+                                ; jmp =>slow);
                         }
                         dynasm!(ops
                             ; test DWORD [r9+32], 0x2000000 ; jnz =>math_path
                             ; test DWORD [r9+32], 0x100000 ; jnz =>char_path
+                            ; test DWORD [r9+32], 0x800000 ; jnz =>builtin_op_path
                             ; jmp =>slow
                             ; =>array_path
                             ; mov rax, QWORD [rcx+function]
@@ -12160,7 +12343,34 @@ mod x64 {
                             ; mov rcx, rbx ; mov edx, r14d
                             ; test eax, eax ; jz =>slow
                             ; jmp =>labels[&successor_pc]
+                            // Math, String and Array operations (bit 23,
+                            // operation and argument count in guard).
+                            ; =>builtin_op_path
+                            ; mov rax, QWORD [rcx+function]
+                            ; cmp QWORD [r9+16], rax ; jne =>slow
+                            ; mov r14d, edx
+                            ; mov r8, QWORD [r9+24] ; shl r8, BYTE 32
+                            ; mov eax, argv ; or r8, rax
+                            ; mov edx, receiver ; shl rdx, BYTE 32
+                            ; mov eax, dest ; or rdx, rax
+                            ; mov rcx, r12);
+                        let builtin_op_helper =
+                            jit_bridge::jit_builtin_op_call as *const () as i64;
+                        call_helper!(builtin_op_helper);
+                        dynasm!(ops
+                            ; mov rcx, rbx ; mov edx, r14d
+                            ; cmp eax, BYTE 1
+                            ; je =>labels[&successor_pc]
+                            ; ja =>builtin_op_collected
                             ; =>slow);
+                        // The call is done, so leave between instructions
+                        // like a budget exit does.
+                        cold.push(ColdBlock::Packed {
+                            label: builtin_op_collected,
+                            kind: 2,
+                            pc: successor_pc,
+                            refund: 0,
+                        });
                     }
                     if instr.opcode() == OpCode::Call
                         && matches!(instr.get_raw_operand_unsigned(3), 1 | 2)
@@ -12659,12 +12869,21 @@ mod x64 {
                         crate::runtime::HeapItemKind::DenseArrayProperties as i8;
                     let empty_bits = Value::empty().as_raw_bits() as i64;
                     let is_append = instr.opcode() == OpCode::SetArrayProperty;
+                    // Stats mode keeps counting typed array stores as
+                    // effectful helper calls.
+                    let typed_store = (!is_append && !collect_stats).then(|| {
+                        (
+                            ops.new_dynamic_label(),
+                            *typed_set.get_or_insert_with(|| ops.new_dynamic_label()),
+                        )
+                    });
+                    let not_array = typed_store.map_or(miss_save, |(label, _)| label);
                     dynasm!(ops
                         ; mov rax, QWORD [rcx+object]
                         ; mov r8, rax ; shr r8, BYTE 48
                         ; test r8d, r8d ; jnz =>miss_save
                         ; mov r8, QWORD [rax]
-                        ; cmp BYTE [r8+16], array_kind ; jne =>miss_save
+                        ; cmp BYTE [r8+16], array_kind ; jne =>not_array
                         ; mov r9, QWORD [rcx+key]
                         ; mov r11, r9 ; shr r11, BYTE 48
                         ; cmp r11d, smi_tag ; jne =>miss_save
@@ -12729,6 +12948,13 @@ mod x64 {
                             ; mov QWORD [r10+r9*8+24], rax
                             ; jmp =>labels[&successor_pc]);
                     }
+                    if let Some((label, typed)) = typed_store {
+                        dynasm!(ops
+                            ; =>label
+                            ; mov r9, QWORD [rcx+key]
+                            ; mov r10, QWORD [rcx+value]
+                            ; call =>typed ; jnc =>labels[&successor_pc]);
+                    }
                     dynasm!(ops
                         ; =>miss_save
                         ; mov r14d, edx);
@@ -12736,7 +12962,7 @@ mod x64 {
                         // String-key own-existing store fast path
                         // before the generic effectful helper.
                         let set_helper =
-                            jit_bridge::jit_set_string_property as *const () as i64;
+                            jit_bridge::jit_set_element as *const () as i64;
                         dynasm!(ops
                             ; mov rcx, r12 ; mov edx, object
                             ; mov r8d, key ; mov r9d, value
@@ -14680,6 +14906,12 @@ mod x64 {
         // The final instruction cannot fall through, as checked above. Trap if
         // this invariant is ever broken instead of retrying a completed opcode.
         dynasm!(ops ; =>trap ; ud2);
+        if let Some(entry) = typed_get {
+            emit_typed_array_get(&mut ops, entry);
+        }
+        if let Some(entry) = typed_set {
+            emit_typed_array_set(&mut ops, entry);
+        }
         // Shared exit stubs per kind: each cold block loads only
         // its pc into EAX and jumps here to add the kind bits,
         // instead of materializing a 64-bit packed immediate.
@@ -15316,6 +15548,9 @@ mod x64 {
                 code.patch_sites = patch_sites;
                 code.epoch_sites = epoch_sites;
                 code.has_plans = !inline_plans.is_empty() || !fusion_plans.is_empty();
+                code.dense_loop = loop_cache.as_ref().and_then(|cache| {
+                    cache.dense.as_ref().map(|dense| (cache.head_pc, dense.object))
+                });
                 code
             });
         if result.is_some()
@@ -15449,6 +15684,7 @@ mod x64 {
             patch_sites: Vec::new(),
             epoch_sites: Vec::new(),
             has_plans: false,
+            dense_loop: None,
         })
     }
 

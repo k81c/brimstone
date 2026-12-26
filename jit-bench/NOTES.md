@@ -3160,3 +3160,59 @@ Tests: core 38/38. Integration 155 passed, 5 failed, the same five without
 the change (three release-only stats tests that pass in debug, two snapshot
 tests). Correctness micros match the interpreter under --jit and
 --jit-gc-stress. Windows msvc type-check passes (runtime unverified).
+
+## Typed arrays and builtin operations (2026-12-26, ported from jit/perf 596e4b2 and 1c9c5ef)
+
+Same design as on jit/perf (see its NOTES): one read and one store
+subroutine per body for typed array elements, length without leaving the
+segment, and a cached helper for twenty Math, String and Array builtins.
+Differences here:
+- String operations read sliced strings in place (parent and offset), since
+  slices of 16 or more units share storage on this branch. SlicedString
+  gained two accessors; nothing else outside the JIT files changed.
+- Array slice copies the source elements kind.
+- The IC location of builtin operations has bit 22 set as well as bit 23, so
+  GC repair does not take it for an IteratorNext entry.
+- The loop register cache assumes a dense array when a loop reads both
+  a.length and a[i]. A typed array failed that guard at every loop entry, so
+  the loop ran in the interpreter. The first such exit now evicts the body
+  and records the function, which then compiles without the assumption. A
+  function that sees both kinds loses the dense hoist. Bodies loaded from
+  the persistent cache do not carry the loop record and keep the old
+  behavior until recompiled.
+- Generated-code ABI version 9.
+
+Numbers (1M operations, best of 4, one run, ms; interp / before / after; the
+machine alternates between two speeds, so ratios are approximate):
+  read_Uint8Array 18/25/6
+  write_Uint8Array 16/28/6
+  read_Float64Array 20/28/9
+  write_Float64Array 16/29/6
+  rmw_f64 30/58/13
+  len_loop 78/92/15
+  sqrt 90/93/13
+  round 79/79/17
+  sign 40/68/12
+  clz32 34/64/10
+  imul 39/65/11
+  max 50/94/11
+  min_dbl 51/106/16
+  random 47/89/14
+  fromCharCode 57/113/13
+  charAt 95/98/28
+  indexOf 87/93/17
+  includes 75/73/17
+  startsWith 104/88/26
+  endsWith 113/97/26
+  slice 68/61/32
+  substring 96/60/29
+  isArray 62/37/10
+  arrIndexOf 87/49/15
+  arrIncludes 62/48/14
+  arrSlice 109/114/73
+Instruction counts: realworld.js +0.06%. bench.js varies between runs under
+valgrind because profitability trials are timed, and shows no increase.
+Tests: core 40/40; integration 158 passed with the same five failures as
+before (three release-only stats tests, two snapshot tests); correctness
+micros match the interpreter under --jit, --jit-gc-stress and
+--jit-direct-gc-stress. Windows msvc type-check passes (runtime unverified).

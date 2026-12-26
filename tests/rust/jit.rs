@@ -8842,3 +8842,76 @@ fn builtin_call_site_switches_between_cached_and_uncached_builtins() {
         );
     }
 }
+
+#[test]
+fn typed_array_elements_and_length() {
+    // Element values are checked against DataView, which converts through
+    // the generic runtime functions.
+    for (gc_stress, stats) in [(false, false), (true, false), (false, true)] {
+        with_test_context(
+            OptionsBuilder::new()
+                .jit(true)
+                .jit_stats(stats)
+                .jit_gc_stress(gc_stress),
+            |cx| {
+                eval_checked(cx, include_str!("../../jit-bench/micro/typed_array_correct.js"));
+            },
+        );
+    }
+}
+
+#[test]
+fn builtin_operations_match_generic_calls() {
+    // Every hot call is compared with Reflect.apply, which always runs
+    // the generic builtin. The small heap collects inside the allocating
+    // operations, so segments have to leave after them.
+    for (gc_stress, stats, heap) in [
+        (false, false, None),
+        (true, false, None),
+        (false, true, None),
+        (false, false, Some(8 * 1024 * 1024)),
+    ] {
+        let mut options = OptionsBuilder::new()
+            .jit(true)
+            .jit_stats(stats)
+            .jit_gc_stress(gc_stress);
+        if let Some(size) = heap {
+            options = options.min_heap_size(size).max_heap_size(size);
+        }
+        with_test_context(options, |cx| {
+            eval_checked(cx, include_str!("../../jit-bench/micro/builtin_op_correct.js"));
+        });
+    }
+}
+
+#[test]
+fn dense_loop_recompiles_for_typed_arrays() {
+    // The loop register cache assumes a dense array. A typed array fails
+    // that guard at the loop head, which must not leave the loop to the
+    // interpreter for good, and dense arrays must keep working after it.
+    for gc_stress in [false, true] {
+        with_test_context(
+            OptionsBuilder::new()
+                .jit(true)
+                .jit_stats(false)
+                .jit_gc_stress(gc_stress),
+            |cx| {
+                eval_checked(
+                    cx,
+                    r#"
+                    function sum(a) { let s = 0; for (let i = 0; i < a.length; i++) s += a[i]; return s; }
+                    const dense = [], typed = new Uint8Array(1000), doubles = new Float64Array(1000);
+                    for (let i = 0; i < 1000; i++) { dense[i] = i; typed[i] = i; doubles[i] = i / 2; }
+                    let bytes = 0; for (let i = 0; i < 1000; i++) bytes += i & 255;
+                    function check(a, want) { if (sum(a) !== want) throw Error("sum " + sum(a) + " " + want); }
+                    for (let i = 0; i < 40; i++) check(dense, 499500);
+                    for (let i = 0; i < 40; i++) check(typed, bytes);
+                    for (let i = 0; i < 40; i++) { check(dense, 499500); check(typed, bytes); check(doubles, 249750); }
+                    dense[10] = "x";
+                    if (sum(dense) !== "45x" + dense.slice(11).join("")) throw Error("string element");
+                    "#,
+                );
+            },
+        );
+    }
+}

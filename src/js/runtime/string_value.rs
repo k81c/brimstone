@@ -1705,6 +1705,18 @@ impl SlicedString {
     pub fn is_forwarded(&self) -> bool {
         self.offset == Self::FORWARDED
     }
+
+    /// The flat string whose storage this slice shares.
+    #[inline]
+    pub fn parent(&self) -> HeapPtr<FlatString> {
+        self.parent
+    }
+
+    /// Start of this slice in its parent. Only meaningful if not forwarded.
+    #[inline]
+    pub fn offset(&self) -> u32 {
+        self.offset
+    }
 }
 
 impl HeapPtr<SlicedString> {

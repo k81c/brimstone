@@ -4,7 +4,15 @@
 use super::*;
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+mod builtin_op;
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 mod direct_link;
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) mod typed_array;
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) use self::builtin_op::jit_builtin_op_call;
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+use self::builtin_op::{jit_try_builtin_op, op_index};
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(in crate::runtime::bytecode) use direct_link::jit_direct_link;
 
@@ -1389,6 +1397,10 @@ unsafe extern "win64" fn jit_get_named_property<
                 }
             }
             Some(value)
+        } else if !STATS
+            && let Some((GetNamedPropertyCacheResult::Accessor(getter), _)) = result
+        {
+            typed_array::try_length_getter(receiver, getter)
         } else {
             None
         }
@@ -1505,6 +1517,13 @@ unsafe extern "win64" fn jit_get_index_or_string<const STATS: bool, const STRING
         return 0;
     }
     if !key_value.is_string() {
+        if !STATS
+            && state.jit.read_tier.is_none()
+            && let Some(value) = typed_array::try_get_element(receiver, key_value)
+        {
+            unsafe { *(fp.offset(dest as isize) as *mut Value) = value };
+            return 1;
+        }
         return unsafe { jit_get_dense_index::<STATS>(vm, dest, object, key) };
     }
     // Interning inside the chain walk allocates and creates handles;
@@ -1620,7 +1639,7 @@ fn strkey_cached_location(bits: u32) -> CachedPropertyLocation {
 /// anything exotic return 0 before any side effect and take the
 /// generic path, which also handles strict-mode errors.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_set_string_property(
+pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_set_element(
     vm: *mut VM,
     object: i32,
     key: i32,
@@ -1631,8 +1650,12 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_set_string_propert
     let fp = state.fp() as *mut u8;
     let receiver = unsafe { *(fp.offset(object as isize) as *const Value) };
     let key_value = unsafe { *(fp.offset(key as isize) as *const Value) };
-    if !receiver.is_object() || !key_value.is_string() {
+    if !receiver.is_object() {
         return 0;
+    }
+    if !key_value.is_string() {
+        let value = unsafe { *(fp.offset(value as isize) as *const Value) };
+        return u32::from(typed_array::try_set_element(receiver, key_value, value));
     }
     let string = key_value.as_string();
     if !string.is_flat() {
@@ -3565,6 +3588,8 @@ enum BuiltinFastPath {
     SplitJoin,
     NumberMethod,
     NumberGlobal,
+    /// Operations listed in the builtin_op module.
+    BuiltinOp,
 }
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -3688,7 +3713,10 @@ impl BuiltinFastPath {
     #[inline]
     fn for_id(id: RuntimeFunctionId) -> Self {
         static TABLE: [BuiltinFastPath; BuiltinFastPath::LEN] = BuiltinFastPath::TABLE;
-        TABLE.get(usize::from(id)).copied().unwrap_or(Self::None)
+        match TABLE.get(usize::from(id)) {
+            None | Some(Self::None) if op_index(id).is_some() => Self::BuiltinOp,
+            path => path.copied().unwrap_or(Self::None),
+        }
     }
 }
 
@@ -6589,6 +6617,7 @@ unsafe fn jit_execute_call_bytecode<W: Width>(
                 BuiltinFastPath::RegExp => jit_try_regexp(vm, &instr, code_id, pc),
                 BuiltinFastPath::SplitJoin => jit_try_split_join(vm, &instr, code_id, pc),
                 BuiltinFastPath::NumberMethod => jit_try_number_method(vm, &instr, code_id, pc),
+                BuiltinFastPath::BuiltinOp => jit_try_builtin_op(vm, &instr, code_id, pc),
             };
             if handled {
                 Ok(after)
@@ -10392,6 +10421,7 @@ impl VM {
                                 site.plan.clone().map(|plan| (*site_pc, plan))
                             })
                             .collect::<Vec<_>>(),
+                        !self.jit.typed_array_loops.contains(&base),
                     ) else {
                         // Retry once if a later compiled caller demonstrates a
                         // repeated opportunity for a short function entry.
@@ -11044,6 +11074,23 @@ impl VM {
                     .opcode
             },
         );
+        // A loop compiled for a dense array met a typed array: compile the
+        // function again without assuming one. `base` is only valid while no
+        // collection ran, and a chained callee may own the current frame.
+        if decoded.kind == JitExitKind::Guard
+            && let Some((head, slot)) = code.dense_loop
+            && head == next
+            && helper_result.code_epoch == self.jit.code_epoch
+            && bytes.as_ptr().addr() == base
+            && let object = unsafe {
+                *((self.fp() as *const u8).offset(slot as isize) as *const Value)
+            }
+            && object.is_object()
+            && object.as_object().is_typed_array()
+            && self.jit.typed_array_loops.insert(base)
+        {
+            self.jit.evict_body(base);
+        }
         if matches!(decoded.kind, JitExitKind::Guard | JitExitKind::Unsupported) {
             let is_guard = decoded.kind == JitExitKind::Guard;
             if is_guard {
@@ -11268,7 +11315,7 @@ mod builtin_fast_path_tests {
         }
         assert!(
             BuiltinFastPath::for_id(RuntimeFunction::MathObject_sqrt.to_id())
-                == BuiltinFastPath::None
+                == BuiltinFastPath::BuiltinOp
         );
         // Host functions are registered past the builtin IDs.
         assert!(BuiltinFastPath::for_id(RuntimeFunctionId::MAX) == BuiltinFastPath::None);
