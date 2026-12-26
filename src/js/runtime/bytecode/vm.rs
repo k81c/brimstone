@@ -2988,7 +2988,13 @@ impl VM {
             // with full semantics; the fast subset is chosen so
             // it cannot throw or run user code.
             if let Some(result) = self.try_fast_builtin_call(function_id, receiver, &args)? {
-                self.write_register(instr.dest(), result);
+                // Write through the return value address captured
+                // before the call: `instr` points into movable
+                // bytecode, and the fast builtin may allocate and
+                // trigger a moving GC, so re-reading `instr.dest()`
+                // here could decode a stale operand (observed as
+                // dest slot 0, overwriting the saved frame pointer).
+                unsafe { *return_value_address = result };
                 return Ok(self.published_pc());
             }
             // Bound call with no bound arguments: dispatch
