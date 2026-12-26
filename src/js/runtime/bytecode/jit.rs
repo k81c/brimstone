@@ -11034,7 +11034,7 @@ mod x64 {
                                 // pointer bits as a Value.
                                 ; cmp DWORD [r9+32], BYTE 0 ; jl =>second
                                 ; cmp QWORD [r9+24], BYTE 0 ; je =>own
-                                ; mov r14, QWORD [r9+24]
+                                ; mov r10, QWORD [r9+24]
                                 ; mov r11, QWORD true_bits
                                 ; cmp QWORD [r10+8], r11 ; jne =>slow
                                 ; mov rax, QWORD [r9+16]
