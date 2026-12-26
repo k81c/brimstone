@@ -169,7 +169,9 @@ pub(super) fn alloc_slot(code_id: u64, pc: usize) -> usize {
 /// CallWithReceiver. `meta` packs the callee code id (low 32
 /// bits, restored into the helper result so helper fills key to
 /// the executing body), num_registers (bits 32..45),
-/// num_parameters (bits 45..58), and the strict flag (bit 58).
+/// num_parameters (bits 45..58), the strict flag (bit 58), and
+/// the 2-way group way index (bit 59; sites hash to an even
+/// group slot and may fill group+1 for a second callee).
 /// `code` pins the callee body: a chained body has no segment
 /// owner, so the table holds the Rc, and any overwrite/clear
 /// while a segment is active moves it to the graveyard until the

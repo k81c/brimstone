@@ -5898,6 +5898,76 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_map_set_for
     .status()
 }
 
+/// Pick a way in the 2-way chain group for (caller, offset).
+/// Returns None when the site is already filled for this callee,
+/// tombstoned, or has no usable way; tombstones a site that
+/// turns out to have more than two callees (or a second callee
+/// whose other way is taken by a colliding site), because
+/// chaining one callee of a polymorphic site makes the caller
+/// segment complete enough bytecodes to avoid short-exit
+/// cooldown, so it re-enters natively every iteration only to
+/// exit at the next polymorphic miss (measured 7x slower than
+/// the helper path). A tombstone has function 0, so generated
+/// code always misses and fill keeps it while fresh. The way
+/// index is recorded in meta bit 59 at fill so generated code
+/// can restore the exact slot in chain_last_slot.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn jit_pick_chain_slot(
+    vm: &mut VM,
+    caller_code_id: u64,
+    offset: u32,
+    key: u64,
+    function_addr: usize,
+) -> Option<usize> {
+    use super::jit_state::CallEntry;
+    let group = super::jit_state::call_slot(caller_code_id, offset as usize) & !1;
+    let epoch = vm.jit.code_epoch;
+    let fresh = |slot: usize| {
+        let entry = &vm.jit.call_table[slot];
+        entry.key != 0 && entry.epoch == epoch
+    };
+    let mut same_key_other = [usize::MAX; 2];
+    let mut same_key_other_len = 0;
+    let mut candidate = usize::MAX;
+    for slot in [group, group + 1] {
+        if !fresh(slot) {
+            if candidate == usize::MAX {
+                candidate = slot;
+            }
+            continue;
+        }
+        let entry = &vm.jit.call_table[slot];
+        if entry.key != key {
+            continue; // slot collision with another site
+        }
+        if entry.function == 0 {
+            return None; // tombstone
+        }
+        if entry.function == function_addr {
+            return None; // already filled
+        }
+        same_key_other[same_key_other_len] = slot;
+        same_key_other_len += 1;
+    }
+    if same_key_other_len == 2 || (same_key_other_len == 1 && candidate == usize::MAX) {
+        for slot in same_key_other.into_iter().take(same_key_other_len) {
+            vm.jit.retire_call_entry(slot);
+            vm.jit.call_table[slot] = CallEntry {
+                key,
+                epoch,
+                ..CallEntry::default()
+            };
+        }
+        vm.jit.backoff_stats.chain_clears += 1;
+        return None;
+    }
+    if candidate == usize::MAX {
+        None
+    } else {
+        Some(candidate)
+    }
+}
+
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 /// Fill the chain-call entry for a call site whose callee frame the
 /// helper just pushed, when the callee body is resident with a
@@ -5944,35 +6014,15 @@ fn jit_fill_chain_entry(vm: &mut VM, offset: u32, opcode: OpCode, caller_code_id
         return;
     }
     let key = (caller_code_id << 32) | u64::from(offset);
-    let slot = super::jit_state::call_slot(caller_code_id, offset as usize);
-    let existing = &vm.jit.call_table[slot];
-    if existing.key != 0 && existing.epoch == vm.jit.code_epoch {
-        if existing.key == key
-            && existing.function != 0
-            && existing.function != function.as_ptr().addr()
-        {
-            // Polymorphic site: chaining one callee makes the
-            // caller segment complete enough bytecodes to avoid
-            // short-exit cooldown, so it re-enters natively every
-            // iteration only to exit at the next polymorphic miss
-            // (measured 7x slower than the helper path). Tombstone
-            // the entry until the next epoch bump; every callee
-            // takes the helper path and the caller cools down as
-            // before. A tombstone has function 0, so generated
-            // code always misses and fill keeps it while fresh.
-            vm.jit.retire_call_entry(slot);
-            vm.jit.call_table[slot] = CallEntry {
-                key,
-                epoch: vm.jit.code_epoch,
-                ..CallEntry::default()
-            };
-            vm.jit.backoff_stats.chain_clears += 1;
-        }
-        // Otherwise keep the fresh entry: same function means
-        // already filled, a tombstone means polymorphic, and a
-        // different key means a slot collision.
+    let Some(slot) = jit_pick_chain_slot(
+        vm,
+        caller_code_id,
+        offset,
+        key,
+        function.as_ptr().addr(),
+    ) else {
         return;
-    }
+    };
     let receiver_bits = if opcode == OpCode::Call {
         // The exact receiver generate_receiver produced for this
         // callee function (undefined strict, realm global sloppy);
@@ -5993,7 +6043,8 @@ fn jit_fill_chain_entry(vm: &mut VM, offset: u32, opcode: OpCode, caller_code_id
     let meta = callee_code_id
         | (u64::from(num_registers) << 32)
         | (u64::from(num_parameters) << 45)
-        | (u64::from(function.is_strict()) << 58);
+        | (u64::from(function.is_strict()) << 58)
+        | (((slot & 1) as u64) << 59);
     vm.jit.retire_call_entry(slot);
     vm.jit.call_table[slot] = CallEntry {
         key,
@@ -6107,31 +6158,20 @@ fn jit_fill_construct_entry<W: Width>(
         return;
     }
     let key = (caller_code_id << 32) | u64::from(offset);
-    let slot = super::jit_state::call_slot(caller_code_id, offset as usize);
-    let existing = &vm.jit.call_table[slot];
-    if existing.key != 0 && existing.epoch == vm.jit.code_epoch {
-        if existing.key == key
-            && existing.function != 0
-            && existing.function != function.as_ptr().addr()
-        {
-            // Polymorphic construct site: tombstone like the
-            // chain-call fill, so every constructor keeps the
-            // helper path instead of chaining one and exiting
-            // at the others.
-            vm.jit.retire_call_entry(slot);
-            vm.jit.call_table[slot] = CallEntry {
-                key,
-                epoch: vm.jit.code_epoch,
-                ..CallEntry::default()
-            };
-            vm.jit.backoff_stats.chain_clears += 1;
-        }
+    let Some(slot) = jit_pick_chain_slot(
+        vm,
+        caller_code_id,
+        offset,
+        key,
+        function.as_ptr().addr(),
+    ) else {
         return;
-    }
+    };
     let meta = callee_code_id
         | (u64::from(num_registers) << 32)
         | (u64::from(num_parameters) << 45)
-        | (u64::from(function.is_strict()) << 58);
+        | (u64::from(function.is_strict()) << 58)
+        | (((slot & 1) as u64) << 59);
     let new_target_local = function
         .new_target_index()
         .map_or(0, |index| u64::from(index) + 1);

@@ -115,6 +115,65 @@ fn chain_construct_flag_does_not_leak_into_next_chain_call() {
     });
 }
 
+/// Two callees at one site both chain (2-way group); a third
+/// callee tombstones the site and every callee keeps exact
+/// semantics through the helper path. Two constructors at one
+/// Construct site likewise, including the construct flag in
+/// the pushed chain word interacting with the way bit restored
+/// into chain_last_slot (flagged construct, then plain call).
+#[test]
+fn chain_call_two_way_polymorphic_site() {
+    with_test_context(OptionsBuilder::new().jit(true), |mut cx| {
+        eval_checked(
+            cx,
+            r#"
+            "use strict";
+            function a(x) { let s = 0; for (let i = 0; i < 8; i++) s += x + i; return s; }
+            function b(x) { let s = 100; for (let i = 0; i < 8; i++) s += x * 2 - i; return s; }
+            function c(x) { return x + 1000; }
+            const fns = [a, b];
+            let total = 0;
+            for (let i = 0; i < 6000; i++) total += fns[i & 1](i % 5);
+            // a: 8x+28, b: 16x+72; 3000 each over x=0..4 repeating
+            // per parity class: computed against interpreter below.
+            let expect = 0;
+            for (let i = 0; i < 6000; i++) expect += (i & 1) ? (16 * (i % 5) + 72) : (8 * (i % 5) + 28);
+            if (total !== expect) throw Error("two-way " + total + " " + expect);
+            // Third callee tombstones; results stay exact, with
+            // allocation churn forcing GC repair of the table.
+            const fns3 = [a, b, c];
+            let total3 = 0, expect3 = 0;
+            for (let i = 0; i < 6000; i++) {
+                total3 += fns3[i % 3](i % 5);
+                expect3 += [8 * (i % 5) + 28, 16 * (i % 5) + 72, (i % 5) + 1000][i % 3];
+                if (i % 500 === 0) { const junk = []; for (let j = 0; j < 2000; j++) junk.push({j}); }
+            }
+            if (total3 !== expect3) throw Error("tombstone " + total3 + " " + expect3);
+
+            function P(x) { this.x = x; this.y = x + 1; }
+            function Q(x) { this.x = x * 3; }
+            const ctors = [P, Q];
+            let sum = 0;
+            for (let i = 0; i < 4000; i++) {
+                const o = new ctors[i & 1](i % 7);
+                sum += o.x + (o.y === undefined ? 0 : o.y);
+                // Plain predicate call right after a chained
+                // construct: flag must not leak into its return.
+                if (a(1) !== 36) throw Error("flag leak " + a(1));
+            }
+            let expectSum = 0;
+            for (let i = 0; i < 4000; i++) expectSum += (i & 1) ? 3 * (i % 7) : 2 * (i % 7) + 1;
+            if (sum !== expectSum) throw Error("two-ctor " + sum + " " + expectSum);
+            "#,
+        );
+        let stats = cx.vm().jit_backoff_stats();
+        assert!(
+            stats.chain_fills > 0 && stats.chain_calls > 1000,
+            "chain path not taken: {stats:?}"
+        );
+    });
+}
+
 /// Builtin callback entry: a Promise reaction handler is nominated
 /// as a function entry by its dispatch, so it compiles and enters
 /// natively without a JS caller or a loop backedge requirement.

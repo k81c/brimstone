@@ -7907,7 +7907,10 @@ mod x64 {
             FUNCTION_CACHES_OFFSET, FUNCTION_CONSTANT_TABLE_OFFSET,
         };
         let miss = ops.new_dynamic_label();
-        let slot = jit_bridge::call_slot(id, pc);
+        // 2-way group: entries at group and group+1 (96 bytes
+        // each); meta bit 59 records which way an entry occupies
+        // so chain_last_slot restores the exact slot.
+        let slot = jit_bridge::call_slot(id, pc) & !1;
         let entry_off = (slot * 96) as i32;
         let table_off = jit_bridge::call_table_offset();
         let epoch_off = jit_bridge::code_epoch_offset();
@@ -7930,13 +7933,9 @@ mod x64 {
             (BytecodeFunction::BYTECODE_DATA_OFFSET + successor_pc) as i32;
         let undefined_bits = Value::undefined().as_raw_bits() as i64;
         let null_bits = Value::null().as_raw_bits() as i64;
+        let way1 = ops.new_dynamic_label();
+        let matched = ops.new_dynamic_label();
         dynasm!(ops
-            ; mov r9, QWORD [r12+table_off]
-            ; lea r9, [r9+entry_off]
-            ; mov rax, QWORD key
-            ; cmp QWORD [r9], rax ; jne =>miss
-            ; mov rax, QWORD [r12+epoch_off]
-            ; cmp QWORD [r9+32], rax ; jne =>miss
             ; cmp DWORD [r13+depth_off], 512 ; jae =>miss
             ; mov rax, QWORD [rcx+function_off]
             ; mov r8, rax ; shr r8, BYTE 48
@@ -7944,7 +7943,21 @@ mod x64 {
             ; mov r8, QWORD [rax]
             ; cmp BYTE [r8+16], closure_kind ; jne =>miss
             ; mov r8, QWORD [rax+closure_function_off]
-            ; cmp QWORD [r9+8], r8 ; jne =>miss);
+            ; mov r9, QWORD [r12+table_off]
+            ; lea r9, [r9+entry_off]
+            ; mov rax, QWORD key
+            ; cmp QWORD [r9], rax ; jne =>way1
+            ; mov rax, QWORD [r12+epoch_off]
+            ; cmp QWORD [r9+32], rax ; jne =>way1
+            ; cmp QWORD [r9+8], r8 ; je =>matched
+            ; =>way1
+            ; lea r9, [r9+96]
+            ; mov rax, QWORD key
+            ; cmp QWORD [r9], rax ; jne =>miss
+            ; mov rax, QWORD [r12+epoch_off]
+            ; cmp QWORD [r9+32], rax ; jne =>miss
+            ; cmp QWORD [r9+8], r8 ; jne =>miss
+            ; =>matched);
         // Receiver into R11. A construct receiver is allocated
         // after the stack check below; here only its guards run.
         if let Some(new_target_off) = construct_new_target_off {
@@ -8173,7 +8186,9 @@ mod x64 {
         dynasm!(ops
             ; push rax
             ; inc DWORD [r13+depth_off]
-            ; mov DWORD [r13+last_slot_off], slot_imm
+            ; mov rax, QWORD [r9+48] ; shr rax, BYTE 59 ; and eax, 1
+            ; or eax, slot_imm
+            ; mov DWORD [r13+last_slot_off], eax
             ; mov eax, DWORD [r9+48]
             ; mov QWORD [r13+code_id_off], rax
             ; inc QWORD [r12+chain_calls_off]
