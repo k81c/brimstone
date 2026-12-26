@@ -41,7 +41,7 @@ fn resolve(vm: &mut VM, result: &mut JitHelperResult, packed: u64) -> Option<Jit
             >= DEFAULT_SAFEPOINT_INTERVAL
             && vm.control.requires_poll())
         || result.error.is_some()
-        || vm.jit.code_epoch != result.code_epoch
+        || current_epoch(vm) != result.code_epoch
         || !vm.jit.link_eligible
         || vm.jit.effectful_depth != 0
         || vm.jit.named_store_helper_depth != 0

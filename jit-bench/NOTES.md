@@ -1300,14 +1300,6 @@ failures as before. micro/builtin_op_correct.js compares every hot call
 with Reflect.apply (also passes on Node 22). Windows msvc type-check
 passes (runtime unverified).
 
-Open question: the older helper caches that can allocate (string
-literal, split/join, regexp, number format, Map/Set, string Add) resume
-the running body without checking for a collection. After two
-collections in one segment a patched guard could in theory match a
-different shape at a reused address. Two targeted scripts did not
-reproduce it; the new helper's exit is the pattern to apply if it is
-confirmed.
-
 ## f.call, f.apply and getters (2026-12-26)
 These ran the target through a nested dispatch loop from Rust, at
 interpreter speed or below. Sites now record the target like an ordinary
@@ -1418,3 +1410,68 @@ as before. 48,000 random patterns, and 24,000 more with split, matchAll and
 replace with a function, gave the same results as Node 22.
 micro/regexp_native_correct.js compares cold and hot runs. Windows msvc
 type-check passes (runtime unverified).
+
+## Running bodies after a collection (2026-12-26)
+Confirmed: the older allocating helpers resumed the running body after a
+collection. A moving GC clears the code cache and the IC table, but the
+running segment keeps its code, and nothing updates the addresses patched
+into it any more. Two failures, both on default options with a 4MB heap:
+- One collection is enough when the loop reads a global. The patched
+  GlobalProperty pointer is dereferenced, not only compared, so the next
+  read returns an object in the old semispace. Usually a segfault.
+- Two collections in one segment give silent wrong reads, the case
+  suspected before. The semispaces alternate and shapes are copied in
+  register order, so swapping two locals puts the second shape at the
+  address patched for the first. Builtin calls do not get this far: their
+  IC entry is gone after the first collection, and the generic call exits.
+  String Add of a large BigInt does.
+Rule now: a helper that finishes its operation returns jit_done_status, 1
+or 2 (2 = collected), and generated code leaves at the successor on 2. A
+helper that returns 0 needs no check, because each such path ends in an exit
+or in an effectful helper that compares the epoch of the whole segment.
+
+Reading the epoch: `vm.jit.code_epoch == epoch` around an allocation is not
+reliable. The collector writes the field through Context while the helper
+holds `&mut VM`, so LLVM may fold the comparison to true. It did in
+jit_try_iterator_next in the release build only. Use current_epoch, which
+reads volatile. All comparisons in the bridge use it now, including those
+in the plan, fusion, sort and forEach helpers.
+
+Paths:
+- Exit added: string literal, regexp, split/join/Object.keys, number,
+  Map/Set call, Map/Set iterator pair, string Add and its chain form,
+  ToString, element read and write with a string key (interning, transition
+  fill).
+- Exit added, not suspected before: method fetch on a primitive receiver
+  (jit_get_named_property_mega allocates a validity guard; no test hits a
+  collection exactly there), and fusion prepare for map/filter, which now
+  misses to the generic call. With elements the callback address guard
+  already caught the latter; an empty array went straight to the successor.
+- Already safe: effectful and call helpers, inline plan helpers, fusion
+  resume/refill, sort and Map/Set forEach, builtin operations, direct link.
+- Cannot allocate: named read and store (cached and megamorphic with an
+  object receiver), global, scope, module and constant access, comparisons,
+  numeric helpers, typeof, dense and typed array elements, array iterator.
+Tests: micro/gc_exit_correct.js has one loop per path, and
+micro/gc_swapped_shapes_correct.js holds the wrong read. Run them with
+--min-heap-size 4MB --max-heap-size 4MB, also on a release build because of
+the folding above. Split into one file per path, every exit listed as added
+fails on the previous build except the primitive method fetch and non-empty
+map/filter.
+Instruction counts: bench.js -0.29%, realworld.js +0.11%. A separate
+non-allocating entry for Map/Set calls was tried to save the epoch reads and
+cost +0.8% on realworld.js through worse inlining.
+Tests: core 31/31, integration 154 passed, 0 failed (the two snapshot tests
+that failed in earlier rounds pass in this environment). All *_correct.js
+micros match the interpreter under --jit, --jit-gc-stress,
+--jit-direct-gc-stress and a 4MB heap (builtin_op_correct.js needs 8MB, also
+in the interpreter).
+The fix also landed on jit/integrated (3f28931).
+After the merge with f7358c5: call, apply, getter, private element,
+instanceof and native RegExp code needs no new exit. jit_private_op and
+jit_instance_of do not allocate, a plan helper that collects misses to a path
+that exits, and native RegExp code runs below jit_regexp_call and holds no heap
+address. At f7358c5 17 of the 24 per-path files crash with a 4MB heap, none
+after the merge. Core 31/31, integration 158 passed, all 29 correctness micros
+match. Instruction counts against f7358c5: bench.js unchanged, realworld.js
++0.51% (one run).

@@ -344,13 +344,15 @@ fn jit_object_own_op(vm: &mut VM, arg: Value, op: usize) -> Option<Value> {
 
 /// Generated-code entry for the split/join inline cache (bit 28).
 /// offsets1 packs dest|receiver, offsets2 packs argv and the op.
-/// Returns 1 when handled, 0 for the generic call.
+/// Returns 0 for the generic call, else
+/// jit_done_status.
 pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_split_join_call(
     vm: *mut VM,
     offsets1: u64,
     offsets2: u64,
 ) -> u32 {
     let vm = unsafe { &mut *vm };
+    let epoch = current_epoch(vm);
     let fp = vm.fp() as *mut u8;
     let read = |offset: u64| unsafe { *(fp.offset(offset as u32 as i32 as isize) as *const Value) };
     let receiver = read(offsets1 >> 32);
@@ -371,7 +373,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_split_join_call(
             unsafe {
                 *(fp.offset(offsets1 as u32 as i32 as isize) as *mut Value) = result;
             }
-            1
+            jit_done_status(vm, epoch)
         }
         None => 0,
     }

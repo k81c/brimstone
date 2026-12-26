@@ -331,7 +331,8 @@ pub(super) fn jit_number_op(
 
 /// Generated-code entry for the number/global inline cache
 /// (bit 30). offsets1 packs dest|receiver, offsets2 packs argv
-/// and the op. Returns 1 when handled, 0 for the generic call.
+/// and the op. Returns 0 for the generic call, else
+/// jit_done_status.
 pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_number_call(
     vm: *mut VM,
     offsets1: u64,
@@ -339,6 +340,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_number_call(
 ) -> u32 {
     let _scope = JitHelperHandleScope::new(unsafe { &*vm }.cx(), std::ptr::null_mut());
     let vm = unsafe { &mut *vm };
+    let epoch = current_epoch(vm);
     let fp = vm.fp() as *mut u8;
     let read = |offset: u64| unsafe { *(fp.offset(offset as u32 as i32 as isize) as *const Value) };
     let receiver = read(offsets1 >> 32);
@@ -353,7 +355,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_number_call(
             unsafe {
                 *(fp.offset(offsets1 as u32 as i32 as isize) as *mut Value) = result;
             }
-            1
+            jit_done_status(vm, epoch)
         }
         None => 0,
     }
