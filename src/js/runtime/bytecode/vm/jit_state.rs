@@ -500,6 +500,8 @@ pub(super) struct JitState {
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) ic_table: Box<[IcEntry]>,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) regexp_programs: super::jit_bridge::regexp_native::Programs,
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) alloc_table: Box<[AllocEntry]>,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) call_table: Box<[CallEntry]>,
@@ -652,6 +654,8 @@ impl JitState {
             admission: (0..ADMISSION_SLOTS).map(|_| std::cell::Cell::default()).collect::<Vec<_>>().into_boxed_slice(),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             ic_table: vec![IcEntry::default(); IC_SLOTS].into_boxed_slice(),
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+            regexp_programs: Default::default(),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             alloc_table: vec![AllocEntry::default(); ALLOC_SLOTS].into_boxed_slice(),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -1050,6 +1054,7 @@ impl JitState {
         if !self.enabled {
             return;
         }
+        self.regexp_programs.forget_addresses();
         if !self.gc_survive {
             self.invalidate_for_gc();
             return;

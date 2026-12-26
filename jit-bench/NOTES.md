@@ -3270,3 +3270,28 @@ Tests: core 40/40, integration 168 passed. Correctness micros match the
 interpreter under --jit, --jit-gc-stress, --jit-direct-gc-stress and a 16MB
 heap. Instruction counts: bench.js unchanged (57.874G in most runs, up to
 60.4G in single runs of either build, so repeat it), realworld.js +0.18%.
+
+## Private elements, instanceof and native RegExp, ported from jit/perf (2026-12-26)
+Same design and limits as on jit/perf (see its NOTES). Differences here:
+- An inline plan holds the value bits of a private name, so repair_for_gc
+  moves them. Private element and instanceof cache entries use the encoding
+  of named reads, which the GC already repairs.
+- Closures whose length/name/prototype are not created yet take the previous
+  path for private elements and instanceof.
+- RegExp code embeds no heap address and needs no repair. Only the table from
+  address to pattern is cleared by a GC.
+- regexp/matcher.rs::run_matcher has the same hook as on jit/perf.
+
+Numbers (500k operations, best of 4, one run, ms; interp / before / after;
+the machine alternates between two speeds): private read 9/14/2, write
+11/17/1, in 10/12/2, method call 18/29/3, getter 53/89/4, method reading
+this.#x 16/36/2, instanceof 57/98/10 (base class), 55/68/9 (Array).
+RegExp (micro/regexp_native.js with 4 times the iterations, best of 3): email
+132/100/20, ip 47/33/15, test_date 34/24/11, exec_date 74/46/31, match_words
+57/33/23, replace_ws 106/37/20, look 26/19/8. micro/regexp_generic.js:
+matchAll 44/30/25, replace with $ patterns 35/21/12.
+Instruction counts: realworld.js -2.0%.
+Tests: core 40/40; integration 166 passed with the same five failures as
+before. All correctness micros match the interpreter under --jit and
+--jit-gc-stress. 24,000 random patterns gave the same results as Node 22.
+Windows msvc type-check passes (runtime unverified).
