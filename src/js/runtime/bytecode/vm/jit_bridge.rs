@@ -12,6 +12,8 @@ mod map_set;
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 mod number;
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) mod object_op;
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 mod regexp;
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 mod split_join;
@@ -1084,15 +1086,6 @@ fn record_getter(
 ) {
     let code_id = packed >> 40;
     let pc = (packed >> 20) & 0xf_ffff;
-    if code_id == 0xff_ffff || vm.cx().options.jit_read_tier.is_some() || !receiver.is_object() {
-        return;
-    }
-    let Some(getter) = getter
-        .as_opt::<ClosureObject>()
-        .filter(|getter| getter.function_ptr().runtime_function_id().is_none())
-    else {
-        return;
-    };
     let (shape, proto, guard, location) = match entry {
         Some(GetNamedPropertyCache::Own { shape, location, is_accessor: true }) => {
             (shape, 0, 0, location)
@@ -1105,6 +1098,33 @@ fn record_getter(
     let location = match location {
         CachedPropertyLocation::Inline { byte_offset } => u32::from(byte_offset),
         CachedPropertyLocation::External { byte_offset } => u32::from(byte_offset) | (1 << 16),
+    };
+    record_getter_at(vm, code_id, pc, receiver, getter, shape, proto, guard, location);
+}
+
+/// `guard` is the validity guard of the prototype chain, or the private name
+/// at a private read.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+#[allow(clippy::too_many_arguments)]
+fn record_getter_at(
+    vm: &mut VM,
+    code_id: u64,
+    pc: u64,
+    receiver: Value,
+    getter: HeapPtr<ObjectValue>,
+    shape: HeapPtr<Shape>,
+    proto: usize,
+    guard: usize,
+    location: u32,
+) {
+    if code_id == 0xff_ffff || vm.cx().options.jit_read_tier.is_some() || !receiver.is_object() {
+        return;
+    }
+    let Some(getter) = getter
+        .as_opt::<ClosureObject>()
+        .filter(|getter| getter.function_ptr().runtime_function_id().is_none())
+    else {
+        return;
     };
     record_inline_site(vm, pc as u32, code_id, getter, Some(receiver), &[], PlanVia::Getter);
     // Only a site with a plan reads the entry.
@@ -3439,7 +3459,10 @@ fn record_inline_site(
         let Some(def) = shape.lookup_own_property(key_prop) else { return };
         if def.attributes.is_accessor()
             || (plan.this_prop_set_mask & (1 << prop) != 0
-                && !def.attributes.is_writable())
+                && !def.attributes.is_writable()
+                && !def
+                    .attributes
+                    .contains(crate::runtime::property::PropertyFlags::IS_PRIVATE_FIELD))
         {
             return;
         }

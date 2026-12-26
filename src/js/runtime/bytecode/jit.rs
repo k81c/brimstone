@@ -524,6 +524,7 @@ mod x64 {
         ops.extend(copy.iter().copied());
     }
 
+    use super::super::vm::jit_bridge::object_op::{PRIVATE_WAYS, PrivateOp};
     use super::super::{
         function::BytecodeFunction,
         instruction::{Instruction, InstructionIterator, OpCode, get_jump_offset},
@@ -1858,6 +1859,10 @@ mod x64 {
             arg1: InlineLoc,
         },
         LoadScope { dest: InlineLoc, index: u32, depth: u32 },
+        /// Scope load of a private name. Misses if the closure belongs to
+        /// another evaluation of the class than the analyzed one, whose name
+        /// has these value bits.
+        LoadPrivateName { dest: InlineLoc, index: u32, depth: u32, bits: u64 },
         /// Global property load through the callee function's
         /// own cache (helper-validated; miss re-executes).
         LoadGlobal { dest: InlineLoc, cache_index: u32 },
@@ -2275,6 +2280,8 @@ mod x64 {
         // on a value loaded from one cannot fail.
         let mut stored_scope: Vec<(u32, u32)> = Vec::new();
         let mut last_scope_load: HashMap<(u8, u32), (u32, u32)> = HashMap::new();
+        // Registers holding a private name, with its value bits.
+        let mut private_names: HashMap<isize, u64> = HashMap::new();
         let mut has_smi_eq = false;
         let mut string_methods: u32 = 0;
         let mut has_builtin_call = false;
@@ -2329,6 +2336,21 @@ mod x64 {
             let reg = |n: usize, write: bool| loc(instr.get_raw_operand_signed(n), write);
             // Miss-capable operations must precede any side effect,
             // so the helper can re-execute the whole call.
+            if jump_target_indices.contains(&index) {
+                private_names.clear();
+            }
+            let private_name = match op {
+                OpCode::GetPrivateProperty => {
+                    private_names.get(&instr.get_raw_operand_signed(2)).copied()
+                }
+                OpCode::SetPrivateProperty => {
+                    private_names.get(&instr.get_raw_operand_signed(1)).copied()
+                }
+                _ => None,
+            };
+            if instr.num_operands() > 0 {
+                private_names.remove(&instr.get_raw_operand_signed(0));
+            }
             let miss_capable = matches!(
                 op,
                 OpCode::Add
@@ -2359,6 +2381,7 @@ mod x64 {
                     | OpCode::Dec
                     | OpCode::Neg
                     | OpCode::BitNot
+                    | OpCode::ToNumeric
             );
             if miss_capable && seen_side_effect {
                 return None;
@@ -2626,6 +2649,71 @@ mod x64 {
                         });
                     }
                 }
+                OpCode::ToNumeric => instrs.push(InlineInstr::BinImm {
+                    // Returns numbers as they are and misses on the rest.
+                    op: InlineBinOp::Sub,
+                    dest: reg(0, true)?,
+                    l: reg(1, false)?,
+                    imm: 0,
+                }),
+                OpCode::GetPrivateProperty | OpCode::SetPrivateProperty => {
+                    // A private name is unique, so it works like the name of
+                    // an own property behind the same shape guards.
+                    let bits = private_name?;
+                    let is_get = op == OpCode::GetPrivateProperty;
+                    let object = instr.get_raw_operand_signed(if is_get { 1 } else { 0 });
+                    if object == 8 && with_receiver {
+                        let prop = match this_prop_names.iter().position(|&n| n == bits) {
+                            Some(position) => position,
+                            None if this_prop_names.len() < 4 => {
+                                this_prop_names.push(bits);
+                                this_prop_names.len() - 1
+                            }
+                            None => return None,
+                        };
+                        if !is_get {
+                            this_prop_set_mask |= 1 << prop;
+                            deferred_snapshot[prop] |= defer_this_stores;
+                            seen_side_effect |= !defer_this_stores;
+                            instrs.push(InlineInstr::SetThis {
+                                src: reg(2, false)?,
+                                prop: prop as u32,
+                                deferred: defer_this_stores,
+                            });
+                        } else if deferred_snapshot[prop] {
+                            instrs.push(InlineInstr::Mov {
+                                dest: reg(0, true)?,
+                                src: InlineLoc::Spill(num_locals + 9 + prop as u32),
+                            });
+                        } else {
+                            instrs.push(InlineInstr::GetThis {
+                                dest: reg(0, true)?,
+                                prop: prop as u32,
+                            });
+                        }
+                    } else if is_get
+                        && object >= 9
+                        && ((object - 9) as usize) < argc
+                        && !seen_side_effect
+                        && !seen_nonidempotent
+                    {
+                        let prop = match arg_prop_names.iter().position(|&n| n == bits) {
+                            Some(position) => position,
+                            None if arg_prop_names.len() < 4 => {
+                                arg_prop_names.push(bits);
+                                arg_prop_names.len() - 1
+                            }
+                            None => return None,
+                        };
+                        instrs.push(InlineInstr::GetArgProp {
+                            dest: reg(0, true)?,
+                            arg: (object - 9) as u32,
+                            prop: prop as u32,
+                        });
+                    } else {
+                        return None;
+                    }
+                }
                 OpCode::GetNamedProperty | OpCode::SetNamedProperty => {
                     let object = if op == OpCode::GetNamedProperty { 1 } else { 0 };
                     let object_signed = instr.get_raw_operand_signed(object);
@@ -2714,6 +2802,7 @@ mod x64 {
                                                             | InlineInstr::GetArgLength { dest, .. }
                                                             | InlineInstr::StringMethod { dest, .. }
                                                             | InlineInstr::BuiltinCall { dest, .. }
+                                                            | InlineInstr::LoadPrivateName { dest, .. }
                                                             | InlineInstr::LoadScope { dest, .. } => {
                                                                 *dest == target
                                                             }
@@ -3070,7 +3159,26 @@ mod x64 {
                     if let InlineLoc::Spill(slot) = dest {
                         last_scope_load.insert((0, slot), (scope_index, depth));
                     }
-                    instrs.push(InlineInstr::LoadScope { dest, index: scope_index, depth });
+                    let mut scope = closure.scope_ptr();
+                    for _ in 0..depth {
+                        scope = scope.parent_ptr();
+                    }
+                    let value = scope.get_slot(scope_index as usize);
+                    if value.is_symbol() && value.as_symbol().is_private() {
+                        if seen_side_effect || seen_nonidempotent {
+                            return None;
+                        }
+                        let bits = value.as_raw_bits();
+                        private_names.insert(instr.get_raw_operand_signed(0), bits);
+                        instrs.push(InlineInstr::LoadPrivateName {
+                            dest,
+                            index: scope_index,
+                            depth,
+                            bits,
+                        });
+                    } else {
+                        instrs.push(InlineInstr::LoadScope { dest, index: scope_index, depth });
+                    }
                 }
                 OpCode::StoreToScope => {
                     uses_scope = true;
@@ -3822,6 +3930,7 @@ mod x64 {
                 | InlineInstr::BuiltinCall { dest, .. }
                 | InlineInstr::LoadGlobal { dest, .. }
                 | InlineInstr::RecursiveCall { dest, .. }
+                | InlineInstr::LoadPrivateName { dest, .. }
                 | InlineInstr::LoadScope { dest, .. } => {
                     // Operand facts are read before this in arms
                     // that need them via l_known/r_known snapshots;
@@ -4462,6 +4571,19 @@ mod x64 {
                     dynasm!(ops ; mov rax, QWORD [rax+slot_off]);
                     store_loc!(dest, rax);
                 }
+                InlineInstr::LoadPrivateName { dest, index, depth, bits } => {
+                    let parent_off = crate::runtime::scope::SCOPE_PARENT_OFFSET as i32;
+                    let slot_off = crate::runtime::scope::SCOPE_SLOTS_DATA_OFFSET as i32
+                        + (index * 8) as i32;
+                    dynasm!(ops ; mov rax, r11);
+                    for _ in 0..depth {
+                        dynasm!(ops ; mov rax, QWORD [rax+parent_off]);
+                    }
+                    dynasm!(ops ; mov rax, QWORD [rax+slot_off]
+                        ; mov r9, QWORD bits as i64
+                        ; cmp rax, r9 ; jne =>miss);
+                    store_loc!(dest, rax);
+                }
                 InlineInstr::StoreScope { src, index, depth } => {
                     let parent_off = crate::runtime::scope::SCOPE_PARENT_OFFSET as i32;
                     let slot_off = crate::runtime::scope::SCOPE_SLOTS_DATA_OFFSET as i32
@@ -4850,6 +4972,8 @@ mod x64 {
         pc: usize,
         dest: i32,
         object: i32,
+        // Register of the private name at a private read.
+        private_name: Option<i32>,
         successor: dynasmrt::DynamicLabel,
         patch_sites: &mut Vec<(usize, u32, u32, u32, u32, u32)>,
     ) {
@@ -4869,12 +4993,18 @@ mod x64 {
             ; mov r10, QWORD key
             ; cmp QWORD [r9], r10 ; jne =>after
             ; cmp QWORD [r9+8], r8 ; jne =>after
-            ; mov r10, QWORD [r9+24]
-            ; test r10, r10 ; jz >own
-            ; mov r11, QWORD true_bits
-            ; cmp QWORD [r10+8], r11 ; jne =>after
-            ; mov rax, QWORD [r9+16]
-            ; own:
+            ; mov r10, QWORD [r9+24]);
+        if let Some(name) = private_name {
+            dynasm!(ops ; cmp QWORD [rcx+name], r10 ; jne =>after);
+        } else {
+            dynasm!(ops
+                ; test r10, r10 ; jz >own
+                ; mov r11, QWORD true_bits
+                ; cmp QWORD [r10+8], r11 ; jne =>after
+                ; mov rax, QWORD [r9+16]
+                ; own:);
+        }
+        dynasm!(ops
             ; mov r10d, DWORD [r9+32]
             ; test r10d, 0x10000 ; jz >inline_slot
             ; mov rax, QWORD [rax+8]
@@ -4900,6 +5030,90 @@ mod x64 {
         dynasm!(ops
             ; add rsp, 16 ; jmp =>after
             ; =>release ; add rsp, 16 ; jmp =>successor
+            ; =>after);
+    }
+
+    /// Emit a private element access: a check of the receiver's shape and the
+    /// private name against the site's cache entries, then the helper that
+    /// fills them. Falls through if the interpreter has to run the bytecode.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_private_op(
+        ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>,
+        op: PrivateOp,
+        id: u64,
+        pc: usize,
+        object: i32,
+        key: i32,
+        value: i32,
+        successor: dynasmrt::DynamicLabel,
+        // Emits a call through the literal pool.
+        call_helper: impl FnOnce(&mut VecAssembler<dynasmrt::x64::X64Relocation>, i64),
+    ) {
+        let base = jit_bridge::ic_slot(id, pc) & !(PRIVATE_WAYS - 1);
+        let table_off = jit_bridge::ic_table_offset();
+        let site_key = ((id << 32) | pc as u64) as i64;
+        let registers = ((object as u32 as u64) | ((key as u32 as u64) << 32)) as i64;
+        let site = ((id << 32) | ((op as u64) << 28) | pc as u64) as i64;
+        let after = ops.new_dynamic_label();
+        dynasm!(ops
+            ; mov rax, QWORD [rcx+object]
+            ; mov r8, rax ; shr r8, BYTE 48 ; test r8d, r8d ; jnz =>after
+            ; mov r8, QWORD [rax]
+            ; mov r11, QWORD [rcx+key]);
+        if op == PrivateOp::In {
+            // The left side of `in` is mostly a string.
+            let symbol_kind = crate::runtime::HeapItemKind::SymbolValue as i8;
+            dynasm!(ops
+                ; mov r9, r11 ; shr r9, BYTE 48 ; test r9d, r9d ; jnz =>after
+                ; mov r9, QWORD [r11]
+                ; cmp BYTE [r9+16], symbol_kind ; jne =>after);
+        }
+        dynasm!(ops
+            ; mov r9, QWORD [rsp+32] ; mov r9, QWORD [r9+table_off]
+            ; mov r10, QWORD site_key);
+        for way in 0..PRIVATE_WAYS {
+            let entry = ((base + way) * 40) as i32;
+            let next = ops.new_dynamic_label();
+            let external = ops.new_dynamic_label();
+            dynasm!(ops
+                ; cmp QWORD [r9+entry], r10 ; jne =>next
+                ; cmp QWORD [r9+entry+8], r8 ; jne =>next
+                ; cmp QWORD [r9+entry+16], r11 ; jne =>next
+                ; mov r9d, DWORD [r9+entry+32]);
+            if op == PrivateOp::In {
+                let false_bits = Value::bool(false).as_raw_bits() as i64;
+                dynasm!(ops
+                    ; mov rax, QWORD false_bits ; or rax, r9
+                    ; mov QWORD [rcx+value], rax
+                    ; jmp =>successor
+                    ; =>next);
+                continue;
+            }
+            dynasm!(ops ; test r9d, 0x10000 ; jnz =>external);
+            for is_external in [false, true] {
+                if is_external {
+                    dynasm!(ops ; =>external
+                        ; movzx r9d, r9w ; mov rax, QWORD [rax+8]);
+                }
+                if op == PrivateOp::Set {
+                    dynasm!(ops ; mov r8, QWORD [rcx+value] ; mov QWORD [rax+r9], r8);
+                } else {
+                    dynasm!(ops ; mov rax, QWORD [rax+r9] ; mov QWORD [rcx+value], rax);
+                }
+                dynasm!(ops ; jmp =>successor);
+            }
+            dynasm!(ops ; =>next);
+        }
+        dynasm!(ops
+            ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
+            ; mov rcx, QWORD [rsp+32]
+            ; mov rdx, QWORD registers
+            ; mov r8d, value
+            ; mov r9, QWORD site);
+        call_helper(ops, jit_bridge::object_op::jit_private_op as *const () as i64);
+        dynasm!(ops
+            ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
+            ; test eax, eax ; jnz =>successor
             ; =>after);
     }
 
@@ -6811,7 +7025,7 @@ mod x64 {
                             && let Some(successor) = labels.get(successor_pc)
                         {
                             emit_getter_plan(
-                                &mut ops, plan, id, pc, dest, object, *successor,
+                                &mut ops, plan, id, pc, dest, object, None, *successor,
                                 &mut patch_sites,
                             );
                         }
@@ -7476,6 +7690,68 @@ mod x64 {
                             *successor,
                             &mut patch_sites,
                         );
+                    }
+                    let private_op = match instr.opcode() {
+                        OpCode::GetPrivateProperty => {
+                            Some((PrivateOp::Get, reg(1)?, reg(2)?, reg(0)?))
+                        }
+                        OpCode::SetPrivateProperty => {
+                            Some((PrivateOp::Set, reg(0)?, reg(1)?, reg(2)?))
+                        }
+                        OpCode::In => Some((PrivateOp::In, reg(1)?, reg(2)?, reg(0)?)),
+                        _ => None,
+                    };
+                    if let Some((op, object, key, value)) = private_op
+                        && tier.is_none()
+                        && !collect_stats
+                        && id < 0xff_ffff
+                        && pc < (1 << 28)
+                        && let Some((_, successor_pc, _)) = instructions.get(index + 1)
+                        && let Some(successor) = labels.get(successor_pc)
+                    {
+                        if op == PrivateOp::Get
+                            && let Some(plan) = getter_plan(pc)
+                        {
+                            emit_getter_plan(
+                                &mut ops, plan, id, pc, value, object, Some(key), *successor,
+                                &mut patch_sites,
+                            );
+                        }
+                        emit_private_op(
+                            &mut ops, op, id, pc, object, key, value, *successor,
+                            |ops, addr| {
+                                let index = match pool.iter().position(|&entry| entry == addr) {
+                                    Some(index) => index,
+                                    None => {
+                                        pool.push(addr);
+                                        pool.len() - 1
+                                    }
+                                };
+                                pool_patches.push((ops.offset().0 + 2, index));
+                                ops.extend([0xff, 0x15, 0, 0, 0, 0]);
+                            },
+                        );
+                    }
+                    if instr.opcode() == OpCode::InstanceOf
+                        && tier.is_none()
+                        && !collect_stats
+                        && id < 0xff_ffff
+                        && let Some((_, successor_pc, _)) = instructions.get(index + 1)
+                        && let Some(successor) = labels.get(successor_pc)
+                    {
+                        let (dest, object, constructor) = (reg(0)?, reg(1)?, reg(2)?);
+                        let registers =
+                            ((object as u32 as u64) | ((constructor as u32 as u64) << 32)) as i64;
+                        let site = ((id << 32) | pc as u64) as i64;
+                        let helper = jit_bridge::object_op::jit_instance_of as *const () as i64;
+                        dynasm!(ops
+                            ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
+                            ; mov rcx, QWORD [rsp+32] ; mov edx, dest
+                            ; mov r8, QWORD registers ; mov r9, QWORD site);
+                        call_helper!(helper);
+                        dynasm!(ops
+                            ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
+                            ; test eax, eax ; jnz =>*successor);
                     }
                     if instr.opcode() == OpCode::IteratorNext
                         && tier.is_none()

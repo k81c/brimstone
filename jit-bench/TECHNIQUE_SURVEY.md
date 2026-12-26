@@ -18,7 +18,7 @@
    callee-saved pinning も改変 0 行だった。
 3. **どちらのブランチにもない新規候補**のうち、TypedArray 要素 inline は実装済み。Math/String/Array 組み込みの追加も実装済み。
    小さい関数の `call`/`apply` と getter の展開も
-   両ブランチに実装済み。残りは private field と `instanceof` の IC、RegExp JIT、ループピーリングの順に有望。
+   両ブランチに、private field と `instanceof` は jit/perf に実装済み。残りは RegExp JIT、ループピーリングの順に有望。
 4. **1 ソースから両 tier を作る統合手法**は jit/integrated 向け。最初の一歩は「命令定義の共有生成」(4.2 節)。
 5. IC の読み取り命令を数個削る類の最適化は、もう追わない。文献でも jit/perf の実測でも効果が出ていない(5 節)。
 
@@ -140,7 +140,7 @@ WeakRef や FinalizationRegistry の回収も遅れ得るので、embed API の�
 | 済 | 組み込みの追加: Math 8 種、`fromCharCode`、String 7 種、Array 4 種(計 20) | A(上流改変 0 行) | 対 interp で約 2〜8x。Array slice のみ約 1.4x | 実装済み(2026-12-26、jit/integrated には 650b7c5 で移植)。詳細は NOTES |
 | 済 | `f.call` / `f.apply` を inline plan に渡す | A(上流改変 0 行) | 対 interp で約 20x(小さい関数)。大きい関数・`arguments` は従来どおり | 両ブランチに実装済み(2026-12-26、integrated は 028f898)。詳細は NOTES |
 | 済(getter) | getter を inline plan で展開。setter は未対応 | A(上流改変 0 行) | 対 interp で約 13〜20x(小さい getter) | 両ブランチに実装済み(2026-12-26、integrated は 028f898)。詳細は NOTES |
-| 5 | private field (`#x`) と `instanceof` の IC | A | 0.8〜1.0x / 0.8〜1.5x | 中。megamorphic でも崩れない | JSC は private get の megamorphic 化で 2.35x〔文献〕[W2] |
+| 済 | private field (`#x`) と `instanceof` | A(上流改変 0 行) | 対 interp で private 約 7〜20x、`instanceof` 約 7x | 中 | 実装済み(2026-12-26、jit/perf のみ)。private setter とコンストラクタでの field 定義は未対応。詳細は NOTES |
 | 6 | RegExp JIT(bytecode からの直接生成) | A | test 1.1〜1.2x | 中〜高、工数大。長い文字列・反復で効く | SFX は最大 5x [R1]。V8 は bytecode から直接 assemble する経路を持つ [R2] |
 | 7 | ループピーリング(1 周目を複製し、型事実を 2 周目以降へ渡す) | A | — | 中。レジスタキャッシュの入口 guard で救えない polymorphic ループ向け | LuaJIT は guard が多い言語では LICM より複製+冗長除去が有効とする [L1] |
 | 8 | 版数上限つき BBV(合流点で事実を捨てず、2〜3 版まで複製) | A | — | 中。現在の facts は合流点で消える | 上限 5 版で型検査を 71% 削減、最大 50% 高速化〔文献〕[B1] |
