@@ -1279,6 +1279,31 @@ impl ArrayPrototype {
     /// Array.prototype.shift (https://tc39.es/ecma262/#sec-array.prototype.shift)
     fn shift(cx, this_value, _) {
         let object = to_object(cx, this_value)?;
+
+        // Fast dense path: memmove the dense slots instead of
+        // the generic per-element get/has/set/delete protocol
+        // (a token lookahead queue shifts once per token).
+        if is_fast_dense_array(*object) {
+            let old_length = object.array_properties_length();
+            if old_length == 0 {
+                return Ok(cx.undefined());
+            }
+            let mut object = object;
+            let first = {
+                let mut dense = object.array_properties().as_dense();
+                let first = dense.get_unchecked(0);
+                dense.raw_slots_mut().copy_within(1..old_length as usize, 0);
+                first
+            };
+            let first = if first.is_empty() {
+                cx.undefined()
+            } else {
+                first.to_handle(cx)
+            };
+            object.set_array_properties_length(cx, old_length - 1)?;
+            return Ok(first);
+        }
+
         let length = length_of_array_like(cx, object)?;
 
         if length == 0 {
