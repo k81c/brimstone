@@ -1867,6 +1867,21 @@ impl<'a> BytecodeFunctionGenerator<'a> {
         self.add_property_key_constant(string)
     }
 
+    /// A computed member key that is a string literal has no
+    /// evaluation side effects, so it can use the named-access
+    /// instructions (and their caches) exactly like `obj.name`.
+    fn computed_string_key_constant(
+        &mut self,
+        property: &ast::Expression<'a>,
+    ) -> EmitResult<Option<GenConstantIndex>> {
+        match property {
+            ast::Expression::String(string) => Ok(Some(
+                self.add_wtf8_string_property_key_constant(string.value)?,
+            )),
+            _ => Ok(None),
+        }
+    }
+
     fn add_property_key_constant(
         &mut self,
         string: Handle<FlatString>,
@@ -4784,7 +4799,9 @@ impl<'a> BytecodeFunctionGenerator<'a> {
     ) -> EmitResult<GenRegister> {
         let operator_pos = expr.operator_pos;
 
-        if expr.is_computed {
+        if expr.is_computed
+            && self.computed_string_key_constant(&expr.property)?.is_none()
+        {
             let key = self.gen_expression(&expr.property)?;
 
             self.register_allocator.release(key);
@@ -4811,9 +4828,15 @@ impl<'a> BytecodeFunctionGenerator<'a> {
 
             Ok(dest)
         } else {
-            // Must be a named access
-            let name = expr.property.to_id();
-            let name_constant_index = self.add_wtf8_string_property_key_constant(name.name)?;
+            // Named access, or computed access with a string
+            // literal key (no key evaluation side effects).
+            let name_constant_index = if expr.is_computed {
+                self.computed_string_key_constant(&expr.property)?
+                    .unwrap()
+            } else {
+                let name = expr.property.to_id();
+                self.add_wtf8_string_property_key_constant(name.name)?
+            };
 
             if release_object {
                 self.register_allocator.release(object);
@@ -5111,7 +5134,12 @@ impl<'a> BytecodeFunctionGenerator<'a> {
                     };
 
                     if member.is_computed {
-                        Property::Computed(self.gen_expression(&member.property)?)
+                        match self.computed_string_key_constant(&member.property)? {
+                            Some(name_constant_index) => Property::Named(name_constant_index),
+                            None => {
+                                Property::Computed(self.gen_expression(&member.property)?)
+                            }
+                        }
                     } else if member.is_private {
                         Property::Private(self.gen_load_private_symbol(member.property.to_id())?)
                     } else {
@@ -5446,7 +5474,9 @@ impl<'a> BytecodeFunctionGenerator<'a> {
                 };
 
                 // Load the property to the temporary register
-                if member.is_computed {
+                if member.is_computed
+                    && self.computed_string_key_constant(&member.property)?.is_none()
+                {
                     let key = self.gen_expression(&member.property)?;
                     self.writer
                         .get_property_instruction(temp, object, key, member_operator_pos);
@@ -5463,10 +5493,14 @@ impl<'a> BytecodeFunctionGenerator<'a> {
 
                     Property::Private(key)
                 } else {
-                    // Must be a named access
-                    let name = member.property.to_id();
-                    let name_constant_index =
-                        self.add_wtf8_string_property_key_constant(name.name)?;
+                    // Named access or computed string literal key
+                    let name_constant_index = if member.is_computed {
+                        self.computed_string_key_constant(&member.property)?
+                            .unwrap()
+                    } else {
+                        let name = member.property.to_id();
+                        self.add_wtf8_string_property_key_constant(name.name)?
+                    };
                     self.write_get_named_property_instruction(
                         temp,
                         object,
@@ -6229,7 +6263,9 @@ impl<'a> BytecodeFunctionGenerator<'a> {
     ) -> EmitResult<GenRegister> {
         let operand_pos = expr.operator_pos;
 
-        if expr.is_computed {
+        if expr.is_computed
+            && self.computed_string_key_constant(&expr.property)?.is_none()
+        {
             let key = self.gen_expression(&expr.property)?;
 
             self.register_allocator.release(key);
@@ -6249,9 +6285,14 @@ impl<'a> BytecodeFunctionGenerator<'a> {
 
             Ok(dest)
         } else {
-            // Must be a named access
-            let name = expr.property.to_id();
-            let name_constant_index = self.add_wtf8_string_property_key_constant(name.name)?;
+            // Named access or computed string literal key
+            let name_constant_index = if expr.is_computed {
+                self.computed_string_key_constant(&expr.property)?
+                    .unwrap()
+            } else {
+                let name = expr.property.to_id();
+                self.add_wtf8_string_property_key_constant(name.name)?
+            };
 
             self.register_allocator.release(home_object);
             if release_receiver {
@@ -6780,7 +6821,9 @@ impl<'a> BytecodeFunctionGenerator<'a> {
         let object = self.gen_expression(&member.object)?;
         let operator_pos = member.operator_pos;
 
-        if member.is_computed {
+        if member.is_computed
+            && self.computed_string_key_constant(&member.property)?.is_none()
+        {
             let property = self.gen_expression(&member.property)?;
             Ok(Reference::new(ReferenceKind::ComputedProperty {
                 object,
@@ -6795,9 +6838,14 @@ impl<'a> BytecodeFunctionGenerator<'a> {
                 operator_pos,
             }))
         } else {
-            // Must be a named access
-            let name = member.property.to_id();
-            let property = self.add_wtf8_string_property_key_constant(name.name)?;
+            // Named access or computed string literal key
+            let property = if member.is_computed {
+                self.computed_string_key_constant(&member.property)?
+                    .unwrap()
+            } else {
+                let name = member.property.to_id();
+                self.add_wtf8_string_property_key_constant(name.name)?
+            };
             Ok(Reference::new(ReferenceKind::NamedProperty { object, property, operator_pos }))
         }
     }
