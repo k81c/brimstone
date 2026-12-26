@@ -3189,6 +3189,9 @@ unsafe fn jit_execute_effectful<W: Width>(
         OpCode::ToObject => execute!(ToObjectInstruction, execute_to_object),
         OpCode::NewObject => execute!(NewObjectInstruction, execute_new_object),
         OpCode::NewArray => execute!(NewArrayInstruction, execute_new_array),
+        OpCode::NewArrayFromTemplate => {
+            execute!(NewArrayFromTemplateInstruction, execute_new_array_from_template)
+        }
         OpCode::NewRegExp => execute!(NewRegExpInstruction, execute_new_regexp),
         OpCode::NewClosure => execute!(NewClosureInstruction, execute_new_closure),
         OpCode::NewAsyncClosure => execute!(NewAsyncClosureInstruction, execute_new_async_closure),

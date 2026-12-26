@@ -4327,6 +4327,69 @@ impl<'a> BytecodeFunctionGenerator<'a> {
         expr: &'a ast::ArrayExpression<'a>,
         dest: ExprDest,
     ) -> EmitResult<GenRegister> {
+        // Large all-primitive-constant literals (e.g. a keyword
+        // table rebuilt per call) clone a constant template
+        // array instead of emitting a store per element. The
+        // template is never exposed; each evaluation gets a
+        // fresh array. Threshold keeps small literals on the
+        // existing path (JIT inline-allocates those).
+        if expr.elements.len() >= 8 {
+            let mut values: Vec<Handle<Value>> = Vec::with_capacity(expr.elements.len());
+            let mut all_constant = true;
+            for element in expr.elements.iter() {
+                let value = match element {
+                    ast::ArrayElement::Expression(ast::Expression::String(string)) => {
+                        Some(self.get_cached_wtf8_str(string.value)?.as_value())
+                    }
+                    ast::ArrayElement::Expression(ast::Expression::Number(number)) => {
+                        Some(self.cx.number(number.value))
+                    }
+                    ast::ArrayElement::Expression(ast::Expression::Boolean(boolean)) => {
+                        Some(self.cx.bool(boolean.value))
+                    }
+                    ast::ArrayElement::Expression(ast::Expression::Null(_)) => {
+                        Some(self.cx.null())
+                    }
+                    _ => None,
+                };
+                match value {
+                    Some(value) => values.push(value),
+                    None => {
+                        all_constant = false;
+                        break;
+                    }
+                }
+            }
+            if all_constant {
+                // Generation-time creation must use the
+                // generator's realm, not the current realm.
+                let template = crate::runtime::array_object::ArrayObject::new(
+                    self.cx,
+                    self.realm,
+                    values.len() as u32,
+                    None,
+                    crate::runtime::array_object::ArrayCreateShape::Proto(None),
+                )?;
+                for (index, value) in values.iter().enumerate() {
+                    crate::runtime::array_object::create_dense_data_property(
+                        self.cx,
+                        template.into(),
+                        index as u64,
+                        *value,
+                    )?;
+                }
+                let template_index = self
+                    .constant_table_builder
+                    .add_heap_item(template.cast())?;
+                let dest = self.allocate_destination(dest)?;
+                self.writer.new_array_from_template_instruction(
+                    dest,
+                    ConstantIndex::new(template_index),
+                );
+                return Ok(dest);
+            }
+        }
+
         let elements = expr
             .elements
             .iter()

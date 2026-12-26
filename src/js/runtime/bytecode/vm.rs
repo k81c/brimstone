@@ -81,7 +81,7 @@ use crate::{
                 NewAsyncClosureInstruction, NewAsyncGeneratorInstruction, NewClassInstruction,
                 NewClosureInstruction, NewForInIteratorInstruction, NewGeneratorInstruction,
                 NewMappedArgumentsInstruction, NewObjectInstruction, NewPrivateSymbolInstruction,
-                NewPromiseInstruction, NewRegExpInstruction, NewUnmappedArgumentsInstruction,
+                NewArrayFromTemplateInstruction, NewPromiseInstruction, NewRegExpInstruction, NewUnmappedArgumentsInstruction,
                 OpCode, PopScopeInstruction, PushFunctionScopeInstruction,
                 PushLexicalScopeInstruction, PushWithScopeInstruction, RejectPromiseInstruction,
                 RemImmInstruction, RemInstruction, ResolvePromiseInstruction,
@@ -1881,6 +1881,14 @@ impl VM {
                             dispatch_or_throw!(
                                 NewArrayInstruction,
                                 execute_new_array,
+                                $width,
+                                $opcode_pc
+                            )
+                        }
+                        OpCode::NewArrayFromTemplate => {
+                            dispatch_or_throw!(
+                                NewArrayFromTemplateInstruction,
+                                execute_new_array_from_template,
                                 $width,
                                 $opcode_pc
                             )
@@ -5331,6 +5339,46 @@ impl VM {
 
         self.write_register(dest, *array.as_value());
 
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn execute_new_array_from_template<W: Width>(
+        &mut self,
+        instr: &NewArrayFromTemplateInstruction<W>,
+    ) -> EvalResult<()> {
+        handle_scope_guard!(self.cx());
+
+        let template = self
+            .get_constant(instr.template_index())
+            .to_handle(self.cx())
+            .cast::<crate::runtime::array_object::ArrayObject>();
+        let dest = instr.dest();
+        let len = template
+            .as_object()
+            .array_properties()
+            .as_dense_opt()
+            .map(|dense| dense.len())
+            .unwrap_or(0);
+
+        // Allocates; template is handle-rooted and its dense
+        // storage is re-read after the allocation. The copy
+        // itself does not allocate.
+        let array = crate::runtime::array_object::array_create(
+            self.cx(),
+            u64::from(len),
+            None,
+        )?;
+        if let (Some(template_dense), Some(mut array_dense)) = (
+            template.as_object().array_properties().as_dense_opt(),
+            array.as_object().array_properties().as_dense_opt(),
+        ) {
+            for index in 0..len {
+                array_dense.set_unchecked(index, template_dense.get_unchecked(index));
+            }
+        }
+
+        self.write_register(dest, *array.as_value());
         Ok(())
     }
 

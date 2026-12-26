@@ -2232,6 +2232,7 @@ mod x64 {
             | ToObject
             | NewObject
             | NewArray
+            | NewArrayFromTemplate
             | NewRegExp
             | NewClosure
             | NewAsyncClosure

@@ -1344,6 +1344,19 @@ define_instructions!(
         }
     }
 
+    /// Create a new array by cloning the constant template array
+    /// at the given index in the constant table. The template is
+    /// never exposed to JS; the clone is a fresh dense array in
+    /// the current realm with the template's primitive elements.
+    NewArrayFromTemplate {
+        camel_case: NewArrayFromTemplateInstruction,
+        snake_case: new_array_from_template_instruction,
+        operands: {
+            [0] dest: Register,
+            [1] template_index: ConstantIndex,
+        }
+    }
+
     /// Create a new RegExp object from the compiled RegExp at the given index in the constant
     /// table.
     NewRegExp {
