@@ -154,7 +154,7 @@ use crate::{
         shape::{MAX_ARRAY_PROPERTIES, Shape},
         source_file::SourceFile,
         stack_trace::{StackFrameInfoArray, create_current_stack_frame_info},
-        string_value::FlatString,
+        string_value::{FlatString, StringValue},
         to_string,
         transitions::PropertyLocation,
         type_utilities::{
@@ -528,6 +528,39 @@ macro_rules! comparison_fast_instruction {
             Some(result)
         }
     };
+}
+
+/// Non-allocating strict equality for the common cases.
+/// None means the generic path must decide.
+#[inline(always)]
+fn strict_equal_fast(left: Value, right: Value) -> Option<bool> {
+    if left.is_number() || right.is_number() {
+        if left.is_number() && right.is_number() {
+            return Some(left.as_number() == right.as_number());
+        }
+        // Number vs non-number is never strictly equal, except
+        // that the other side could be a BigInt (also unequal).
+        return Some(false);
+    }
+    if left.as_raw_bits() == right.as_raw_bits() {
+        return Some(true);
+    }
+    if left.is_string() || right.is_string() {
+        if left.is_string() && right.is_string() {
+            return Some(crate::runtime::string_value::string_values_equal(
+                left.as_string(),
+                right.as_string(),
+            ));
+        }
+        return Some(false);
+    }
+    // Distinct bool/null/undefined/object/symbol/BigInt values:
+    // identity already failed above, but BigInt content
+    // equality needs the generic path.
+    if left.is_bigint() && right.is_bigint() {
+        return None;
+    }
+    Some(false)
 }
 
 impl VM {
@@ -4503,7 +4536,44 @@ impl VM {
     }
 
     binary_op_fast_smi_double_instruction!(execute_add_fast, AddInstruction, +, checked_add);
-    binary_op_runtime_instruction!(execute_add_slow, AddInstruction, eval_add);
+
+    /// Add slow path: string + string concatenates directly
+    /// (no ToPrimitive/ToString protocol); short results build
+    /// one flat string instead of a rope node that the next
+    /// content access would flatten anyway. Everything else
+    /// takes the generic eval_add.
+    #[inline(never)]
+    fn execute_add_slow<W: Width>(&mut self, instr: &AddInstruction<W>) -> EvalResult<()> {
+        let left = self.read_register(instr.left());
+        let right = self.read_register(instr.right());
+        if left.is_string() && right.is_string() {
+            let dest = instr.dest();
+            handle_scope!(self.cx(), {
+                let left = left.as_string().to_handle();
+                let right = right.as_string().to_handle();
+                let result = if left.is_empty() {
+                    right
+                } else if right.is_empty() {
+                    left
+                } else if left.len() + right.len() <= 4 {
+                    StringValue::concat_all(self.cx(), &[left, right])?
+                } else {
+                    StringValue::concat(self.cx(), left, right)?
+                };
+                self.write_register(dest, *result.as_value());
+                Ok(())
+            })
+        } else {
+            handle_scope!(self.cx(), {
+                let left = self.read_register_to_handle(instr.left());
+                let right = self.read_register_to_handle(instr.right());
+                let dest = instr.dest();
+                let result = eval_add(self.cx(), left, right)?;
+                self.write_register(dest, *result);
+                Ok(())
+            })
+        }
+    }
 
     binary_op_fast_smi_double_instruction!(execute_sub_fast, SubInstruction, -, checked_sub);
     binary_op_runtime_instruction!(execute_sub_slow, SubInstruction, eval_subtract);
@@ -4711,14 +4781,38 @@ impl VM {
         is_loosely_not_equal
     );
 
-    comparison_fast_instruction!(execute_strict_equal_fast, StrictEqualInstruction, ==);
+    /// StrictEqual fast path: numbers, identical values, and
+    /// string content comparison without allocating or entering
+    /// the runtime (lexer char comparisons). Anything else
+    /// returns None for the generic path.
+    #[inline(always)]
+    fn execute_strict_equal_fast<W: Width>(
+        &mut self,
+        instr: &StrictEqualInstruction<W>,
+    ) -> Option<bool> {
+        let left = self.read_register(instr.left());
+        let right = self.read_register(instr.right());
+        let result = strict_equal_fast(left, right)?;
+        self.write_register(instr.dest(), Value::bool(result));
+        Some(result)
+    }
     binary_op_runtime_bool_instruction!(
         execute_strict_equal_slow,
         StrictEqualInstruction,
         is_strictly_equal
     );
 
-    comparison_fast_instruction!(execute_strict_not_equal_fast, StrictNotEqualInstruction, !=);
+    #[inline(always)]
+    fn execute_strict_not_equal_fast<W: Width>(
+        &mut self,
+        instr: &StrictNotEqualInstruction<W>,
+    ) -> Option<bool> {
+        let left = self.read_register(instr.left());
+        let right = self.read_register(instr.right());
+        let result = !strict_equal_fast(left, right)?;
+        self.write_register(instr.dest(), Value::bool(result));
+        Some(result)
+    }
     binary_op_runtime_bool_instruction!(
         execute_strict_not_equal_slow,
         StrictNotEqualInstruction,
