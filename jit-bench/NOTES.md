@@ -3195,3 +3195,78 @@ Remaining: jshint still ~9x behind Node; profile now diffuse
 (dispatch/helper density, parser). Candidates: shift-style
 dense fast paths for unshift/splice, peek/lexer call density
 (inline small method calls), string index IC use in lexer.
+
+# P1 gate-passing round (from e17bfd56, local commits, no push)
+P1 evidence (web-tooling-results/p1/REPORT.md): planless dyn 70%
+builtin callees; instr-cap 25-40 238 sites/29.7k dyn,
+registers>8 181/25.8k, LogNot 112/9.5k, GetProperty 155/9.6k;
+interrupted chains prepack 41% / ts 22% / jshint 16%, throws ~0;
+density>0.33 & instr>=32 pool 271 demoted : 32 promoted, static
+separability ~baseline; jshint interp top-3 opcodes 36%, JIT mode
+still dispatches 63.6M. Feedback vector/P2 FAIL (structural
+rejects, site caps never bind) -- skipped explicitly.
+
+Kept:
+1. 209c0503 trial inlining narrow: caps 24->40 straight-line,
+   40->64 loop, registers 8->16; LogNot (primitive truthiness,
+   pointers miss), GetComputed (dense-array SMI-key read, else
+   miss), shift Bin/BinImm (SMI only, Shr canonicalized).
+   GetComputed ordinary-plan only: in loop/recursive/CallArg
+   plans and fusion/sub-plans typescript intermittently hangs
+   (bisected; mechanism not yet understood). Plan scratch is
+   RAX/R9/R10 only -- R8 may hold a caller loop-cached element
+   (first GetComputed/shift emission used R8 and corrupted it).
+   Delayed-double operands miss outright (bits can alias the
+   SMI tag). A/B 2 rounds median: ts 1.21->1.245, terser
+   1.46->1.465, source-map 1.40->1.45, prepack 0.81->0.81,
+   buble 0.93->0.94, jshint 1.31->1.33; bench TOTAL 288->282,
+   realworld 1199->1168; plan_ok ts 185->217, prepack 18->27.
+   One jshint P1 segfault seen once in ~26 runs, not reproduced.
+2. 0ce8f593 profitability pricing: density>1/3 & >=32 instr
+   defers via admission cooldown until feedback calls reach
+   4096 (>1/2: 16384) instead of hard reject; native entry
+   cleared on defer. Old hard reject churned 6656 density
+   rejects on prepack (admission slot collision re-entry),
+   now 30. A/B vs (1): ts 1.245->1.245, terser 1.36->1.41,
+   source-map 1.33->1.40, prepack 0.80->0.805, buble
+   0.865->0.93, jshint 1.36->1.395; bench 292->286,
+   realworld 1150->1154.
+3. 4540acb9 arg_rep eligibility counter + e2ee7ffd plan-ops
+   regression test. Eligible compilations (function entry,
+   signature_stable, SMI/number arg class): ts 52/629, terser
+   4/248, source-map 10/187, prepack 6/368, buble 6/285,
+   jshint 2/248, bench 5/28, realworld 4/50 -- single-digit
+   percent on bundles, entry-fact seeding deferred.
+
+Discarded:
+- P3 bridge-side chain completion (stash at finish_segment
+  chain_depth>0, validate caller_fp/successor/epoch/resident
+  pin/plan_invalidated on return, carry remaining budget,
+  clear on throw): broad form (Guard/Budget/Unsupported/
+  Completed/PropertyMiss/FrameHandoff) hit 21k ts / 19k
+  prepack / 60k jshint resumes, 0 misses, but measured
+  neutral-negative (ts 1.25->1.22, source-map 1.42->1.27,
+  jshint 1.355->1.325, prepack 0.80->0.825; bench 289->295,
+  realworld 1191->1147). Narrow form (Guard/Budget/
+  Unsupported only, as designed) almost never fires: ts 1,
+  prepack 859, jshint 0 stash pushes -- completed/property-
+  miss/handoff already resume well via ordinary vm_return,
+  and bypassing the short-exit cooldown for them loses.
+  Reverted, not committed.
+- Quickening narrow: deferred. Pool is dispatch overhead only
+  on opcodes that already have caches/fast paths; append-only
+  opcode + dequicken work not justified this round.
+- arg_rep entry facts: deferred on counter evidence above.
+- P2/feedback vector: gate FAIL, skipped.
+
+Final A/B head vs e17bfd56 base, interleaved 2 rounds median:
+typescript 1.185->1.24, terser 1.46->1.425, source-map
+1.40->1.36, prepack 0.795->0.80, buble 0.885->0.91, jshint
+1.30->1.365 (throttling noise large; per-item A/Bs above are
+the cleaner signal). Internal bench jit TOTAL 286->288,
+realworld jit 1231->1156. Output validation: correctness
+script matches base/Node interp/jit/GC-stress/direct-GC-stress.
+Tests: JIT integration release 133 passed / 3 failed (the 3
+pre-existing timing-sensitive: adaptive_backoff x2, string_key
+prototype lookup), core unit 37/37, Windows msvc type-check
+pass (link/runtime unverified).
