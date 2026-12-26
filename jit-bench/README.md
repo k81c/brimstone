@@ -13,7 +13,9 @@ The timing scripts are standalone.
 - `micro/` — decomposition and correctness micros referenced by the notes.
 - `NOTES.md` — chronological research, implementation, and measurement log.
 - `REALWORLD.md` — realworld results and remaining gaps.
-- `MATRIX.md` — technique classification matrix.
+- `MATRIX.md` — technique classification matrix (2026-12-19 snapshot).
+- `TECHNIQUE_SURVEY.md` — literature/implementation survey, feasibility under
+  the jit/perf constraints, ranked candidates, and jit/integrated ideas.
 - `CALL_BOUNDARY.md` — call-boundary candidates and inlining results.
 - `CALLBACK_FUSION.md` — callback fusion design and phase status.
 - `REPRESENTATION_PRIOR.md` — representation lattice / prior-seeding notes.
