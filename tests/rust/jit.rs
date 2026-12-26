@@ -8,6 +8,8 @@ mod direct_link;
 mod string_keys;
 #[path = "jit/chain_call.rs"]
 mod chain_call;
+#[path = "jit/inline_plan_ops.rs"]
+mod inline_plan_ops;
 
 use brimstone_core::{
     common::{
