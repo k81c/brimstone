@@ -3136,3 +3136,27 @@ exact totals, chain counters asserted). Note the emission
 gate in compile() also capped argc at 8; raising only the
 fill caps left chain_calls at 0, caught by the counter
 assertion.
+
+## Builtin calls without a dedicated helper (2026-12-26, ported from jit/perf c230b4c)
+
+Calls to runtime functions without a JIT helper (Math.sqrt, Array.isArray,
+String.prototype.indexOf, ...) compared the callee with twelve fusion
+methods and tried up to nine helpers before the generic call, so they ran
+slower than the interpreter. BuiltinFastPath now selects the one helper to
+try from the runtime function ID. Helpers still check identity and realm;
+host function IDs fall outside the table.
+
+Instructions per iteration (callgrind), interp / before / after:
+sqrt 723/1373/935, max 823/1372/1000, isArray 744/1287/875,
+fromCharCode 886/1500/1062, indexOf 1065/1703/1295. Wall time is about
+interpreter parity (micro/builtin_gap.js). record_inline_site still decodes
+the call a second time here; jit/perf reuses the decoded operands (7590902),
+which explains most of the remaining difference to its 743-1160.
+
+valgrind needs --smc-check=all: guards are patched through the RW alias, and
+without it stale translations show IC misses that do not happen.
+
+Tests: core 38/38. Integration 155 passed, 5 failed, the same five without
+the change (three release-only stats tests that pass in debug, two snapshot
+tests). Correctness micros match the interpreter under --jit and
+--jit-gc-stress. Windows msvc type-check passes (runtime unverified).

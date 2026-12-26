@@ -8780,3 +8780,65 @@ fn evicted_bodies_do_not_thrash_recompile() {
         "evicted bodies recompiled thrashily: {stats:?}"
     );
 }
+
+#[test]
+fn builtin_call_site_switches_between_cached_and_uncached_builtins() {
+    // One call site alternates between builtins with a dedicated
+    // helper, builtins without one, a fused method and a JS function.
+    // Helper selection must follow the callee of each call, including
+    // coercion and the exceptions of the generic path.
+    for gc_stress in [false, true] {
+        with_test_context(
+            OptionsBuilder::new()
+                .jit(true)
+                .jit_stats(false)
+                .jit_gc_stress(gc_stress),
+            |cx| {
+                eval_checked(
+                    cx,
+                    r#"
+                    const receiver = {
+                        floor: Math.floor, sqrt: Math.sqrt, max: Math.max,
+                        isArray: Array.isArray, own: x => x + 1,
+                        text: String.fromCharCode, parse: parseInt,
+                    };
+                    const names = Object.keys(receiver);
+                    const expected = [16, 4, 16, false, 17, "\u0010", 16];
+                    let bad = 0;
+                    for (let i = 0; i < 4000; i++) {
+                        const k = i % names.length;
+                        if (receiver[names[k]](16) !== expected[k]) bad++;
+                    }
+                    const text = "hello world";
+                    const list = [1, 2, 3, 4];
+                    let coerced = 0, thrown = 0;
+                    const box = { valueOf() { coerced++; return 9; } };
+                    for (let i = 0; i < 2000; i++) {
+                        if (text.indexOf("world") !== 6) bad++;
+                        if (text.replace("l", "L") !== "heLlo world") bad++;
+                        if (text.replace(/l+/, "L") !== "heLo world") bad++;
+                        if (list.includes(3) !== true || list.indexOf(9) !== -1) bad++;
+                        if (list.map(x => x * 2).join("-") !== "2-4-6-8") bad++;
+                        if (Math.sqrt(box) !== 3 || Math.floor(box) !== 9) bad++;
+                        try { Math.sqrt(1n); } catch (e) { if (e instanceof TypeError) thrown++; }
+                    }
+                    if (coerced !== 4000 || thrown !== 2000) bad++;
+                    // More prototype-read sites than one IC group holds.
+                    function Wide() {}
+                    let body = "0";
+                    for (let i = 0; i < 80; i++) {
+                        Wide.prototype["m" + i] = i;
+                        body += "+o.m" + i;
+                    }
+                    const read = new Function("o", "n",
+                        "let s=0;for(let i=0;i<n;i++)s+=" + body + ";return s");
+                    if (read(new Wide, 500) !== 3160 * 500) bad++;
+                    Wide.prototype.m0 = 1;
+                    if (read(new Wide, 500) !== 3161 * 500) bad++;
+                    if (bad !== 0) throw Error("bad " + bad);
+                    "#,
+                );
+            },
+        );
+    }
+}

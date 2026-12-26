@@ -8,6 +8,9 @@ mod direct_link;
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(in crate::runtime::bytecode) use direct_link::jit_direct_link;
 
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+use crate::runtime::intrinsics::rust_runtime::RuntimeFunction;
+
 /// Handle scope for one generated-code helper invocation.
 ///
 /// Helpers run inside the dispatch loop's handle scope, so handles
@@ -3544,6 +3547,151 @@ fn analyze_entry(
     Some(std::rc::Rc::new(plan))
 }
 
+/// The call helper that can handle a runtime function. Calls to every other
+/// runtime function go straight to the generic call.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+#[derive(Clone, Copy, PartialEq)]
+enum BuiltinFastPath {
+    None,
+    Fusion,
+    CharCodeAt,
+    ArrayPush,
+    ArrayPop,
+    Math,
+    MapSet,
+    /// Literal patterns first, then the general RegExp helper.
+    StringLiteralOrRegExp,
+    RegExp,
+    SplitJoin,
+    NumberMethod,
+    NumberGlobal,
+}
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+impl BuiltinFastPath {
+    const FAMILIES: &[(Self, &[RuntimeFunction])] = {
+        use RuntimeFunction::*;
+        &[
+            (
+                Self::Fusion,
+                &[
+                    ArrayPrototype_map,
+                    ArrayPrototype_filter,
+                    ArrayPrototype_for_each,
+                    ArrayPrototype_reduce,
+                    ArrayPrototype_reduce_right,
+                    ArrayPrototype_some,
+                    ArrayPrototype_every,
+                    ArrayPrototype_find,
+                    ArrayPrototype_find_index,
+                    ArrayPrototype_sort,
+                    MapPrototype_for_each,
+                    SetPrototype_for_each,
+                ],
+            ),
+            (Self::CharCodeAt, &[StringPrototype_char_code_at]),
+            (Self::ArrayPush, &[ArrayPrototype_push]),
+            (Self::ArrayPop, &[ArrayPrototype_pop]),
+            (
+                Self::Math,
+                &[MathObject_floor, MathObject_ceil, MathObject_trunc, MathObject_abs],
+            ),
+            (
+                Self::MapSet,
+                &[
+                    MapPrototype_get,
+                    MapPrototype_has,
+                    MapPrototype_delete,
+                    MapPrototype_set,
+                    SetPrototype_has,
+                    SetPrototype_delete,
+                    SetPrototype_add,
+                ],
+            ),
+            (
+                Self::StringLiteralOrRegExp,
+                &[
+                    StringPrototype_replace,
+                    StringPrototype_replace_all,
+                    StringPrototype_search,
+                    RegExpPrototype_test,
+                ],
+            ),
+            (Self::RegExp, &[StringPrototype_match_, RegExpPrototype_exec]),
+            (
+                Self::SplitJoin,
+                &[
+                    StringPrototype_split,
+                    ArrayPrototype_join,
+                    ObjectConstructor_values,
+                    ObjectConstructor_keys,
+                    ObjectConstructor_entries,
+                ],
+            ),
+            (Self::NumberMethod, &[NumberPrototype_to_fixed, NumberPrototype_to_string]),
+            (
+                Self::NumberGlobal,
+                &[
+                    global_object_parse_float,
+                    global_object_parse_int,
+                    NumberConstructor_construct,
+                    StringConstructor_construct,
+                ],
+            ),
+        ]
+    };
+
+    const LEN: usize = {
+        let mut len = 0;
+        let mut family = 0;
+        while family < Self::FAMILIES.len() {
+            let functions = Self::FAMILIES[family].1;
+            let mut i = 0;
+            while i < functions.len() {
+                if functions[i] as usize >= len {
+                    len = functions[i] as usize + 1;
+                }
+                i += 1;
+            }
+            family += 1;
+        }
+        len
+    };
+
+    const TABLE: [Self; Self::LEN] = {
+        let mut table = [Self::None; Self::LEN];
+        let mut family = 0;
+        while family < Self::FAMILIES.len() {
+            let (path, functions) = Self::FAMILIES[family];
+            let mut i = 0;
+            while i < functions.len() {
+                table[functions[i] as usize] = path;
+                i += 1;
+            }
+            family += 1;
+        }
+        table
+    };
+
+    /// Only selects which helper to try; that helper still checks exact
+    /// identity and realm.
+    #[inline]
+    fn for_callee(callee: Value) -> Self {
+        callee
+            .as_opt::<ClosureObject>()
+            .and_then(|closure| closure.function_ptr().runtime_function_id())
+            .map_or(Self::None, Self::for_id)
+    }
+
+    /// IDs past the table, including every host function registered by an
+    /// embedder, have no fast path.
+    #[inline]
+    fn for_id(id: RuntimeFunctionId) -> Self {
+        static TABLE: [BuiltinFastPath; BuiltinFastPath::LEN] = BuiltinFastPath::TABLE;
+        TABLE.get(usize::from(id)).copied().unwrap_or(Self::None)
+    }
+}
+
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 /// Recordings needed before an inline/fusion plan matures.
 /// Feedback seeds formation: a callee already proven hot with a
@@ -3597,6 +3745,12 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
     let Some(closure) = callee.as_opt::<ClosureObject>() else {
         return;
     };
+    // Other runtime functions have no bytecode to inline or fuse.
+    if closure.function_ptr().runtime_function_id().is_some()
+        && BuiltinFastPath::for_callee(callee) != BuiltinFastPath::Fusion
+    {
+        return;
+    }
     let argv_signed = instr.get_raw_operand_signed(if with_receiver { 3 } else { 2 });
     let argv_value = |index: u32| -> Value {
         unsafe { *(fp.offset(((argv_signed - index as isize) * 8) as isize) as *const Value) }
@@ -6400,7 +6554,10 @@ unsafe fn jit_execute_call_bytecode<W: Width>(
             let after = unsafe { operands.add(std::mem::size_of::<CallInstruction<W>>()) };
             let vm = unsafe { &mut *vm };
             vm.publish_pc(after);
-            if jit_try_number_global(vm, &instr, code_id, pc) {
+            let path = BuiltinFastPath::for_callee(vm.read_register(instr.function()));
+            if path == BuiltinFastPath::NumberGlobal
+                && jit_try_number_global(vm, &instr, code_id, pc)
+            {
                 Ok(after)
             } else {
                 vm.execute_generic_call(&instr)
@@ -6416,16 +6573,24 @@ unsafe fn jit_execute_call_bytecode<W: Width>(
                 unsafe { operands.add(std::mem::size_of::<CallWithReceiverInstruction<W>>()) };
             let vm = unsafe { &mut *vm };
             vm.publish_pc(after);
-            if jit_try_char_code_at(vm, &instr, code_id, pc)
-                || jit_try_array_push(vm, &instr, code_id, pc)
-                || jit_try_array_pop(vm, &instr, code_id, pc)
-                || jit_try_math(vm, &instr, code_id, pc)
-                || jit_try_map_set(vm, &instr, code_id, pc)
-                || jit_try_string_literal(vm, &instr, code_id, pc)
-                || jit_try_split_join(vm, &instr, code_id, pc)
-                || jit_try_regexp(vm, &instr, code_id, pc)
-                || jit_try_number_method(vm, &instr, code_id, pc)
-            {
+            let handled = match BuiltinFastPath::for_callee(vm.read_register(instr.function())) {
+                BuiltinFastPath::None
+                | BuiltinFastPath::Fusion
+                | BuiltinFastPath::NumberGlobal => false,
+                BuiltinFastPath::CharCodeAt => jit_try_char_code_at(vm, &instr, code_id, pc),
+                BuiltinFastPath::ArrayPush => jit_try_array_push(vm, &instr, code_id, pc),
+                BuiltinFastPath::ArrayPop => jit_try_array_pop(vm, &instr, code_id, pc),
+                BuiltinFastPath::Math => jit_try_math(vm, &instr, code_id, pc),
+                BuiltinFastPath::MapSet => jit_try_map_set(vm, &instr, code_id, pc),
+                BuiltinFastPath::StringLiteralOrRegExp => {
+                    jit_try_string_literal(vm, &instr, code_id, pc)
+                        || jit_try_regexp(vm, &instr, code_id, pc)
+                }
+                BuiltinFastPath::RegExp => jit_try_regexp(vm, &instr, code_id, pc),
+                BuiltinFastPath::SplitJoin => jit_try_split_join(vm, &instr, code_id, pc),
+                BuiltinFastPath::NumberMethod => jit_try_number_method(vm, &instr, code_id, pc),
+            };
+            if handled {
                 Ok(after)
             } else {
                 vm.execute_generic_call(&instr)
@@ -11087,5 +11252,25 @@ impl VM {
         let instr = unsafe { instr.read() };
         handle_scope!(cx, unsafe { (&mut *vm).execute_set_named_property_slow(&instr) })
             .map(|()| after_pc)
+    }
+}
+
+#[cfg(all(test, any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+mod builtin_fast_path_tests {
+    use super::{BuiltinFastPath, RuntimeFunction, RuntimeFunctionId};
+
+    #[test]
+    fn runtime_functions_select_one_fast_path() {
+        for (path, functions) in BuiltinFastPath::FAMILIES {
+            for function in *functions {
+                assert!(BuiltinFastPath::for_id(function.to_id()) == *path);
+            }
+        }
+        assert!(
+            BuiltinFastPath::for_id(RuntimeFunction::MathObject_sqrt.to_id())
+                == BuiltinFastPath::None
+        );
+        // Host functions are registered past the builtin IDs.
+        assert!(BuiltinFastPath::for_id(RuntimeFunctionId::MAX) == BuiltinFastPath::None);
     }
 }
