@@ -308,6 +308,8 @@ pub(super) struct JitState {
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) ic_table: Box<[IcEntry; IC_SLOTS]>,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) regexp_programs: super::jit_bridge::regexp_native::Programs,
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) link_call_cache: Option<LinkTransition>,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) link_return_cache: Option<LinkTransition>,
@@ -411,6 +413,8 @@ impl JitState {
             admission: Box::new(std::array::from_fn(|_| std::cell::Cell::default())),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             ic_table: Box::new([IcEntry::default(); IC_SLOTS]),
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+            regexp_programs: Default::default(),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             link_call_cache: None,
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -586,6 +590,7 @@ impl JitState {
     pub(super) fn invalidate_for_gc(&mut self) {
         self.short_osr_streak = 0;
         self.invalidate_code();
+        self.regexp_programs.forget_addresses();
         self.string_units.fill(None);
         self.smi_strings.fill(None);
         self.inline_sites.clear();

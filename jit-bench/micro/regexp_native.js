@@ -1,0 +1,20 @@
+function T(name,n,f){var b=1e9,r;for(var j=0;j<3;j++){var t=Date.now();r=f(n);b=Math.min(b,Date.now()-t)}console.log(name+' '+b+' '+r)}
+var line='2026-12-26T10:15:30Z INFO server[1234]: user=alice@example.com action="login ok" ip=192.168.0.17 dur=35ms';
+var text='';for(var i=0;i<200;i++)text+='The quick brown fox jumps over item'+i+' at price $'+(i*1.25).toFixed(2)+' on 2026-0'+(i%9+1)+'-1'+(i%10)+'; ';
+var code='';for(var i=0;i<100;i++)code+='function foo'+i+'(a, b) { return a + b * '+i+'; } // comment '+i+'\n';
+T('test_date',50000,function(n){var s=0,r=/^(\d{4})-(\d{2})-(\d{2})/;for(var i=0;i<n;i++)if(r.test(line))s++;return s});
+T('exec_date',50000,function(n){var s=0,r=/^(\d{4})-(\d{2})-(\d{2})/;for(var i=0;i<n;i++)s+=r.exec(line)[1].length;return s});
+T('email',20000,function(n){var s=0,r=/[\w.+-]+@[\w-]+\.[\w.-]+/;for(var i=0;i<n;i++)if(r.test(line))s++;return s});
+T('ip',20000,function(n){var s=0,r=/\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b/;for(var i=0;i<n;i++)if(r.test(line))s++;return s});
+T('nomatch',5000,function(n){var s=0,r=/(foo|bar|baz)\d+[a-z]+!/;for(var i=0;i<n;i++)if(r.test(line))s++;return s});
+T('match_words',30,function(n){var s=0;for(var i=0;i<n;i++)s+=text.match(/\w+/g).length;return s});
+T('match_dates',100,function(n){var s=0;for(var i=0;i<n;i++)s+=text.match(/\d{4}-\d{2}-\d{2}/g).length;return s});
+T('replace_ws',50,function(n){var s=0;for(var i=0;i<n;i++)s+=text.replace(/\s+/g,' ').length;return s});
+T('replace_fn',50,function(n){var s=0;for(var i=0;i<n;i++)s+=text.replace(/\$(\d+)\.(\d+)/g,function(m,a,b){return b}).length;return s});
+T('tokenize',10,function(n){var s=0;for(var i=0;i<n;i++){var r=/\s*(?:([A-Za-z_$][\w$]*)|(\d+(?:\.\d+)?)|(\/\/[^\n]*)|([{}()\[\];,+*\/=.-]))/g,m;while((m=r.exec(code)))s++}return s});
+T('sticky',10,function(n){var s=0;for(var i=0;i<n;i++){var r=/[A-Za-z_$][\w$]*|\d+|\s+|[^\s\w]/y;r.lastIndex=0;while(r.test(code))s++}return s});
+T('lazy',2000,function(n){var s=0,r=/"(.*?)"/;for(var i=0;i<n;i++)s+=r.exec(line)[1].length;return s});
+T('split',50,function(n){var s=0;for(var i=0;i<n;i++)s+=text.split(/;\s*/).length;return s});
+T('icase',2000,function(n){var s=0,r=/ACTION="([a-z ]+)"/i;for(var i=0;i<n;i++)if(r.test(line))s++;return s});
+T('look',5000,function(n){var s=0,r=/\d+(?=ms)/;for(var i=0;i<n;i++)s+=r.exec(line)[0].length;return s});
+T('nested',300,function(n){var s=0,r=/^(?:\w+\s?)*$/;for(var i=0;i<n;i++)if(r.test('aaa bbb ccc!'))s++;return s});

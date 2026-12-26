@@ -685,7 +685,7 @@ fn jit_regexp_op_inner(
     raw_flags: crate::parser::regexp::RegExpFlags,
     entry_last_index: Option<usize>,
 ) -> Option<Value> {
-    use crate::runtime::regexp::matcher::{Match, MatchSearch, run_matcher};
+    use crate::runtime::regexp::matcher::{Match, MatchSearch};
     let cx = vm.cx();
     handle_scope_guard!(cx);
     let arg1 = *arg1_handle;
@@ -742,7 +742,7 @@ fn jit_regexp_op_inner(
         } else {
             MatchSearch::Leftmost
         };
-        run_matcher(cx, compiled, text, start, search).ok()
+        regexp_native::run_matcher(cx, compiled, text, start, search).ok()
     };
     let advance = |pos: u32| -> u32 {
         if is_unicode

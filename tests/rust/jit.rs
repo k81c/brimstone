@@ -8197,6 +8197,56 @@ fn private_elements_and_instanceof_preserve_semantics() {
     }
 }
 
+#[test]
+fn native_regexp_matches_the_interpreter() {
+    // Fixed and random patterns, cold against hot. The low step budget makes
+    // many of the random matches fail, which has to happen in both.
+    for (gc_stress, max_steps) in [(false, 10_000_000), (true, 1_000_000), (false, 200_000)] {
+        with_test_context(
+            OptionsBuilder::new()
+                .jit(true)
+                .jit_stats(false)
+                .jit_gc_stress(gc_stress)
+                .max_regex_steps(max_steps),
+            |cx| {
+                eval_checked(
+                    cx,
+                    include_str!("../../jit-bench/micro/regexp_native_correct.js"),
+                );
+            },
+        );
+    }
+}
+
+#[test]
+fn native_regexp_keeps_the_step_budget() {
+    // Every length around the point where the budget runs out behaves the same
+    // before and after compilation.
+    with_test_context(
+        OptionsBuilder::new().jit(true).jit_stats(false).max_regex_steps(3000),
+        |cx| {
+            eval_checked(
+                cx,
+                r#"
+                function run(re, s) { try { return String(re.exec(s)); } catch (e) { return e.name; } }
+                let errors = 0, results = 0;
+                for (const source of ["^(a+)+$", "(a|b)*c", "(?:a?){12}b", "[ab]+x|a*b*y"]) {
+                    for (let n = 1; n < 600; n = n < 24 ? n + 1 : n + 37) {
+                        const re = new RegExp(source), s = "a".repeat(n) + "!", cold = run(re, s);
+                        cold === "RangeError" ? errors++ : results++;
+                        for (let i = 0; i < 60; i++) {
+                            const hot = run(re, s);
+                            if (hot !== cold) throw Error(source + " " + n + " " + cold + " " + hot);
+                        }
+                    }
+                }
+                if (errors < 10 || results < 10) throw Error(errors + " " + results);
+                "#,
+            );
+        },
+    );
+}
+
 fn run_with_small_heap(stats: bool, script: &str) {
     let size = 4 * 1024 * 1024;
     let options = OptionsBuilder::new()

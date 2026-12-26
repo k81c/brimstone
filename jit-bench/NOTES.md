@@ -1363,6 +1363,51 @@ Tests: core 31/31, integration 151 passed with the same two snapshot failures
 as before. micro/private_instanceof_correct.js also passes on Node 22. Windows
 msvc type-check passes (runtime unverified).
 
+## Native RegExp matching (2026-12-26)
+The matcher was about 70% of the instructions of a RegExp workload
+(micro/regexp_native.js), so it now has native code. JIT side files only:
+jit/x64/regexp.rs compiles the RegExp bytecode, and
+vm/jit_bridge/regexp_native.rs decides when, runs it and falls back.
+- One function per pattern and string width, after work of 40 (matches plus
+  input length / 64). A compilation takes about 100k instructions. Code
+  embeds no heap address. It is found again by content after a GC. 128
+  patterns are kept, then all are dropped.
+- The backtrack stack holds a payload and a code address per entry.
+- An alternative that cannot start with the current code unit is skipped
+  without an entry. A greedy loop whose characters cannot start what follows
+  (\d+- or \d+$) pushes nothing.
+- The search for the start position is native unless at most 3 code units can
+  start a match, or a required literal narrows the search.
+- Not compiled: case-insensitive back references, duplicate group names, u and
+  v flags on two byte strings, sets with more than 16 wide ranges, very large
+  patterns. The interpreter's matcher runs those.
+- Steps are counted per block, never too few, and a stop request is checked
+  every 64k. When either ends the match, the interpreter's matcher runs from
+  the start and reports it. So the step budget and Terminated are unchanged.
+  One difference: native code needs less backtrack stack, so some matches on
+  very long strings now finish where they threw a RangeError.
+- The backtrack stack reserves 4 MB of address space on first use and keeps
+  the pages it touched.
+
+Coverage: only calls that already took the JIT's RegExp path: exec, test,
+match, search, and replace/replaceAll with a string without $. split,
+matchAll, replace with a function, and calls from interpreted code still use
+the interpreter's matcher. Covering them needs a hook in
+regexp/matcher.rs::run_matcher, which is shared with upstream.
+
+Numbers (micro/regexp_native.js with 4 times the iterations, best of 9, ms;
+interp / before / after / Node 22): test_date 27/29/14/5, exec_date
+57/53/45/13, email 109/106/19/27, ip 41/36/12/3, match_words 47/34/21/10,
+match_dates 21/16/9/5, replace_ws 85/41/23/13, tokenize 19/20/15/3, sticky
+15/15/9/2, look 23/24/8/6; not covered: replace_fn 15/16/17/4, split
+5/6/7/2. Building the results is now most of what is left in exec_date.
+Instruction counts: micro/regexp_native.js -50%, bench.js -0.2%, realworld.js
+-2.6%.
+Tests: core 31/31, integration 153 passed with the same two snapshot failures
+as before. 72,000 random patterns gave the same results as Node 22.
+micro/regexp_native_correct.js compares cold and hot runs. Windows msvc
+type-check passes (runtime unverified).
+
 ## Running bodies after a collection (2026-12-26)
 Confirmed: the older allocating helpers resumed the running body after a
 collection. A moving GC clears the code cache and the IC table, but the
@@ -1419,10 +1464,11 @@ micros match the interpreter under --jit, --jit-gc-stress,
 --jit-direct-gc-stress and a 4MB heap (builtin_op_correct.js needs 8MB, also
 in the interpreter).
 The fix also landed on jit/integrated (3f28931).
-After the merge with 4006ab1: call, apply, getter, private element and
-instanceof code needs no new exit. jit_private_op and jit_instance_of do not
-allocate, and a plan helper that collects misses to a path that exits. At
-4006ab1 17 of the 24 per-path files crash with a 4MB heap, none after the
-merge. Core 31/31, integration 156 passed, all 28 correctness micros match.
-Instruction counts against 4006ab1: bench.js unchanged, realworld.js +0.56%
-(one run).
+After the merge with f7358c5: call, apply, getter, private element,
+instanceof and native RegExp code needs no new exit. jit_private_op and
+jit_instance_of do not allocate, a plan helper that collects misses to a path
+that exits, and native RegExp code runs below jit_regexp_call and holds no heap
+address. At f7358c5 17 of the 24 per-path files crash with a 4MB heap, none
+after the merge. Core 31/31, integration 158 passed, all 29 correctness micros
+match. Instruction counts against f7358c5: bench.js unchanged, realworld.js
++0.51% (one run).
