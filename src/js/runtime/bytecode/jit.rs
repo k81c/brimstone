@@ -4299,6 +4299,44 @@ mod x64 {
         // VM/result/depth (num_locals+21..+24).
         let written_args: std::cell::RefCell<std::collections::HashSet<u32>> =
             Default::default();
+        // Pre-scan written arguments so that every read of an
+        // argument the body writes anywhere goes through its
+        // shadow slot, including reads scanned before the first
+        // write. Such a read used to load the caller's argv
+        // directly, which is stale on loop backedges (the write
+        // went to the shadow): a loop-bearing plan (ordinary
+        // loop plan or fusion callback with an internal loop)
+        // whose progress depends on the argument then reads the
+        // entry value forever and hangs, with budget refills
+        // granting indefinitely. Straight-line plans were
+        // unaffected, which is why this surfaced only when
+        // GetComputed admitted loop plans over `a[i]` shapes
+        // (the typescript hang behind its ordinary-plan
+        // restriction). The write test mirrors the fact
+        // maintenance below; marking a read-only operand-0
+        // (e.g. StoreGlobal's source) is conservative only.
+        for (instr, _) in &raw {
+            let writes = !matches!(
+                instr.opcode(),
+                OpCode::CheckTdz
+                    | OpCode::Jump
+                    | OpCode::JumpTrue
+                    | OpCode::JumpFalse
+                    | OpCode::JumpToBooleanTrue
+                    | OpCode::JumpToBooleanFalse
+                    | OpCode::Ret
+                    | OpCode::SetNamedProperty
+                    | OpCode::StoreToScope
+                    | OpCode::WidePrefix
+                    | OpCode::ExtraWidePrefix
+            );
+            if writes && instr.num_operands() > 0 {
+                let signed = instr.get_raw_operand_signed(0);
+                if (9..17).contains(&signed) {
+                    written_args.borrow_mut().insert((signed - 9) as u32);
+                }
+            }
+        }
         let loc = |signed: isize, write: bool| -> Option<InlineLoc> {
             if signed < 0 {
                 let index = (-1 - signed) as u32;
@@ -5803,19 +5841,6 @@ mod x64 {
             }
         }
         if !seen_ret || (partial && seen_side_effect) || pending_builtin.is_some() {
-            return None;
-        }
-        // GetComputed is ordinary-plan only: with it in loop /
-        // recursive / CallArg plans the typescript bundle
-        // intermittently hangs (attributed by bisection;
-        // ordinary straight-line plans and the fusion/sub-plan
-        // exclusions in the bridge are clean). Keep the bound
-        // until the interaction is understood.
-        if (seen_loop || seen_recursive || seen_call_arg.is_some())
-            && instrs
-                .iter()
-                .any(|instr| matches!(instr, InlineInstr::GetComputed { .. }))
-        {
             return None;
         }
         // Recursive plans re-execute the whole call on any
