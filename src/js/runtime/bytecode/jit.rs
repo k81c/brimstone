@@ -1751,6 +1751,10 @@ mod x64 {
     // adjust RSP. Emitter branches must preserve this contract across exits.
 
     mod persistent_cache;
+    mod regexp;
+    pub use regexp::{
+        BAIL, MATCH, RegExpCode, RegExpContext, RegExpEntry, compile_regexp,
+    };
 
     // ---- Speculative small-callee inlining (call boundary A+B+C) ----
     //
@@ -10989,6 +10993,7 @@ mod x64 {
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) use x64::{
+    BAIL, MATCH, RegExpCode, RegExpContext, RegExpEntry, compile_regexp,
     GETTER_IC_KEY, GETTER_PATCH_KEY, MAX_APPLY_ARGS, PlanVia,
     Code, FusionMethod, FusionPlan, InlineInstr, InlinePlan, PLAN_BUILTIN_CHAR_CODE_AT,
     PLAN_BUILTIN_DELETE, PLAN_BUILTIN_HAS, PLAN_BUILTIN_JOIN, PLAN_BUILTIN_JOIN_NOARG,
