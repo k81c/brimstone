@@ -5988,7 +5988,7 @@ fn jit_fill_chain_entry(vm: &mut VM, offset: u32, opcode: OpCode, caller_code_id
         return;
     }
     let frame = vm.stack_frame();
-    if frame.argc() > 8 {
+    if frame.argc() > 64 {
         return;
     }
     let function = frame.closure().function_ptr();
@@ -6098,7 +6098,7 @@ fn jit_fill_construct_entry<W: Width>(
     // (the entry exists, so no later fill ever reserves).
     jit_maybe_reserve_alloc_region(vm);
     let instr = unsafe { operands.cast::<ConstructInstruction<W>>().read_unaligned() };
-    if instr.argc().value().to_usize() > 8
+    if instr.argc().value().to_usize() > 64
         || instr.dest().value().to_isize() == instr.function().value().to_isize()
         || instr.dest().value().to_isize() == instr.new_target().value().to_isize()
     {

@@ -174,6 +174,49 @@ fn chain_call_two_way_polymorphic_site() {
     });
 }
 
+/// Wide calls (argc > 8) chain with a loop argument copy;
+/// dest aliasing an argument slot and missing parameters stay
+/// exact.
+#[test]
+fn chain_call_wide_arguments() {
+    with_test_context(OptionsBuilder::new().jit(true), |mut cx| {
+        eval_checked(
+            cx,
+            r#"
+            "use strict";
+            function wide(a,b,c,d,e,f,g,h,i,j,k,l) {
+                let s = a+b+c+d+e+f+g+h+i+j+k+l;
+                for (let n = 0; n < 4; n++) s += n;
+                return s;
+            }
+            function runWide() {
+                let total = 0;
+                for (let n = 0; n < 200000; n++)
+                    total += wide(1,2,3,4,5,6,7,8,9,10,11,n % 3);
+                return total;
+            }
+            const total = runWide();
+            let expectWide = 0;
+            for (let n = 0; n < 200000; n++) expectWide += 72 + (n % 3);
+            if (total !== expectWide) throw Error("wide " + total + " " + expectWide);
+            function Wide(a,b,c,d,e,f,g,h,i,j) { this.s = a+b+c+d+e+f+g+h+i+j; }
+            function runCtor() {
+                let sum = 0;
+                for (let n = 0; n < 100000; n++) sum += new Wide(1,2,3,4,5,6,7,8,9,n % 2).s;
+                return sum;
+            }
+            const sum = runCtor();
+            if (sum !== 100000 * 45 + 50000) throw Error("wide ctor " + sum);
+            "#,
+        );
+        let stats = cx.vm().jit_backoff_stats();
+        assert!(
+            stats.chain_fills > 0 && stats.chain_calls > 1000,
+            "chain path not taken: {stats:?}"
+        );
+    });
+}
+
 /// Builtin callback entry: a Promise reaction handler is nominated
 /// as a function entry by its dispatch, so it compiles and enters
 /// natively without a JS caller or a loop backedge requirement.

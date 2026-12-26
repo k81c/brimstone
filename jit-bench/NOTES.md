@@ -3074,3 +3074,65 @@ completion, feedback-specialized stencil variants (Maglev-lite),
 trial inlining, register pinning/TOS cache, helper ABI reduction,
 interpreter dispatch/quickening, string/regexp builtin fast paths
 (jshint), source-map regression attribution, Maglev-class SSA tier.
+
+## Source-map attribution + 2-way chain slots (2026-12-26, local unpushed)
+
+Attribution: base e908e003 vs 76ab1f5d source-map, 6 interleaved
+rounds total: base median score 0.98, head 0.935 (regression
+real, ~5%). Toggle A/B (2 rounds, median score): head
+source-map 0.82 / typescript 1.245 / terser 1.45; density gate
+off 1.03 / 1.335 / 1.51; admission 16x->8x 0.945 / 1.23 /
+1.465. The helper-density gate (7185794d) was the cause: its
+>1/3-boundary bar in >=16-instruction bodies permanently
+rejected profitable functions. Plan localization/caps and
+validity resume not implicated. Fix b814a4c8 tightens the bar
+to >1/2 boundaries in >=32-instruction bodies: source-map
+1.035, babel 0.89 (head 0.955/0.805), typescript 1.27, terser
+1.435, prepack 0.825 -- source-map/babel recovered, ts/terser
+gains kept within noise.
+
+2-way chain slots 0fbcb53d: chain call/construct sites hash
+to an even group slot and fill group+1 for a second
+callee/constructor instead of tombstoning; third callee (or
+second callee with the other way taken by a colliding site)
+still tombstones. Meta bit 59 records the way so
+chain_last_slot restores the exact slot; construct flag
+(bit 63 of pushed chain word) interaction covered by
+regression test chain_call_two_way_polymorphic_site (2
+callees, 3rd-callee tombstone + GC churn, 2 constructors,
+plain call after chained construct; exact totals).
+A/B vs density tuning alone, interleaved 2 rounds, median
+score: source-map 1.005 -> 1.26 (both rounds 1.26), prepack
+0.765 -> 0.84, terser 1.43 -> 1.445, babel 0.86 -> 0.86,
+typescript 1.255 -> 1.185 (one slow round, wall neutral).
+Synthetic 2-callee loop neutral (inline plans already cover
+it; median 274 -> 282ms, same checksum). Internal: bench jit
+TOTAL 286, realworld jit TOTAL 1148 (3.80x), checksums ok.
+Core unit 25/25, Windows msvc type-check pass (link/runtime
+unverified). Release chain tests 5/5 (incl. wide-argc below).
+Debug full JIT suite rerun complete: 134/134 passed
+(1026s at 4 threads under throttling; that binary predates
+the wide-argc test, whose release run passes).
+
+Remaining candidates, re-ranked after code survey (much of
+the old list already landed in integrated rounds):
+feedback-seeded entry-fact stencil variant (arg_rep consumer
+in codegen, gated signature_stable), interpreter-recorded
+inline sites (narrow feedback-vector slice), regcache
+guard-fail recompile-without-cache / second cache loop,
+trial-inlining cap raise for proven-hot callees (needs
+planless-site rejection counters first), jshint interp/builtin density (lexer per-token generic
+call/builtin/allocation; JIT-neutral), helper ABI (small,
+budget-accounting risk), quickening/full feedback vector /
+Maglev SSA (multi-session).
+
+Wide chain argc (same round): chain call/construct emission
+and fill caps raised argc 8 -> 64 with a loop argument copy
+(argv descending, parameter slots ascending, XMM temp, EDX
+budget untouched). Synthetic 12-arg hot call: 70-77ms ->
+20-25ms, same checksum. Regression test
+chain_call_wide_arguments (12-arg call + 10-arg construct,
+exact totals, chain counters asserted). Note the emission
+gate in compile() also capped argc at 8; raising only the
+fill caps left chain_calls at 0, caught by the counter
+assertion.

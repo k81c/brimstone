@@ -8115,12 +8115,30 @@ mod x64 {
             ; mov QWORD [r10+40], rax
             ; mov QWORD [r10+56], argc
             ; mov QWORD [r10+64], r11);
-        for i in 0..argc {
-            let arg_off = argv_off - i * 8;
-            let slot_off = 72 + i * 8;
+        if argc > 8 {
+            // Loop copy for wide calls (fill admits argc <= 64):
+            // argv slots descend from argv_off, parameter slots
+            // ascend from frame+72. R11 (receiver, already stored)
+            // is the destination cursor; EDX budget is untouched.
+            let copy_loop = ops.new_dynamic_label();
             dynasm!(ops
-                ; mov rax, QWORD [rcx+arg_off]
-                ; mov QWORD [r10+slot_off], rax);
+                ; lea rax, [rcx+argv_off]
+                ; lea r11, [r10+72]
+                ; mov r8d, argc
+                ; =>copy_loop
+                ; movq xmm0, QWORD [rax]
+                ; movq QWORD [r11], xmm0
+                ; sub rax, BYTE 8
+                ; add r11, BYTE 8
+                ; dec r8d ; jnz =>copy_loop);
+        } else {
+            for i in 0..argc {
+                let arg_off = argv_off - i * 8;
+                let slot_off = 72 + i * 8;
+                dynasm!(ops
+                    ; mov rax, QWORD [rcx+arg_off]
+                    ; mov QWORD [r10+slot_off], rax);
+            }
         }
         // Missing parameters and locals are undefined, exactly as
         // push_stack_frame fills them.
@@ -12562,7 +12580,7 @@ mod x64 {
                         let argc = instr.get_raw_operand_unsigned(
                             if with_receiver || is_construct { 4 } else { 3 },
                         );
-                        if argc <= 8 {
+                        if argc <= 64 {
                             emit_chain_call(
                                 &mut ops,
                                 id,
