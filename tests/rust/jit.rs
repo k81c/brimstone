@@ -8915,3 +8915,41 @@ fn dense_loop_recompiles_for_typed_arrays() {
         );
     }
 }
+
+#[test]
+fn reflective_calls_and_getters_inline() {
+    // f.call, f.apply and getters expand the target at the site. Covers
+    // sloppy receivers, holes, redefined getters and changing targets.
+    for gc_stress in [false, true] {
+        with_test_context(
+            OptionsBuilder::new()
+                .jit(true)
+                .jit_stats(false)
+                .jit_gc_stress(gc_stress),
+            |cx| {
+                eval_checked(
+                    cx,
+                    include_str!("../../jit-bench/micro/reflective_getter_correct.js"),
+                );
+            },
+        );
+    }
+}
+
+#[test]
+fn lazy_closures_cache_inherited_properties() {
+    for gc_stress in [false, true] {
+        with_test_context(
+            OptionsBuilder::new()
+                .jit(true)
+                .jit_stats(false)
+                .jit_gc_stress(gc_stress),
+            |cx| {
+                eval_checked(
+                    cx,
+                    include_str!("../../jit-bench/micro/lazy_closure_inherited_correct.js"),
+                );
+            },
+        );
+    }
+}

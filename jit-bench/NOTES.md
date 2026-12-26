@@ -3216,3 +3216,27 @@ Tests: core 40/40; integration 158 passed with the same five failures as
 before (three release-only stats tests, two snapshot tests); correctness
 micros match the interpreter under --jit, --jit-gc-stress and
 --jit-direct-gc-stress. Windows msvc type-check passes (runtime unverified).
+
+## f.call, f.apply and getters, ported from jit/perf (2026-12-26)
+Same design as on jit/perf (see its NOTES). Differences here:
+- Plans survive a moving GC, so repair_for_gc also moves the address of
+  Function.prototype.call/apply that a plan holds. A site can hold up to four
+  targets, getters included; each plan has its own patch keys.
+- cache.rs: a closure whose length/name/prototype are not created yet could
+  not cache any property read. `f.call` therefore missed on every use, left
+  generated code, and never reached the call helper. Names the closure does
+  not own are now cached on the prototype chain as for other objects. Own
+  lazy properties are handled as before.
+
+Bug fixed: a sloppy function that used `this` was inlined without converting
+a primitive receiver ((5).method() saw a number, not a Number object).
+
+Numbers (micro/reflective_getter.js, 500k operations, best of 4, one run,
+ms; interp / before / after; the machine alternates between two speeds):
+call 94/105/4, call with this 77/106/4, apply 87/115/4, apply with an array
+literal 150/149/13, getter 92/67/3, double getter 95/67/6, own getter
+88/63/3. A target without a plan: call_scope 74/95/76.
+Instruction counts: realworld.js +0.01%. bench.js wall time is within noise.
+Tests: core 40/40; integration 160 passed with the same five failures as
+before. All correctness micros match the interpreter under --jit and
+--jit-gc-stress. Windows msvc type-check passes (runtime unverified).

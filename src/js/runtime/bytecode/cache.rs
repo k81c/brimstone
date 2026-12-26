@@ -329,7 +329,18 @@ impl GetNamedPropertyCache {
             return Ok(None);
         }
 
-        if !is_cacheable_named_property_receiver(cx, *receiver, *key) {
+        // Only the closure's own lazy properties are unfilled. A property it
+        // does not have, such as `call`, is found on the prototype chain as
+        // for any other object. Defining it on the closure changes the shape.
+        let shape = receiver.shape_ptr();
+        let is_inherited_by_lazy_closure = shape.has_lazy_properties()
+            && !shape.is_prototype_object()
+            && !shape.is_map_mode()
+            && !key.is_array_index()
+            && shape.lookup_own_property(*key).is_none();
+        if !is_inherited_by_lazy_closure
+            && !is_cacheable_named_property_receiver(cx, *receiver, *key)
+        {
             return Ok(None);
         }
 
