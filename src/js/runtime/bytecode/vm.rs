@@ -952,6 +952,9 @@ impl VM {
 
         #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
         let mut jit = jit_dispatch::Dispatch::new(self);
+        // P1 opcode histogram gate, cached so the off path is one
+        // predictable branch per dispatched instruction.
+        let p1_opcodes = super::p1::enabled();
 
         'dispatch: loop {
             // Set the local PC without publishing it. Only valid when nothing between here and the
@@ -2350,6 +2353,20 @@ impl VM {
 
             // PC starts pointing to the next opcode to execute
             let prefix_or_opcode = unsafe { *local_pc.cast::<OpCode>() };
+            if p1_opcodes {
+                let counted = match prefix_or_opcode {
+                    OpCode::WidePrefix => unsafe {
+                        *(wide_prefix_index_to_opcode_index(local_pc as usize)
+                            as *const OpCode)
+                    },
+                    OpCode::ExtraWidePrefix => unsafe {
+                        *(extra_wide_prefix_index_to_opcode_index(local_pc as usize)
+                            as *const OpCode)
+                    },
+                    op => op,
+                };
+                super::p1::opcode(counted);
+            }
 
             // For prefixed opcodes PC is pointing to the prefix itself. This is followed by
             // optional padding, the opcode, then the operands. The operands must be aligned to the

@@ -487,6 +487,7 @@ impl CodeCache {
                 return None;
             }
             let target = last.target;
+            super::p1::set_current_code(body.code.id);
             return Some(site.enter(interp_ticks_per_instr).map(|(retry, generation)| {
                 body.admit(&mut self.clock, self.usage_shift);
                 (body.code.clone(), retry, generation, target)
@@ -505,6 +506,7 @@ impl CodeCache {
         if require_active && !site.active() {
             return None;
         }
+        super::p1::set_current_code(body.code.id);
         Some(site.enter(interp_ticks_per_instr).map(|(retry, generation)| {
             body.admit(&mut self.clock, self.usage_shift);
             (body.code.clone(), retry, generation, target)
@@ -526,6 +528,7 @@ impl CodeCache {
             && last.is_function == is_function
         {
             let body = last.body.clone();
+            super::p1::set_current_code(body.code.id);
             let entered = body.code.site_at(last.site_index).enter_after_cooldown(interp_ticks_per_instr);
             return Some(entered.map(|(retry, generation)| {
                 body.admit(&mut self.clock, self.usage_shift);
@@ -542,6 +545,7 @@ impl CodeCache {
             site_index,
             target,
         });
+        super::p1::set_current_code(body.code.id);
         let entered = site.enter_after_cooldown(interp_ticks_per_instr);
         Some(entered.map(|(retry, generation)| {
             body.admit(&mut self.clock, self.usage_shift);

@@ -109,6 +109,11 @@ pub(in crate::runtime::bytecode) fn code_epoch_offset() -> i32 {
 }
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) fn chain_returns_offset() -> i32 {
+    (std::mem::offset_of!(VM, jit)
+        + std::mem::offset_of!(super::jit_state::JitState, chain_returns)) as i32
+}
+
 pub(in crate::runtime::bytecode) fn chain_calls_offset() -> i32 {
     (std::mem::offset_of!(VM, jit)
         + std::mem::offset_of!(super::jit_state::JitState, chain_calls)) as i32
@@ -200,6 +205,7 @@ pub(in crate::runtime::bytecode) fn string_units_offset() -> i32 {
 /// in this helper therefore aborts rather than propagating through native code.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 unsafe extern "win64" fn jit_direct_gc(vm: *mut VM, next_offset: u32) {
+    super::super::p1::helper(0);
     let cx = unsafe {
         let vm = &mut *vm;
         let function = vm.stack_frame().closure().function_ptr();
@@ -496,6 +502,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_get_named_property
     name_bits: u64,
     slots: u64,
 ) -> u32 {
+    super::super::p1::helper(1);
     let vm = unsafe { &mut *vm };
     let fp = vm.fp() as *mut u8;
     let dest = slots as u32 as i32;
@@ -618,6 +625,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_set_named_property
     name_bits: u64,
     slots: u64,
 ) -> u32 {
+    super::super::p1::helper(2);
     let vm = unsafe { &mut *vm };
     let fp = vm.fp() as *mut u8;
     let object = slots as u32 as i32;
@@ -675,6 +683,7 @@ unsafe extern "win64" fn jit_set_named_property<const POLYMORPHIC: bool>(
     // cache index (20 bits) | bytecode pc (20 bits) | code id (24 bits)
     packed: u64,
 ) -> u32 {
+    super::super::p1::helper(3);
     let cache_index = (packed & 0xf_ffff) as usize;
     let vm = unsafe { &mut *vm };
     let fp = vm.fp() as *mut u8;
@@ -831,6 +840,7 @@ unsafe extern "win64" fn jit_set_named_property<const POLYMORPHIC: bool>(
 // These helpers use live frame state and neither allocate nor call JavaScript.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 unsafe extern "win64" fn jit_load_scope(vm: *mut VM, dest: i32, index: u32, depth: u32) -> u32 {
+    super::super::p1::helper(4);
     let vm = unsafe { &mut *vm };
     let value = vm.load_from_scope_at_depth(index as usize, depth as usize);
     unsafe { *(vm.fp().cast::<u8>().offset(dest as isize) as *mut Value) = value };
@@ -839,6 +849,7 @@ unsafe extern "win64" fn jit_load_scope(vm: *mut VM, dest: i32, index: u32, dept
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 unsafe extern "win64" fn jit_store_scope(vm: *mut VM, source: i32, index: u32, depth: u32) -> u32 {
+    super::super::p1::helper(5);
     let vm = unsafe { &mut *vm };
     let value = unsafe { *(vm.fp().cast::<u8>().offset(source as isize) as *const Value) };
     vm.store_to_scope_at_depth(index as usize, depth as usize, value);
@@ -853,6 +864,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_load_module(
     index: u32,
     depth: u32,
 ) -> u32 {
+    super::super::p1::helper(6);
     let vm = unsafe { &mut *vm };
     let value = vm
         .load_from_module_scope_at_depth(index as usize, depth as usize)
@@ -871,6 +883,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_store_module(
     index: u32,
     depth: u32,
 ) -> u32 {
+    super::super::p1::helper(7);
     let vm = unsafe { &mut *vm };
     let value = unsafe { *(vm.fp().cast::<u8>().offset(source as isize) as *const Value) };
     vm.load_from_module_scope_at_depth(index as usize, depth as usize)
@@ -885,6 +898,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_pop_scope(
     _: u32,
     _: u32,
 ) -> u32 {
+    super::super::p1::helper(8);
     let vm = unsafe { &mut *vm };
     let parent = vm.scope().parent_ptr();
     *vm.stack_frame().scope_mut() = parent;
@@ -898,6 +912,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_check_iterator_obj
     _: u32,
     _: u32,
 ) -> u32 {
+    super::super::p1::helper(9);
     let vm = unsafe { &mut *vm };
     let value = unsafe { *(vm.fp().cast::<u8>().offset(source as isize) as *const Value) };
     u32::from(value.is_object())
@@ -912,6 +927,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_type_or_super(
     // a zero code-id field disables inline-cache filling.
     packed: u64,
 ) -> u32 {
+    super::super::p1::helper(10);
     let vm = unsafe { &mut *vm };
     let operation = (packed & 1) as u32;
     let value = unsafe { *(vm.fp().cast::<u8>().offset(source as isize) as *const Value) };
@@ -970,6 +986,7 @@ unsafe extern "win64" fn jit_numeric(
     source: i32,
     operation: super::super::jit::JitNumericOp,
 ) -> u32 {
+    super::super::p1::helper(11);
     use super::super::jit::JitNumericOp;
     let vm = unsafe { &mut *vm };
     let fp = vm.fp().cast::<u8>();
@@ -1042,6 +1059,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_to_string_fast(
     source: i32,
     _: i32,
 ) -> u32 {
+    super::super::p1::helper(12);
     let vm = unsafe { &mut *vm };
     let _scope = JitHelperHandleScope::new(vm.cx(), std::ptr::null_mut());
     let fp = vm.fp().cast::<u8>();
@@ -1148,6 +1166,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_string_add(
     lhs: i32,
     rhs: i32,
 ) -> u32 {
+    super::super::p1::helper(13);
     unsafe { jit_string_add_inner(vm, dest, lhs, rhs, false) }
 }
 
@@ -1165,6 +1184,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_string_add_chain(
     lhs: i32,
     rhs: i32,
 ) -> u32 {
+    super::super::p1::helper(14);
     unsafe { jit_string_add_inner(vm, dest, lhs, rhs, true) }
 }
 
@@ -1225,6 +1245,7 @@ unsafe fn jit_string_add_inner(
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 unsafe extern "win64" fn jit_load_constant(vm: *mut VM, dest: i32, index: u32, _: u32) -> u32 {
+    super::super::p1::helper(15);
     let vm = unsafe { &mut *vm };
     let value = vm.constant_table().get_constant(index as usize);
     unsafe { *(vm.fp().cast::<u8>().offset(dest as isize) as *mut Value) = value };
@@ -1233,6 +1254,7 @@ unsafe extern "win64" fn jit_load_constant(vm: *mut VM, dest: i32, index: u32, _
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 unsafe extern "win64" fn jit_load_global(vm: *mut VM, dest: i32, packed: u64, _: u32) -> u32 {
+    super::super::p1::helper(16);
     let vm = unsafe { &mut *vm };
     let index = (packed & 0xf_ffff) as usize;
     if let Cache::GlobalProperty(cache) = vm.caches().get(index) {
@@ -1283,6 +1305,7 @@ unsafe extern "win64" fn jit_get_named_property<
     // code id 0xffffff disables inline-cache filling for this site.
     packed: u64,
 ) -> u32 {
+    super::super::p1::helper(17);
     let vm = unsafe { &mut *vm };
     let fp = vm.fp() as *mut u8;
     let receiver = unsafe { *(fp.offset(object as isize) as *const Value) };
@@ -1450,6 +1473,7 @@ unsafe extern "win64" fn jit_get_index_or_string<const STATS: bool, const STRING
     object: i32,
     key: i32,
 ) -> u32 {
+    super::super::p1::helper(18);
     let state = unsafe { &mut *vm };
     let fp = state.fp() as *mut u8;
     let receiver = unsafe { *(fp.offset(object as isize) as *const Value) };
@@ -1623,6 +1647,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_set_string_propert
     key: i32,
     value: i32,
 ) -> u32 {
+    super::super::p1::helper(19);
     let _scope = JitHelperHandleScope::new(unsafe { &*vm }.cx(), std::ptr::null_mut());
     let state = unsafe { &mut *vm };
     let fp = state.fp() as *mut u8;
@@ -2031,6 +2056,7 @@ unsafe extern "win64" fn jit_get_dense_index<const STATS: bool>(
     object: i32,
     key: i32,
 ) -> u32 {
+    super::super::p1::helper(20);
     let vm = unsafe { &mut *vm };
     let fp = vm.fp() as *mut u8;
     let object = unsafe { *(fp.offset(object as isize) as *const Value) };
@@ -2074,6 +2100,7 @@ unsafe extern "win64" fn jit_get_dense_index<const STATS: bool>(
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 unsafe extern "win64" fn jit_strict_compare(vm: *mut VM, dest: i32, operands: u64, negate: u32) -> u32 {
+    super::super::p1::helper(21);
     let vm = unsafe { &mut *vm };
     let fp = vm.fp() as *mut u8;
     let left = unsafe { *(fp.offset(operands as u32 as i32 as isize) as *const Value) };
@@ -2104,6 +2131,7 @@ unsafe extern "win64" fn jit_null_compare<const STATS: bool>(
     operands: u64,
     negate: u32,
 ) -> u32 {
+    super::super::p1::helper(22);
     let vm = unsafe { &mut *vm };
     let fp = vm.fp() as *mut u8;
     let left = unsafe { *(fp.offset(operands as u32 as i32 as isize) as *const Value) };
@@ -2143,6 +2171,7 @@ unsafe extern "win64" fn jit_set_named_property_combined(
     site: u64,
     result: *mut JitHelperResult,
 ) -> u32 {
+    super::super::p1::helper(23);
     use super::super::jit::{
         JitNamedStoreResume, NAMED_STORE_PC_BITS, NAMED_STORE_PC_SHIFT, NAMED_STORE_RESUME_SHIFT,
     };
@@ -2402,6 +2431,7 @@ unsafe extern "win64" fn jit_set_named_property_miss(
     result: *mut JitHelperResult,
     resume: super::super::jit::JitNamedStoreResume,
 ) -> u32 {
+    super::super::p1::helper(24);
     use super::super::{instruction::decode_width_and_opcode_at_index, width::WidthEnum};
     let _scope = JitHelperHandleScope::new(unsafe { &*vm }.cx(), result);
 
@@ -2467,6 +2497,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_effectful_bytecode
     result: *mut JitHelperResult,
     resume: super::super::jit::JitNamedStoreResume,
 ) -> u32 {
+    super::super::p1::helper(25);
     use super::super::{
         instruction::decode_width_and_opcode_at_index, jit::JitExitKind, width::WidthEnum,
     };
@@ -2759,6 +2790,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_alloc_bytecode(
     result: *mut JitHelperResult,
     resume: super::super::jit::JitNamedStoreResume,
 ) -> u32 {
+    super::super::p1::helper(26);
     use super::super::{
         instruction::decode_width_and_opcode_at_index, jit::JitExitKind, width::WidthEnum,
     };
@@ -3589,6 +3621,7 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
     let with_receiver = opcode == OpCode::CallWithReceiver;
     let argc = instr.get_raw_operand_unsigned(if with_receiver { 4 } else { 3 });
     if argc > 8 {
+        super::super::p1::record_site_reject(base, offset as usize, "site_argc_gt8");
         return;
     }
     let fp = vm.fp().cast::<u8>();
@@ -3598,6 +3631,7 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
     };
     let callee = read_reg(1);
     let Some(closure) = callee.as_opt::<ClosureObject>() else {
+        super::super::p1::record_site_reject(base, offset as usize, "site_not_closure");
         return;
     };
     let argv_signed = instr.get_raw_operand_signed(if with_receiver { 3 } else { 2 });
@@ -3682,6 +3716,9 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
                         }
                     }
                     None => {
+                        if vm.jit.fusion_sites.len() >= 1024 {
+                            super::super::p1::record_site_reject(base, offset as usize, "fusion_site_cap");
+                        }
                         if vm.jit.fusion_sites.len() < 1024 {
                             let plan = fusion_plan_for(method, closure_addr, callback_closure);
                             // Feedback-seeded formation can mature
@@ -3694,6 +3731,7 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
                                 ) <= 1
                                 && vm.jit.inline_invalidations < 512;
                             just_matured = mature;
+                            super::super::p1::record_fusion_outcome(plan.is_some());
                             vm.jit.fusion_sites.insert(
                                 key,
                                 super::jit_state::FusionSite {
@@ -3728,6 +3766,7 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
     {
         if !vm.jit.inline_sites.contains_key(&key) {
             if vm.jit.inline_sites.len() >= 1024 {
+                super::super::p1::record_site_reject(base, offset as usize, "inline_site_cap");
                 return;
             }
             vm.jit.inline_sites.insert(
@@ -3748,6 +3787,9 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
             entry_index = index;
             let entry = &mut site.entries[index];
             entry.count = entry.count.saturating_add(1);
+            if entry.plan.is_none() {
+                super::super::p1::record_planless_visit(base, offset as usize, closure_addr);
+            }
             if entry.stale_plan {
                 entry.plan = analyze_entry(closure, caller_closure, argc, with_receiver, argv_value);
                 entry.stale_plan = false;
@@ -3793,9 +3835,11 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
                 just_matured = true;
             }
         } else if site.megamorphic {
+            super::super::p1::record_site_reject(base, offset as usize, "megamorphic");
             return;
         } else if site.entries.len() >= 4 {
             site.megamorphic = true;
+            super::super::p1::record_site_reject(base, offset as usize, "megamorphic");
             return;
         } else {
             let plan = analyze_entry(closure, caller_closure, argc, with_receiver, argv_value);
@@ -3815,6 +3859,21 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
                 site.mature = true;
                 just_matured = true;
             }
+            super::super::p1::record_plan_outcome(
+                base,
+                offset as usize,
+                closure_addr,
+                match &plan {
+                    None => Some(super::super::p1::classify_reject(
+                        closure.function_ptr(),
+                        argc,
+                        with_receiver,
+                    )),
+                    Some(plan) if plan.partial => Some("partial_bail".to_string()),
+                    Some(_) => None,
+                },
+                plan.as_ref().is_some_and(|plan| plan.partial),
+            );
             site.entries.push(super::jit_state::InlineEntry {
                 closure: closure_addr,
                 count: 1,
@@ -4105,6 +4164,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_string_method
     let vm = unsafe { &mut *vm };
     let receiver = Value::from_raw_bits(receiver_bits);
     if !receiver.is_string() {
+    super::super::p1::helper(27);
         return 0;
     }
     let cx = vm.cx();
@@ -4282,6 +4342,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_builtin_call(
     let arg0 = *arg0_handle;
     let epoch = vm.jit.code_epoch;
     let rooted_state: Vec<(usize, Handle<Value>)> = if state.is_null() {
+    super::super::p1::helper(28);
         Vec::new()
     } else {
         [0usize, 3, 4, 5, 6, 7]
@@ -5137,6 +5198,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_load_global(
         return 0;
     };
     if cache_index as usize >= caches.len() {
+    super::super::p1::helper(29);
         return 0;
     }
     if let Cache::GlobalProperty(cache) = caches.get(cache_index as usize)
@@ -5170,6 +5232,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_recursive_refill(
     vm.instructions_since_safepoint += u64::from(completed - result.accounted);
     result.accounted = completed;
     if vm.control.requires_poll() {
+    super::super::p1::helper(30);
         let steps = vm.instructions_since_safepoint;
         if vm.safepoint(steps).is_err() {
             return 0;
@@ -5241,6 +5304,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_refill(
     vm.instructions_since_safepoint += u64::from(completed - result.accounted);
     result.accounted = completed;
     if vm.control.requires_poll() {
+    super::super::p1::helper(31);
         let steps = vm.instructions_since_safepoint;
         if let Err(error) = vm.safepoint(steps) {
             result.error = Some(error);
@@ -5335,6 +5399,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_sort(
     result: *mut JitHelperResult,
     state: *mut u64,
 ) -> u32 {
+    super::super::p1::helper(32);
     use super::super::jit::{FusionMethod, JitNamedStoreResume};
     use std::cmp::Ordering;
     // Per-element gather handles plus comparator fallback / writeback
@@ -5691,6 +5756,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_map_set_for
     result: *mut JitHelperResult,
     state: *mut u64,
 ) -> u32 {
+    super::super::p1::helper(33);
     use super::super::jit::{FusionMethod, JitNamedStoreResume};
     use crate::runtime::intrinsics::{map_object::MapObject, set_object::SetObject};
     // Entry key/value handles plus callback fallback handles: all
@@ -6246,6 +6312,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_call_bytecode(
     result: *mut JitHelperResult,
     resume: super::super::jit::JitNamedStoreResume,
 ) -> u32 {
+    super::super::p1::helper(34);
     use super::super::{
         instruction::decode_width_and_opcode_at_index, jit::JitExitKind, width::WidthEnum,
     };
@@ -6657,6 +6724,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_try_iterator_next(
     source_offsets: u64,
     site: u64,
 ) -> u32 {
+    super::super::p1::helper(35);
     use crate::runtime::{
         HeapItemKind,
         intrinsics::{
@@ -6902,6 +6970,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_map_set_call(
     offsets1: u64,
     offsets2: u64,
 ) -> u32 {
+    super::super::p1::helper(36);
     let vm = unsafe { &mut *vm };
     let fp = vm.fp() as *mut u8;
     let read = |offset: u64| unsafe {
@@ -7538,6 +7607,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_string_literal_cal
     offsets1: u64,
     offsets2: u64,
 ) -> u32 {
+    super::super::p1::helper(37);
     let vm = unsafe { &mut *vm };
     let fp = vm.fp() as *mut u8;
     let read = |offset: u64| unsafe { *(fp.offset(offset as u32 as i32 as isize) as *const Value) };
@@ -8170,6 +8240,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_regexp_call(
     offsets1: u64,
     offsets2: u64,
 ) -> u32 {
+    super::super::p1::helper(38);
     let _scope =
         JitHelperHandleScope::new(unsafe { &*vm }.cx(), std::ptr::null_mut());
     let vm = unsafe { &mut *vm };
@@ -8613,6 +8684,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_number_call(
     offsets1: u64,
     offsets2: u64,
 ) -> u32 {
+    super::super::p1::helper(39);
     let _scope =
         JitHelperHandleScope::new(unsafe { &*vm }.cx(), std::ptr::null_mut());
     let vm = unsafe { &mut *vm };
@@ -9218,6 +9290,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_split_join_call(
     offsets1: u64,
     offsets2: u64,
 ) -> u32 {
+    super::super::p1::helper(40);
     let vm = unsafe { &mut *vm };
     let fp = vm.fp() as *mut u8;
     let read = |offset: u64| unsafe { *(fp.offset(offset as u32 as i32 as isize) as *const Value) };
@@ -9661,6 +9734,7 @@ unsafe extern "win64" fn jit_call_with_receiver<const STATS: bool>(
     result: *mut JitHelperResult,
     resume: super::super::jit::JitNamedStoreResume,
 ) -> u32 {
+    super::super::p1::helper(41);
     use super::super::{
         instruction::decode_width_and_opcode_at_index, jit::JitExitKind, width::WidthEnum,
     };
@@ -9756,6 +9830,11 @@ impl VM {
     /// Counters for the experimental JIT, including actual native entries.
     pub fn jit_stats(&self) -> super::super::jit::JitStats {
         self.jit.stats
+    }
+
+    /// P1 diagnostic: native chained returns this run.
+    pub fn jit_chain_returns(&self) -> u64 {
+        self.jit.chain_returns
     }
 
     pub fn jit_backoff_stats(&self) -> super::super::jit::JitBackoffStats {
@@ -10143,6 +10222,7 @@ impl VM {
                             }
                         }
                         if total >= 32 && boundary * 2 > total {
+                            super::super::p1::record_density_reject();
                             self.jit.reject_entry(bytes, offset, is_function);
                             return None;
                         }
@@ -10558,6 +10638,7 @@ impl VM {
     ) -> Option<EvalResult<JitDispatchOutcome>> {
         use super::super::jit::{JitExitControl, JitExitKind};
         let decoded = super::super::jit::decode_jit_exit(result, helper_result.segment.budget);
+        super::super::p1::chain_segment_exit(decoded.kind as u32, helper_result.chain_depth);
         if let Some(completed) = decoded.completed {
             helper_result.account(self, completed);
         }

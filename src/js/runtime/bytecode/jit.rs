@@ -597,6 +597,26 @@ impl Backoff {
                 // representative of release segment cost, so
                 // trials never demote (or lift) there; the
                 // window still runs and re-trials.
+                super::p1::record_trial_verdict(
+                    if work_per_entry < 2
+                        || native_per_bytecode > model.saturating_mul(5) / 4
+                        || (self.trial_short
+                            && native_per_bytecode.saturating_mul(10)
+                                >= model.saturating_mul(9))
+                    {
+                        "demoted"
+                    } else if native_per_bytecode.saturating_mul(10)
+                        < model.saturating_mul(9)
+                    {
+                        "promoted"
+                    } else {
+                        "neutral"
+                    },
+                    native_per_bytecode,
+                    model,
+                    work_per_entry,
+                    self.trial_short,
+                );
                 if cfg!(all(debug_assertions, not(test))) {
                     self.phase = TrialPhase::Normal;
                     self.entries_since_trial = 0;
@@ -8245,6 +8265,13 @@ mod x64 {
             CLOSURE_FUNCTION_OFFSET, FUNCTION_NUM_REGISTERS_OFFSET,
         };
         let ordinary = ops.new_dynamic_label();
+        // P1: count native chained returns (emitted only when the
+        // process opted in; zero cost otherwise).
+        let p1_returns_off = if crate::runtime::bytecode::p1::enabled() {
+            Some(jit_bridge::chain_returns_offset())
+        } else {
+            None
+        };
         let depth_off = std::mem::offset_of!(JitHelperResult, chain_depth) as i32;
         let last_slot_off = std::mem::offset_of!(JitHelperResult, chain_last_slot) as i32;
         let code_id_off = std::mem::offset_of!(JitHelperResult, code_id) as i32;
@@ -8257,7 +8284,11 @@ mod x64 {
         let result_ready = ops.new_dynamic_label();
         let use_receiver = ops.new_dynamic_label();
         dynasm!(ops
-            ; cmp DWORD [r13+depth_off], 0 ; je =>ordinary
+            ; cmp DWORD [r13+depth_off], 0 ; je =>ordinary);
+        if let Some(p1_returns_off) = p1_returns_off {
+            dynasm!(ops ; inc QWORD [r12+p1_returns_off]);
+        }
+        dynasm!(ops
             ; mov rax, QWORD [rcx+ret_off]
             ; test BYTE [rsp+15], BYTE -128 ; jz =>result_ready
             ; mov r8, rax ; shr r8, BYTE 48
@@ -15336,6 +15367,16 @@ mod x64 {
                 code.has_plans = !inline_plans.is_empty() || !fusion_plans.is_empty();
                 code
             });
+        if result.is_some() {
+            crate::runtime::bytecode::p1::record_compile(
+                id,
+                crate::runtime::bytecode::p1::features_of(
+                    function,
+                    is_function,
+                    (inline_plans.len() + fusion_plans.len()) as u32,
+                ),
+            );
+        }
         if result.is_some()
             && let Some(cached) = &cache_store
         {

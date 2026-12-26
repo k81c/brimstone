@@ -510,6 +510,9 @@ pub(super) struct JitState {
     /// into backoff_stats by the accessor.
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) chain_calls: u64,
+    /// P1: native chained returns (generated-code increment,
+    /// emitted only when BRIMSTONE_JIT_P1 is set).
+    pub(super) chain_returns: u64,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) link_call_cache: Option<LinkTransition>,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -652,6 +655,7 @@ impl JitState {
             active_segments: 0,
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             chain_calls: 0,
+            chain_returns: 0,
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             link_call_cache: None,
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]

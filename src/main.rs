@@ -70,6 +70,17 @@ fn main() {
     cx.execute_then_drop(|cx| {
         let result = evaluate(cx, &args);
 
+        if brimstone_core::runtime::bytecode::p1::enabled() {
+            let mut cx = cx;
+            let stats = cx.vm().jit_backoff_stats();
+            brimstone_core::runtime::bytecode::p1::dump(
+                stats.chain_calls,
+                cx.vm().jit_chain_returns(),
+                stats.return_vm_entries,
+                stats.return_jit_entries,
+            );
+        }
+
         if args.jit_stats {
             let mut cx = cx;
             eprintln!("{:?}", cx.vm().jit_stats());
