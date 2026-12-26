@@ -6023,6 +6023,25 @@ unsafe extern "win64" fn jit_call_with_receiver<const STATS: bool>(
 }
 
 impl VM {
+    /// Hook of the RegExp matcher. None is to run the matcher itself.
+    #[inline]
+    pub(in crate::runtime) fn try_native_regexp(
+        &mut self,
+        regexp: HeapPtr<crate::runtime::regexp::compiled_regexp::CompiledRegExp>,
+        text: HeapPtr<crate::runtime::string_value::FlatString>,
+        start: u32,
+        search: crate::runtime::regexp::matcher::MatchSearch,
+    ) -> Option<Option<crate::runtime::regexp::matcher::Match>> {
+        #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+        if self.cx().options.jit {
+            return regexp_native::try_run(self.cx(), regexp, text, start, search);
+        }
+        let _ = (regexp, text, start, search);
+        None
+    }
+}
+
+impl VM {
     /// Counters for the experimental JIT, including actual native entries.
     pub fn jit_stats(&self) -> super::super::jit::JitStats {
         self.jit.stats

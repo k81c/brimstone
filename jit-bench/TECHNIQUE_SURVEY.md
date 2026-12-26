@@ -141,7 +141,7 @@ WeakRef や FinalizationRegistry の回収も遅れ得るので、embed API の�
 | 済 | `f.call` / `f.apply` を inline plan に渡す | A(上流改変 0 行) | 対 interp で約 20x(小さい関数)。大きい関数・`arguments` は従来どおり | 両ブランチに実装済み(2026-12-26、integrated は 028f898)。詳細は NOTES |
 | 済(getter) | getter を inline plan で展開。setter は未対応 | A(上流改変 0 行) | 対 interp で約 13〜20x(小さい getter) | 両ブランチに実装済み(2026-12-26、integrated は 028f898)。詳細は NOTES |
 | 済 | private field (`#x`) と `instanceof` | A(上流改変 0 行) | 対 interp で private 約 7〜20x、`instanceof` 約 7x | 中 | 実装済み(2026-12-26、jit/perf のみ)。private setter とコンストラクタでの field 定義は未対応。詳細は NOTES |
-| 済 | RegExp JIT(bytecode からの直接生成) | A(上流改変 0 行) | 修正前 JIT 比で約 1.2〜5.6x、専用ベンチの命令数 −50% | 長い文字列・反復ほど効く | 実装済み(2026-12-26、jit/perf のみ)。split・matchAll・関数での replace は未対応。詳細は NOTES |
+| 済 | RegExp JIT(bytecode からの直接生成) | A(`matcher.rs` に呼び出し口 5 行) | 修正前 JIT 比で約 1.2〜5.6x、専用ベンチの命令数 −50% | 長い文字列・反復ほど効く | 実装済み(2026-12-26、jit/perf のみ)。split・matchAll・関数での replace にも効く。詳細は NOTES |
 | 7 | ループピーリング(1 周目を複製し、型事実を 2 周目以降へ渡す) | A | — | 中。レジスタキャッシュの入口 guard で救えない polymorphic ループ向け | LuaJIT は guard が多い言語では LICM より複製+冗長除去が有効とする [L1] |
 | 8 | 版数上限つき BBV(合流点で事実を捨てず、2〜3 版まで複製) | A | — | 中。現在の facts は合流点で消える | 上限 5 版で型検査を 71% 削減、最大 50% 高速化〔文献〕[B1] |
 | 9 | callee 入口・戻り先の型特殊化 | A(chain call 前提) | — | 中。inline できない呼び出しに効く | 型検査 94.3% 削減、平均 14.5% 高速化、コード +2.2%〔文献〕[B2] |

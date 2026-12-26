@@ -11,15 +11,15 @@ use crate::{
     common::{string::StringWidth, unicode::is_newline},
     parser::lexer_stream::{HeapOneByteLexerStream, HeapTwoByteCodeUnitLexerStream},
     runtime::{
-        Context, EvalResult, Handle, HeapPtr,
+        Context, HeapPtr,
         execution_control::ExecutionControl,
         regexp::{
             compiled_regexp::CompiledRegExp,
             lexer_stream::RegExpLexerStream,
             match_start_filter::MatchStartKind,
-            matcher::{self, Capture, Match, MatchSearch},
+            matcher::{Capture, Match, MatchSearch},
         },
-        string_value::StringValue,
+        string_value::FlatString,
     },
 };
 
@@ -344,33 +344,26 @@ fn run_native(
     }
 }
 
-/// `matcher::run_matcher` with native code where there is some.
-pub(super) fn run_matcher(
+/// Match with native code where there is some. None is to use the
+/// interpreter's matcher.
+pub(super) fn try_run(
     cx: Context,
-    regexp: Handle<CompiledRegExp>,
-    text: Handle<StringValue>,
+    regexp: HeapPtr<CompiledRegExp>,
+    text: HeapPtr<FlatString>,
     start: u32,
     search: MatchSearch,
-) -> EvalResult<Option<Match>> {
-    // May allocate, nothing after this does.
-    let flat = text.flatten()?;
-    let two_byte = flat.width() == StringWidth::TwoByte;
-    let remaining = flat.len().saturating_sub(start) as usize;
+) -> Option<Option<Match>> {
+    let two_byte = text.width() == StringWidth::TwoByte;
+    let remaining = text.len().saturating_sub(start) as usize;
     let mut vm_cx = cx;
-    let code = vm_cx.vm().jit.regexp_programs.code(*regexp, two_byte, remaining);
-    if let Some(code) = code {
-        let result = if two_byte {
-            let units = flat.as_two_byte_slice();
-            let lexer = HeapTwoByteCodeUnitLexerStream::new(units, None);
-            run_native(cx, &code, *regexp, lexer, units.as_ptr().cast(), start, search)
-        } else {
-            let units = flat.as_one_byte_slice();
-            let lexer = HeapOneByteLexerStream::new(units);
-            run_native(cx, &code, *regexp, lexer, units.as_ptr(), start, search)
-        };
-        if let Some(result) = result {
-            return Ok(result);
-        }
+    let code = vm_cx.vm().jit.regexp_programs.code(regexp, two_byte, remaining)?;
+    if two_byte {
+        let units = text.as_two_byte_slice();
+        let lexer = HeapTwoByteCodeUnitLexerStream::new(units, None);
+        run_native(cx, &code, regexp, lexer, units.as_ptr().cast(), start, search)
+    } else {
+        let units = text.as_one_byte_slice();
+        let lexer = HeapOneByteLexerStream::new(units);
+        run_native(cx, &code, regexp, lexer, units.as_ptr(), start, search)
     }
-    matcher::run_matcher(cx, regexp, text, start, search)
 }

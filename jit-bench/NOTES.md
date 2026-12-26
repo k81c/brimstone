@@ -1397,21 +1397,24 @@ vm/jit_bridge/regexp_native.rs decides when, runs it and falls back.
 - The backtrack stack reserves 4 MB of address space on first use and keeps
   the pages it touched.
 
-Coverage: only calls that already took the JIT's RegExp path: exec, test,
-match, search, and replace/replaceAll with a string without $. split,
-matchAll, replace with a function, and calls from interpreted code still use
-the interpreter's matcher. Covering them needs a hook in
-regexp/matcher.rs::run_matcher, which is shared with upstream.
+Coverage: every match, through a hook in regexp/matcher.rs::run_matcher (one
+if statement and a `mut`, the only upstream file changed; it does nothing
+without --jit). split, matchAll, replace with a function or $ patterns, and
+interpreted callers use it too.
 
 Numbers (micro/regexp_native.js with 4 times the iterations, best of 9, ms;
 interp / before / after / Node 22): test_date 27/29/14/5, exec_date
 57/53/45/13, email 109/106/19/27, ip 41/36/12/3, match_words 47/34/21/10,
 match_dates 21/16/9/5, replace_ws 85/41/23/13, tokenize 19/20/15/3, sticky
-15/15/9/2, look 23/24/8/6; not covered: replace_fn 15/16/17/4, split
-5/6/7/2. Building the results is now most of what is left in exec_date.
+15/15/9/2, look 23/24/8/6. With the hook (micro/regexp_generic.js, best of 9):
+split(/;\s*/) 8/6/5/3, split(/\s+/) 36/37/24/10, matchAll 30/32/21/6, replace
+with a function 17/17/15/6, with $ patterns 24/27/17/4. Building the results is now most of what is left in exec_date.
 Instruction counts: micro/regexp_native.js -50%, bench.js -0.2%, realworld.js
--2.6%.
+-2.6%. The hook build shows +0.5% and +0.8% against the build before it, but
+that is in unrelated collection code that the compiler inlined differently;
+the RegExp functions account for 0.02%.
 Tests: core 31/31, integration 153 passed with the same two snapshot failures
-as before. 72,000 random patterns gave the same results as Node 22.
+as before. 48,000 random patterns, and 24,000 more with split, matchAll and
+replace with a function, gave the same results as Node 22.
 micro/regexp_native_correct.js compares cold and hot runs. Windows msvc
 type-check passes (runtime unverified).

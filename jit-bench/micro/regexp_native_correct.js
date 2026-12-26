@@ -8,6 +8,8 @@ function run(re, s) {
   const step = f => { re.lastIndex = 0; try { out.push(f()); } catch (e) { out.push(e.name); } out.push(re.lastIndex); };
   step(() => { const m = re.exec(s); return m && [m.index, ...m]; }); step(() => re.test(s)); step(() => s.search(re));
   step(() => s.match(re)); step(() => s.replace(re, "<x>"));
+  step(() => s.split(re)); step(() => s.replace(re, "[$&$1]")); step(() => s.replace(re, (...a) => a.slice(0, -1).join("|")));
+  step(() => re.global ? Array.from(s.matchAll(re), m => [m.index, ...m]) : 0);
   return JSON.stringify(out);
 }
 function same(re, s, name) {
