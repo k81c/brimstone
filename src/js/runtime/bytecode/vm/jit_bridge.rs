@@ -40,6 +40,8 @@ use self::{
 };
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+use super::super::jit::PlanVia;
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 use crate::runtime::intrinsics::rust_runtime::RuntimeFunction;
 
 /// Handle scope for one generated-code helper invocation.
@@ -1069,6 +1071,57 @@ unsafe extern "win64" fn jit_load_global(vm: *mut VM, dest: i32, packed: u64, _:
     0
 }
 
+/// Record a getter found by a named read as an inline candidate, and cache
+/// where its accessor lives for the generated guard. The read itself still
+/// goes to the interpreter.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn record_getter(
+    vm: &mut VM,
+    packed: u64,
+    receiver: Value,
+    getter: HeapPtr<ObjectValue>,
+    entry: Option<GetNamedPropertyCache>,
+) {
+    let code_id = packed >> 40;
+    let pc = (packed >> 20) & 0xf_ffff;
+    if code_id == 0xff_ffff || vm.cx().options.jit_read_tier.is_some() || !receiver.is_object() {
+        return;
+    }
+    let Some(getter) = getter
+        .as_opt::<ClosureObject>()
+        .filter(|getter| getter.function_ptr().runtime_function_id().is_none())
+    else {
+        return;
+    };
+    let (shape, proto, guard, location) = match entry {
+        Some(GetNamedPropertyCache::Own { shape, location, is_accessor: true }) => {
+            (shape, 0, 0, location)
+        }
+        Some(GetNamedPropertyCache::Proto {
+            shape, guard, proto, location, is_accessor: true
+        }) => (shape, proto.as_ptr().addr(), guard.inner_ptr(), location),
+        _ => return,
+    };
+    let location = match location {
+        CachedPropertyLocation::Inline { byte_offset } => u32::from(byte_offset),
+        CachedPropertyLocation::External { byte_offset } => u32::from(byte_offset) | (1 << 16),
+    };
+    record_inline_site(vm, pc as u32, code_id, getter, Some(receiver), &[], PlanVia::Getter);
+    // Only a site with a plan reads the entry.
+    let base = vm.stack_frame().closure().function_ptr().bytecode().as_ptr().addr();
+    if vm.jit.inline_sites.get(&(base, pc as usize)).is_some_and(|site| site.plan.is_some()) {
+        let slot = super::jit_state::ic_slot(code_id, pc as usize);
+        vm.jit.ic_table[slot] = super::jit_state::IcEntry {
+            key: super::super::jit::GETTER_IC_KEY | (code_id << 32) | pc,
+            shape: shape.as_ptr().addr(),
+            proto,
+            guard,
+            location,
+            _pad: 0,
+        };
+    }
+}
+
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 unsafe extern "win64" fn jit_get_named_property<
     const STATS: bool,
@@ -1180,9 +1233,13 @@ unsafe extern "win64" fn jit_get_named_property<
             }
             Some(value)
         } else if !STATS
-            && let Some((GetNamedPropertyCacheResult::Accessor(getter), _)) = result
+            && let Some((GetNamedPropertyCacheResult::Accessor(getter), entry)) = result
         {
-            typed_array::try_length_getter(receiver, getter)
+            let length = typed_array::try_length_getter(receiver, getter);
+            if length.is_none() {
+                record_getter(vm, packed, receiver, getter, entry);
+            }
+            length
         } else {
             None
         }
@@ -2894,6 +2951,8 @@ fn fusion_plan_for(
 enum BuiltinFastPath {
     None,
     Fusion,
+    /// Function.prototype.call and apply, whose target may be inlined.
+    Reflective,
     CharCodeAt,
     ArrayPush,
     ArrayPop,
@@ -2930,6 +2989,10 @@ impl BuiltinFastPath {
                     MapPrototype_for_each,
                     SetPrototype_for_each,
                 ],
+            ),
+            (
+                Self::Reflective,
+                &[FunctionPrototype_call_intrinsic, FunctionPrototype_apply],
             ),
             (Self::CharCodeAt, &[StringPrototype_char_code_at]),
             (Self::ArrayPush, &[ArrayPrototype_push]),
@@ -3044,6 +3107,10 @@ fn record_call_site<W: Width>(
     let builtin = match closure.function_ptr().runtime_function_id() {
         Some(id) => match BuiltinFastPath::for_id(id) {
             BuiltinFastPath::Fusion => BuiltinFastPath::Fusion,
+            BuiltinFastPath::Reflective => {
+                record_reflective_call(vm, offset, instr, code_id, callee);
+                return BuiltinFastPath::Reflective;
+            }
             // Other runtime functions have no bytecode to inline or fuse.
             path => return path,
         },
@@ -3060,9 +3127,62 @@ fn record_call_site<W: Width>(
         } else {
             vm.get_args_rev_slice(argv, argc)
         };
-        record_inline_site(vm, offset, code_id, closure, receiver, args_rev);
+        record_inline_site(vm, offset, code_id, closure, receiver, args_rev, PlanVia::Direct);
     }
     builtin
+}
+
+/// Record `f.call(this, ...args)` or `f.apply(this, array)` as a call of `f`,
+/// so that a small `f` is inlined without the nested call the builtin makes.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn record_reflective_call<W: Width>(
+    vm: &mut VM,
+    offset: u32,
+    instr: &impl GenericCallInstruction<W>,
+    code_id: u64,
+    callee: Value,
+) {
+    use crate::runtime::intrinsics::rust_runtime::is_builtin_function;
+    let GenericCallArgs::Stack { argv, argc } = instr.args() else { return };
+    let argc_value = argc.value().to_usize();
+    if vm.jit.stats_enabled
+        || vm.cx().options.jit_read_tier.is_some()
+        || !(1..=8).contains(&argc_value)
+    {
+        return;
+    }
+    let Some(target) = instr
+        .receiver()
+        .and_then(|reg| vm.read_register(reg).as_opt::<ClosureObject>())
+        .filter(|target| target.function_ptr().runtime_function_id().is_none())
+    else {
+        return;
+    };
+    let args_rev = vm.get_args_rev_slice(argv, argc);
+    // Arguments are stored last to first.
+    let (rest_rev, this) = (&args_rev[..argc_value - 1], args_rev[argc_value - 1]);
+    if is_builtin_function(callee, RuntimeFunction::FunctionPrototype_call_intrinsic, None) {
+        let via = PlanVia::Call(callee.as_raw_bits());
+        record_inline_site(vm, offset, code_id, target, Some(this), rest_rev, via);
+    } else if let [array] = rest_rev
+        && array.is_pointer()
+        && array.as_pointer().shape().kind() == HeapItemKind::ArrayObject
+        && let Some(elements) = array.as_object().array_properties().as_dense_opt()
+        && elements.len() as usize <= super::super::jit::MAX_APPLY_ARGS
+    {
+        let len = elements.len();
+        let mut args_rev = [Value::undefined(); super::super::jit::MAX_APPLY_ARGS];
+        for index in 0..len {
+            let element = elements.get_unchecked(index);
+            if element.is_empty() {
+                return;
+            }
+            args_rev[(len - 1 - index) as usize] = element;
+        }
+        let via = PlanVia::Apply { apply: callee.as_raw_bits(), len };
+        let args_rev = &args_rev[..len as usize];
+        record_inline_site(vm, offset, code_id, target, Some(this), args_rev, via);
+    }
 }
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -3073,6 +3193,7 @@ fn record_inline_site(
     closure: HeapPtr<ClosureObject>,
     receiver: Option<Value>,
     args_rev: &[Value],
+    via: PlanVia,
 ) {
     let base = vm.stack_frame().closure().function_ptr().bytecode().as_ptr().addr();
     let with_receiver = receiver.is_some();
@@ -3158,9 +3279,21 @@ fn record_inline_site(
             }
         }
     }
+    let analyze = || {
+        super::super::jit::analyze_inline(closure, argc, with_receiver)
+            // Recursive plans rebuild the frame slots of a direct call.
+            .filter(|plan| via == PlanVia::Direct || !plan.has_recursive_call)
+            .map(|mut plan| {
+                plan.via = via;
+                std::rc::Rc::new(plan)
+            })
+    };
     let mut just_matured = false;
     match vm.jit.inline_sites.get_mut(&key) {
-        Some(site) if site.closure == closure_addr => {
+        Some(site)
+            if site.closure == closure_addr
+                && site.plan.as_ref().is_none_or(|plan| plan.via == via) =>
+        {
             site.count = site.count.saturating_add(1);
             if site.mature
                 && site
@@ -3197,15 +3330,13 @@ fn record_inline_site(
             site.closure = closure_addr;
             site.count = 1;
             site.guard_misses = 0;
-            site.plan = super::super::jit::analyze_inline(closure, argc, with_receiver)
-                .map(std::rc::Rc::new);
+            site.plan = analyze();
         }
         None => {
             if vm.jit.inline_sites.len() >= 128 {
                 return;
             }
-            let plan = super::super::jit::analyze_inline(closure, argc, with_receiver)
-                .map(std::rc::Rc::new);
+            let plan = analyze();
             vm.jit.inline_sites.insert(
                 key,
                 super::jit_state::InlineSite {
@@ -3239,6 +3370,14 @@ fn record_inline_site(
         return;
     }
     let Some(plan) = &site.plan else { return };
+    if plan.via != via {
+        return;
+    }
+    let patch_key = if via == PlanVia::Getter {
+        offset as usize | super::super::jit::GETTER_PATCH_KEY
+    } else {
+        offset as usize
+    };
     // Patch arg-prop shape/disp guards from the argument
     // objects (own data property, inline location only).
     if !plan.arg_prop_names.is_empty() {
@@ -3270,7 +3409,7 @@ fn record_inline_site(
                 };
                 vm.jit.code.patch_guard_key(
                     code_id,
-                    offset as usize + ((prop + 1) << 32),
+                    patch_key + ((prop + 1) << 32),
                     shape.as_ptr().addr(),
                     disp,
                 );
@@ -3314,14 +3453,14 @@ fn record_inline_site(
     for (prop, &disp) in disps.iter().enumerate().take(plan.this_prop_names.len()) {
         vm.jit.code.patch_guard_key(
             code_id,
-            offset as usize + ((prop + 1) << 40),
+            patch_key + ((prop + 1) << 40),
             shape.as_ptr().addr(),
             disp,
         );
     }
     vm.jit
         .code
-        .patch_guard(code_id, offset as usize, shape.as_ptr().addr(), 0);
+        .patch_guard(code_id, patch_key, shape.as_ptr().addr(), 0);
 }
 
 
@@ -5449,6 +5588,7 @@ unsafe fn jit_execute_call_bytecode<W: Width>(
             let handled = match builtin {
                 BuiltinFastPath::None
                 | BuiltinFastPath::Fusion
+                | BuiltinFastPath::Reflective
                 | BuiltinFastPath::NumberGlobal => false,
                 BuiltinFastPath::CharCodeAt => jit_try_char_code_at(vm, &instr, code_id, pc),
                 BuiltinFastPath::ArrayPush => jit_try_array_push(vm, &instr, code_id, pc),

@@ -1918,7 +1918,33 @@ mod x64 {
     pub const PLAN_BUILTIN_TO_STRING_NOARG: u32 = 27;
     pub const PLAN_BUILTIN_POP: u32 = 28;
 
+    /// How a site reaches the function its plan expands.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum PlanVia {
+        /// The site calls the function.
+        Direct,
+        /// `f.call(this, ...args)`. Holds the value bits of
+        /// Function.prototype.call.
+        Call(u64),
+        /// `f.apply(this, array)` with a dense array of `len` elements. Holds
+        /// the value bits of Function.prototype.apply.
+        Apply { apply: u64, len: u32 },
+        /// A named property read that finds the function as a getter.
+        Getter,
+    }
+
+    /// Longest array that `f.apply(this, array)` expands.
+    pub const MAX_APPLY_ARGS: usize = 4;
+
+    /// Marks patch keys of a getter plan, whose site also has a guard of its
+    /// own under the plain pc.
+    pub const GETTER_PATCH_KEY: usize = 1 << 56;
+    /// Marks the cache entry of a getter, so that the property read walk of
+    /// the same site cannot take it for a data property.
+    pub const GETTER_IC_KEY: u64 = 1 << 63;
+
     pub struct InlinePlan {
+        pub via: PlanVia,
         /// BytecodeFunction address guard: distinct closures of the
     /// same function (e.g. recreated per outer call) all inline;
     /// scope is loaded from the actual closure at runtime.
@@ -2067,7 +2093,7 @@ mod x64 {
             plan,
             0,
             InlineAddr::Frame(32),
-            0,
+            InlineAddr::Frame(0),
             Some(InlineAddr::Frame(24)),
             InlineAddr::Frame(16),
             success,
@@ -2124,7 +2150,7 @@ mod x64 {
             plan,
             0,
             InlineAddr::Frame(40),
-            0,
+            InlineAddr::Frame(0),
             Some(InlineAddr::Frame(32)),
             InlineAddr::Frame(24),
             success,
@@ -3399,6 +3425,7 @@ mod x64 {
             _ => false,
         });
         Some(InlinePlan {
+            via: PlanVia::Direct,
             function: closure.function_ptr().as_ptr().addr(),
             instrs,
             // Spill layout: locals, missing-arg writes
@@ -3432,7 +3459,7 @@ mod x64 {
         plan: &InlinePlan,
         pc: usize,
         dest_off: InlineAddr,
-        function_off: i32,
+        function_off: InlineAddr,
         receiver_off: Option<InlineAddr>,
         argv_off: InlineAddr,
         successor: dynasmrt::DynamicLabel,
@@ -3468,8 +3495,12 @@ mod x64 {
         let entry_label = ops.new_dynamic_label();
         let after_label = ops.new_dynamic_label();
         let (frame_lo, frame_hi) = if recursive {
-            match (dest_off, argv_off) {
-                (InlineAddr::Frame(dest), InlineAddr::Frame(argv)) => {
+            match (dest_off, argv_off, function_off) {
+                (
+                    InlineAddr::Frame(dest),
+                    InlineAddr::Frame(argv),
+                    InlineAddr::Frame(function_off),
+                ) => {
                     let lo = function_off.min(argv - 8).min(dest);
                     let hi = (function_off + 8).max(argv + 8).max(dest + 8);
                     (lo, hi)
@@ -3482,7 +3513,8 @@ mod x64 {
         if recursive
             && (vm_off.is_none()
                 || matches!(dest_off, InlineAddr::Stack(_))
-                || matches!(argv_off, InlineAddr::Stack(_)))
+                || matches!(argv_off, InlineAddr::Stack(_))
+                || matches!(function_off, InlineAddr::Stack(_)))
         {
             // No segment budget/refill contract (stub/fusion
             // drivers exclude recursive plans at recording;
@@ -3501,12 +3533,33 @@ mod x64 {
         // The function slot must hold a pointer; a non-pointer
         // would fault on the load, so tag-check first.
         let function = plan.function as i64;
+        match function_off {
+            InlineAddr::Frame(off) => dynasm!(ops ; mov rax, QWORD [rcx+off]),
+            InlineAddr::Stack(off) => dynasm!(ops ; mov rax, QWORD [rsp+off]),
+        }
         dynasm!(ops
-            ; mov rax, QWORD [rcx+function_off]
             ; mov r9, rax ; shr r9, BYTE 48 ; test r9d, r9d ; jnz =>miss
             ; mov r9, QWORD [rax+32]
             ; mov r10, QWORD function
             ; cmp r9, r10 ; jne =>miss);
+        // A sloppy function sees a primitive receiver converted to an object
+        // and a nullish one replaced, which only the ordinary call does. Plans
+        // with this-props check the shape of an object below.
+        if plan.uses_this
+            && !plan.is_strict
+            && plan.this_prop_names.is_empty()
+            && let Some(receiver_off) = receiver_off
+        {
+            let shape_kind = crate::runtime::HeapItemKind::Shape as i8;
+            match receiver_off {
+                InlineAddr::Frame(off) => dynasm!(ops ; mov r9, QWORD [rcx+off]),
+                InlineAddr::Stack(off) => dynasm!(ops ; mov r9, QWORD [rsp+off]),
+            }
+            dynasm!(ops
+                ; mov r10, r9 ; shr r10, BYTE 48 ; test r10d, r10d ; jnz =>miss
+                ; mov r9, QWORD [r9]
+                ; cmp BYTE [r9+16], shape_kind ; jae =>miss);
+        }
         if plan.uses_scope {
             dynasm!(ops ; mov r11, QWORD [rax+40]);
         }
@@ -3587,9 +3640,10 @@ mod x64 {
                             }
                         }
                     }
-                    InlineLoc::Func => {
-                        dynasm!(ops ; mov $reg, QWORD [rcx+function_off]);
-                    }
+                    InlineLoc::Func => match function_off {
+                        InlineAddr::Frame(off) => dynasm!(ops ; mov $reg, QWORD [rcx+off]),
+                        InlineAddr::Stack(off) => dynasm!(ops ; mov $reg, QWORD [rsp+off]),
+                    },
                     InlineLoc::Const(bits) => {
                         dynasm!(ops ; mov $reg, QWORD bits);
                     }
@@ -4603,7 +4657,10 @@ mod x64 {
                     if known_double.contains(&arg1) {
                         canonicalize_reg!(r10);
                     }
-                    let fn_buf = function_off - frame_lo;
+                    let fn_buf = match function_off {
+                        InlineAddr::Frame(off) => off - frame_lo,
+                        InlineAddr::Stack(_) => 0,
+                    };
                     let argv_buf = match argv_off {
                         InlineAddr::Frame(base) => base - frame_lo,
                         InlineAddr::Stack(_) => 0,
@@ -4697,6 +4754,153 @@ mod x64 {
                 ; jmp rax);
         }
         dynasm!(ops ; =>after_label);
+    }
+
+    /// Bytes an inline plan reserves below its entry RSP. Stack addresses
+    /// passed to `emit_inline_plan` are relative to the RSP after that.
+    fn plan_spill_size(plan: &InlinePlan) -> i32 {
+        ((plan.num_spill * 8 + 15) / 16 * 16) as i32
+    }
+
+    /// Emit the plan of a call site. A miss falls through to the ordinary
+    /// call emission.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_call_site_plan(
+        ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>,
+        plan: &InlinePlan,
+        pc: usize,
+        dest: i32,
+        function: i32,
+        receiver: Option<i32>,
+        argv: i32,
+        successor: dynasmrt::DynamicLabel,
+        patch_sites: &mut Vec<(usize, u32, u32, u32, u32, u32)>,
+    ) {
+        let after = ops.new_dynamic_label();
+        // Reflective calls: check the callee, then expand the function that
+        // sits in the receiver slot. The first argument is its receiver.
+        let guard_bits = match plan.via {
+            PlanVia::Direct => None,
+            PlanVia::Call(bits) | PlanVia::Apply { apply: bits, .. } => Some(bits as i64),
+            // Getter plans belong to property reads.
+            PlanVia::Getter => return,
+        };
+        if let Some(bits) = guard_bits {
+            dynasm!(ops
+                ; mov r10, QWORD bits
+                ; cmp QWORD [rcx+function], r10 ; jne =>after);
+        }
+        let frame = InlineAddr::Frame;
+        match (plan.via, receiver) {
+            (PlanVia::Call(_), Some(target)) => emit_inline_plan(
+                ops, plan, pc, frame(dest), frame(target), Some(frame(argv)),
+                frame(argv - 8), successor, patch_sites, Some(32), None,
+            ),
+            (PlanVia::Apply { len, .. }, Some(target)) => {
+                // Copy the elements to the stack, where the plan reads them
+                // as arguments. Holes read the prototype chain, so they miss.
+                let array_kind = crate::runtime::HeapItemKind::ArrayObject as i8;
+                let dense_kind = crate::runtime::HeapItemKind::DenseArrayProperties as i8;
+                let empty_bits = Value::empty().as_raw_bits() as i64;
+                let size = (len as i32 * 8 + 15) / 16 * 16;
+                let copied = ops.new_dynamic_label();
+                let release = ops.new_dynamic_label();
+                dynasm!(ops
+                    ; mov rax, QWORD [rcx+argv-8]
+                    ; mov r8, rax ; shr r8, BYTE 48 ; test r8d, r8d ; jnz =>after
+                    ; mov r8, QWORD [rax]
+                    ; cmp BYTE [r8+16], array_kind ; jne =>after
+                    ; mov r10, QWORD [rax+16]
+                    ; mov r8, QWORD [r10]
+                    ; cmp BYTE [r8+16], dense_kind ; jne =>after
+                    ; cmp DWORD [r10+8], len as i32 ; jne =>after
+                    ; mov r9, QWORD empty_bits
+                    ; sub rsp, size);
+                for index in 0..len as i32 {
+                    dynasm!(ops
+                        ; mov rax, QWORD [r10+index*8+24]
+                        ; cmp rax, r9 ; je =>release
+                        ; mov QWORD [rsp+index*8], rax);
+                }
+                emit_inline_plan(
+                    ops, plan, pc, frame(dest), frame(target), Some(frame(argv)),
+                    InlineAddr::Stack(plan_spill_size(plan)), copied, patch_sites,
+                    Some(32 + size), None,
+                );
+                dynasm!(ops
+                    ; =>release ; add rsp, size ; jmp =>after
+                    ; =>copied ; add rsp, size ; jmp =>successor);
+            }
+            _ => emit_inline_plan(
+                ops, plan, pc, frame(dest), frame(function), receiver.map(frame),
+                frame(argv), successor, patch_sites, Some(32), None,
+            ),
+        }
+        dynasm!(ops ; =>after);
+    }
+
+    /// Emit a getter plan at a named property read. The cache entry gives the
+    /// place of the accessor for the receiver shape, and the getter is read
+    /// from it on every use. A miss falls through to the ordinary read.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_getter_plan(
+        ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>,
+        plan: &InlinePlan,
+        id: u64,
+        pc: usize,
+        dest: i32,
+        object: i32,
+        successor: dynasmrt::DynamicLabel,
+        patch_sites: &mut Vec<(usize, u32, u32, u32, u32, u32)>,
+    ) {
+        let entry_off = jit_bridge::ic_slot(id, pc) as i32 * 40;
+        let table_off = jit_bridge::ic_table_offset();
+        let key = (GETTER_IC_KEY | (id << 32) | pc as u64) as i64;
+        let true_bits = Value::bool(true).as_raw_bits() as i64;
+        let get_off = std::mem::offset_of!(crate::runtime::accessor::Accessor, get) as i32;
+        let after = ops.new_dynamic_label();
+        let release = ops.new_dynamic_label();
+        dynasm!(ops
+            ; mov rax, QWORD [rcx+object]
+            ; mov r8, rax ; shr r8, BYTE 48 ; test r8d, r8d ; jnz =>after
+            ; mov r8, QWORD [rax]
+            ; mov r9, QWORD [rsp+32] ; mov r9, QWORD [r9+table_off]
+            ; lea r9, [r9+entry_off]
+            ; mov r10, QWORD key
+            ; cmp QWORD [r9], r10 ; jne =>after
+            ; cmp QWORD [r9+8], r8 ; jne =>after
+            ; mov r10, QWORD [r9+24]
+            ; test r10, r10 ; jz >own
+            ; mov r11, QWORD true_bits
+            ; cmp QWORD [r10+8], r11 ; jne =>after
+            ; mov rax, QWORD [r9+16]
+            ; own:
+            ; mov r10d, DWORD [r9+32]
+            ; test r10d, 0x10000 ; jz >inline_slot
+            ; mov rax, QWORD [rax+8]
+            ; inline_slot:
+            ; movzx r10d, r10w
+            ; mov rax, QWORD [rax+r10]
+            ; mov rax, QWORD [rax+get_off]
+            ; test rax, rax ; jz =>after
+            ; sub rsp, 16 ; mov QWORD [rsp], rax);
+        emit_inline_plan(
+            ops,
+            plan,
+            pc | GETTER_PATCH_KEY,
+            InlineAddr::Frame(dest),
+            InlineAddr::Stack(plan_spill_size(plan)),
+            Some(InlineAddr::Frame(object)),
+            InlineAddr::Frame(object),
+            release,
+            patch_sites,
+            Some(32 + 16),
+            None,
+        );
+        dynasm!(ops
+            ; add rsp, 16 ; jmp =>after
+            ; =>release ; add rsp, 16 ; jmp =>successor
+            ; =>after);
     }
 
     /// Emit the callback fusion loop driver at a call site.
@@ -4944,7 +5148,7 @@ mod x64 {
             plan,
             pc,
             InlineAddr::Stack(96 + spill),
-            argv_off,
+            InlineAddr::Frame(argv_off),
             Some(InlineAddr::Stack(88 + spill)),
             InlineAddr::Stack(56 + spill),
             handle,
@@ -6226,6 +6430,13 @@ mod x64 {
         // (getter) could mutate other properties; any helper,
         // store, or call clears it.
         let mut cse_reads: std::collections::HashMap<(i32, usize), i32> = Default::default();
+        let getter_plan = |pc: usize| {
+            inline_plans
+                .iter()
+                .find(|(plan_pc, plan)| *plan_pc == pc && plan.via == PlanVia::Getter)
+                .map(|(_, plan)| plan)
+                .filter(|_| tier.is_none() && !collect_stats && id < 0xff_ffff)
+        };
         // Slots proven to hold a double encoding (or canonical
         // NaN), possibly non-canonical; and slots currently holding
         // a delayed-canonicalization result in emission order.
@@ -6595,6 +6806,15 @@ mod x64 {
                         }
                     } else if instr.opcode() == OpCode::GetNamedProperty {
                         let object = reg(1)?;
+                        if let Some(plan) = getter_plan(pc)
+                            && let Some((_, successor_pc, _)) = instructions.get(index + 1)
+                            && let Some(successor) = labels.get(successor_pc)
+                        {
+                            emit_getter_plan(
+                                &mut ops, plan, id, pc, dest, object, *successor,
+                                &mut patch_sites,
+                            );
+                        }
                         let cache_index = instr.get_raw_operand_unsigned(3);
                         let helper = read_helper as *const () as i64;
                         let read_miss = ops.new_dynamic_label();
@@ -7245,22 +7465,16 @@ mod x64 {
                         // body behind identity/shape/SMI guards, miss
                         // falls through to the ordinary call below.
                         let with_receiver = instr.opcode() == OpCode::CallWithReceiver;
-                        emit_inline_plan(
+                        emit_call_site_plan(
                             &mut ops,
                             plan,
                             pc,
-                            InlineAddr::Frame(reg(0)?),
+                            reg(0)?,
                             reg(1)?,
-                            if with_receiver {
-                                Some(InlineAddr::Frame(reg(2)?))
-                            } else {
-                                None
-                            },
-                            InlineAddr::Frame(reg(if with_receiver { 3 } else { 2 })?),
+                            if with_receiver { Some(reg(2)?) } else { None },
+                            reg(if with_receiver { 3 } else { 2 })?,
                             *successor,
                             &mut patch_sites,
-                            Some(32),
-                            None,
                         );
                     }
                     if instr.opcode() == OpCode::IteratorNext
@@ -9209,8 +9423,10 @@ mod x64 {
                     && instr.opcode() == OpCode::GetNamedProperty
                 {
                     cse_reads.clear();
+                    // A getter runs on every read.
                     if let (Some(dest), Some(object)) = (reg(0), reg(1))
                         && dest != object
+                        && getter_plan(pc).is_none()
                     {
                         cse_reads.insert(
                             (object, instr.get_raw_operand_unsigned(3)),
@@ -10497,6 +10713,7 @@ mod x64 {
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) use x64::{
+    GETTER_IC_KEY, GETTER_PATCH_KEY, MAX_APPLY_ARGS, PlanVia,
     Code, FusionMethod, FusionPlan, InlineInstr, InlinePlan, PLAN_BUILTIN_CHAR_CODE_AT,
     PLAN_BUILTIN_DELETE, PLAN_BUILTIN_HAS, PLAN_BUILTIN_JOIN, PLAN_BUILTIN_JOIN_NOARG,
     PLAN_BUILTIN_MAP_GET, PLAN_BUILTIN_MAP_SET, PLAN_BUILTIN_POP, PLAN_BUILTIN_PUSH,

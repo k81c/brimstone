@@ -8156,3 +8156,23 @@ fn builtin_operations_match_generic_calls() {
         });
     }
 }
+
+#[test]
+fn reflective_calls_and_getters_inline() {
+    // f.call, f.apply and getters expand the target at the site. Covers
+    // sloppy receivers, holes, redefined getters and changing targets.
+    for gc_stress in [false, true] {
+        with_test_context(
+            OptionsBuilder::new()
+                .jit(true)
+                .jit_stats(false)
+                .jit_gc_stress(gc_stress),
+            |cx| {
+                eval_checked(
+                    cx,
+                    include_str!("../../jit-bench/micro/reflective_getter_correct.js"),
+                );
+            },
+        );
+    }
+}

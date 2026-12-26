@@ -17,7 +17,8 @@
    (bench −22%)とインラインプラン拡張が大きい〔記録〕。添付 MATRIX で ■(境界外)とされた
    callee-saved pinning も改変 0 行だった。
 3. **どちらのブランチにもない新規候補**のうち、TypedArray 要素 inline は実装済み。Math/String/Array 組み込みの追加も実装済み。
-   残りは getter・`call`/`apply` の展開、RegExp JIT、ループピーリングの順に有望。
+   小さい関数の `call`/`apply` と getter の展開も
+   jit/perf に実装済み。残りは private field と `instanceof` の IC、RegExp JIT、ループピーリングの順に有望。
 4. **1 ソースから両 tier を作る統合手法**は jit/integrated 向け。最初の一歩は「命令定義の共有生成」(4.2 節)。
 5. IC の読み取り命令を数個削る類の最適化は、もう追わない。文献でも jit/perf の実測でも効果が出ていない(5 節)。
 
@@ -137,8 +138,8 @@ WeakRef や FinalizationRegistry の回収も遅れ得るので、embed API の�
 |---:|---|---|---|---|---|
 | 済 | TypedArray 要素の inline 読み書き、`length` | A(上流改変 0 行) | 対 interp で約 4〜6x、修正前 JIT 比で約 4〜7x。`i < a.length` ループは 95→17ms | 実装済み(2026-12-26、jit/integrated には 650b7c5 で移植)。詳細は NOTES | JSC は typed array 用の IC handler を持つ [W1] |
 | 済 | 組み込みの追加: Math 8 種、`fromCharCode`、String 7 種、Array 4 種(計 20) | A(上流改変 0 行) | 対 interp で約 2〜8x。Array slice のみ約 1.4x | 実装済み(2026-12-26、jit/integrated には 650b7c5 で移植)。詳細は NOTES |
-| 3 | `f.call` / `f.apply` を直接呼び出しとして inline plan に渡す | A | 1.0x (42ms) | 中〜高。通常の小関数なら plan 化で大きく縮む形 | — |
-| 4 | getter/setter を inline plan で展開 | A | 1.0〜1.3x | 中。class 中心のコードに効く | V8/JSC では一般的。JSC は組み込み getter を共通 thunk 化 [W1] |
+| 済 | `f.call` / `f.apply` を inline plan に渡す | A(上流改変 0 行) | 対 interp で約 20x(小さい関数)。大きい関数・`arguments` は従来どおり | 実装済み(2026-12-26、jit/perf のみ)。詳細は NOTES |
+| 済(getter) | getter を inline plan で展開。setter は未対応 | A(上流改変 0 行) | 対 interp で約 13〜20x(小さい getter) | 実装済み(2026-12-26、jit/perf のみ)。詳細は NOTES |
 | 5 | private field (`#x`) と `instanceof` の IC | A | 0.8〜1.0x / 0.8〜1.5x | 中。megamorphic でも崩れない | JSC は private get の megamorphic 化で 2.35x〔文献〕[W2] |
 | 6 | RegExp JIT(bytecode からの直接生成) | A | test 1.1〜1.2x | 中〜高、工数大。長い文字列・反復で効く | SFX は最大 5x [R1]。V8 は bytecode から直接 assemble する経路を持つ [R2] |
 | 7 | ループピーリング(1 周目を複製し、型事実を 2 周目以降へ渡す) | A | — | 中。レジスタキャッシュの入口 guard で救えない polymorphic ループ向け | LuaJIT は guard が多い言語では LICM より複製+冗長除去が有効とする [L1] |

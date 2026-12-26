@@ -1307,3 +1307,37 @@ collections in one segment a patched guard could in theory match a
 different shape at a reused address. Two targeted scripts did not
 reproduce it; the new helper's exit is the pattern to apply if it is
 confirmed.
+
+## f.call, f.apply and getters (2026-12-26)
+These ran the target through a nested dispatch loop from Rust, at
+interpreter speed or below. Sites now record the target like an ordinary
+call and expand its inline plan. JIT-side files only.
+- f.call(this, ...args): guard on Function.prototype.call, then the plan of
+  f with its arguments one slot further.
+- f.apply(this, array): dense array of the recorded length (at most 4)
+  without holes. Elements are copied to the native stack, so writes to
+  parameters do not reach the array.
+- Getters: a cache entry (its key has bit 63 set, so the data property walk
+  cannot match it) gives the accessor's place for the receiver shape. The
+  prototype guard is checked and the getter read from the accessor on every
+  use. A read with a getter plan does not feed common subexpression
+  elimination, because the getter must run each time.
+- Everything the plan does not cover takes the previous path: larger or
+  recursive targets, bound and builtin functions, proxies, the arguments
+  object, array-likes, call without arguments, setters.
+
+Bug fixed on the way: a sloppy function that used `this` was inlined without
+converting a primitive receiver, so (5).method() saw a number instead of a
+Number object, and null would not have become the global object. Plans of
+sloppy functions that use `this` now require an object receiver. The bug is
+also present on jit/integrated.
+
+Numbers (micro/reflective_getter.js, 500k operations, best of 4, one run,
+ms; interp / before / after; the machine alternates between two speeds):
+call 83/74/4, call with this 81/74/4, apply 87/82/4, apply with an array
+literal 146/127/36, getter 68/58/3, double getter 67/56/5, own getter
+63/53/3. A target without a plan is unchanged (call_scope 75/74/66).
+Instruction counts: bench.js -0.1%, realworld.js -0.3%.
+Tests: core 31/31, integration 150 passed with the same two snapshot
+failures as before. micro/reflective_getter_correct.js also passes on Node
+22. Windows msvc type-check passes (runtime unverified).
