@@ -9998,7 +9998,14 @@ impl VM {
                     // segment in helpers and entry/exit churn; the
                     // trial demotes ~90% of these after paying for
                     // them. Reject function entry up front (OSR
-                    // loops in the same body still compile).
+                    // loops in the same body still compile). The
+                    // bar is >1/2 boundaries in a >=32-instruction
+                    // body: the original >1/3 in >=16 rejected
+                    // profitable bodies and regressed source-map
+                    // (1.005 -> 0.915); disabling the gate also
+                    // won typescript/terser in one phase, and the
+                    // stricter bar recovered source-map/babel
+                    // without giving those back.
                     if is_function && self.jit.stats.compilations >= 128 {
                         use super::super::instruction::InstructionIterator;
                         let mut total = 0usize;
@@ -10019,7 +10026,7 @@ impl VM {
                                 boundary += 1;
                             }
                         }
-                        if total >= 16 && boundary * 3 > total {
+                        if total >= 32 && boundary * 2 > total {
                             self.jit.reject_entry(bytes, offset, is_function);
                             return None;
                         }
