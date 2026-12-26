@@ -1300,6 +1300,69 @@ failures as before. micro/builtin_op_correct.js compares every hot call
 with Reflect.apply (also passes on Node 22). Windows msvc type-check
 passes (runtime unverified).
 
+## f.call, f.apply and getters (2026-12-26)
+These ran the target through a nested dispatch loop from Rust, at
+interpreter speed or below. Sites now record the target like an ordinary
+call and expand its inline plan. JIT-side files only.
+- f.call(this, ...args): guard on Function.prototype.call, then the plan of
+  f with its arguments one slot further.
+- f.apply(this, array): dense array of the recorded length (at most 4)
+  without holes. Elements are copied to the native stack, so writes to
+  parameters do not reach the array.
+- Getters: a cache entry (its key has bit 63 set, so the data property walk
+  cannot match it) gives the accessor's place for the receiver shape. The
+  prototype guard is checked and the getter read from the accessor on every
+  use. A read with a getter plan does not feed common subexpression
+  elimination, because the getter must run each time.
+- Everything the plan does not cover takes the previous path: larger or
+  recursive targets, bound and builtin functions, proxies, the arguments
+  object, array-likes, call without arguments, setters.
+
+Bug fixed on the way: a sloppy function that used `this` was inlined without
+converting a primitive receiver, so (5).method() saw a number instead of a
+Number object, and null would not have become the global object. Plans of
+sloppy functions that use `this` now require an object receiver. The bug was
+also present on jit/integrated and is fixed there in 028f898.
+
+Numbers (micro/reflective_getter.js, 500k operations, best of 4, one run,
+ms; interp / before / after; the machine alternates between two speeds):
+call 83/74/4, call with this 81/74/4, apply 87/82/4, apply with an array
+literal 146/127/36, getter 68/58/3, double getter 67/56/5, own getter
+63/53/3. A target without a plan is unchanged (call_scope 75/74/66).
+Instruction counts: bench.js -0.1%, realworld.js -0.3%.
+Tests: core 31/31, integration 150 passed with the same two snapshot
+failures as before. micro/reflective_getter_correct.js also passes on Node
+22. Windows msvc type-check passes (runtime unverified).
+
+## Private elements and instanceof (2026-12-26)
+Both ran the interpreter's allocating path through the effectful helper. JIT
+side files only (vm/jit_bridge/object_op.rs is new).
+- obj.#x, obj.#x = v, obj.#m and #x in obj: two cache entries per site, keyed
+  by receiver shape and private name. The name is part of the key because each
+  evaluation of a class makes a new one. A failed brand check, a map mode
+  object and an object used as a prototype take the previous path.
+- Inline plans accept this.#x reads and writes and arg.#x reads. The scope
+  load of the name checks that it is the analyzed one. Private getters use the
+  getter plan. Plans also accept ToNumeric, so methods with a postfix
+  increment (return this.n++) can be inlined.
+- instanceof: a helper that does not allocate. It covers functions that
+  inherit the default Symbol.hasInstance, checks parent constructors on every
+  use and walks the live prototype chain. Checks that depend only on the
+  constructor's shape are cached per site. Proxies, bound functions and custom
+  hasInstance take the previous path.
+Not covered: private setters, and defining private fields in a constructor.
+
+Numbers (micro/private_instanceof.js, 500k operations, best of 4, one run, ms;
+interp / before / after; the machine alternates between two speeds):
+private read 15/14/2, write 16/19/2, += 26/33/2, in 15/15/2, method call
+29/28/3, getter 72/71/3, method reading this.#x 24/24/3, method with this.#x++
+38/36/4, instanceof 60/60/8 (base class), 62/63/9 (two classes up), 54/60/8
+(false), 63/59/7 (Array).
+Instruction counts: bench.js +0.01%, realworld.js +0.02%.
+Tests: core 31/31, integration 151 passed with the same two snapshot failures
+as before. micro/private_instanceof_correct.js also passes on Node 22. Windows
+msvc type-check passes (runtime unverified).
+
 ## Running bodies after a collection (2026-12-26)
 Confirmed: the older allocating helpers resumed the running body after a
 collection. A moving GC clears the code cache and the IC table, but the
@@ -1355,5 +1418,11 @@ that failed in earlier rounds pass in this environment). All *_correct.js
 micros match the interpreter under --jit, --jit-gc-stress,
 --jit-direct-gc-stress and a 4MB heap (builtin_op_correct.js needs 8MB, also
 in the interpreter).
-Not done: jit/integrated has the same problem. gc_exit_correct.js segfaults
-there with a 4MB heap (cfa34f41); it needs the same exits.
+The fix also landed on jit/integrated (3f28931).
+After the merge with 4006ab1: call, apply, getter, private element and
+instanceof code needs no new exit. jit_private_op and jit_instance_of do not
+allocate, and a plan helper that collects misses to a path that exits. At
+4006ab1 17 of the 24 per-path files crash with a 4MB heap, none after the
+merge. Core 31/31, integration 156 passed, all 28 correctness micros match.
+Instruction counts against 4006ab1: bench.js unchanged, realworld.js +0.56%
+(one run).

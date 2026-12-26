@@ -8157,6 +8157,46 @@ fn builtin_operations_match_generic_calls() {
     }
 }
 
+#[test]
+fn reflective_calls_and_getters_inline() {
+    // f.call, f.apply and getters expand the target at the site. Covers
+    // sloppy receivers, holes, redefined getters and changing targets.
+    for gc_stress in [false, true] {
+        with_test_context(
+            OptionsBuilder::new()
+                .jit(true)
+                .jit_stats(false)
+                .jit_gc_stress(gc_stress),
+            |cx| {
+                eval_checked(
+                    cx,
+                    include_str!("../../jit-bench/micro/reflective_getter_correct.js"),
+                );
+            },
+        );
+    }
+}
+
+#[test]
+fn private_elements_and_instanceof_preserve_semantics() {
+    // Class copies with their own private names, stamped objects, brand
+    // checks, accessors, changed prototypes and custom hasInstance.
+    for gc_stress in [false, true] {
+        with_test_context(
+            OptionsBuilder::new()
+                .jit(true)
+                .jit_stats(false)
+                .jit_gc_stress(gc_stress),
+            |cx| {
+                eval_checked(
+                    cx,
+                    include_str!("../../jit-bench/micro/private_instanceof_correct.js"),
+                );
+            },
+        );
+    }
+}
+
 fn run_with_small_heap(stats: bool, script: &str) {
     let size = 4 * 1024 * 1024;
     let options = OptionsBuilder::new()
