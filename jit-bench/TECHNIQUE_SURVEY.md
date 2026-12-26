@@ -16,7 +16,7 @@
 2. **次は integrated で実証済みの「上流由来ファイル改変 0 行」の技法の移植。** ループレジスタキャッシュ
    (bench −22%)とインラインプラン拡張が大きい〔記録〕。添付 MATRIX で ■(境界外)とされた
    callee-saved pinning も改変 0 行だった。
-3. **どちらのブランチにもない新規候補**は、TypedArray 要素 inline、Math/String 組み込みの追加、
+3. **どちらのブランチにもない新規候補**のうち、TypedArray 要素 inline は実装済み。残りは Math/String 組み込みの追加、
    getter・`call`/`apply` の展開、RegExp JIT、ループピーリングの順に有望。
 4. **1 ソースから両 tier を作る統合手法**は jit/integrated 向け。最初の一歩は「命令定義の共有生成」(4.2 節)。
 5. IC の読み取り命令を数個削る類の最適化は、もう追わない。文献でも jit/perf の実測でも効果が出ていない(5 節)。
@@ -135,7 +135,7 @@ WeakRef や FinalizationRegistry の回収も遅れ得るので、embed API の�
 
 | 順 | 手法 | 分類 | 現状の計測〔実測〕 | 見込み〔推定〕 | 出典・参考 |
 |---:|---|---|---|---|---|
-| 1 | TypedArray 要素の inline 読み書き | A | read 0.88x、write 0.56x(対 interp) | 高。毎回 helper を呼ぶ構造で、ループでは数倍の余地 | JSC は typed array 用の IC handler を持つ [W1] |
+| 済 | TypedArray 要素の inline 読み書き、`length` | A(上流改変 0 行) | 対 interp で約 4〜6x、修正前 JIT 比で約 4〜7x。`i < a.length` ループは 95→17ms | 実装済み(2026-12-26、jit/perf のみ)。詳細は NOTES | JSC は typed array 用の IC handler を持つ [W1] |
 | 2 | 組み込みの追加: Math (sqrt/min/max/imul/round/random)、`fromCharCode`、String indexOf/slice/startsWith、Array indexOf/includes/slice/isArray | A | 1.2 の修正後で約 0.8〜1.1x | 高。Math は数命令、他は確保なし helper | go-quickjs は文字列 indexOf/includes を native routine 化 [G1] |
 | 3 | `f.call` / `f.apply` を直接呼び出しとして inline plan に渡す | A | 1.0x (42ms) | 中〜高。通常の小関数なら plan 化で大きく縮む形 | — |
 | 4 | getter/setter を inline plan で展開 | A | 1.0〜1.3x | 中。class 中心のコードに効く | V8/JSC では一般的。JSC は組み込み getter を共通 thunk 化 [W1] |
@@ -162,7 +162,7 @@ RegExp JIT の補足: 既存 matcher には memchr による開始位置フィ�
 ### 2.4 推奨する順序
 
 1. (完了)1.1 と 1.2 の修正(両ブランチ)。
-2. 2.2-1 と 2.2-2(TypedArray、組み込み追加)。独立していて、効果を個別に測れる。
+2. TypedArray は完了。次は 2.2-2(組み込み追加)。独立していて、効果を個別に測れる。
 3. 2.1-4 と 2.1-5(無効化の限定、cache の拡張)。大規模プログラムの安定化。
 4. 2.1-2 → 2.1-1 → 2.1-3(pinning → レジスタキャッシュ → plan 拡張)。
 5. B 分類(chain call、GC をまたぐ維持)を入れるか判断する。

@@ -1232,3 +1232,39 @@ profile shows 3 pre-existing failures at c1ff6090 without this
 change (adaptive_backoff_recovers, repeated_short_unsupported,
 string_key_prototype_lookup -- profitability-timing sensitive
 stats assertions); not introduced by the IC fix.
+
+## Typed array elements and length (2026-12-26)
+Before: every element access took the generic helper (stores the
+effectful one), at or below interpreter speed, and `a.length`, an
+accessor on %TypedArray%.prototype, left the segment on each read.
+Now, JIT-side files only:
+- One read and one store subroutine per body (emitted only when a
+  dynamic read or store exists) handle all kinds except Float16 and
+  BigInt. Call sites reach them after the ArrayObject kind check fails,
+  so dense arrays execute the same instructions as before. Carry set
+  means take the helper.
+- They require a fixed-length view, an index in bounds, and a live
+  buffer that still covers the view (resizable buffers can shrink).
+- The helpers then try the interpreter's typed_array_fast_get/set:
+  Float16, length-tracking views, out of bounds, detached, clamping a
+  double, doubles outside i64. BigInt and non-number values stay
+  generic, so coercion order and exceptions are unchanged.
+- The named-read helper computes `length` when lookup finds the
+  intrinsic getter and the receiver is a fixed-length view. Lookup runs
+  on every read, so overrides are seen. Length-tracking views still
+  leave the segment.
+- Field offsets are private upstream. They are derived from the repr(C)
+  layout, guarded by size assertions, and checked against the accessors
+  in typed_array_layout_matches_accessors.
+Numbers (micro/typed_array.js, 1M accesses, best of 4, ms; interp /
+before / after): Uint8 read 28/42/6, write 24/47/6; Int32 38/26/6,
+31/31/6; Float64 41/21/7, 31/22/5; Float64 += 60/44/15; `i < a.length`
+loop 144/95/17. The machine alternates between two speeds, so treat
+ratios as approximate. Instruction counts: bench.js +0.0005%,
+realworld.js +0.05%, checksums equal.
+Tests: core 30/30, integration 148 passed with the same two snapshot
+failures as before. micro/typed_array_correct.js compares conversions
+with DataView; a separate differential run without Float16 matched Node
+22. Windows msvc type-check passes (runtime unverified).
+Not done: typed array ops inside inline plans and fusion, and port to
+jit/integrated.

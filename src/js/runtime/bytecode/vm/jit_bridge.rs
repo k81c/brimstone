@@ -13,6 +13,8 @@ mod number;
 mod regexp;
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 mod split_join;
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) mod typed_array;
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(in crate::runtime::bytecode) use self::{
@@ -1173,6 +1175,10 @@ unsafe extern "win64" fn jit_get_named_property<
                 }
             }
             Some(value)
+        } else if !STATS
+            && let Some((GetNamedPropertyCacheResult::Accessor(getter), _)) = result
+        {
+            typed_array::try_length_getter(receiver, getter)
         } else {
             None
         }
@@ -1277,6 +1283,13 @@ unsafe extern "win64" fn jit_get_index_or_string<const STATS: bool, const STRING
         return 0;
     }
     if !key_value.is_string() {
+        if !STATS
+            && state.jit.read_tier.is_none()
+            && let Some(value) = typed_array::try_get_element(receiver, key_value)
+        {
+            unsafe { *(fp.offset(dest as isize) as *mut Value) = value };
+            return 1;
+        }
         return unsafe { jit_get_dense_index::<STATS>(vm, dest, object, key) };
     }
     // Interning inside the chain walk allocates and creates handles;
@@ -1390,7 +1403,7 @@ fn strkey_cached_location(bits: u32) -> CachedPropertyLocation {
 /// anything exotic return 0 before any side effect and take the
 /// generic path, which also handles strict-mode errors.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_set_string_property(
+pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_set_element(
     vm: *mut VM,
     object: i32,
     key: i32,
@@ -1401,8 +1414,12 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_set_string_propert
     let fp = state.fp() as *mut u8;
     let receiver = unsafe { *(fp.offset(object as isize) as *const Value) };
     let key_value = unsafe { *(fp.offset(key as isize) as *const Value) };
-    if !receiver.is_object() || !key_value.is_string() {
+    if !receiver.is_object() {
         return 0;
+    }
+    if !key_value.is_string() {
+        let value = unsafe { *(fp.offset(value as isize) as *const Value) };
+        return u32::from(typed_array::try_set_element(receiver, key_value, value));
     }
     let string = key_value.as_string();
     if !string.is_flat() {

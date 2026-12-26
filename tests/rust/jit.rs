@@ -8115,3 +8115,20 @@ fn builtin_call_site_switches_between_cached_and_uncached_builtins() {
         );
     }
 }
+
+#[test]
+fn typed_array_elements_and_length() {
+    // Element values are checked against DataView, which converts through
+    // the generic runtime functions.
+    for (gc_stress, stats) in [(false, false), (true, false), (false, true)] {
+        with_test_context(
+            OptionsBuilder::new()
+                .jit(true)
+                .jit_stats(stats)
+                .jit_gc_stress(gc_stress),
+            |cx| {
+                eval_checked(cx, include_str!("../../jit-bench/micro/typed_array_correct.js"));
+            },
+        );
+    }
+}
