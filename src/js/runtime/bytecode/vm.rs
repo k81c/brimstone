@@ -2962,7 +2962,7 @@ impl VM {
             // (None) falls through to the generic runtime call
             // with full semantics; the fast subset is chosen so
             // it cannot throw or run user code.
-            if let Some(result) = self.try_fast_builtin_call(function_id, receiver, &args) {
+            if let Some(result) = self.try_fast_builtin_call(function_id, receiver, &args)? {
                 self.write_register(instr.dest(), result);
                 return Ok(self.published_pc());
             }
@@ -3078,9 +3078,9 @@ impl VM {
         function_id: RuntimeFunctionId,
         receiver: Option<Value>,
         args: &GenericCallArgs<W>,
-    ) -> Option<Value> {
+    ) -> EvalResult<Option<Value>> {
         let GenericCallArgs::Stack { argv, argc } = *args else {
-            return None;
+            return Ok(None);
         };
         let argc = argc.value().to_usize();
         let arg = |vm: &Self, index: usize| -> Value {
@@ -3097,9 +3097,11 @@ impl VM {
                 || id == RuntimeFunction::StringPrototype_char_code_at.to_id()
                 || id == RuntimeFunction::StringPrototype_at.to_id() =>
             {
-                let receiver = receiver?;
+                let Some(receiver) = receiver else {
+                    return Ok(None);
+                };
                 if !receiver.is_string() || argc > 1 {
-                    return None;
+                    return Ok(None);
                 }
                 let index_arg = arg(self, 0);
                 let index = if index_arg.is_undefined() {
@@ -3107,7 +3109,7 @@ impl VM {
                 } else if index_arg.is_smi() {
                     i64::from(index_arg.as_smi())
                 } else {
-                    return None;
+                    return Ok(None);
                 };
                 let string = receiver.as_string();
                 let len = i64::from(string.len());
@@ -3117,7 +3119,7 @@ impl VM {
                     index
                 };
                 if index < 0 || index >= len {
-                    return Some(
+                    return Ok(Some(
                         if id == RuntimeFunction::StringPrototype_char_at.to_id() {
                             *self.cx().names.empty_string().as_string().as_value()
                         } else if id == RuntimeFunction::StringPrototype_at.to_id() {
@@ -3125,7 +3127,7 @@ impl VM {
                         } else {
                             Value::nan()
                         },
-                    );
+                    ));
                 }
                 // Flat/sliced read in O(1) without allocating;
                 // concat ropes take the generic path (which
@@ -3135,18 +3137,119 @@ impl VM {
                 } else if string.as_sliced_opt().is_some() {
                     crate::runtime::string_value::string_code_unit_at(string, index as u32)
                 } else {
-                    return None;
+                    return Ok(None);
                 };
                 if id == RuntimeFunction::StringPrototype_char_code_at.to_id() {
-                    Some(Value::smi(i32::from(unit)))
+                    Ok(Some(Value::smi(i32::from(unit))))
                 } else {
                     // Allocation happens only here, after the
                     // receiver has been reduced to a code unit.
                     let mut cx = self.cx();
-                    cx.single_char_value(unit).ok()
+                    Ok(cx.single_char_value(unit).ok())
                 }
             }
-            _ => None,
+            id if id == RuntimeFunction::RegExpPrototype_exec.to_id() => {
+                // RegExp.prototype.exec on a real RegExp with a
+                // string argument: run the builtin exec directly
+                // (lastIndex semantics live in regexp_builtin_exec).
+                let Some(receiver) = receiver else {
+                    return Ok(None);
+                };
+                if !receiver.is_object() || argc == 0 {
+                    return Ok(None);
+                }
+                let arg0 = arg(self, 0);
+                if !arg0.is_string() {
+                    return Ok(None);
+                }
+                let cx = self.cx();
+                handle_scope!(cx, {
+                    let Some(regexp_object) =
+                        receiver.to_handle(cx).as_opt::<crate::runtime::intrinsics::regexp_object::RegExpObject>()
+                    else {
+                        return Ok(None);
+                    };
+                    let string_value = arg0.as_string().to_handle();
+                    let result = crate::runtime::intrinsics::regexp_prototype::regexp_builtin_exec(
+                        cx,
+                        regexp_object,
+                        string_value,
+                    )?
+                    .to_value(cx, string_value)?;
+                    Ok(Some(*result))
+                })
+            }
+            id if id == RuntimeFunction::StringPrototype_slice.to_id() => {
+                let Some(receiver) = receiver else {
+                    return Ok(None);
+                };
+                if !receiver.is_string() || argc > 2 {
+                    return Ok(None);
+                }
+                let len = i64::from(receiver.as_string().len());
+                let resolve = |value: Value, default: i64| -> Option<u32> {
+                    if value.is_undefined() {
+                        Some(default as u32)
+                    } else if value.is_smi() {
+                        let index = i64::from(value.as_smi());
+                        let index = if index < 0 {
+                            (len + index).max(0)
+                        } else {
+                            index.min(len)
+                        };
+                        Some(index as u32)
+                    } else {
+                        None
+                    }
+                };
+                let Some(start) = resolve(arg(self, 0), 0) else {
+                    return Ok(None);
+                };
+                let Some(end) = resolve(arg(self, 1), len) else {
+                    return Ok(None);
+                };
+                if start >= end {
+                    return Ok(Some(
+                        *self.cx().names.empty_string().as_string().as_value(),
+                    ));
+                }
+                let cx = self.cx();
+                handle_scope!(cx, {
+                    let string = receiver.as_string().to_handle();
+                    Ok(Some(*string.substring(cx, start, end)?.as_value()))
+                })
+            }
+            id if id == RuntimeFunction::StringPrototype_index_of.to_id() => {
+                let Some(receiver) = receiver else {
+                    return Ok(None);
+                };
+                if !receiver.is_string() || argc == 0 || argc > 2 {
+                    return Ok(None);
+                }
+                let search = arg(self, 0);
+                if !search.is_string() {
+                    return Ok(None);
+                }
+                let len = receiver.as_string().len();
+                let pos_arg = arg(self, 1);
+                let pos = if pos_arg.is_undefined() {
+                    0
+                } else if pos_arg.is_smi() {
+                    pos_arg.as_smi().clamp(0, len as i32) as u32
+                } else {
+                    return Ok(None);
+                };
+                let cx = self.cx();
+                handle_scope!(cx, {
+                    let string = receiver.as_string().to_handle();
+                    let search = search.as_string().to_handle();
+                    match string.find(search, pos)? {
+                        None => Ok(Some(Value::smi(-1))),
+                        Some(index) => Ok(Some(Value::number(f64::from(index)))),
+                    }
+                })
+            }
+            _ => Ok(None),
         }
     }
 

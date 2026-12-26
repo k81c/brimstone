@@ -1171,7 +1171,7 @@ fn is_builtin_regexp_exec(cx: Context, value: Handle<Value>) -> bool {
 /// RegExpBuiltinExec (https://tc39.es/ecma262/#sec-regexpbuiltinexec)
 ///
 /// Returns the raw match directly instead of converting it to a match object.
-fn regexp_builtin_exec(
+pub(crate) fn regexp_builtin_exec(
     cx: Context,
     regexp_object: Handle<RegExpObject>,
     string_value: Handle<StringValue>,
