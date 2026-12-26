@@ -59,6 +59,14 @@ pub fn build_function_name(
 
     // Add prefix to name
     if let Some(prefix) = prefix {
+        if prefix == "bound" {
+            // Hot path (Function.prototype.bind per identifier in
+            // lexer-style code): one flat allocation from the
+            // canonical prefix instead of a fresh prefix string
+            // plus a concat rope.
+            let prefix_string = cx.names.bound_prefix().as_string();
+            return StringValue::concat_all(cx, &[prefix_string, name_string]);
+        }
         let prefix_string = cx.alloc_string(&format!("{prefix} "))?;
         StringValue::concat(cx, prefix_string, name_string)
     } else {

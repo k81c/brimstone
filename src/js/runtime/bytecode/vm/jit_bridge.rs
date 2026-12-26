@@ -4654,14 +4654,12 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_builtin_call(
                             Some(Value::from(cached.as_string()))
                         } else {
                             let mut cx = vm.cx();
-                            let string = cx.single_char_string(unit).ok()?;
-                            if (unit as usize) < vm.jit.string_units.len()
-                                && string.is_flat()
-                            {
+                            let value = cx.single_char_value(unit).ok()?;
+                            if (unit as usize) < vm.jit.string_units.len() {
                                 vm.jit.string_units[unit as usize] =
-                                    Some(*string.as_flat());
+                                    Some(value.as_string().as_flat());
                             }
-                            Some(*string.as_value())
+                            Some(value)
                         }
                     })
                 }
@@ -9599,13 +9597,14 @@ fn jit_try_char_at_or_code<W: Width>(
         Value::from(cached.as_string())
     } else {
         let mut cx = vm.cx();
-        let Ok(string) = cx.single_char_string(code_unit) else {
+        let Ok(value) = cx.single_char_value(code_unit) else {
             return false;
         };
-        if (code_unit as usize) < vm.jit.string_units.len() && string.is_flat() {
-            vm.jit.string_units[code_unit as usize] = Some(*string.as_flat());
+        if (code_unit as usize) < vm.jit.string_units.len() {
+            vm.jit.string_units[code_unit as usize] =
+                Some(value.as_string().as_flat());
         }
-        *string.as_value()
+        value
     };
     // Fill the inline cache keyed by this call site.
     if code_id < 0xff_ffff {

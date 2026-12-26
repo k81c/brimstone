@@ -22,6 +22,15 @@ pub enum GenericCallArgs<W: Width> {
     Varargs { array: Register<W> },
 }
 
+impl<W: Width> Clone for GenericCallArgs<W> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<W: Width> Copy for GenericCallArgs<W> {}
+
 /// Generic trait for call instructions, such as Call and CallWithReceiver.
 pub trait GenericCallInstruction<W: Width>: Instruction {
     fn dest(&self) -> Register<W>;

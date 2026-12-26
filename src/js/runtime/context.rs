@@ -786,26 +786,32 @@ impl Context {
 
     /// The canonical one-code-unit string for `code_unit`, from
     /// the Latin-1 cache when possible. Allocates (and caches) on
-    /// first use of a code unit.
-    pub fn single_char_string(
-        &mut self,
-        code_unit: u16,
-    ) -> AllocResult<Handle<StringValue>> {
+    /// first use of a code unit. Returns a raw Value so hot
+    /// callers do not accumulate handle slots per call; the
+    /// cached string is rooted by the cache itself.
+    pub fn single_char_value(&mut self, code_unit: u16) -> AllocResult<Value> {
         if let Some(cached) = self
             .single_char_strings
             .get(code_unit as usize)
             .and_then(|slot| *slot)
         {
-            return Ok(cached.as_string().to_handle());
+            return Ok(Value::from(cached.as_string()));
         }
         let string = FlatString::from_code_unit(*self, code_unit)?;
         if (code_unit as usize) < self.single_char_strings.len() {
-            // Re-read through self after the allocation: the cache
-            // lives in the (unmoving) ContextCell, and `string` is
-            // handle-rooted, so storing its current pointer is safe.
+            // The cache lives in the (unmoving) ContextCell and
+            // `string` is handle-rooted, so storing its current
+            // pointer after the allocation is safe.
             self.single_char_strings[code_unit as usize] = Some(*string);
         }
-        Ok(string.as_string())
+        Ok(*string.as_value())
+    }
+
+    pub fn single_char_string(
+        &mut self,
+        code_unit: u16,
+    ) -> AllocResult<Handle<StringValue>> {
+        Ok(self.single_char_value(code_unit)?.as_string().to_handle())
     }
 
     #[inline]

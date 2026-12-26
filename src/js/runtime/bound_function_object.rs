@@ -54,12 +54,19 @@ impl BoundFunctionObject {
         )?
         .into();
 
-        // Attach private fields, adding bound arguments to array object
+        // Attach private fields. Empty bound arguments (the
+        // common `fn.bind(this)` shape) are stored as undefined
+        // instead of allocating an empty array object; the slot
+        // is private and unobservable.
         Self::set_target_function(cx, bound_func, target_function)?;
         Self::set_bound_this(cx, bound_func, bound_this)?;
 
-        let bound_args_array = create_array_from_list(cx, &bound_arguments)?;
-        Self::set_bound_arguments(cx, bound_func, bound_args_array)?;
+        if bound_arguments.is_empty() {
+            Self::set_bound_arguments(cx, bound_func, cx.undefined())?;
+        } else {
+            let bound_args_array = create_array_from_list(cx, &bound_arguments)?;
+            Self::set_bound_arguments(cx, bound_func, bound_args_array.into())?;
+        }
 
         Ok(bound_func)
     }
@@ -112,27 +119,44 @@ impl BoundFunctionObject {
         bound_function.private_element_set(cx, cx.symbols.bound_this().cast(), bound_this)
     }
 
+    /// Bound arguments array, or None when there are none
+    /// (stored as undefined; see `new`).
     fn get_bound_arguments(
         cx: Context,
         bound_function: Handle<ObjectValue>,
-    ) -> Handle<ArrayObject> {
-        bound_function
+    ) -> Option<Handle<ArrayObject>> {
+        let value = bound_function
             .private_element_find(cx, cx.symbols.bound_arguments().cast())
             .unwrap()
-            .value()
-            .cast::<ArrayObject>()
+            .value();
+        if value.is_undefined() {
+            None
+        } else {
+            Some(value.cast::<ArrayObject>())
+        }
     }
 
     fn set_bound_arguments(
         cx: Context,
         mut bound_function: Handle<ObjectValue>,
-        arguments: Handle<ArrayObject>,
+        arguments: Handle<Value>,
     ) -> AllocResult<()> {
-        bound_function.private_element_set(
-            cx,
-            cx.symbols.bound_arguments().cast(),
-            arguments.into(),
-        )
+        bound_function.private_element_set(cx, cx.symbols.bound_arguments().cast(), arguments)
+    }
+
+    /// Slots for the VM bound-call fast path: (target, bound
+    /// this, has bound arguments). None if not a bound function.
+    pub fn fast_call_slots(
+        cx: Context,
+        bound_function: Handle<ObjectValue>,
+    ) -> Option<(Handle<ObjectValue>, Handle<Value>, bool)> {
+        let target = bound_function
+            .private_element_find(cx, cx.symbols.bound_target().cast())?
+            .value()
+            .as_object();
+        let bound_this = Self::get_bound_this(cx, bound_function);
+        let has_args = Self::get_bound_arguments(cx, bound_function).is_some();
+        Some((target, bound_this, has_args))
     }
 
     runtime_fn! {
@@ -148,19 +172,38 @@ impl BoundFunctionObject {
         let bound_this = Self::get_bound_this(cx, bound_function);
         let bound_arguments = Self::get_bound_arguments(cx, bound_function);
 
-        // Gather all arguments into a single array
+        // Fast path: no bound arguments and not a constructor
+        // call -- forward the caller's arguments directly
+        // instead of gathering them into a fresh Vec.
+        if bound_arguments.is_none() && cx.current_new_target().is_none() {
+            let args: Vec<Handle<Value>> =
+                arguments.iter().map(|arg| arg.to_handle(cx)).collect();
+            return call_object(cx, bound_target_function, bound_this, &args);
+        }
+
+        // Gather all arguments into a single array. The bound
+        // arguments array is private, dense, and never mutated,
+        // so its elements read directly without property lookup.
         let mut all_arguments = vec![];
-
-        // Shared between iterations
-        let mut index_key = PropertyKey::uninit().to_handle(cx);
-        let num_bound_arguments = length_of_array_like(cx, bound_arguments.into())?;
-
-        // OPTIMIZATION: Much room for optimization of bound arguments instead of using array and
-        // standard array accessors.
-        for i in 0..num_bound_arguments {
-            index_key.replace(PropertyKey::from_u64(cx, i)?);
-            let arg = get(cx, bound_arguments.into(), index_key)?;
-            all_arguments.push(arg)
+        if let Some(bound_arguments) = bound_arguments {
+            if let Some(dense) = bound_arguments
+                .as_object()
+                .array_properties()
+                .as_dense_opt()
+            {
+                for i in 0..dense.len() {
+                    all_arguments.push(dense.get_unchecked(i).to_handle(cx));
+                }
+            } else {
+                let mut index_key = PropertyKey::uninit().to_handle(cx);
+                let num_bound_arguments =
+                    length_of_array_like(cx, bound_arguments.into())?;
+                for i in 0..num_bound_arguments {
+                    index_key.replace(PropertyKey::from_u64(cx, i)?);
+                    let arg = get(cx, bound_arguments.into(), index_key)?;
+                    all_arguments.push(arg)
+                }
+            }
         }
 
         for argument in arguments.iter() {

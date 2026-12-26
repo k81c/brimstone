@@ -127,6 +127,7 @@ use crate::{
         },
         eval_result::EvalError,
         execution_control::{DEFAULT_SAFEPOINT_INTERVAL, ExecutionControl},
+        bound_function_object::BoundFunctionObject,
         for_in_iterator::ForInIterator,
         function::build_function_name,
         gc::{AnyHeapItem, HeapItemKind, HeapVisitor},
@@ -2932,6 +2933,20 @@ impl VM {
                 self.write_register(instr.dest(), result);
                 return Ok(self.published_pc());
             }
+            // Bound call with no bound arguments: dispatch
+            // directly to the target with the bound receiver,
+            // skipping the bound builtin frame and argument
+            // gathering. Anything else (bound arguments, proxy
+            // or bound target) takes the generic path.
+            if function_id == RuntimeFunction::BoundFunctionObject_call.to_id()
+                && let Some(new_pc) = self.try_fast_bound_call(
+                    closure_ptr,
+                    args,
+                    return_value_address,
+                )?
+            {
+                return Ok(new_pc);
+            }
             self.execute_generic_call_rust_runtime(
                 closure_ptr,
                 function_id,
@@ -2963,6 +2978,60 @@ impl VM {
             // Continue in dispatch loop, executing the first instruction of the function
             Ok(new_pc)
         }
+    }
+
+    /// Bound-function call fast path (see execute_generic_call).
+    /// Returns Ok(None) to take the generic path. Slot values are
+    /// handle-rooted across the receiver-coercion allocation.
+    fn try_fast_bound_call<W: Width>(
+        &mut self,
+        bound_closure: HeapPtr<ClosureObject>,
+        args: GenericCallArgs<W>,
+        return_value_address: *mut Value,
+    ) -> EvalResult<Option<*const u8>> {
+        handle_scope_guard!(self.cx());
+        let cx = self.cx();
+        let Some((target, bound_this, has_bound_args)) =
+            BoundFunctionObject::fast_call_slots(cx, bound_closure.as_object().to_handle())
+        else {
+            return Ok(None);
+        };
+        if has_bound_args {
+            return Ok(None);
+        }
+        let Some(target_closure) = target.as_opt::<ClosureObject>() else {
+            return Ok(None);
+        };
+        let target_function = target_closure.function_ptr();
+        if let Some(target_id) = target_function.runtime_function_id() {
+            if target_id == RuntimeFunction::BoundFunctionObject_call.to_id() {
+                return Ok(None);
+            }
+            // Builtin target: same dispatch as a direct call
+            // with the bound receiver (coercion included).
+            self.execute_generic_call_rust_runtime(
+                *target_closure,
+                target_id,
+                Some(*bound_this),
+                args,
+                return_value_address,
+            )?;
+            return Ok(Some(self.published_pc()));
+        }
+        // JS target: push its frame directly. generate_receiver
+        // may allocate (boxing a primitive bound this for a
+        // non-strict target); target/bound_this are handles and
+        // the closure pointer is re-derived from the handle.
+        let (target_closure, receiver) =
+            self.generate_receiver(Some(*bound_this), *target_closure, target_function)?;
+        let new_pc = self.push_stack_frame_with_generic_call_args(
+            target_closure,
+            receiver,
+            args,
+            /* return_to_rust_runtime */ false,
+            return_value_address,
+        )?;
+        Ok(Some(new_pc))
     }
 
     /// Fast subset of builtin calls executed directly in the
@@ -3041,9 +3110,7 @@ impl VM {
                     // Allocation happens only here, after the
                     // receiver has been reduced to a code unit.
                     let mut cx = self.cx();
-                    cx.single_char_string(unit)
-                        .ok()
-                        .map(|string| *string.as_value())
+                    cx.single_char_value(unit).ok()
                 }
             }
             _ => None,

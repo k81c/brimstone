@@ -625,7 +625,7 @@ impl Handle<ObjectValue> {
         }
     }
 
-    fn set_named_property(
+    pub(crate) fn set_named_property(
         &mut self,
         cx: Context,
         key: Handle<PropertyKey>,

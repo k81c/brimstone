@@ -596,7 +596,8 @@ builtin_names!(
     (written, "written"),
     (year, "year"),
     (year_of_week, "yearOfWeek"),
-    (years, "years")
+    (years, "years"),
+    (bound_prefix, "bound ")
 );
 
 /// Well-Known Symbols (https://tc39.es/ecma262/#sec-well-known-symbols)

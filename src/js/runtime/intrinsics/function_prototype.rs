@@ -3,22 +3,19 @@ use crate::{
     runtime::{
         Context, Handle, HeapItemKind, HeapPtr, PropertyFlags, Value,
         abstract_operations::{
-            call_object, create_list_from_array_like_arguments, has_own_property,
-            ordinary_has_instance,
+            call_object, create_list_from_array_like_arguments, ordinary_has_instance,
         },
         alloc_error::AllocResult,
         bound_function_object::BoundFunctionObject,
         bytecode::function::{BytecodeFunction, ClosureObject},
         error::type_error,
         eval_result::EvalResult,
-        function::{set_function_length_maybe_infinity, set_function_name},
         get,
         intrinsic_builder::IntrinsicBuilder,
         intrinsics::{intrinsics::Intrinsic, rust_runtime::RuntimeFunction},
         object_value::ObjectValue,
         ordinary_object::{ObjectBuilder, init_object_pointer_fields},
         property::Property,
-        property_key::PropertyKey,
         realm::Realm,
         shape_registry::ShapeRegistry,
         string_value::{FlatString, StringValue},
@@ -143,38 +140,67 @@ impl FunctionPrototype {
         };
         let num_bound_args = bound_args.len();
 
-        let bound_func = BoundFunctionObject::new(cx, target, this_arg, bound_args)?.as_object();
+        let mut bound_func =
+            BoundFunctionObject::new(cx, target, this_arg, bound_args)?.as_object();
 
+        // Length/name: read own data properties directly (the
+        // usual closure shape) instead of hasOwnProperty + Get
+        // prototype walks; accessors and inherited values take
+        // the generic Get. Define directly on the fresh bound
+        // function instead of definePropertyOrThrow machinery.
         let mut length = Some(0);
-
-        // Set function length to an integer or infinity based on the inner function's length
-        if has_own_property(cx, target, cx.names.length())? {
-            let target_length_value = get(cx, target, cx.names.length())?;
-            if target_length_value.is_number() {
-                let target_length = target_length_value.as_number();
-                if target_length == f64::INFINITY {
-                    length = None;
-                } else if target_length == f64::NEG_INFINITY {
-                    length = Some(0);
-                } else {
-                    let target_len_as_int =
-                        must!(to_integer_or_infinity(cx, target_length_value)) as usize;
-                    length = Some(target_len_as_int.saturating_sub(num_bound_args));
-                }
+        let own_length = target.get_own_property(cx, cx.names.length())?;
+        let target_length_value = match own_length {
+            Some(property) if !property.flags().is_accessor() => Some(property.value()),
+            Some(_) => Some(get(cx, target, cx.names.length())?),
+            None => None,
+        };
+        if let Some(target_length_value) = target_length_value
+            && target_length_value.is_number()
+        {
+            let target_length = target_length_value.as_number();
+            if target_length == f64::INFINITY {
+                length = None;
+            } else if target_length == f64::NEG_INFINITY {
+                length = Some(0);
+            } else {
+                let target_len_as_int =
+                    must!(to_integer_or_infinity(cx, target_length_value)) as usize;
+                length = Some(target_len_as_int.saturating_sub(num_bound_args));
             }
         }
+        let length_value = match length {
+            Some(length) => cx.number(length),
+            None => cx.number(f64::INFINITY),
+        };
+        bound_func.set_named_property(
+            cx,
+            cx.names.length(),
+            Property::data(length_value, PropertyFlags::empty().configurable()),
+        )?;
 
-        set_function_length_maybe_infinity(cx, bound_func, length)?;
-
-        let target_name = get(cx, target, cx.names.name())?;
+        let own_name = target.get_own_property(cx, cx.names.name())?;
+        let target_name = match own_name {
+            Some(property) if !property.flags().is_accessor() => property.value(),
+            _ => get(cx, target, cx.names.name())?,
+        };
         let target_name = if target_name.is_string() {
             target_name.as_string()
         } else {
             cx.names.empty_string().as_string()
         };
-
-        let name_key = PropertyKey::string_handle(cx, target_name)?;
-        set_function_name(cx, bound_func, name_key, Some("bound"))?;
+        let bound_name = StringValue::concat_all(
+            cx,
+            &[cx.names.bound_prefix().as_string(), target_name],
+        )?;
+        bound_func.set_named_property(
+            cx,
+            cx.names.name(),
+            Property::data(
+                bound_name.as_value(),
+                PropertyFlags::empty().configurable(),
+            ),
+        )?;
 
         Ok(bound_func.as_value())
     }}
