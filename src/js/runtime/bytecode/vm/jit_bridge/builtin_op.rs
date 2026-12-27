@@ -74,7 +74,12 @@ const OPS: &[(RuntimeFunction, BuiltinOp, std::ops::RangeInclusive<usize>)] = &[
 pub(super) fn op_index(id: RuntimeFunctionId) -> Option<usize> {
     static TABLE: OnceLock<Box<[u8]>> = OnceLock::new();
     let table = TABLE.get_or_init(|| {
-        let len = OPS.iter().map(|(function, ..)| function.to_id()).max().unwrap() as usize + 1;
+        let len = OPS
+            .iter()
+            .map(|(function, ..)| function.to_id())
+            .max()
+            .unwrap() as usize
+            + 1;
         let mut table = vec![u8::MAX; len].into_boxed_slice();
         for (index, (function, ..)) in OPS.iter().enumerate() {
             table[usize::from(function.to_id())] = index as u8;
@@ -107,13 +112,20 @@ fn clamped(value: Value, default: u32, len: u32) -> Option<u32> {
 fn relative(value: Value, default: u32, len: u32) -> Option<u32> {
     let index = index_arg(value).ok()?;
     Some(index.map_or(default, |index| {
-        let index = if index < 0 { index + i64::from(len) } else { index };
+        let index = if index < 0 {
+            index + i64::from(len)
+        } else {
+            index
+        };
         index.clamp(0, i64::from(len)) as u32
     }))
 }
 
 fn flat(value: Value) -> Option<HeapPtr<FlatString>> {
-    value.is_string().then(|| value.as_string())?.as_flat_if_available()
+    value
+        .is_string()
+        .then(|| value.as_string())?
+        .as_flat_if_available()
 }
 
 /// Substring search for a non-empty needle. Preparing a memmem search costs
@@ -131,11 +143,7 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 /// Index of the first occurrence of `pattern` at or after `from`.
-fn find(
-    text: HeapPtr<FlatString>,
-    pattern: HeapPtr<FlatString>,
-    from: u32,
-) -> Option<Option<u32>> {
+fn find(text: HeapPtr<FlatString>, pattern: HeapPtr<FlatString>, from: u32) -> Option<Option<u32>> {
     let start = from as usize;
     if pattern.len() == 0 {
         return Some(Some(from));
@@ -151,8 +159,11 @@ fn find(
             start,
         ),
         (StringWidth::TwoByte, StringWidth::OneByte) => {
-            let needle: Vec<u16> =
-                pattern.as_one_byte_slice().iter().map(|unit| u16::from(*unit)).collect();
+            let needle: Vec<u16> = pattern
+                .as_one_byte_slice()
+                .iter()
+                .map(|unit| u16::from(*unit))
+                .collect();
             super::regexp::jit_literal_find(text.as_two_byte_slice(), &needle, start)
         }
         (StringWidth::OneByte, StringWidth::TwoByte) => return None,
@@ -212,7 +223,11 @@ fn math_max_min(args: &[Value], max: bool) -> Option<Value> {
         return args[0].is_number().then_some(args[0]);
     };
     if left.is_smi() && right.is_smi() {
-        return Some(if (left.as_smi() < right.as_smi()) == max { right } else { left });
+        return Some(if (left.as_smi() < right.as_smi()) == max {
+            right
+        } else {
+            left
+        });
     }
     if !left.is_number() || !right.is_number() {
         return None;
@@ -222,7 +237,11 @@ fn math_max_min(args: &[Value], max: bool) -> Option<Value> {
         Value::number(f64::NAN)
     } else if a == b {
         // Only zeros are equal without being identical.
-        if a.is_sign_negative() == max { right } else { left }
+        if a.is_sign_negative() == max {
+            right
+        } else {
+            left
+        }
     } else if (a < b) == max {
         right
     } else {
@@ -253,12 +272,12 @@ fn array_find(
     let from = relative(from, 0, len)?;
     let is_number = needle.is_number();
     let is_nan = is_number && needle.as_number().is_nan();
-    let string = if needle.is_string() { Some(flat(needle)?) } else { None };
-    if string.is_none()
-        && needle.is_pointer()
-        && !needle.is_object()
-        && !needle.is_symbol()
-    {
+    let string = if needle.is_string() {
+        Some(flat(needle)?)
+    } else {
+        None
+    };
+    if string.is_none() && needle.is_pointer() && !needle.is_object() && !needle.is_symbol() {
         // BigInts compare by value.
         return None;
     }
@@ -336,7 +355,11 @@ fn execute(vm: &mut VM, op: BuiltinOp, receiver: Value, args: &[Value]) -> Optio
         MathRound => Value::number(math_round(number(0)?)),
         MathSign => {
             let n = number(0)?;
-            Value::number(if n == 0.0 || n.is_nan() { n } else { n.signum() })
+            Value::number(if n == 0.0 || n.is_nan() {
+                n
+            } else {
+                n.signum()
+            })
         }
         MathClz32 => Value::smi(f64_to_wrapping_u32(number(0)?).leading_zeros() as i32),
         MathImul => Value::smi(
@@ -371,16 +394,12 @@ fn execute(vm: &mut VM, op: BuiltinOp, receiver: Value, args: &[Value]) -> Optio
         StringStartsWith => {
             let (text, pattern) = (flat(receiver)?, flat(arg(0))?);
             let start = clamped(arg(1), 0, text.len())?;
-            Value::bool(
-                pattern.len() <= text.len() - start && matches_at(text, pattern, start),
-            )
+            Value::bool(pattern.len() <= text.len() - start && matches_at(text, pattern, start))
         }
         StringEndsWith => {
             let (text, pattern) = (flat(receiver)?, flat(arg(0))?);
             let end = clamped(arg(1), text.len(), text.len())?;
-            Value::bool(
-                pattern.len() <= end && matches_at(text, pattern, end - pattern.len()),
-            )
+            Value::bool(pattern.len() <= end && matches_at(text, pattern, end - pattern.len()))
         }
         StringSlice => {
             let text = flat(receiver)?;
@@ -396,13 +415,11 @@ fn execute(vm: &mut VM, op: BuiltinOp, receiver: Value, args: &[Value]) -> Optio
         }
         ArrayIsArray => {
             let value = arg(0);
-            if value.is_object() && value.as_pointer().shape().kind() == HeapItemKind::ProxyObject
-            {
+            if value.is_object() && value.as_pointer().shape().kind() == HeapItemKind::ProxyObject {
                 return None;
             }
             Value::bool(
-                value.is_object()
-                    && value.as_pointer().shape().kind() == HeapItemKind::ArrayObject,
+                value.is_object() && value.as_pointer().shape().kind() == HeapItemKind::ArrayObject,
             )
         }
         ArrayIndexOf => array_find(receiver, arg(0), arg(1), false)?
@@ -438,8 +455,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_builtin_op_call(
     let vm = unsafe { &mut *vm };
     let epoch = current_epoch(vm);
     let fp = vm.fp() as *mut u8;
-    let receiver =
-        unsafe { *(fp.offset((offsets1 >> 32) as u32 as i32 as isize) as *const Value) };
+    let receiver = unsafe { *(fp.offset((offsets1 >> 32) as u32 as i32 as isize) as *const Value) };
     let cached = (offsets2 >> 32) as usize;
     let argc = cached >> 8;
     let args = unsafe { read_args(fp, offsets2 as u32 as i32 as isize, argc) };

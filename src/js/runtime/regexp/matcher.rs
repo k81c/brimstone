@@ -1264,7 +1264,10 @@ pub fn run_matcher(
 
     let regexp = *regexp;
 
-    if let Some(result) = cx.vm().try_native_regexp(regexp, flat_string, start_index, search) {
+    if let Some(result) = cx
+        .vm()
+        .try_native_regexp(regexp, flat_string, start_index, search)
+    {
         return Ok(result);
     }
 

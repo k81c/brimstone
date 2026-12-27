@@ -1,6 +1,7 @@
 //! Executable storage, publication and platform unwind registration.
-use super::Code;
 use dynasmrt::{ExecutableBuffer, mmap::MutableBuffer};
+
+use super::Code;
 
 #[cfg(target_os = "windows")]
 #[link(name = "kernel32")]

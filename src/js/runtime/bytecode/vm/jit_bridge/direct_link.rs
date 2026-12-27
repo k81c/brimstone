@@ -80,20 +80,12 @@ fn resolve(vm: &mut VM, result: &mut JitHelperResult, packed: u64) -> Option<Jit
             .link_call_cache
             .as_ref()
             .filter(|entry| entry.key == call_key)
-            .map(|entry| {
-                (
-                    entry.code.clone(),
-                    entry.retry,
-                    entry.generation,
-                    entry.target,
-                    true,
-                )
-            });
+            .map(|entry| (entry.code.clone(), entry.retry, entry.generation, entry.target, true));
         let Some((code, retry, generation, target, hit)) = cached.or_else(|| {
-            let resolved = vm
-                .jit
-                .code
-                .link_function_cached(result.code_id, call_pc, base, result.code_epoch);
+            let resolved =
+                vm.jit
+                    .code
+                    .link_function_cached(result.code_id, call_pc, base, result.code_epoch);
             if let Some((code, retry, generation, target, _)) = &resolved {
                 vm.jit.link_call_cache = Some(super::super::jit_state::LinkTransition {
                     key: call_key,
@@ -114,8 +106,7 @@ fn resolve(vm: &mut VM, result: &mut JitHelperResult, packed: u64) -> Option<Jit
                 let caller_bytes = caller_function.bytecode();
                 let caller_base = caller_bytes.as_ptr().addr();
                 if caller_base == current.base
-                    && let Some(return_pc) =
-                        frame.return_address().addr().checked_sub(caller_base)
+                    && let Some(return_pc) = frame.return_address().addr().checked_sub(caller_base)
                     && return_pc < caller_bytes.len()
                 {
                     result.hot_link = vm.jit.code.observe_link_opportunity(
@@ -163,12 +154,7 @@ fn resolve(vm: &mut VM, result: &mut JitHelperResult, packed: u64) -> Option<Jit
         // Inspect the saved PC before popping. Cache eviction or moving GC
         // invalidates the entire chain via code_epoch. Also check the live
         // owner, code ID, approved return site and its independent cooldown.
-        let return_key = (
-            caller_base as u64,
-            return_pc as u64,
-            current.base,
-            result.code_epoch,
-        );
+        let return_key = (caller_base as u64, return_pc as u64, current.base, result.code_epoch);
         let (code, target) = match vm
             .jit
             .link_return_cache

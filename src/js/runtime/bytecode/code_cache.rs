@@ -415,8 +415,7 @@ impl CodeCache {
             && last.is_function == is_function
         {
             let body = last.body.clone();
-            let (retry, generation) =
-                body.code.site_at(last.site_index).enter_after_cooldown();
+            let (retry, generation) = body.code.site_at(last.site_index).enter_after_cooldown();
             body.admit(&mut self.clock, self.usage_shift);
             return Some((body.code.clone(), retry, generation, last.target));
         }

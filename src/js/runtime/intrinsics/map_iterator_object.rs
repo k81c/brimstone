@@ -41,7 +41,8 @@ pub enum MapIteratorKind {
 }
 
 pub const MAP_ITERATOR_DATA_OFFSET: usize = std::mem::offset_of!(MapIteratorObject, map);
-pub const MAP_ITERATOR_INDEX_OFFSET: usize = std::mem::offset_of!(MapIteratorObject, next_entry_index);
+pub const MAP_ITERATOR_INDEX_OFFSET: usize =
+    std::mem::offset_of!(MapIteratorObject, next_entry_index);
 pub const MAP_ITERATOR_KIND_OFFSET: usize = std::mem::offset_of!(MapIteratorObject, kind);
 pub const MAP_ITERATOR_DONE_OFFSET: usize = std::mem::offset_of!(MapIteratorObject, is_done);
 

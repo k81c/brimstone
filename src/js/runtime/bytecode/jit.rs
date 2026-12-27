@@ -497,9 +497,7 @@ pub(super) enum JitNamedStoreResume {
 mod x64 {
     use std::collections::HashMap;
 
-    use dynasmrt::{
-        DynasmApi, DynasmLabelApi, VecAssembler, dynasm,
-    };
+    use dynasmrt::{DynasmApi, DynasmLabelApi, VecAssembler, dynasm};
     include!(concat!(env!("OUT_DIR"), "/jit_stencils.rs"));
 
     #[derive(Clone, Copy, PartialEq)]
@@ -617,11 +615,11 @@ mod x64 {
     }
 
     mod publication;
-    use publication::{CodeBuffer, publish_with_frame};
-    #[cfg(test)]
-    use publication::publish;
     #[cfg(target_os = "windows")]
     use publication::RuntimeFunction;
+    #[cfg(test)]
+    use publication::publish;
+    use publication::{CodeBuffer, publish_with_frame};
 
     pub(in crate::runtime::bytecode) struct EntrySite {
         pc: usize,
@@ -686,7 +684,6 @@ mod x64 {
         }
     }
 
-
     pub struct Code {
         buffer: CodeBuffer,
         continuations: Vec<(usize, usize)>,
@@ -732,8 +729,10 @@ mod x64 {
         /// sites encode the property index above the call pc, and
         /// one name may be read at several plan instructions).
         pub fn patch_guard_key(&self, key: usize, shape: usize, disp: i32) {
-            for &(_, shape_off, disp_off, _, _, _) in
-                self.patch_sites.iter().filter(|&&(site_pc, ..)| site_pc == key)
+            for &(_, shape_off, disp_off, _, _, _) in self
+                .patch_sites
+                .iter()
+                .filter(|&&(site_pc, ..)| site_pc == key)
             {
                 self.patch_guard_offsets(shape_off, disp_off, shape, disp);
             }
@@ -772,8 +771,10 @@ mod x64 {
         /// guard-only path; polymorphic sites pay one helper
         /// fill, then walk the IC like before.
         pub fn flip_guard_to_ic(&self, pc: usize) {
-            let Some(&(_, _, _, jne1, jne2, ic_entry)) =
-                self.patch_sites.iter().find(|&&(site_pc, ..)| site_pc == pc)
+            let Some(&(_, _, _, jne1, jne2, ic_entry)) = self
+                .patch_sites
+                .iter()
+                .find(|&&(site_pc, ..)| site_pc == pc)
             else {
                 return;
             };
@@ -783,9 +784,7 @@ mod x64 {
                     let base = chunk.rw.add(*offset);
                     for jne in [jne1, jne2] {
                         let rel = ic_entry as i32 - (jne as i32 + 4);
-                        base.add(jne as usize)
-                            .cast::<i32>()
-                            .write_unaligned(rel);
+                        base.add(jne as usize).cast::<i32>().write_unaligned(rel);
                     }
                 }
             }
@@ -867,9 +866,8 @@ mod x64 {
                     .ok()?
             };
             let site = &self.entries[index];
-            (site.offset < self.buffer.len()).then(|| {
-                (index, site, self.buffer.ptr(dynasmrt::AssemblyOffset(site.offset)))
-            })
+            (site.offset < self.buffer.len())
+                .then(|| (index, site, self.buffer.ptr(dynasmrt::AssemblyOffset(site.offset))))
         }
 
         pub fn site_at(&self, index: usize) -> &EntrySite {
@@ -910,18 +908,18 @@ mod x64 {
                 .backoff
                 .borrow_mut()
                 .exit(
-                pc,
-                reason,
-                completed,
-                adaptive,
-                retry,
-                generation,
-                // A straight-line function activation completing this few
-                // bytecodes cannot pay for native entry/exit; loop (OSR)
-                // segments keep the tighter limit because the same entry
-                // can run many iterations before exiting.
-                if is_function { 16 } else { 8 },
-            );
+                    pc,
+                    reason,
+                    completed,
+                    adaptive,
+                    retry,
+                    generation,
+                    // A straight-line function activation completing this few
+                    // bytecodes cannot pay for native entry/exit; loop (OSR)
+                    // segments keep the tighter limit because the same entry
+                    // can run many iterations before exiting.
+                    if is_function { 16 } else { 8 },
+                );
         }
         /// The active segment must own this code before invocation and until
         /// exit or tail transfer. The result's resume_target is an internal
@@ -1014,8 +1012,9 @@ mod x64 {
         pc: usize,
         allowed_call_pc: Option<usize>,
     ) -> Route {
-        use crate::common::options::JitReadTier::*;
         use OpCode::*;
+
+        use crate::common::options::JitReadTier::*;
         let opcode = instr.opcode();
         match opcode {
             GetNamedProperty => Route::SlotAccess,
@@ -1359,8 +1358,9 @@ mod x64 {
         ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>,
         miss: dynasmrt::DynamicLabel,
     ) {
-        use crate::runtime::HeapItemKind;
         use jit_bridge::typed_array as layout;
+
+        use crate::runtime::HeapItemKind;
         let first = HeapItemKind::Int8ArrayObject as i32;
         let last = HeapItemKind::Float64ArrayObject as i32 - first;
         let buffer = layout::BUFFER_OFFSET as i32;
@@ -1562,10 +1562,7 @@ mod x64 {
     /// which is stored canonical immediately because a raw NaN
     /// encoding's tag collides with SMI/bool tags. -0 keeps its sign
     /// in the double encoding, as Value::number requires.
-    fn emit_store_double_delayed(
-        ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>,
-        dest: i32,
-    ) {
+    fn emit_store_double_delayed(ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>, dest: i32) {
         let nan_store = ops.new_dynamic_label();
         let done = ops.new_dynamic_label();
         let nan_bits = Value::number(f64::NAN).as_raw_bits() as i64;
@@ -1602,11 +1599,7 @@ mod x64 {
         rhs: DoubleOperand,
         op: i32,
         fallback: dynasmrt::DynamicLabel,
-        fused: Option<(
-            dynasmrt::DynamicLabel,
-            dynasmrt::DynamicLabel,
-            bool,
-        )>,
+        fused: Option<(dynasmrt::DynamicLabel, dynasmrt::DynamicLabel, bool)>,
     ) {
         for (operand, is_lhs) in [(lhs, true), (rhs, false)] {
             match operand {
@@ -1675,8 +1668,11 @@ mod x64 {
             dynasm!(ops ; movzx r9d, r9b ; mov rax, QWORD false_bits
                 ; lea rax, [rax+r9] ; mov QWORD [rcx+dest], rax);
             if let Some((target, next, jump_on_true)) = fused {
-                let (taken, other) =
-                    if jump_on_true { (target, next) } else { (next, target) };
+                let (taken, other) = if jump_on_true {
+                    (target, next)
+                } else {
+                    (next, target)
+                };
                 match op {
                     6 => dynasm!(ops ; jb =>taken),
                     7 => dynasm!(ops ; jbe =>taken),
@@ -1752,9 +1748,7 @@ mod x64 {
 
     mod persistent_cache;
     mod regexp;
-    pub use regexp::{
-        BAIL, MATCH, RegExpCode, RegExpContext, RegExpEntry, compile_regexp,
-    };
+    pub use regexp::{BAIL, MATCH, RegExpCode, RegExpContext, RegExpEntry, compile_regexp};
 
     // ---- Speculative small-callee inlining (call boundary A+B+C) ----
     //
@@ -1801,21 +1795,67 @@ mod x64 {
 
     #[derive(Clone, Copy, Debug)]
     pub enum InlineInstr {
-        Mov { dest: InlineLoc, src: InlineLoc },
-        Bin { op: InlineBinOp, dest: InlineLoc, l: InlineLoc, r: InlineLoc },
-        BinImm { op: InlineBinOp, dest: InlineLoc, l: InlineLoc, imm: i32 },
-        Rel { op: InlineRelOp, dest: InlineLoc, l: InlineLoc, r: InlineLoc },
-        StrictEq { dest: InlineLoc, l: InlineLoc, r: InlineLoc, negate: bool },
-        SmiEq { dest: InlineLoc, l: InlineLoc, r: InlineLoc, negate: bool },
-        IncDec { loc: InlineLoc, delta: i32 },
-        Neg { dest: InlineLoc, src: InlineLoc },
-        BitNot { dest: InlineLoc, src: InlineLoc },
-        Jump { target: usize },
-        JumpCond { src: InlineLoc, target: usize, if_true: bool },
+        Mov {
+            dest: InlineLoc,
+            src: InlineLoc,
+        },
+        Bin {
+            op: InlineBinOp,
+            dest: InlineLoc,
+            l: InlineLoc,
+            r: InlineLoc,
+        },
+        BinImm {
+            op: InlineBinOp,
+            dest: InlineLoc,
+            l: InlineLoc,
+            imm: i32,
+        },
+        Rel {
+            op: InlineRelOp,
+            dest: InlineLoc,
+            l: InlineLoc,
+            r: InlineLoc,
+        },
+        StrictEq {
+            dest: InlineLoc,
+            l: InlineLoc,
+            r: InlineLoc,
+            negate: bool,
+        },
+        SmiEq {
+            dest: InlineLoc,
+            l: InlineLoc,
+            r: InlineLoc,
+            negate: bool,
+        },
+        IncDec {
+            loc: InlineLoc,
+            delta: i32,
+        },
+        Neg {
+            dest: InlineLoc,
+            src: InlineLoc,
+        },
+        BitNot {
+            dest: InlineLoc,
+            src: InlineLoc,
+        },
+        Jump {
+            target: usize,
+        },
+        JumpCond {
+            src: InlineLoc,
+            target: usize,
+            if_true: bool,
+        },
         /// Own data property read on `this` (`prop` indexes
         /// InlinePlan::this_prop_names); the entry shape guard
         /// plus a patched displacement per property.
-        GetThis { dest: InlineLoc, prop: u32 },
+        GetThis {
+            dest: InlineLoc,
+            prop: u32,
+        },
         /// Own data property store on `this`. In straight-line
         /// plans the store is deferred: the value is snapshotted
         /// into a spill slot and written to the heap only at
@@ -1823,14 +1863,25 @@ mod x64 {
         /// builtin validation) re-executes the whole call with
         /// the heap untouched. Reads of a deferred property are
         /// rewritten to the snapshot by analysis.
-        SetThis { src: InlineLoc, prop: u32, deferred: bool },
+        SetThis {
+            src: InlineLoc,
+            prop: u32,
+            deferred: bool,
+        },
         /// Own data property read on an argument object, guarded
         /// by a patched shape/disp pair per distinct property
         /// name (`prop` indexes InlinePlan::arg_prop_names).
-        GetArgProp { dest: InlineLoc, arg: u32, prop: u32 },
+        GetArgProp {
+            dest: InlineLoc,
+            arg: u32,
+            prop: u32,
+        },
         /// `arg.length` for string / dense-array arguments
         /// (filter predicate shape); anything else misses.
-        GetArgLength { dest: InlineLoc, arg: u32 },
+        GetArgLength {
+            dest: InlineLoc,
+            arg: u32,
+        },
         /// `arg.toUpperCase()`-family no-arg string method,
         /// fused from GetNamedProperty + CallWithReceiver.
         /// Only valid in callback fusion plans: prepare
@@ -1840,7 +1891,11 @@ mod x64 {
         /// change mid-loop. Receiver must be a string
         /// primitive; anything else misses (callback not yet
         /// observably run, resume re-executes it generically).
-        StringMethod { dest: InlineLoc, arg: u32, op: u32 },
+        StringMethod {
+            dest: InlineLoc,
+            arg: u32,
+            op: u32,
+        },
         /// `receiver.method(args)` where the method name matches
         /// a known builtin (join/split/replace/Map/Set/push/
         /// charCodeAt/test family; op is PLAN_BUILTIN_*). The
@@ -1862,14 +1917,26 @@ mod x64 {
             arg0: InlineLoc,
             arg1: InlineLoc,
         },
-        LoadScope { dest: InlineLoc, index: u32, depth: u32 },
+        LoadScope {
+            dest: InlineLoc,
+            index: u32,
+            depth: u32,
+        },
         /// Scope load of a private name. Misses if the closure belongs to
         /// another evaluation of the class than the analyzed one, whose name
         /// has these value bits.
-        LoadPrivateName { dest: InlineLoc, index: u32, depth: u32, bits: u64 },
+        LoadPrivateName {
+            dest: InlineLoc,
+            index: u32,
+            depth: u32,
+            bits: u64,
+        },
         /// Global property load through the callee function's
         /// own cache (helper-validated; miss re-executes).
-        LoadGlobal { dest: InlineLoc, cache_index: u32 },
+        LoadGlobal {
+            dest: InlineLoc,
+            cache_index: u32,
+        },
         /// Self-recursive call: the callee value (loaded from
         /// scope/global/Func) is identity-guarded against the
         /// plan function and the plan body re-enters natively
@@ -1884,9 +1951,17 @@ mod x64 {
             arg1: InlineLoc,
             argc: u32,
         },
-        StoreScope { src: InlineLoc, index: u32, depth: u32 },
-        CheckTdz { src: InlineLoc },
-        Ret { src: InlineLoc },
+        StoreScope {
+            src: InlineLoc,
+            index: u32,
+            depth: u32,
+        },
+        CheckTdz {
+            src: InlineLoc,
+        },
+        Ret {
+            src: InlineLoc,
+        },
         Bail,
     }
 
@@ -1955,9 +2030,9 @@ mod x64 {
     pub struct InlinePlan {
         pub via: PlanVia,
         /// BytecodeFunction address guard: distinct closures of the
-    /// same function (e.g. recreated per outer call) all inline;
-    /// scope is loaded from the actual closure at runtime.
-    pub function: usize,
+        /// same function (e.g. recreated per outer call) all inline;
+        /// scope is loaded from the actual closure at runtime.
+        pub function: usize,
         pub instrs: Vec<InlineInstr>,
         pub num_spill: u32,
         pub num_locals: u32,
@@ -2058,10 +2133,7 @@ mod x64 {
             matches!(self, Self::Sort | Self::MapForEach | Self::SetForEach)
         }
         pub fn truthiness_result(self) -> bool {
-            matches!(
-                self,
-                Self::Filter | Self::Some | Self::Every | Self::Find | Self::FindIndex
-            )
+            matches!(self, Self::Filter | Self::Some | Self::Every | Self::Find | Self::FindIndex)
         }
     }
 
@@ -2230,8 +2302,11 @@ mod x64 {
         if raw.is_empty() || raw.len() > 24 {
             return None;
         }
-        let pc_to_index: HashMap<usize, usize> =
-            raw.iter().enumerate().map(|(i, (_, pc))| (*pc, i)).collect();
+        let pc_to_index: HashMap<usize, usize> = raw
+            .iter()
+            .enumerate()
+            .map(|(i, (_, pc))| (*pc, i))
+            .collect();
         let num_locals = function.num_registers();
         // Arguments that the body writes. They are copied to spill slots
         // (num_locals + index) on entry, so that writes do not reach the
@@ -2423,8 +2498,7 @@ mod x64 {
                         | OpCode::LoadGlobalOrUnresolved
                         | OpCode::Call
                         | OpCode::CallWithReceiver
-                ) || (op == OpCode::GetNamedProperty
-                    && instr.get_raw_operand_signed(1) != 8))
+                ) || (op == OpCode::GetNamedProperty && instr.get_raw_operand_signed(1) != 8))
             {
                 return None;
             }
@@ -2434,12 +2508,9 @@ mod x64 {
             // (nothing in the plan can change the receiver
             // shape; builtin helpers run no JS), so it is
             // exempt from the GetNamedProperty ban.
-            let this_access = matches!(
-                op,
-                OpCode::GetNamedProperty | OpCode::SetNamedProperty
-            ) && instr.get_raw_operand_signed(
-                if op == OpCode::GetNamedProperty { 1 } else { 0 },
-            ) == 8;
+            let this_access = matches!(op, OpCode::GetNamedProperty | OpCode::SetNamedProperty)
+                && instr.get_raw_operand_signed(if op == OpCode::GetNamedProperty { 1 } else { 0 })
+                    == 8;
             if seen_nonidempotent
                 && (miss_capable
                     || (!this_access
@@ -2484,10 +2555,8 @@ mod x64 {
                 compiled_regs.remove(&instr.get_raw_operand_signed(0));
             }
             if consumed.contains(&index) {
-                instrs.push(InlineInstr::Mov {
-                    dest: InlineLoc::Spill(0),
-                    src: InlineLoc::Spill(0),
-                });
+                instrs
+                    .push(InlineInstr::Mov { dest: InlineLoc::Spill(0), src: InlineLoc::Spill(0) });
                 continue;
             }
             // Callee provenance: only scope/global/Func loads
@@ -2502,13 +2571,11 @@ mod x64 {
                     // candidate only when it matches the
                     // function name (mutual recursion through
                     // globals stays partial).
-                    let name_bits = function
-                        .constant_table_ptr()
-                        .map(|table| {
-                            table
-                                .get_constant(instr.get_raw_operand_unsigned(1))
-                                .as_raw_bits()
-                        });
+                    let name_bits = function.constant_table_ptr().map(|table| {
+                        table
+                            .get_constant(instr.get_raw_operand_unsigned(1))
+                            .as_raw_bits()
+                    });
                     callee_regs.insert(instr.get_raw_operand_signed(0), name_bits);
                 }
                 OpCode::Mov => {
@@ -2522,11 +2589,17 @@ mod x64 {
                         callee_regs.remove(&dest_signed);
                     }
                 }
-                OpCode::CheckTdz | OpCode::Jump | OpCode::JumpTrue
-                | OpCode::JumpFalse | OpCode::JumpToBooleanTrue
-                | OpCode::JumpToBooleanFalse | OpCode::Ret
-                | OpCode::SetNamedProperty | OpCode::StoreToScope
-                | OpCode::Call | OpCode::CallWithReceiver => {}
+                OpCode::CheckTdz
+                | OpCode::Jump
+                | OpCode::JumpTrue
+                | OpCode::JumpFalse
+                | OpCode::JumpToBooleanTrue
+                | OpCode::JumpToBooleanFalse
+                | OpCode::Ret
+                | OpCode::SetNamedProperty
+                | OpCode::StoreToScope
+                | OpCode::Call
+                | OpCode::CallWithReceiver => {}
                 _ => {
                     if instr.num_operands() > 0 {
                         callee_regs.remove(&instr.get_raw_operand_signed(0));
@@ -2534,19 +2607,16 @@ mod x64 {
                 }
             }
             match op {
-                OpCode::Mov => instrs.push(InlineInstr::Mov {
-                    dest: reg(0, true)?,
-                    src: reg(1, false)?,
-                }),
+                OpCode::Mov => {
+                    instrs.push(InlineInstr::Mov { dest: reg(0, true)?, src: reg(1, false)? })
+                }
                 OpCode::LoadImmediate => instrs.push(InlineInstr::Mov {
                     dest: reg(0, true)?,
                     src: InlineLoc::Const(
-                        Value::raw_smi(instr.get_raw_operand_signed(1) as i32).as_raw_bits()
-                            as i64,
+                        Value::raw_smi(instr.get_raw_operand_signed(1) as i32).as_raw_bits() as i64,
                     ),
                 }),
-                OpCode::LoadUndefined | OpCode::LoadNull | OpCode::LoadTrue
-                | OpCode::LoadFalse => {
+                OpCode::LoadUndefined | OpCode::LoadNull | OpCode::LoadTrue | OpCode::LoadFalse => {
                     let value = match op {
                         OpCode::LoadUndefined => Value::undefined(),
                         OpCode::LoadNull => Value::null(),
@@ -2574,8 +2644,14 @@ mod x64 {
                         src: InlineLoc::Const(value.as_raw_bits() as i64),
                     });
                 }
-                OpCode::Add | OpCode::Sub | OpCode::Mul | OpCode::Div | OpCode::Rem
-                | OpCode::BitAnd | OpCode::BitOr | OpCode::BitXor => {
+                OpCode::Add
+                | OpCode::Sub
+                | OpCode::Mul
+                | OpCode::Div
+                | OpCode::Rem
+                | OpCode::BitAnd
+                | OpCode::BitOr
+                | OpCode::BitXor => {
                     let bin = match op {
                         OpCode::Add => InlineBinOp::Add,
                         OpCode::Sub => InlineBinOp::Sub,
@@ -2593,8 +2669,13 @@ mod x64 {
                         r: reg(2, false)?,
                     });
                 }
-                OpCode::AddImm | OpCode::SubImm | OpCode::MulImm | OpCode::DivImm
-                | OpCode::RemImm | OpCode::BitAndImm | OpCode::BitOrImm
+                OpCode::AddImm
+                | OpCode::SubImm
+                | OpCode::MulImm
+                | OpCode::DivImm
+                | OpCode::RemImm
+                | OpCode::BitAndImm
+                | OpCode::BitOrImm
                 | OpCode::BitXorImm => {
                     let bin = match op {
                         OpCode::AddImm => InlineBinOp::Add,
@@ -2613,7 +2694,9 @@ mod x64 {
                         imm: instr.get_raw_operand_signed(2) as i32,
                     });
                 }
-                OpCode::LessThan | OpCode::LessThanOrEqual | OpCode::GreaterThan
+                OpCode::LessThan
+                | OpCode::LessThanOrEqual
+                | OpCode::GreaterThan
                 | OpCode::GreaterThanOrEqual => {
                     let rel = match op {
                         OpCode::LessThan => InlineRelOp::Lt,
@@ -2655,14 +2738,12 @@ mod x64 {
                     loc: reg(0, true)?,
                     delta: if op == OpCode::Inc { 1 } else { -1 },
                 }),
-                OpCode::Neg => instrs.push(InlineInstr::Neg {
-                    dest: reg(0, true)?,
-                    src: reg(1, false)?,
-                }),
-                OpCode::BitNot => instrs.push(InlineInstr::BitNot {
-                    dest: reg(0, true)?,
-                    src: reg(1, false)?,
-                }),
+                OpCode::Neg => {
+                    instrs.push(InlineInstr::Neg { dest: reg(0, true)?, src: reg(1, false)? })
+                }
+                OpCode::BitNot => {
+                    instrs.push(InlineInstr::BitNot { dest: reg(0, true)?, src: reg(1, false)? })
+                }
                 OpCode::Jump
                 | OpCode::JumpTrue
                 | OpCode::JumpFalse
@@ -2684,10 +2765,7 @@ mod x64 {
                         instrs.push(InlineInstr::JumpCond {
                             src,
                             target,
-                            if_true: matches!(
-                                op,
-                                OpCode::JumpTrue | OpCode::JumpToBooleanTrue
-                            ),
+                            if_true: matches!(op, OpCode::JumpTrue | OpCode::JumpToBooleanTrue),
                         });
                     }
                 }
@@ -2774,183 +2852,156 @@ mod x64 {
                     // write the method/receiver registers nor read
                     // the method register, with no jump target in
                     // between. The call arm emits the BuiltinCall.
-                    let builtin_candidate: Option<(u32, usize)> =
-                        if op == OpCode::GetNamedProperty && pending_builtin.is_none() {
-                            let name_op = name
-                                .as_string()
-                                .as_flat_if_available()
-                                .and_then(|flat| {
-                                    [
-                                        ("join", PLAN_BUILTIN_JOIN),
-                                        ("split", PLAN_BUILTIN_SPLIT),
-                                        ("replace", PLAN_BUILTIN_REPLACE),
-                                        ("replaceAll", PLAN_BUILTIN_REPLACE_ALL),
-                                        ("search", PLAN_BUILTIN_SEARCH),
-                                        ("test", PLAN_BUILTIN_TEST),
-                                        ("get", PLAN_BUILTIN_MAP_GET),
-                                        ("has", PLAN_BUILTIN_HAS),
-                                        ("delete", PLAN_BUILTIN_DELETE),
-                                        ("set", PLAN_BUILTIN_MAP_SET),
-                                        ("add", PLAN_BUILTIN_SET_ADD),
-                                        // push only for this-derived
-                                        // receivers in deferred-store
-                                        // plans (checked below): the
-                                        // fresh-array wrapper shape
-                                        // measured as a regression,
-                                        // and a push miss after an
-                                        // immediate this-store would
-                                        // re-execute the store.
-                                        ("push", PLAN_BUILTIN_PUSH),
-                                        ("pop", PLAN_BUILTIN_POP),
-                                        ("charCodeAt", PLAN_BUILTIN_CHAR_CODE_AT),
-                                        ("match", PLAN_BUILTIN_MATCH),
-                                        ("exec", PLAN_BUILTIN_EXEC),
-                                        ("toFixed", PLAN_BUILTIN_TO_FIXED),
-                                        ("toString", PLAN_BUILTIN_TO_STRING),
-                                    ]
-                                    .into_iter()
-                                    .find(|(method, _)| flat.eq_str(method))
-                                    .map(|(_, name_op)| name_op)
-                                });
-                            let receiver_ok = (object_signed < 0
-                                && (-1 - object_signed) < num_locals as isize)
-                                || (object_signed >= 9
-                                    && (object_signed - 9) < argc as isize)
-                                || (object_signed == 8 && with_receiver);
-                            let method_signed = instr.get_raw_operand_signed(0);
-                            // Push provenance: receiver is `this` or
-                            // a loc last written by GetThis / a
-                            // deferred snapshot move (the
-                            // this.history.push shape).
-                            let push_ok = defer_this_stores
-                                && (object_signed == 8
-                                    || loc(object_signed, false).is_some_and(
-                                        |receiver_loc| {
-                                            let mut target = receiver_loc;
-                                            for _ in 0..4 {
-                                                let writer =
-                                                    instrs.iter().rev().find(|instr| {
-                                                        match instr {
-                                                            InlineInstr::Mov { dest, .. }
-                                                            | InlineInstr::Bin { dest, .. }
-                                                            | InlineInstr::BinImm { dest, .. }
-                                                            | InlineInstr::Rel { dest, .. }
-                                                            | InlineInstr::StrictEq { dest, .. }
-                                                            | InlineInstr::SmiEq { dest, .. }
-                                                            | InlineInstr::Neg { dest, .. }
-                                                            | InlineInstr::BitNot { dest, .. }
-                                                            | InlineInstr::GetThis { dest, .. }
-                                                            | InlineInstr::GetArgProp { dest, .. }
-                                                            | InlineInstr::GetArgLength { dest, .. }
-                                                            | InlineInstr::StringMethod { dest, .. }
-                                                            | InlineInstr::BuiltinCall { dest, .. }
-                                                            | InlineInstr::LoadPrivateName { dest, .. }
-                                                            | InlineInstr::LoadScope { dest, .. } => {
-                                                                *dest == target
-                                                            }
-                                                            InlineInstr::IncDec { loc, .. } => {
-                                                                *loc == target
-                                                            }
-                                                            _ => false,
-                                                        }
-                                                    });
-                                                match writer {
-                                                    Some(InlineInstr::GetThis { .. }) => {
-                                                        return true;
-                                                    }
-                                                    Some(InlineInstr::Mov { src, .. }) => {
-                                                        if let InlineLoc::Spill(slot) = src
-                                                            && *slot >= num_locals + 9
-                                                            && *slot < num_locals + 13
-                                                        {
-                                                            return true;
-                                                        }
-                                                        target = *src;
-                                                    }
-                                                    _ => return false,
+                    let builtin_candidate: Option<(u32, usize)> = if op == OpCode::GetNamedProperty
+                        && pending_builtin.is_none()
+                    {
+                        let name_op = name.as_string().as_flat_if_available().and_then(|flat| {
+                            [
+                                ("join", PLAN_BUILTIN_JOIN),
+                                ("split", PLAN_BUILTIN_SPLIT),
+                                ("replace", PLAN_BUILTIN_REPLACE),
+                                ("replaceAll", PLAN_BUILTIN_REPLACE_ALL),
+                                ("search", PLAN_BUILTIN_SEARCH),
+                                ("test", PLAN_BUILTIN_TEST),
+                                ("get", PLAN_BUILTIN_MAP_GET),
+                                ("has", PLAN_BUILTIN_HAS),
+                                ("delete", PLAN_BUILTIN_DELETE),
+                                ("set", PLAN_BUILTIN_MAP_SET),
+                                ("add", PLAN_BUILTIN_SET_ADD),
+                                // push only for this-derived
+                                // receivers in deferred-store
+                                // plans (checked below): the
+                                // fresh-array wrapper shape
+                                // measured as a regression,
+                                // and a push miss after an
+                                // immediate this-store would
+                                // re-execute the store.
+                                ("push", PLAN_BUILTIN_PUSH),
+                                ("pop", PLAN_BUILTIN_POP),
+                                ("charCodeAt", PLAN_BUILTIN_CHAR_CODE_AT),
+                                ("match", PLAN_BUILTIN_MATCH),
+                                ("exec", PLAN_BUILTIN_EXEC),
+                                ("toFixed", PLAN_BUILTIN_TO_FIXED),
+                                ("toString", PLAN_BUILTIN_TO_STRING),
+                            ]
+                            .into_iter()
+                            .find(|(method, _)| flat.eq_str(method))
+                            .map(|(_, name_op)| name_op)
+                        });
+                        let receiver_ok = (object_signed < 0
+                            && (-1 - object_signed) < num_locals as isize)
+                            || (object_signed >= 9 && (object_signed - 9) < argc as isize)
+                            || (object_signed == 8 && with_receiver);
+                        let method_signed = instr.get_raw_operand_signed(0);
+                        // Push provenance: receiver is `this` or
+                        // a loc last written by GetThis / a
+                        // deferred snapshot move (the
+                        // this.history.push shape).
+                        let push_ok = defer_this_stores
+                            && (object_signed == 8
+                                || loc(object_signed, false).is_some_and(|receiver_loc| {
+                                    let mut target = receiver_loc;
+                                    for _ in 0..4 {
+                                        let writer =
+                                            instrs.iter().rev().find(|instr| match instr {
+                                                InlineInstr::Mov { dest, .. }
+                                                | InlineInstr::Bin { dest, .. }
+                                                | InlineInstr::BinImm { dest, .. }
+                                                | InlineInstr::Rel { dest, .. }
+                                                | InlineInstr::StrictEq { dest, .. }
+                                                | InlineInstr::SmiEq { dest, .. }
+                                                | InlineInstr::Neg { dest, .. }
+                                                | InlineInstr::BitNot { dest, .. }
+                                                | InlineInstr::GetThis { dest, .. }
+                                                | InlineInstr::GetArgProp { dest, .. }
+                                                | InlineInstr::GetArgLength { dest, .. }
+                                                | InlineInstr::StringMethod { dest, .. }
+                                                | InlineInstr::BuiltinCall { dest, .. }
+                                                | InlineInstr::LoadPrivateName { dest, .. }
+                                                | InlineInstr::LoadScope { dest, .. } => {
+                                                    *dest == target
                                                 }
+                                                InlineInstr::IncDec { loc, .. } => *loc == target,
+                                                _ => false,
+                                            });
+                                        match writer {
+                                            Some(InlineInstr::GetThis { .. }) => {
+                                                return true;
                                             }
-                                            false
-                                        },
-                                    ));
-                            match name_op {
-                                Some(name_op)
-                                    if receiver_ok
-                                        && method_signed != object_signed
-                                        && (name_op != PLAN_BUILTIN_PUSH || push_ok)
-                                        && (matches!(
-                                            name_op,
-                                            PLAN_BUILTIN_TEST | PLAN_BUILTIN_EXEC
-                                        ) || !compiled_regs
-                                            .contains_key(&object_signed)) =>
-                                {
-                                    let mut found = None;
-                                    for j in index + 1
-                                        ..usize::min(index + 9, raw.len())
-                                    {
-                                        if jump_target_indices.contains(&j) {
-                                            break;
+                                            Some(InlineInstr::Mov { src, .. }) => {
+                                                if let InlineLoc::Spill(slot) = src
+                                                    && *slot >= num_locals + 9
+                                                    && *slot < num_locals + 13
+                                                {
+                                                    return true;
+                                                }
+                                                target = *src;
+                                            }
+                                            _ => return false,
                                         }
-                                        let (next, _) = &raw[j];
-                                        if next.opcode()
-                                            == OpCode::CallWithReceiver
+                                    }
+                                    false
+                                }));
+                        match name_op {
+                            Some(name_op)
+                                if receiver_ok
+                                    && method_signed != object_signed
+                                    && (name_op != PLAN_BUILTIN_PUSH || push_ok)
+                                    && (matches!(
+                                        name_op,
+                                        PLAN_BUILTIN_TEST | PLAN_BUILTIN_EXEC
+                                    ) || !compiled_regs.contains_key(&object_signed)) =>
+                            {
+                                let mut found = None;
+                                for j in index + 1..usize::min(index + 9, raw.len()) {
+                                    if jump_target_indices.contains(&j) {
+                                        break;
+                                    }
+                                    let (next, _) = &raw[j];
+                                    if next.opcode() == OpCode::CallWithReceiver {
+                                        let call_argc = next.get_raw_operand_unsigned(4);
+                                        let argc_ok = match name_op {
+                                            PLAN_BUILTIN_JOIN
+                                            | PLAN_BUILTIN_TO_FIXED
+                                            | PLAN_BUILTIN_TO_STRING => call_argc <= 1,
+                                            PLAN_BUILTIN_SPLIT => call_argc <= 2,
+                                            PLAN_BUILTIN_REPLACE
+                                            | PLAN_BUILTIN_REPLACE_ALL
+                                            | PLAN_BUILTIN_MAP_SET => call_argc == 2,
+                                            PLAN_BUILTIN_POP => call_argc == 0,
+                                            _ => call_argc == 1,
+                                        };
+                                        if argc_ok
+                                            && next.get_raw_operand_signed(1) == method_signed
+                                            && next.get_raw_operand_signed(2) == object_signed
                                         {
-                                            let call_argc =
-                                                next.get_raw_operand_unsigned(4);
-                                            let argc_ok = match name_op {
-                                                PLAN_BUILTIN_JOIN
-                                                | PLAN_BUILTIN_TO_FIXED
-                                                | PLAN_BUILTIN_TO_STRING => {
-                                                    call_argc <= 1
-                                                }
-                                                PLAN_BUILTIN_SPLIT => {
-                                                    call_argc <= 2
-                                                }
-                                                PLAN_BUILTIN_REPLACE
-                                                | PLAN_BUILTIN_REPLACE_ALL
-                                                | PLAN_BUILTIN_MAP_SET => {
-                                                    call_argc == 2
-                                                }
-                                                PLAN_BUILTIN_POP => {
-                                                    call_argc == 0
-                                                }
-                                                _ => call_argc == 1,
-                                            };
-                                            if argc_ok
-                                                && next.get_raw_operand_signed(1)
-                                                    == method_signed
-                                                && next.get_raw_operand_signed(2)
-                                                    == object_signed
-                                            {
-                                                found = Some((name_op, j));
-                                            }
-                                            break;
+                                            found = Some((name_op, j));
                                         }
-                                        // Argument setup only: no side
-                                        // effects, no method/receiver
-                                        // writes, no method reads.
-                                        // This-prop access is allowed
-                                        // (push argument shape:
-                                        // this.history.push(this.value));
-                                        // a deferred this-store in the
-                                        // setup is snapshot-only, and
-                                        // an immediate one is rejected
-                                        // later by the side-effect rule
-                                        // if the call can miss.
-                                        let this_setup = matches!(
-                                            next.opcode(),
-                                            OpCode::GetNamedProperty
-                                                | OpCode::SetNamedProperty
-                                        ) && next.get_raw_operand_signed(
-                                            if next.opcode()
-                                                == OpCode::GetNamedProperty
-                                            {
-                                                1
-                                            } else {
-                                                0
-                                            },
-                                        ) == 8;
-                                        let allowed = this_setup || matches!(
+                                        break;
+                                    }
+                                    // Argument setup only: no side
+                                    // effects, no method/receiver
+                                    // writes, no method reads.
+                                    // This-prop access is allowed
+                                    // (push argument shape:
+                                    // this.history.push(this.value));
+                                    // a deferred this-store in the
+                                    // setup is snapshot-only, and
+                                    // an immediate one is rejected
+                                    // later by the side-effect rule
+                                    // if the call can miss.
+                                    let this_setup = matches!(
+                                        next.opcode(),
+                                        OpCode::GetNamedProperty | OpCode::SetNamedProperty
+                                    ) && next.get_raw_operand_signed(
+                                        if next.opcode() == OpCode::GetNamedProperty {
+                                            1
+                                        } else {
+                                            0
+                                        },
+                                    ) == 8;
+                                    let allowed = this_setup
+                                        || matches!(
                                             next.opcode(),
                                             OpCode::Mov
                                                 | OpCode::LoadImmediate
@@ -2983,70 +3034,62 @@ mod x64 {
                                                 | OpCode::Neg
                                                 | OpCode::BitNot
                                         );
-                                        if !allowed {
-                                            break;
-                                        }
-                                        if next.opcode() != OpCode::CheckTdz {
-                                            let dest_signed =
-                                                next.get_raw_operand_signed(0);
-                                            if dest_signed == method_signed
-                                                || dest_signed == object_signed
-                                            {
-                                                break;
-                                            }
-                                        }
-                                        let reads_method = match next.opcode() {
-                                            OpCode::Mov
-                                            | OpCode::AddImm
-                                            | OpCode::SubImm
-                                            | OpCode::MulImm
-                                            | OpCode::DivImm
-                                            | OpCode::RemImm
-                                            | OpCode::BitAndImm
-                                            | OpCode::BitOrImm
-                                            | OpCode::BitXorImm
-                                            | OpCode::Neg
-                                            | OpCode::BitNot
-                                            | OpCode::CheckTdz => {
-                                                next.get_raw_operand_signed(1)
-                                                    == method_signed
-                                                    || (next.opcode()
-                                                        == OpCode::CheckTdz
-                                                        && next
-                                                            .get_raw_operand_signed(0)
-                                                            == method_signed)
-                                            }
-                                            OpCode::Add
-                                            | OpCode::Sub
-                                            | OpCode::Mul
-                                            | OpCode::Div
-                                            | OpCode::Rem
-                                            | OpCode::BitAnd
-                                            | OpCode::BitOr
-                                            | OpCode::BitXor => {
-                                                next.get_raw_operand_signed(1)
-                                                    == method_signed
-                                                    || next
-                                                        .get_raw_operand_signed(2)
-                                                        == method_signed
-                                            }
-                                            OpCode::SetNamedProperty => {
-                                                next.get_raw_operand_signed(2)
-                                                    == method_signed
-                                            }
-                                            _ => false,
-                                        };
-                                        if reads_method {
+                                    if !allowed {
+                                        break;
+                                    }
+                                    if next.opcode() != OpCode::CheckTdz {
+                                        let dest_signed = next.get_raw_operand_signed(0);
+                                        if dest_signed == method_signed
+                                            || dest_signed == object_signed
+                                        {
                                             break;
                                         }
                                     }
-                                    found
+                                    let reads_method = match next.opcode() {
+                                        OpCode::Mov
+                                        | OpCode::AddImm
+                                        | OpCode::SubImm
+                                        | OpCode::MulImm
+                                        | OpCode::DivImm
+                                        | OpCode::RemImm
+                                        | OpCode::BitAndImm
+                                        | OpCode::BitOrImm
+                                        | OpCode::BitXorImm
+                                        | OpCode::Neg
+                                        | OpCode::BitNot
+                                        | OpCode::CheckTdz => {
+                                            next.get_raw_operand_signed(1) == method_signed
+                                                || (next.opcode() == OpCode::CheckTdz
+                                                    && next.get_raw_operand_signed(0)
+                                                        == method_signed)
+                                        }
+                                        OpCode::Add
+                                        | OpCode::Sub
+                                        | OpCode::Mul
+                                        | OpCode::Div
+                                        | OpCode::Rem
+                                        | OpCode::BitAnd
+                                        | OpCode::BitOr
+                                        | OpCode::BitXor => {
+                                            next.get_raw_operand_signed(1) == method_signed
+                                                || next.get_raw_operand_signed(2) == method_signed
+                                        }
+                                        OpCode::SetNamedProperty => {
+                                            next.get_raw_operand_signed(2) == method_signed
+                                        }
+                                        _ => false,
+                                    };
+                                    if reads_method {
+                                        break;
+                                    }
                                 }
-                                _ => None,
+                                found
                             }
-                        } else {
-                            None
-                        };
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
                     if let Some((name_op, call_index)) = builtin_candidate {
                         pending_builtin = Some(PendingBuiltin {
                             call_index,
@@ -3079,10 +3122,7 @@ mod x64 {
                                     src: InlineLoc::Spill(num_locals + 9 + prop),
                                 });
                             } else {
-                                instrs.push(InlineInstr::GetThis {
-                                    dest: reg(0, true)?,
-                                    prop,
-                                });
+                                instrs.push(InlineInstr::GetThis { dest: reg(0, true)?, prop });
                             }
                         } else {
                             this_prop_set_mask |= 1 << prop;
@@ -3109,49 +3149,38 @@ mod x64 {
                         if arg as usize >= argc {
                             return None;
                         }
-                        instrs.push(InlineInstr::GetArgLength {
-                            dest: reg(0, true)?,
-                            arg,
-                        });
+                        instrs.push(InlineInstr::GetArgLength { dest: reg(0, true)?, arg });
                     } else if op == OpCode::GetNamedProperty
                         && object_signed >= 9
                         && !seen_side_effect
                         && raw.get(index + 1).is_some_and(|(next, _)| {
                             next.opcode() == OpCode::CallWithReceiver
-                                && next.get_raw_operand_signed(1)
-                                    == instr.get_raw_operand_signed(0)
+                                && next.get_raw_operand_signed(1) == instr.get_raw_operand_signed(0)
                                 && next.get_raw_operand_signed(2) == object_signed
                                 && next.get_raw_operand_unsigned(4) == 0
                         })
                         && string_methods == 0
                         && !jump_target_indices.contains(&(index + 1))
-                        && name.as_string().as_flat_if_available().and_then(|flat| {
-                            [
-                                "toUpperCase",
-                                "toLowerCase",
-                                "trim",
-                                "trimStart",
-                                "trimEnd",
-                            ]
-                            .iter()
-                            .position(|method| flat.eq_str(method))
-                        }).is_some()
+                        && name
+                            .as_string()
+                            .as_flat_if_available()
+                            .and_then(|flat| {
+                                ["toUpperCase", "toLowerCase", "trim", "trimStart", "trimEnd"]
+                                    .iter()
+                                    .position(|method| flat.eq_str(method))
+                            })
+                            .is_some()
                     {
                         let arg = (object_signed - 9) as u32;
                         if arg as usize >= argc {
                             return None;
                         }
                         let flat = name.as_string().as_flat_if_available().unwrap();
-                        let method_op = [
-                            "toUpperCase",
-                            "toLowerCase",
-                            "trim",
-                            "trimStart",
-                            "trimEnd",
-                        ]
-                        .iter()
-                        .position(|method| flat.eq_str(method))
-                        .unwrap() as u32;
+                        let method_op =
+                            ["toUpperCase", "toLowerCase", "trim", "trimStart", "trimEnd"]
+                                .iter()
+                                .position(|method| flat.eq_str(method))
+                                .unwrap() as u32;
                         string_methods |= 1 << method_op;
                         consumed.insert(index + 1);
                         let (next, _) = &raw[index + 1];
@@ -3181,11 +3210,7 @@ mod x64 {
                                 (arg_prop_names.len() - 1) as u32
                             }
                         };
-                        instrs.push(InlineInstr::GetArgProp {
-                            dest: reg(0, true)?,
-                            arg,
-                            prop,
-                        });
+                        instrs.push(InlineInstr::GetArgProp { dest: reg(0, true)?, arg, prop });
                     } else {
                         return None;
                     }
@@ -3265,15 +3290,12 @@ mod x64 {
                     // Const operand at the call, never exposed as
                     // a JS value in the plan.
                     let table = function.constant_table_ptr()?;
-                    let value =
-                        table.get_constant(instr.get_raw_operand_unsigned(1));
+                    let value = table.get_constant(instr.get_raw_operand_unsigned(1));
                     if !value.is_pointer() {
                         return None;
                     }
-                    compiled_regs.insert(
-                        instr.get_raw_operand_signed(0),
-                        value.as_raw_bits() as i64,
-                    );
+                    compiled_regs
+                        .insert(instr.get_raw_operand_signed(0), value.as_raw_bits() as i64);
                     instrs.push(InlineInstr::Mov {
                         dest: InlineLoc::Spill(0),
                         src: InlineLoc::Spill(0),
@@ -3285,8 +3307,7 @@ mod x64 {
                     };
                     if pending.call_index != index
                         || instr.get_raw_operand_signed(1) != pending.method_signed
-                        || instr.get_raw_operand_signed(2)
-                            != pending.receiver_signed
+                        || instr.get_raw_operand_signed(2) != pending.receiver_signed
                     {
                         return None;
                     }
@@ -3294,9 +3315,7 @@ mod x64 {
                     let argv_signed = instr.get_raw_operand_signed(3);
                     let arg_loc = |i: usize| -> Option<InlineLoc> {
                         if i >= call_argc {
-                            return Some(InlineLoc::Const(
-                                Value::undefined().as_raw_bits() as i64,
-                            ));
+                            return Some(InlineLoc::Const(Value::undefined().as_raw_bits() as i64));
                         }
                         let signed = argv_signed - i as isize;
                         if signed < 0 {
@@ -3331,30 +3350,25 @@ mod x64 {
                         && let Some(&compiled) = compiled_regs.get(&arg0_signed)
                     {
                         builtin_op = match builtin_op {
-                            PLAN_BUILTIN_REPLACE => {
-                                PLAN_BUILTIN_REPLACE_COMPILED
-                            }
-                            PLAN_BUILTIN_REPLACE_ALL => {
-                                PLAN_BUILTIN_REPLACE_ALL_COMPILED
-                            }
+                            PLAN_BUILTIN_REPLACE => PLAN_BUILTIN_REPLACE_COMPILED,
+                            PLAN_BUILTIN_REPLACE_ALL => PLAN_BUILTIN_REPLACE_ALL_COMPILED,
                             PLAN_BUILTIN_SEARCH => PLAN_BUILTIN_SEARCH_COMPILED,
                             PLAN_BUILTIN_MATCH => PLAN_BUILTIN_MATCH_COMPILED,
                             _ => return None,
                         };
                         arg0 = InlineLoc::Const(compiled);
                     }
-                    let receiver = if let Some(&compiled) =
-                        compiled_regs.get(&pending.receiver_signed)
-                    {
-                        builtin_op = match builtin_op {
-                            PLAN_BUILTIN_TEST => PLAN_BUILTIN_TEST_COMPILED,
-                            PLAN_BUILTIN_EXEC => PLAN_BUILTIN_EXEC_COMPILED,
-                            _ => return None,
+                    let receiver =
+                        if let Some(&compiled) = compiled_regs.get(&pending.receiver_signed) {
+                            builtin_op = match builtin_op {
+                                PLAN_BUILTIN_TEST => PLAN_BUILTIN_TEST_COMPILED,
+                                PLAN_BUILTIN_EXEC => PLAN_BUILTIN_EXEC_COMPILED,
+                                _ => return None,
+                            };
+                            InlineLoc::Const(compiled)
+                        } else {
+                            receiver
                         };
-                        InlineLoc::Const(compiled)
-                    } else {
-                        receiver
-                    };
                     has_builtin_call = true;
                     match builtin_op {
                         PLAN_BUILTIN_DELETE | PLAN_BUILTIN_PUSH | PLAN_BUILTIN_POP => {
@@ -3376,12 +3390,8 @@ mod x64 {
                     });
                 }
                 OpCode::LoadGlobal | OpCode::LoadGlobalOrUnresolved => {
-                    let cache_index =
-                        u32::try_from(instr.get_raw_operand_unsigned(2)).ok()?;
-                    instrs.push(InlineInstr::LoadGlobal {
-                        dest: reg(0, true)?,
-                        cache_index,
-                    });
+                    let cache_index = u32::try_from(instr.get_raw_operand_unsigned(2)).ok()?;
+                    instrs.push(InlineInstr::LoadGlobal { dest: reg(0, true)?, cache_index });
                 }
                 OpCode::Call => {
                     // Self-recursive call candidate: plain call,
@@ -3400,33 +3410,27 @@ mod x64 {
                         || call_argc != argc
                         || call_argc > 2
                         || !(callee_signed == 6
-                            || callee_regs.get(&callee_signed).is_some_and(
-                                |name| match name {
+                            || callee_regs
+                                .get(&callee_signed)
+                                .is_some_and(|name| match name {
                                     None => true,
                                     Some(bits) => {
                                         let name = Value::from_raw_bits(*bits);
                                         name.is_string()
-                                            && function.name().is_some_and(
-                                                |fname| {
-                                                    fname.as_flat_if_available()
-                                                        .zip(
-                                                            name.as_string()
-                                                                .as_flat_if_available(),
-                                                        )
-                                                        .is_some_and(|(a, b)| {
-                                                            a.len() == b.len()
-                                                                && (0..a.len()).all(
-                                                                    |i| {
-                                                                        a.code_unit_at(i)
-                                                                            == b.code_unit_at(i)
-                                                                    },
-                                                                )
-                                                        })
-                                                },
-                                            )
+                                            && function.name().is_some_and(|fname| {
+                                                fname
+                                                    .as_flat_if_available()
+                                                    .zip(name.as_string().as_flat_if_available())
+                                                    .is_some_and(|(a, b)| {
+                                                        a.len() == b.len()
+                                                            && (0..a.len()).all(|i| {
+                                                                a.code_unit_at(i)
+                                                                    == b.code_unit_at(i)
+                                                            })
+                                                    })
+                                            })
                                     }
-                                },
-                            ))
+                                }))
                     {
                         // Not a recursive candidate: partial
                         // inlining bails here, as before.
@@ -3440,9 +3444,7 @@ mod x64 {
                     let argv_signed = instr.get_raw_operand_signed(2);
                     let arg_loc = |i: usize| -> Option<InlineLoc> {
                         if i >= call_argc {
-                            return Some(InlineLoc::Const(
-                                Value::undefined().as_raw_bits() as i64,
-                            ));
+                            return Some(InlineLoc::Const(Value::undefined().as_raw_bits() as i64));
                         }
                         let signed = argv_signed - i as isize;
                         if signed < 0 {
@@ -3557,9 +3559,7 @@ mod x64 {
             InlineInstr::Bin { l, r, .. }
             | InlineInstr::Rel { l, r, .. }
             | InlineInstr::StrictEq { l, r, .. }
-            | InlineInstr::SmiEq { l, r, .. } => {
-                *l == InlineLoc::This || *r == InlineLoc::This
-            }
+            | InlineInstr::SmiEq { l, r, .. } => *l == InlineLoc::This || *r == InlineLoc::This,
             InlineInstr::BinImm { l, .. } => *l == InlineLoc::This,
             InlineInstr::Neg { src, .. } | InlineInstr::BitNot { src, .. } => {
                 *src == InlineLoc::This
@@ -3570,9 +3570,7 @@ mod x64 {
             InlineInstr::Ret { src } => *src == InlineLoc::This,
             InlineInstr::StoreScope { src, .. } => *src == InlineLoc::This,
             InlineInstr::BuiltinCall { receiver, arg0, arg1, .. } => {
-                *receiver == InlineLoc::This
-                    || *arg0 == InlineLoc::This
-                    || *arg1 == InlineLoc::This
+                *receiver == InlineLoc::This || *arg0 == InlineLoc::This || *arg1 == InlineLoc::This
             }
             _ => false,
         });
@@ -3635,7 +3633,11 @@ mod x64 {
         let empty_tag = (Value::empty().as_raw_bits() >> 48) as i32;
         let spill = ((plan.num_spill * 8 + 15) / 16 * 16) as i32;
         let miss = ops.new_dynamic_label();
-        let labels: Vec<_> = plan.instrs.iter().map(|_| ops.new_dynamic_label()).collect();
+        let labels: Vec<_> = plan
+            .instrs
+            .iter()
+            .map(|_| ops.new_dynamic_label())
+            .collect();
         // Recursive plans re-enter this emission natively. The
         // outermost entry pushes a zero marker (plus padding,
         // keeping helper-call alignment); a recursive call
@@ -3764,8 +3766,7 @@ mod x64 {
         }
         // Receiver spill slot / deferred snapshot slots (see
         // analyze_inline spill layout).
-        let receiver_slot =
-            ((plan.num_spill - if recursive { 8 } else { 5 }) * 8) as i32;
+        let receiver_slot = ((plan.num_spill - if recursive { 8 } else { 5 }) * 8) as i32;
         if !plan.this_prop_names.is_empty() {
             // One entry shape guard covers every this-prop
             // access: nothing in a plan can change the receiver
@@ -4005,9 +4006,7 @@ mod x64 {
                             (l == dest && known_double.contains(&l))
                                 || (r == dest && known_double.contains(&r))
                         }
-                        InlineInstr::BinImm { l, .. } => {
-                            l == dest && known_double.contains(&l)
-                        }
+                        InlineInstr::BinImm { l, .. } => l == dest && known_double.contains(&l),
                         _ => false,
                     };
                     if !operand_known {
@@ -4035,11 +4034,21 @@ mod x64 {
                 InlineInstr::Bin { op, dest, l, r } => {
                     let l_known = known_double.contains(&l);
                     let r_known = known_double.contains(&r);
-                    if matches!(op, InlineBinOp::Add | InlineBinOp::Sub | InlineBinOp::Mul | InlineBinOp::Rem)
-                        && (l_known || r_known)
+                    if matches!(
+                        op,
+                        InlineBinOp::Add | InlineBinOp::Sub | InlineBinOp::Mul | InlineBinOp::Rem
+                    ) && (l_known || r_known)
                     {
-                        if l_known { load_known_double!(l, xmm0); } else { load_num_loc!(l, xmm0); }
-                        if r_known { load_known_double!(r, xmm1); } else { load_num_loc!(r, xmm1); }
+                        if l_known {
+                            load_known_double!(l, xmm0);
+                        } else {
+                            load_num_loc!(l, xmm0);
+                        }
+                        if r_known {
+                            load_known_double!(r, xmm1);
+                        } else {
+                            load_num_loc!(r, xmm1);
+                        }
                         match op {
                             InlineBinOp::Add => dynasm!(ops ; addsd xmm0, xmm1),
                             InlineBinOp::Sub => dynasm!(ops ; subsd xmm0, xmm1),
@@ -4049,53 +4058,62 @@ mod x64 {
                         }
                         store_delayed!(dest);
                         known_double.insert(dest);
-                    } else { match op {
-                        InlineBinOp::And | InlineBinOp::Or | InlineBinOp::Xor => {
-                            load_smi_loc!(l, r9);
-                            load_smi_loc!(r, r10);
-                            match op {
-                                InlineBinOp::And => dynasm!(ops ; and r9d, r10d),
-                                InlineBinOp::Or => dynasm!(ops ; or r9d, r10d),
-                                _ => dynasm!(ops ; xor r9d, r10d),
+                    } else {
+                        match op {
+                            InlineBinOp::And | InlineBinOp::Or | InlineBinOp::Xor => {
+                                load_smi_loc!(l, r9);
+                                load_smi_loc!(r, r10);
+                                match op {
+                                    InlineBinOp::And => dynasm!(ops ; and r9d, r10d),
+                                    InlineBinOp::Or => dynasm!(ops ; or r9d, r10d),
+                                    _ => dynasm!(ops ; xor r9d, r10d),
+                                }
+                                store_smi_result!(dest);
                             }
-                            store_smi_result!(dest);
-                        }
-                        InlineBinOp::Div => {
-                            if l_known { load_known_double!(l, xmm0); } else { load_num_loc!(l, xmm0); }
-                            if r_known { load_known_double!(r, xmm1); } else { load_num_loc!(r, xmm1); }
-                            dynasm!(ops ; divsd xmm0, xmm1);
-                            store_delayed!(dest);
-                            known_double.insert(dest);
-                        }
-                        _ => {
-                            // SMI fast path; overflow / non-SMI falls
-                            // into the double path, which re-reads the
-                            // operands (dest not yet stored).
-                            let dbl = ops.new_dynamic_label();
-                            let done = ops.new_dynamic_label();
-                            load_loc!(l, r9);
-                            dynasm!(ops ; mov rax, r9 ; shr rax, BYTE 48
-                                ; cmp eax, smi_tag ; jne =>dbl);
-                            load_loc!(r, r10);
-                            dynasm!(ops ; mov rax, r10 ; shr rax, BYTE 48
-                                ; cmp eax, smi_tag ; jne =>dbl);
-                            match op {
-                                InlineBinOp::Add => {
-                                    dynasm!(ops ; add r9d, r10d ; jo =>dbl)
+                            InlineBinOp::Div => {
+                                if l_known {
+                                    load_known_double!(l, xmm0);
+                                } else {
+                                    load_num_loc!(l, xmm0);
                                 }
-                                InlineBinOp::Sub => {
-                                    dynasm!(ops ; sub r9d, r10d ; jo =>dbl)
+                                if r_known {
+                                    load_known_double!(r, xmm1);
+                                } else {
+                                    load_num_loc!(r, xmm1);
                                 }
-                                InlineBinOp::Mul => {
-                                    // A zero product with a negative factor is -0.
-                                    dynasm!(ops
+                                dynasm!(ops ; divsd xmm0, xmm1);
+                                store_delayed!(dest);
+                                known_double.insert(dest);
+                            }
+                            _ => {
+                                // SMI fast path; overflow / non-SMI falls
+                                // into the double path, which re-reads the
+                                // operands (dest not yet stored).
+                                let dbl = ops.new_dynamic_label();
+                                let done = ops.new_dynamic_label();
+                                load_loc!(l, r9);
+                                dynasm!(ops ; mov rax, r9 ; shr rax, BYTE 48
+                                ; cmp eax, smi_tag ; jne =>dbl);
+                                load_loc!(r, r10);
+                                dynasm!(ops ; mov rax, r10 ; shr rax, BYTE 48
+                                ; cmp eax, smi_tag ; jne =>dbl);
+                                match op {
+                                    InlineBinOp::Add => {
+                                        dynasm!(ops ; add r9d, r10d ; jo =>dbl)
+                                    }
+                                    InlineBinOp::Sub => {
+                                        dynasm!(ops ; sub r9d, r10d ; jo =>dbl)
+                                    }
+                                    InlineBinOp::Mul => {
+                                        // A zero product with a negative factor is -0.
+                                        dynasm!(ops
                                         ; mov eax, r9d ; imul r9d, r10d ; jo =>dbl
                                         ; test r9d, r9d ; jnz >mul_sign_ok
                                         ; or eax, r10d ; js =>dbl
                                         ; mul_sign_ok:)
-                                }
-                                InlineBinOp::Rem => {
-                                    dynasm!(ops ; test r10d, r10d ; jz =>dbl
+                                    }
+                                    InlineBinOp::Rem => {
+                                        dynasm!(ops ; test r10d, r10d ; jz =>dbl
                                         ; cmp r10d, -1 ; jne >rem_ok
                                         ; cmp r9d, -2147483648 ; je =>dbl
                                         ; rem_ok:
@@ -4107,30 +4125,33 @@ mod x64 {
                                         ; test eax, eax ; jz >rem_sign_ok
                                         ; xor eax, r10d ; js =>dbl
                                         ; rem_sign_ok:);
+                                    }
+                                    _ => unreachable!(),
                                 }
-                                _ => unreachable!(),
+                                store_smi_result!(dest);
+                                dynasm!(ops ; jmp =>done ; =>dbl);
+                                load_num_loc!(l, xmm0);
+                                load_num_loc!(r, xmm1);
+                                match op {
+                                    InlineBinOp::Add => dynasm!(ops ; addsd xmm0, xmm1),
+                                    InlineBinOp::Sub => dynasm!(ops ; subsd xmm0, xmm1),
+                                    InlineBinOp::Mul => dynasm!(ops ; mulsd xmm0, xmm1),
+                                    InlineBinOp::Rem => rem_xmm!(),
+                                    _ => unreachable!(),
+                                }
+                                store_canonical!(dest);
+                                dynasm!(ops ; =>done);
+                                known_double.remove(&dest);
                             }
-                            store_smi_result!(dest);
-                            dynasm!(ops ; jmp =>done ; =>dbl);
-                            load_num_loc!(l, xmm0);
-                            load_num_loc!(r, xmm1);
-                            match op {
-                                InlineBinOp::Add => dynasm!(ops ; addsd xmm0, xmm1),
-                                InlineBinOp::Sub => dynasm!(ops ; subsd xmm0, xmm1),
-                                InlineBinOp::Mul => dynasm!(ops ; mulsd xmm0, xmm1),
-                                InlineBinOp::Rem => rem_xmm!(),
-                                _ => unreachable!(),
-                            }
-                            store_canonical!(dest);
-                            dynasm!(ops ; =>done);
-                            known_double.remove(&dest);
                         }
-                    } }
+                    }
                 }
                 InlineInstr::BinImm { op, dest, l, imm } => {
                     let l_known = known_double.contains(&l);
-                    if matches!(op, InlineBinOp::Add | InlineBinOp::Sub | InlineBinOp::Mul | InlineBinOp::Rem)
-                        && l_known
+                    if matches!(
+                        op,
+                        InlineBinOp::Add | InlineBinOp::Sub | InlineBinOp::Mul | InlineBinOp::Rem
+                    ) && l_known
                     {
                         load_known_double!(l, xmm0);
                         dynasm!(ops ; mov r10d, imm ; movsxd r10, r10d
@@ -4144,48 +4165,53 @@ mod x64 {
                         }
                         store_delayed!(dest);
                         known_double.insert(dest);
-                    } else { match op {
-                        InlineBinOp::And | InlineBinOp::Or | InlineBinOp::Xor => {
-                            load_smi_loc!(l, r9);
-                            match op {
-                                InlineBinOp::And => dynasm!(ops ; and r9d, imm),
-                                InlineBinOp::Or => dynasm!(ops ; or r9d, imm),
-                                _ => dynasm!(ops ; xor r9d, imm),
+                    } else {
+                        match op {
+                            InlineBinOp::And | InlineBinOp::Or | InlineBinOp::Xor => {
+                                load_smi_loc!(l, r9);
+                                match op {
+                                    InlineBinOp::And => dynasm!(ops ; and r9d, imm),
+                                    InlineBinOp::Or => dynasm!(ops ; or r9d, imm),
+                                    _ => dynasm!(ops ; xor r9d, imm),
+                                }
+                                store_smi_result!(dest);
                             }
-                            store_smi_result!(dest);
-                        }
-                        InlineBinOp::Div => {
-                            if l_known { load_known_double!(l, xmm0); } else { load_num_loc!(l, xmm0); }
-                            dynasm!(ops ; mov r10d, imm ; movsxd r10, r10d
+                            InlineBinOp::Div => {
+                                if l_known {
+                                    load_known_double!(l, xmm0);
+                                } else {
+                                    load_num_loc!(l, xmm0);
+                                }
+                                dynasm!(ops ; mov r10d, imm ; movsxd r10, r10d
                                 ; cvtsi2sd xmm1, r10 ; divsd xmm0, xmm1);
-                            store_delayed!(dest);
-                            known_double.insert(dest);
-                        }
-                        _ => {
-                            let dbl = ops.new_dynamic_label();
-                            let done = ops.new_dynamic_label();
-                            load_loc!(l, r9);
-                            dynasm!(ops ; mov rax, r9 ; shr rax, BYTE 48
+                                store_delayed!(dest);
+                                known_double.insert(dest);
+                            }
+                            _ => {
+                                let dbl = ops.new_dynamic_label();
+                                let done = ops.new_dynamic_label();
+                                load_loc!(l, r9);
+                                dynasm!(ops ; mov rax, r9 ; shr rax, BYTE 48
                                 ; cmp eax, smi_tag ; jne =>dbl);
-                            match op {
-                                InlineBinOp::Add => {
-                                    dynasm!(ops ; add r9d, imm ; jo =>dbl)
-                                }
-                                InlineBinOp::Sub => {
-                                    dynasm!(ops ; sub r9d, imm ; jo =>dbl)
-                                }
-                                InlineBinOp::Mul => {
-                                    dynasm!(ops
+                                match op {
+                                    InlineBinOp::Add => {
+                                        dynasm!(ops ; add r9d, imm ; jo =>dbl)
+                                    }
+                                    InlineBinOp::Sub => {
+                                        dynasm!(ops ; sub r9d, imm ; jo =>dbl)
+                                    }
+                                    InlineBinOp::Mul => {
+                                        dynasm!(ops
                                         ; mov eax, r9d ; imul r9d, r9d, imm ; jo =>dbl
                                         ; test r9d, r9d ; jnz >mul_sign_ok
                                         ; or eax, imm ; js =>dbl
                                         ; mul_sign_ok:)
-                                }
-                                InlineBinOp::Rem => {
-                                    if imm == 0 {
-                                        dynasm!(ops ; jmp =>dbl);
-                                    } else {
-                                        dynasm!(ops ; mov r10d, imm
+                                    }
+                                    InlineBinOp::Rem => {
+                                        if imm == 0 {
+                                            dynasm!(ops ; jmp =>dbl);
+                                        } else {
+                                            dynasm!(ops ; mov r10d, imm
                                             ; cmp r10d, -1 ; jne >rem_ok
                                             ; cmp r9d, -2147483648 ; je =>dbl
                                             ; rem_ok:
@@ -4197,27 +4223,28 @@ mod x64 {
                                             ; test eax, eax ; jz >rem_sign_ok
                                             ; xor eax, r10d ; js =>dbl
                                             ; rem_sign_ok:);
+                                        }
                                     }
+                                    _ => unreachable!(),
                                 }
-                                _ => unreachable!(),
-                            }
-                            store_smi_result!(dest);
-                            dynasm!(ops ; jmp =>done ; =>dbl);
-                            load_num_loc!(l, xmm0);
-                            dynasm!(ops ; mov r10d, imm ; movsxd r10, r10d
+                                store_smi_result!(dest);
+                                dynasm!(ops ; jmp =>done ; =>dbl);
+                                load_num_loc!(l, xmm0);
+                                dynasm!(ops ; mov r10d, imm ; movsxd r10, r10d
                                 ; cvtsi2sd xmm1, r10);
-                            match op {
-                                InlineBinOp::Add => dynasm!(ops ; addsd xmm0, xmm1),
-                                InlineBinOp::Sub => dynasm!(ops ; subsd xmm0, xmm1),
-                                InlineBinOp::Mul => dynasm!(ops ; mulsd xmm0, xmm1),
-                                InlineBinOp::Rem => rem_xmm!(),
-                                _ => unreachable!(),
+                                match op {
+                                    InlineBinOp::Add => dynasm!(ops ; addsd xmm0, xmm1),
+                                    InlineBinOp::Sub => dynasm!(ops ; subsd xmm0, xmm1),
+                                    InlineBinOp::Mul => dynasm!(ops ; mulsd xmm0, xmm1),
+                                    InlineBinOp::Rem => rem_xmm!(),
+                                    _ => unreachable!(),
+                                }
+                                store_canonical!(dest);
+                                dynasm!(ops ; =>done);
+                                known_double.remove(&dest);
                             }
-                            store_canonical!(dest);
-                            dynasm!(ops ; =>done);
-                            known_double.remove(&dest);
                         }
-                    } }
+                    }
                 }
                 InlineInstr::Rel { op, dest, l, r } => {
                     let dbl = ops.new_dynamic_label();
@@ -4240,8 +4267,16 @@ mod x64 {
                         ; mov r10, QWORD bool_tag ; or rax, r10);
                     store_loc!(dest, rax);
                     dynasm!(ops ; jmp =>done ; =>dbl);
-                    if known_double.contains(&l) { load_known_double!(l, xmm0); } else { load_num_loc!(l, xmm0); }
-                    if known_double.contains(&r) { load_known_double!(r, xmm1); } else { load_num_loc!(r, xmm1); }
+                    if known_double.contains(&l) {
+                        load_known_double!(l, xmm0);
+                    } else {
+                        load_num_loc!(l, xmm0);
+                    }
+                    if known_double.contains(&r) {
+                        load_known_double!(r, xmm1);
+                    } else {
+                        load_num_loc!(r, xmm1);
+                    }
                     dynasm!(ops ; ucomisd xmm0, xmm1 ; jp =>false_store);
                     match op {
                         InlineRelOp::Lt => dynasm!(ops ; setb al),
@@ -4289,8 +4324,16 @@ mod x64 {
                         ; mov eax, BYTE 1 ; jmp =>store
                         ; eq_false: ; xor eax, eax ; jmp =>store
                         ; =>numeric);
-                    if known_double.contains(&l) { load_known_double!(l, xmm0); } else { load_num_loc!(l, xmm0); }
-                    if known_double.contains(&r) { load_known_double!(r, xmm1); } else { load_num_loc!(r, xmm1); }
+                    if known_double.contains(&l) {
+                        load_known_double!(l, xmm0);
+                    } else {
+                        load_num_loc!(l, xmm0);
+                    }
+                    if known_double.contains(&r) {
+                        load_known_double!(r, xmm1);
+                    } else {
+                        load_num_loc!(r, xmm1);
+                    }
                     dynasm!(ops ; ucomisd xmm0, xmm1 ; jp >eq_false2
                         ; sete al ; movzx eax, al ; jmp =>store
                         ; eq_false2: ; xor eax, eax
@@ -4403,14 +4446,7 @@ mod x64 {
                         ; mov rax, QWORD [rsp+receiver_slot]
                         ; mov rax, QWORD [rax+256]);
                     let disp_off = (ops.offset().0 - 4) as u32;
-                    patch_sites.push((
-                        pc + ((prop as usize + 1) << 40),
-                        0,
-                        disp_off,
-                        0,
-                        0,
-                        0,
-                    ));
+                    patch_sites.push((pc + ((prop as usize + 1) << 40), 0, disp_off, 0, 0, 0));
                     store_loc!(dest, rax);
                 }
                 InlineInstr::GetArgProp { dest, arg, prop } => {
@@ -4455,8 +4491,7 @@ mod x64 {
                     let len_off = crate::runtime::string_value::STRING_LEN_OFFSET as i32;
                     let string_kind = crate::runtime::HeapItemKind::StringValue as i8;
                     let array_kind = crate::runtime::HeapItemKind::ArrayObject as i8;
-                    let dense_kind =
-                        crate::runtime::HeapItemKind::DenseArrayProperties as i8;
+                    let dense_kind = crate::runtime::HeapItemKind::DenseArrayProperties as i8;
                     let array_path = ops.new_dynamic_label();
                     let done = ops.new_dynamic_label();
                     load_loc!(InlineLoc::Arg(arg), rax);
@@ -4518,11 +4553,9 @@ mod x64 {
                         dynasm!(ops ; jmp =>miss);
                         continue;
                     };
-                    let helper =
-                        jit_bridge::jit_plan_builtin_call as *const () as i64;
+                    let helper = jit_bridge::jit_plan_builtin_call as *const () as i64;
                     let vm_slot = vm_off + spill + 80;
-                    let state_slot =
-                        state_off.map(|off| off + spill + 80).unwrap_or(0);
+                    let state_slot = state_off.map(|off| off + spill + 80).unwrap_or(0);
                     // Operands in R10/R9/RAX before the helper
                     // frame; EDX still holds the segment budget.
                     load_loc!(receiver, r10);
@@ -4627,27 +4660,21 @@ mod x64 {
                         if !deferred_props.contains(&prop) {
                             deferred_props.push(prop);
                         }
-                        let snapshot = ((plan.num_spill - if recursive { 7 } else { 4 } + prop) * 8) as i32;
+                        let snapshot =
+                            ((plan.num_spill - if recursive { 7 } else { 4 } + prop) * 8) as i32;
                         dynasm!(ops ; mov QWORD [rsp+snapshot], rax);
                     } else {
                         dynasm!(ops
                             ; mov r10, QWORD [rsp+receiver_slot]
                             ; mov QWORD [r10+256], rax);
                         let disp_off = (ops.offset().0 - 4) as u32;
-                        patch_sites.push((
-                            pc + ((prop as usize + 1) << 40),
-                            0,
-                            disp_off,
-                            0,
-                            0,
-                            0,
-                        ));
+                        patch_sites.push((pc + ((prop as usize + 1) << 40), 0, disp_off, 0, 0, 0));
                     }
                 }
                 InlineInstr::LoadScope { dest, index, depth } => {
                     let parent_off = crate::runtime::scope::SCOPE_PARENT_OFFSET as i32;
-                    let slot_off = crate::runtime::scope::SCOPE_SLOTS_DATA_OFFSET as i32
-                        + (index * 8) as i32;
+                    let slot_off =
+                        crate::runtime::scope::SCOPE_SLOTS_DATA_OFFSET as i32 + (index * 8) as i32;
                     dynasm!(ops ; mov rax, r11);
                     for _ in 0..depth {
                         dynasm!(ops ; mov rax, QWORD [rax+parent_off]);
@@ -4657,8 +4684,8 @@ mod x64 {
                 }
                 InlineInstr::LoadPrivateName { dest, index, depth, bits } => {
                     let parent_off = crate::runtime::scope::SCOPE_PARENT_OFFSET as i32;
-                    let slot_off = crate::runtime::scope::SCOPE_SLOTS_DATA_OFFSET as i32
-                        + (index * 8) as i32;
+                    let slot_off =
+                        crate::runtime::scope::SCOPE_SLOTS_DATA_OFFSET as i32 + (index * 8) as i32;
                     dynasm!(ops ; mov rax, r11);
                     for _ in 0..depth {
                         dynasm!(ops ; mov rax, QWORD [rax+parent_off]);
@@ -4670,8 +4697,8 @@ mod x64 {
                 }
                 InlineInstr::StoreScope { src, index, depth } => {
                     let parent_off = crate::runtime::scope::SCOPE_PARENT_OFFSET as i32;
-                    let slot_off = crate::runtime::scope::SCOPE_SLOTS_DATA_OFFSET as i32
-                        + (index * 8) as i32;
+                    let slot_off =
+                        crate::runtime::scope::SCOPE_SLOTS_DATA_OFFSET as i32 + (index * 8) as i32;
                     load_loc!(src, rax);
                     if known_double.contains(&src) {
                         // Escape: canonicalize delayed double in rax.
@@ -4713,20 +4740,14 @@ mod x64 {
                     // the plan can change the shape, so these
                     // stores cannot miss.
                     for &prop in &deferred_props.clone() {
-                        let snapshot = ((plan.num_spill - if recursive { 7 } else { 4 } + prop) * 8) as i32;
+                        let snapshot =
+                            ((plan.num_spill - if recursive { 7 } else { 4 } + prop) * 8) as i32;
                         dynasm!(ops
                             ; mov r10, QWORD [rsp+receiver_slot]
                             ; mov rax, QWORD [rsp+snapshot]
                             ; mov QWORD [r10+256], rax);
                         let disp_off = (ops.offset().0 - 4) as u32;
-                        patch_sites.push((
-                            pc + ((prop as usize + 1) << 40),
-                            0,
-                            disp_off,
-                            0,
-                            0,
-                            0,
-                        ));
+                        patch_sites.push((pc + ((prop as usize + 1) << 40), 0, disp_off, 0, 0, 0));
                     }
                     load_loc!(src, rax);
                     if known_double.contains(&src) {
@@ -4908,10 +4929,8 @@ mod x64 {
                         ; add rsp, buf_size
                         ; jmp =>miss
                         ; =>refill);
-                    let refill_helper =
-                        jit_bridge::jit_recursive_refill as *const () as i64;
-                    let helper_remaining =
-                        jit_bridge::helper_remaining_offset();
+                    let refill_helper = jit_bridge::jit_recursive_refill as *const () as i64;
+                    let helper_remaining = jit_bridge::helper_remaining_offset();
                     dynasm!(ops
                         ; sub rsp, 64
                         ; mov QWORD [rsp+32], rcx
@@ -4999,8 +5018,17 @@ mod x64 {
         let frame = InlineAddr::Frame;
         match (plan.via, receiver) {
             (PlanVia::Call(_), Some(target)) => emit_inline_plan(
-                ops, plan, pc, frame(dest), frame(target), Some(frame(argv)),
-                frame(argv - 8), successor, patch_sites, Some(32), None,
+                ops,
+                plan,
+                pc,
+                frame(dest),
+                frame(target),
+                Some(frame(argv)),
+                frame(argv - 8),
+                successor,
+                patch_sites,
+                Some(32),
+                None,
             ),
             (PlanVia::Apply { len, .. }, Some(target)) => {
                 // Copy the elements to the stack, where the plan reads them
@@ -5029,17 +5057,34 @@ mod x64 {
                         ; mov QWORD [rsp+index*8], rax);
                 }
                 emit_inline_plan(
-                    ops, plan, pc, frame(dest), frame(target), Some(frame(argv)),
-                    InlineAddr::Stack(plan_spill_size(plan)), copied, patch_sites,
-                    Some(32 + size), None,
+                    ops,
+                    plan,
+                    pc,
+                    frame(dest),
+                    frame(target),
+                    Some(frame(argv)),
+                    InlineAddr::Stack(plan_spill_size(plan)),
+                    copied,
+                    patch_sites,
+                    Some(32 + size),
+                    None,
                 );
                 dynasm!(ops
                     ; =>release ; add rsp, size ; jmp =>after
                     ; =>copied ; add rsp, size ; jmp =>successor);
             }
             _ => emit_inline_plan(
-                ops, plan, pc, frame(dest), frame(function), receiver.map(frame),
-                frame(argv), successor, patch_sites, Some(32), None,
+                ops,
+                plan,
+                pc,
+                frame(dest),
+                frame(function),
+                receiver.map(frame),
+                frame(argv),
+                successor,
+                patch_sites,
+                Some(32),
+                None,
             ),
         }
         dynasm!(ops ; =>after);
@@ -5357,11 +5402,15 @@ mod x64 {
             FusionMethod::Filter => jit_bridge::jit_fusion_prepare_filter as *const () as i64,
             FusionMethod::ForEach => jit_bridge::jit_fusion_prepare_for_each as *const () as i64,
             FusionMethod::Reduce => jit_bridge::jit_fusion_prepare_reduce as *const () as i64,
-            FusionMethod::ReduceRight => jit_bridge::jit_fusion_prepare_reduce_right as *const () as i64,
+            FusionMethod::ReduceRight => {
+                jit_bridge::jit_fusion_prepare_reduce_right as *const () as i64
+            }
             FusionMethod::Some => jit_bridge::jit_fusion_prepare_some as *const () as i64,
             FusionMethod::Every => jit_bridge::jit_fusion_prepare_every as *const () as i64,
             FusionMethod::Find => jit_bridge::jit_fusion_prepare_find as *const () as i64,
-            FusionMethod::FindIndex => jit_bridge::jit_fusion_prepare_find_index as *const () as i64,
+            FusionMethod::FindIndex => {
+                jit_bridge::jit_fusion_prepare_find_index as *const () as i64
+            }
             FusionMethod::Sort => jit_bridge::jit_fusion_sort as *const () as i64,
             FusionMethod::MapForEach | FusionMethod::SetForEach => {
                 jit_bridge::jit_fusion_map_set_for_each as *const () as i64
@@ -5496,7 +5545,10 @@ mod x64 {
                     ; =>falsy
                     ; jmp =>next);
             }
-            FusionMethod::ForEach | FusionMethod::Sort | FusionMethod::MapForEach | FusionMethod::SetForEach => {
+            FusionMethod::ForEach
+            | FusionMethod::Sort
+            | FusionMethod::MapForEach
+            | FusionMethod::SetForEach => {
                 dynasm!(ops ; jmp =>next);
             }
             FusionMethod::Reduce | FusionMethod::ReduceRight => {
@@ -5544,10 +5596,17 @@ mod x64 {
         // Exhaustion result in RAX, then finish.
         dynasm!(ops ; =>done);
         match method {
-            FusionMethod::Map | FusionMethod::Filter | FusionMethod::Reduce | FusionMethod::ReduceRight => {
+            FusionMethod::Map
+            | FusionMethod::Filter
+            | FusionMethod::Reduce
+            | FusionMethod::ReduceRight => {
                 dynasm!(ops ; mov rax, QWORD [rsp+32]);
             }
-            FusionMethod::ForEach | FusionMethod::Find | FusionMethod::Sort | FusionMethod::MapForEach | FusionMethod::SetForEach => {
+            FusionMethod::ForEach
+            | FusionMethod::Find
+            | FusionMethod::Sort
+            | FusionMethod::MapForEach
+            | FusionMethod::SetForEach => {
                 dynasm!(ops ; mov rax, QWORD undefined_bits);
             }
             FusionMethod::Some => {
@@ -5576,7 +5635,9 @@ mod x64 {
             FusionMethod::Filter => jit_bridge::jit_fusion_resume_filter as *const () as i64,
             FusionMethod::ForEach => jit_bridge::jit_fusion_resume_for_each as *const () as i64,
             FusionMethod::Reduce => jit_bridge::jit_fusion_resume_reduce as *const () as i64,
-            FusionMethod::ReduceRight => jit_bridge::jit_fusion_resume_reduce_right as *const () as i64,
+            FusionMethod::ReduceRight => {
+                jit_bridge::jit_fusion_resume_reduce_right as *const () as i64
+            }
             FusionMethod::Some => jit_bridge::jit_fusion_resume_some as *const () as i64,
             FusionMethod::Every => jit_bridge::jit_fusion_resume_every as *const () as i64,
             FusionMethod::Find => jit_bridge::jit_fusion_resume_find as *const () as i64,
@@ -5802,8 +5863,7 @@ mod x64 {
                                 instructions
                                     .binary_search_by_key(&target, |(_, p, _)| *p)
                                     .is_ok()
-                            })
-                        {
+                            }) {
                             Prefix::Linkable
                         } else {
                             Prefix::Reject
@@ -5839,9 +5899,7 @@ mod x64 {
             && instructions.first().is_some_and(|(_, pc, _)| *pc == 0)
             && match prefix(0) {
                 Prefix::Long => true,
-                Prefix::Linkable => {
-                    (direct_link && link_short_functions) || recursive_shape
-                }
+                Prefix::Linkable => (direct_link && link_short_functions) || recursive_shape,
                 Prefix::Reject => false,
             };
         let eligible = if is_function {
@@ -5894,38 +5952,40 @@ mod x64 {
             None
         };
         // Helper identities are indices into this list on both store and load.
-        let helper_identities = || [
-            read_helper as *const () as i64,
-            index_helper as *const () as i64,
-            scope_helper as *const () as i64,
-            store_scope_helper as *const () as i64,
-            numeric_helper as *const () as i64,
-            constant_helper as *const () as i64,
-            global_helper as *const () as i64,
-            compare_helper as *const () as i64,
-            strict_compare_helper as *const () as i64,
-            gc_helper as *const () as i64,
-            property_helper as *const () as i64,
-            effectful_helper as *const () as i64,
-            combined_helper as *const () as i64,
-            call_helper as *const () as i64,
-            jit_bridge::jit_get_named_property_mega as *const () as i64,
-            jit_bridge::jit_set_named_property_mega as *const () as i64,
-            jit_log_not as *const () as i64,
-            jit_truthiness as *const () as i64,
-            jit_number_binary as *const () as i64,
-            jit_bridge::jit_direct_link as *const () as i64,
-            jit_bridge::jit_effectful_bytecode as *const () as i64,
-            jit_bridge::jit_set_element as *const () as i64,
-            jit_bridge::jit_map_set_call as *const () as i64,
-            jit_bridge::jit_string_literal_call as *const () as i64,
-            jit_bridge::jit_split_join_call as *const () as i64,
-            jit_bridge::jit_regexp_call as *const () as i64,
-            jit_bridge::jit_number_call as *const () as i64,
-            jit_bridge::jit_to_string_fast as *const () as i64,
-            jit_bridge::jit_string_add as *const () as i64,
-            jit_bridge::jit_string_add_chain as *const () as i64,
-        ];
+        let helper_identities = || {
+            [
+                read_helper as *const () as i64,
+                index_helper as *const () as i64,
+                scope_helper as *const () as i64,
+                store_scope_helper as *const () as i64,
+                numeric_helper as *const () as i64,
+                constant_helper as *const () as i64,
+                global_helper as *const () as i64,
+                compare_helper as *const () as i64,
+                strict_compare_helper as *const () as i64,
+                gc_helper as *const () as i64,
+                property_helper as *const () as i64,
+                effectful_helper as *const () as i64,
+                combined_helper as *const () as i64,
+                call_helper as *const () as i64,
+                jit_bridge::jit_get_named_property_mega as *const () as i64,
+                jit_bridge::jit_set_named_property_mega as *const () as i64,
+                jit_log_not as *const () as i64,
+                jit_truthiness as *const () as i64,
+                jit_number_binary as *const () as i64,
+                jit_bridge::jit_direct_link as *const () as i64,
+                jit_bridge::jit_effectful_bytecode as *const () as i64,
+                jit_bridge::jit_set_element as *const () as i64,
+                jit_bridge::jit_map_set_call as *const () as i64,
+                jit_bridge::jit_string_literal_call as *const () as i64,
+                jit_bridge::jit_split_join_call as *const () as i64,
+                jit_bridge::jit_regexp_call as *const () as i64,
+                jit_bridge::jit_number_call as *const () as i64,
+                jit_bridge::jit_to_string_fast as *const () as i64,
+                jit_bridge::jit_string_add as *const () as i64,
+                jit_bridge::jit_string_add_chain as *const () as i64,
+            ]
+        };
         if let Some(key) = cache_key
             && let Some(mut cached) = persistent_cache::load(key)
         {
@@ -6012,8 +6072,17 @@ mod x64 {
         // is entered with RCX/EDX in contract state, exactly as the inline
         // stubs were, and exits through the one shared exit sequence.
         enum ColdBlock {
-            Packed { label: dynasmrt::DynamicLabel, kind: u64, pc: usize, refund: i32 },
-            Budget { label: dynasmrt::DynamicLabel, pc: usize, refund: i32 },
+            Packed {
+                label: dynasmrt::DynamicLabel,
+                kind: u64,
+                pc: usize,
+                refund: i32,
+            },
+            Budget {
+                label: dynasmrt::DynamicLabel,
+                pc: usize,
+                refund: i32,
+            },
             Numeric {
                 label: dynasmrt::DynamicLabel,
                 fallback: dynasmrt::DynamicLabel,
@@ -6176,10 +6245,7 @@ mod x64 {
                 let run_len = (end - index) as i32;
                 if run_len > 1 {
                     for (pos, slot) in budget_plan[index..end].iter_mut().enumerate() {
-                        *slot = (
-                            if pos == 0 { run_len } else { 0 },
-                            run_len - 1 - pos as i32,
-                        );
+                        *slot = (if pos == 0 { run_len } else { 0 }, run_len - 1 - pos as i32);
                     }
                 }
                 index = end;
@@ -6192,8 +6258,7 @@ mod x64 {
         // remains as the entry for the numeric slow path. The
         // branch's budget charge moves to the relational (refund
         // adjusted) so accounting stays exact on the fast path.
-        let mut fused_branch: std::collections::HashMap<usize, (usize, bool)> =
-            Default::default();
+        let mut fused_branch: std::collections::HashMap<usize, (usize, bool)> = Default::default();
         if !collect_stats {
             for index in 0..instructions.len().saturating_sub(2) {
                 let (instr, _, route) = instructions[index];
@@ -6216,10 +6281,7 @@ mod x64 {
                 if !labels.contains_key(&target_pc) {
                     continue;
                 }
-                fused_branch.insert(
-                    index,
-                    (target_pc, branch.opcode() == OpCode::JumpTrue),
-                );
+                fused_branch.insert(index, (target_pc, branch.opcode() == OpCode::JumpTrue));
                 budget_plan[index].0 += 1;
                 budget_plan[index].1 += 1;
                 budget_plan[index + 1].0 = 0;
@@ -6268,8 +6330,8 @@ mod x64 {
                     {
                         break;
                     }
-                    let reads_dest = (1..next.num_operands())
-                        .any(|op| next.get_raw_operand_signed(op) == dest);
+                    let reads_dest =
+                        (1..next.num_operands()).any(|op| next.get_raw_operand_signed(op) == dest);
                     if reads_dest {
                         break;
                     }
@@ -6328,9 +6390,7 @@ mod x64 {
                 if head_pc >= jump_pc {
                     continue;
                 }
-                let Ok(head) =
-                    instructions.binary_search_by_key(&head_pc, |(_, p, _)| *p)
-                else {
+                let Ok(head) = instructions.binary_search_by_key(&head_pc, |(_, p, _)| *p) else {
                     continue;
                 };
                 let body = &instructions[head..=backedge];
@@ -6357,15 +6417,16 @@ mod x64 {
                 // R11 is loaded at the head, so nothing else may enter the
                 // loop: no OSR entry (the head of an inner loop is one) and
                 // no jump from outside.
-                if osr_entries
-                    .iter()
-                    .any(|pc| *pc > head_pc && *pc <= jump_pc)
-                    || instructions.iter().enumerate().any(|(index, (instr, pc, _))| {
-                        !(head..=backedge).contains(&index)
-                            && get_jump_offset(function, *instr)
-                                .and_then(|delta| pc.checked_add_signed(delta))
-                                .is_some_and(|target| target > head_pc && target <= jump_pc)
-                    })
+                if osr_entries.iter().any(|pc| *pc > head_pc && *pc <= jump_pc)
+                    || instructions
+                        .iter()
+                        .enumerate()
+                        .any(|(index, (instr, pc, _))| {
+                            !(head..=backedge).contains(&index)
+                                && get_jump_offset(function, *instr)
+                                    .and_then(|delta| pc.checked_add_signed(delta))
+                                    .is_some_and(|target| target > head_pc && target <= jump_pc)
+                        })
                 {
                     continue;
                 }
@@ -6423,12 +6484,7 @@ mod x64 {
                         continue 'outer;
                     }
                 }
-                loop_contract = Some((
-                    head,
-                    backedge,
-                    (induction * 8) as i32,
-                    head_pc,
-                ));
+                loop_contract = Some((head, backedge, (induction * 8) as i32, head_pc));
                 break;
             }
         }
@@ -6461,13 +6517,11 @@ mod x64 {
         };
         let is_double_constant = |instr: &dyn Instruction| -> bool {
             instr.opcode() == OpCode::LoadConstant
-                && function
-                    .constant_table_ptr()
-                    .is_some_and(|table| {
-                        table
-                            .get_constant(instr.get_raw_operand_unsigned(1))
-                            .is_double()
-                    })
+                && function.constant_table_ptr().is_some_and(|table| {
+                    table
+                        .get_constant(instr.get_raw_operand_unsigned(1))
+                        .is_double()
+                })
         };
         // (head index, backedge index, head pc, candidate slots)
         let mut double_loop: Option<(usize, usize, usize, Vec<i32>)> = None;
@@ -6485,9 +6539,7 @@ mod x64 {
                 if head_pc >= jump_pc {
                     continue;
                 }
-                let Ok(head) =
-                    instructions.binary_search_by_key(&head_pc, |(_, p, _)| *p)
-                else {
+                let Ok(head) = instructions.binary_search_by_key(&head_pc, |(_, p, _)| *p) else {
                     continue;
                 };
                 let body = &instructions[head..=backedge];
@@ -6518,10 +6570,7 @@ mod x64 {
                 // No entry into the body except the head guard:
                 // no OSR inside, no jump into the body from
                 // outside, no second edge to the head.
-                if osr_entries
-                    .iter()
-                    .any(|pc| *pc > head_pc && *pc <= jump_pc)
-                {
+                if osr_entries.iter().any(|pc| *pc > head_pc && *pc <= jump_pc) {
                     continue;
                 }
                 for (index, (instr, pc, _)) in instructions.iter().enumerate() {
@@ -6545,10 +6594,8 @@ mod x64 {
                 // the body, written only by numeric ops (or a Mov
                 // from a numeric/double-constant slot, or a double
                 // constant load), read by a numeric/relational op.
-                let mut numeric_dests: std::collections::HashSet<i32> =
-                    Default::default();
-                let mut const_dests: std::collections::HashSet<i32> =
-                    Default::default();
+                let mut numeric_dests: std::collections::HashSet<i32> = Default::default();
+                let mut const_dests: std::collections::HashSet<i32> = Default::default();
                 for (instr, _, route) in body {
                     if matches!(route, Route::AddSub | Route::Mul)
                         || (matches!(route, Route::NumberBinary)
@@ -6566,8 +6613,7 @@ mod x64 {
                 }
                 let mut candidates: Vec<i32> = Vec::new();
                 for &slot in &numeric_dests {
-                    if loop_contract.is_some_and(|(_, _, induction, _)| induction == slot)
-                    {
+                    if loop_contract.is_some_and(|(_, _, induction, _)| induction == slot) {
                         continue;
                     }
                     let mut first_is_read = false;
@@ -6580,35 +6626,27 @@ mod x64 {
                         let is_write = dest == Some(slot)
                             && !matches!(
                                 route,
-                                Route::Branch
-                                    | Route::Jump
-                                    | Route::Relational
-                                    | Route::CheckEmpty
+                                Route::Branch | Route::Jump | Route::Relational | Route::CheckEmpty
                             );
                         if !seen {
                             // First occurrence decides carried vs temp.
                             let read_ops: &[usize] = match route {
-                                Route::AddSub | Route::Mul | Route::Relational
+                                Route::AddSub
+                                | Route::Mul
+                                | Route::Relational
                                 | Route::NumberBinary => &[1, 2],
                                 Route::Mov => &[1],
                                 _ => &[],
                             };
-                            if read_ops
-                                .iter()
-                                .any(|&op| slot_of(*instr, op) == Some(slot))
-                            {
+                            if read_ops.iter().any(|&op| slot_of(*instr, op) == Some(slot)) {
                                 first_is_read = true;
                                 seen = true;
                             } else if is_write {
                                 seen = true;
                             }
                         }
-                        if matches!(
-                            route,
-                            Route::AddSub | Route::Mul | Route::Relational
-                        ) && [1, 2]
-                            .iter()
-                            .any(|&op| slot_of(*instr, op) == Some(slot))
+                        if matches!(route, Route::AddSub | Route::Mul | Route::Relational)
+                            && [1, 2].iter().any(|&op| slot_of(*instr, op) == Some(slot))
                         {
                             numeric_read = true;
                         }
@@ -6616,10 +6654,7 @@ mod x64 {
                             match route {
                                 Route::AddSub | Route::Mul => numeric_write = true,
                                 Route::NumberBinary
-                                    if matches!(
-                                        instr.opcode(),
-                                        OpCode::Div | OpCode::DivImm
-                                    ) =>
+                                    if matches!(instr.opcode(), OpCode::Div | OpCode::DivImm) =>
                                 {
                                     numeric_write = true;
                                 }
@@ -6671,15 +6706,12 @@ mod x64 {
                                 .is_some_and(|source| may_double.contains(&source)))
                         || (matches!(route, Route::AddSub | Route::Mul)
                             && [1, 2].iter().any(|&op| {
-                                slot_of(*instr, op)
-                                    .is_some_and(|s| may_double.contains(&s))
+                                slot_of(*instr, op).is_some_and(|s| may_double.contains(&s))
                             }))
                         || (matches!(route, Route::NumberBinary)
                             && matches!(instr.opcode(), OpCode::Div | OpCode::DivImm)
-                            && slot_of(*instr, 1)
-                                .is_some_and(|s| may_double.contains(&s)))
-                        || (matches!(route, Route::IncDec)
-                            && may_double.contains(&dest));
+                            && slot_of(*instr, 1).is_some_and(|s| may_double.contains(&s)))
+                        || (matches!(route, Route::IncDec) && may_double.contains(&dest));
                     if produces && may_double.insert(dest) {
                         changed = true;
                     }
@@ -6697,16 +6729,14 @@ mod x64 {
                     continue;
                 };
                 let delayed = (matches!(route, Route::AddSub | Route::Mul)
-                    && [1, 2].iter().any(|&op| {
-                        slot_of(*instr, op).is_some_and(|s| may_double.contains(&s))
-                    }))
+                    && [1, 2]
+                        .iter()
+                        .any(|&op| slot_of(*instr, op).is_some_and(|s| may_double.contains(&s))))
                     || (matches!(route, Route::NumberBinary)
                         && matches!(instr.opcode(), OpCode::Div | OpCode::DivImm)
-                        && slot_of(*instr, 1)
-                            .is_some_and(|s| may_double.contains(&s)))
+                        && slot_of(*instr, 1).is_some_and(|s| may_double.contains(&s)))
                     || (matches!(route, Route::Mov)
-                        && slot_of(*instr, 1)
-                            .is_some_and(|s| may_double.contains(&s)))
+                        && slot_of(*instr, 1).is_some_and(|s| may_double.contains(&s)))
                     || (matches!(route, Route::IncDec) && may_double.contains(&dest));
                 if delayed {
                     set.insert(dest);
@@ -6756,15 +6786,11 @@ mod x64 {
         let mut double_known: std::collections::HashSet<i32> = Default::default();
         // Slots holding a known double constant (bits), so numeric
         // consumers load the constant into XMM directly.
-        let mut const_double_known: std::collections::HashMap<i32, i64> =
-            Default::default();
+        let mut const_double_known: std::collections::HashMap<i32, i64> = Default::default();
         let mut noncanonical: std::collections::HashSet<i32> = Default::default();
         for (index, &(instr, pc, route)) in instructions.iter().enumerate() {
             let label = labels[&pc];
-            if index == 0
-                || jump_targets.contains(&pc)
-                || osr_entries.binary_search(&pc).is_ok()
-            {
+            if index == 0 || jump_targets.contains(&pc) || osr_entries.binary_search(&pc).is_ok() {
                 smi_known.clear();
                 bool_known.clear();
                 imm_known.clear();
@@ -6816,12 +6842,14 @@ mod x64 {
                 i32::try_from(instr.get_raw_operand_signed(n).checked_mul(8)?).ok()
             };
             let contract_slot = match loop_contract {
-                Some((head, backedge, slot, _)) if (head..=backedge).contains(&index) => {
-                    Some(slot)
-                }
+                Some((head, backedge, slot, _)) if (head..=backedge).contains(&index) => Some(slot),
                 _ => None,
             };
-            let codegen = if contract_slot.is_some() { Codegen::A } else { codegen };
+            let codegen = if contract_slot.is_some() {
+                Codegen::A
+            } else {
+                codegen
+            };
             if let Some((head, _, slot, _)) = loop_contract
                 && index == head
             {
@@ -6902,9 +6930,10 @@ mod x64 {
                 && !double_loop
                     .as_ref()
                     .is_some_and(|(head, backedge, _, _)| (*head..=*backedge).contains(&index))
-                && instructions.get(index + 1).is_some_and(|(instr, pc, route)| {
-                    can_resume_at(*instr, *pc, *route)
-                }) {
+                && instructions
+                    .get(index + 1)
+                    .is_some_and(|(instr, pc, route)| can_resume_at(*instr, *pc, *route))
+            {
                 Some(ops.new_dynamic_label())
             } else {
                 None
@@ -6923,9 +6952,11 @@ mod x64 {
             // store a double even if its operands are not known to be doubles.
             let must_double = |slot: i32| {
                 double_delay
-                    && double_loop.as_ref().is_some_and(|(head, backedge, _, slots)| {
-                        (*head..=*backedge).contains(&index) && slots.contains(&slot)
-                    })
+                    && double_loop
+                        .as_ref()
+                        .is_some_and(|(head, backedge, _, slots)| {
+                            (*head..=*backedge).contains(&index) && slots.contains(&slot)
+                        })
             };
             // Delayed-canonicalization escape points: anything that
             // can run a helper/JS, store to the heap, compare for
@@ -6948,22 +6979,18 @@ mod x64 {
                     | Route::Raise
                     | Route::Suspend
                     | Route::Vm => true,
-                    Route::SlotAccess => !matches!(
-                        instr.opcode(),
-                        OpCode::LoadConstant | OpCode::LoadFromScope
-                    ),
-                    Route::ScopeOp => instr.opcode() != OpCode::PopScope,
-                    Route::NumberBinary => {
-                        !matches!(instr.opcode(), OpCode::Div | OpCode::DivImm)
+                    Route::SlotAccess => {
+                        !matches!(instr.opcode(), OpCode::LoadConstant | OpCode::LoadFromScope)
                     }
+                    Route::ScopeOp => instr.opcode() != OpCode::PopScope,
+                    Route::NumberBinary => !matches!(instr.opcode(), OpCode::Div | OpCode::DivImm),
                     _ => false,
                 };
                 if escape {
                     if has_backward_jump {
                         emit_canonicalize_slots(&mut ops, &noncanonical_global);
                     } else {
-                        let mut slots: Vec<i32> =
-                            noncanonical.iter().copied().collect();
+                        let mut slots: Vec<i32> = noncanonical.iter().copied().collect();
                         slots.sort_unstable();
                         emit_canonicalize_slots(&mut ops, &slots);
                     }
@@ -7014,50 +7041,49 @@ mod x64 {
                             let table_off = jit_bridge::ic_table_offset();
                             let key = ((id << 32) | pc as u64) as i64;
                             dynasm!(ops
-                                ; mov rax, QWORD [rcx+source]
-                                ; mov r8, rax ; shr r8, BYTE 48
-                                ; test r8d, r8d ; jz =>pointer
-                                ; cmp r8d, 0x8001 ; je >class_smi
-                                ; cmp r8d, 0x8003 ; je >class_bool
-                                ; cmp r8d, 0x8004 ; je >class_null
-                                ; cmp r8d, 0x8006 ; je >class_undefined
-                                ; mov r8d, 5 ; jmp =>class_done
-                                ; class_smi: ; mov r8d, 1 ; jmp =>class_done
-                                ; class_bool: ; mov r8d, 2 ; jmp =>class_done
-                                ; class_null: ; mov r8d, 3 ; jmp =>class_done
-                                ; class_undefined: ; mov r8d, 4 ; jmp =>class_done
-                                ; =>pointer ; mov r8, QWORD [rax]
-                                ; movzx r8d, BYTE [r8+16] ; add r8d, 16
-                                ; =>class_done
-                                ; mov r9, QWORD [rsp+32] ; mov r9, QWORD [r9+table_off]
-                                ; mov r10, QWORD key
-                                ; cmp QWORD [r9+entry_off], r10 ; jne =>slow
-                                ; test DWORD [r9+entry_off+32], 0x200000 ; jz =>slow
-                                ; cmp QWORD [r9+entry_off+8], r8 ; jne =>slow
-                                ; mov rax, QWORD [r9+entry_off+16]
-                                ; mov QWORD [rcx+dest], rax ; jmp =>done
-                                ; =>slow
-                                ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
-                                ; mov rcx, QWORD [rsp+32] ; mov edx, dest
-                                ; mov r8d, source ; mov r9, QWORD packed
-                                );
-                                call_helper!(helper);
-                                dynasm!(ops
+                            ; mov rax, QWORD [rcx+source]
+                            ; mov r8, rax ; shr r8, BYTE 48
+                            ; test r8d, r8d ; jz =>pointer
+                            ; cmp r8d, 0x8001 ; je >class_smi
+                            ; cmp r8d, 0x8003 ; je >class_bool
+                            ; cmp r8d, 0x8004 ; je >class_null
+                            ; cmp r8d, 0x8006 ; je >class_undefined
+                            ; mov r8d, 5 ; jmp =>class_done
+                            ; class_smi: ; mov r8d, 1 ; jmp =>class_done
+                            ; class_bool: ; mov r8d, 2 ; jmp =>class_done
+                            ; class_null: ; mov r8d, 3 ; jmp =>class_done
+                            ; class_undefined: ; mov r8d, 4 ; jmp =>class_done
+                            ; =>pointer ; mov r8, QWORD [rax]
+                            ; movzx r8d, BYTE [r8+16] ; add r8d, 16
+                            ; =>class_done
+                            ; mov r9, QWORD [rsp+32] ; mov r9, QWORD [r9+table_off]
+                            ; mov r10, QWORD key
+                            ; cmp QWORD [r9+entry_off], r10 ; jne =>slow
+                            ; test DWORD [r9+entry_off+32], 0x200000 ; jz =>slow
+                            ; cmp QWORD [r9+entry_off+8], r8 ; jne =>slow
+                            ; mov rax, QWORD [r9+entry_off+16]
+                            ; mov QWORD [rcx+dest], rax ; jmp =>done
+                            ; =>slow
+                            ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
+                            ; mov rcx, QWORD [rsp+32] ; mov edx, dest
+                            ; mov r8d, source ; mov r9, QWORD packed
+                            );
+                            call_helper!(helper);
+                            dynasm!(ops
                                 ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
                                 ; test eax, eax ; jz =>fallback
                                 ; =>done);
                         } else {
                             dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
-                                ; mov rcx, QWORD [rsp+32] ; mov edx, dest
-                                ; mov r8d, source ; mov r9, QWORD packed
-                                );
-                                call_helper!(helper);
-                                dynasm!(ops
+                            ; mov rcx, QWORD [rsp+32] ; mov edx, dest
+                            ; mov r8d, source ; mov r9, QWORD packed
+                            );
+                            call_helper!(helper);
+                            dynasm!(ops
                                 ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
                                 ; test eax, eax ; jz =>fallback);
                         }
-                    } else if instr.opcode() == OpCode::CheckIteratorResultObject
-                        && tier.is_none()
+                    } else if instr.opcode() == OpCode::CheckIteratorResultObject && tier.is_none()
                     {
                         // is_object: pointer tag and IS_OBJECT shape flag
                         // (Shape flags byte at +17, bit 0).
@@ -7068,55 +7094,55 @@ mod x64 {
                             ; mov r8, QWORD [rax]
                             ; test BYTE [r8+17], BYTE 1 ; jz =>fallback);
                     } else {
-                    let (a, b, c, helper) = match instr.opcode() {
-                        OpCode::LoadFromModule | OpCode::StoreToModule => (
-                            reg(0)?,
-                            u32::try_from(instr.get_raw_operand_unsigned(1)).ok()? as i32,
-                            u32::try_from(instr.get_raw_operand_unsigned(2)).ok()? as i32,
-                            if instr.opcode() == OpCode::LoadFromModule {
-                                jit_bridge::jit_load_module as *const () as i64
-                            } else {
-                                jit_bridge::jit_store_module as *const () as i64
-                            },
-                        ),
-                        OpCode::PopScope => {
-                            (0, 0, 0, jit_bridge::jit_pop_scope as *const () as i64)
-                        }
-                        OpCode::TypeOf => (
-                            reg(0)?,
-                            reg(1)?,
-                            // operation=0, code-id field zero (fill disabled)
-                            0,
-                            jit_bridge::jit_type_or_super as *const () as i64,
-                        ),
-                        OpCode::GetSuperConstructor => (
-                            reg(0)?,
-                            reg(1)?,
-                            // operation=1, code-id field zero (fill disabled)
-                            1,
-                            jit_bridge::jit_type_or_super as *const () as i64,
-                        ),
-                        OpCode::CheckIteratorResultObject => (
-                            reg(0)?,
-                            0,
-                            0,
-                            jit_bridge::jit_check_iterator_object as *const () as i64,
-                        ),
-                        _ => unreachable!(),
-                    };
-                    if codegen == Codegen::C {
-                        stencil_count += 1;
-                        relocations.push((ops.offset().0 as u32 + 33, helper));
-                        c_read(&mut ops, a, b, c, helper, fallback);
-                    } else {
-                        dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
+                        let (a, b, c, helper) = match instr.opcode() {
+                            OpCode::LoadFromModule | OpCode::StoreToModule => (
+                                reg(0)?,
+                                u32::try_from(instr.get_raw_operand_unsigned(1)).ok()? as i32,
+                                u32::try_from(instr.get_raw_operand_unsigned(2)).ok()? as i32,
+                                if instr.opcode() == OpCode::LoadFromModule {
+                                    jit_bridge::jit_load_module as *const () as i64
+                                } else {
+                                    jit_bridge::jit_store_module as *const () as i64
+                                },
+                            ),
+                            OpCode::PopScope => {
+                                (0, 0, 0, jit_bridge::jit_pop_scope as *const () as i64)
+                            }
+                            OpCode::TypeOf => (
+                                reg(0)?,
+                                reg(1)?,
+                                // operation=0, code-id field zero (fill disabled)
+                                0,
+                                jit_bridge::jit_type_or_super as *const () as i64,
+                            ),
+                            OpCode::GetSuperConstructor => (
+                                reg(0)?,
+                                reg(1)?,
+                                // operation=1, code-id field zero (fill disabled)
+                                1,
+                                jit_bridge::jit_type_or_super as *const () as i64,
+                            ),
+                            OpCode::CheckIteratorResultObject => (
+                                reg(0)?,
+                                0,
+                                0,
+                                jit_bridge::jit_check_iterator_object as *const () as i64,
+                            ),
+                            _ => unreachable!(),
+                        };
+                        if codegen == Codegen::C {
+                            stencil_count += 1;
+                            relocations.push((ops.offset().0 as u32 + 33, helper));
+                            c_read(&mut ops, a, b, c, helper, fallback);
+                        } else {
+                            dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
                             ; mov rcx, QWORD [rsp+32] ; mov edx, a ; mov r8d, b ; mov r9d, c
                             );
                             call_helper!(helper);
                             dynasm!(ops
                             ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
                             ; test eax, eax ; jz =>fallback);
-                    }
+                        }
                     }
                 }
                 Route::SlotAccess => {
@@ -7145,7 +7171,14 @@ mod x64 {
                             && let Some(successor) = labels.get(successor_pc)
                         {
                             emit_getter_plan(
-                                &mut ops, plan, id, pc, dest, object, None, *successor,
+                                &mut ops,
+                                plan,
+                                id,
+                                pc,
+                                dest,
+                                object,
+                                None,
+                                *successor,
                                 &mut patch_sites,
                             );
                         }
@@ -7160,9 +7193,7 @@ mod x64 {
                         } else {
                             0xff_ffff
                         };
-                        let packed = (cache_index as u64)
-                            | ((pc as u64) << 20)
-                            | (ic_id << 40);
+                        let packed = (cache_index as u64) | ((pc as u64) << 20) | (ic_id << 40);
                         let packed = packed as i64;
                         if tier.is_none() && !collect_stats && ic_id != 0xff_ffff {
                             // Inline-cache check: receiver must be a pointer
@@ -7225,9 +7256,7 @@ mod x64 {
                                     ; mov QWORD [rcx+dest], rax ; jmp =>done
                                     ; =>patched_miss);
                                 let ic_entry = ops.offset().0 as u32;
-                                patch_sites.push((
-                                    pc, shape_off, disp_off, jne1, jne2, ic_entry,
-                                ));
+                                patch_sites.push((pc, shape_off, disp_off, jne1, jne2, ic_entry));
                             }
                             dynasm!(ops
                                 ; mov rax, QWORD [rcx+object]
@@ -7328,20 +7357,20 @@ mod x64 {
                             }
                             let collected = collected!();
                             dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
-                                ; mov rcx, QWORD [rsp+32] ; mov edx, dest ; mov r8d, object
-                                ; mov r9, QWORD packed
-                                );
-                                call_helper!(helper);
-                                dynasm!(ops
-                                ; test eax, eax ; jnz =>done_restore
-                                ; mov rcx, QWORD [rsp+40]
-                                ; mov rax, QWORD [rcx+32]
-                                ; mov r8, QWORD [rax+name_index*8+data_off]
-                                ; mov rcx, QWORD [rsp+32] ; mov rdx, QWORD site
-                                ; mov r9, QWORD slots
-                                );
-                                call_helper!(mega_helper);
-                                dynasm!(ops
+                            ; mov rcx, QWORD [rsp+32] ; mov edx, dest ; mov r8d, object
+                            ; mov r9, QWORD packed
+                            );
+                            call_helper!(helper);
+                            dynasm!(ops
+                            ; test eax, eax ; jnz =>done_restore
+                            ; mov rcx, QWORD [rsp+40]
+                            ; mov rax, QWORD [rcx+32]
+                            ; mov r8, QWORD [rax+name_index*8+data_off]
+                            ; mov rcx, QWORD [rsp+32] ; mov rdx, QWORD site
+                            ; mov r9, QWORD slots
+                            );
+                            call_helper!(mega_helper);
+                            dynasm!(ops
                                 ; test eax, eax ; jz =>read_miss_restore
                                 ; =>done_restore
                                 ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
@@ -7353,11 +7382,11 @@ mod x64 {
                                 ; =>done);
                         } else {
                             dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
-                                ; mov rcx, QWORD [rsp+32] ; mov edx, dest ; mov r8d, object
-                                ; mov r9, QWORD packed
-                                );
-                                call_helper!(helper);
-                                dynasm!(ops
+                            ; mov rcx, QWORD [rsp+32] ; mov edx, dest ; mov r8d, object
+                            ; mov r9, QWORD packed
+                            );
+                            call_helper!(helper);
+                            dynasm!(ops
                                 ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
                                 ; test eax, eax ; jz =>read_miss);
                         }
@@ -7375,9 +7404,8 @@ mod x64 {
                         } else {
                             0xff_ffff
                         };
-                        let packed = ((cache_index as u64)
-                            | ((pc as u64) << 20)
-                            | (ic_id << 40)) as i64;
+                        let packed =
+                            ((cache_index as u64) | ((pc as u64) << 20) | (ic_id << 40)) as i64;
                         if !collect_stats && ic_id != 0xff_ffff {
                             let slow = ops.new_dynamic_label();
                             let done = ops.new_dynamic_label();
@@ -7386,14 +7414,11 @@ mod x64 {
                             let table_off = jit_bridge::ic_table_offset();
                             let key = ((id << 32) | pc as u64) as i64;
                             let value_off =
-                                crate::runtime::global_object::GLOBAL_PROPERTY_VALUE_OFFSET
-                                    as i32;
+                                crate::runtime::global_object::GLOBAL_PROPERTY_VALUE_OFFSET as i32;
                             let flags_off =
-                                crate::runtime::global_object::GLOBAL_PROPERTY_FLAGS_OFFSET
-                                    as i32;
+                                crate::runtime::global_object::GLOBAL_PROPERTY_FLAGS_OFFSET as i32;
                             let valid_off =
-                                crate::runtime::global_object::GLOBAL_PROPERTY_VALID_OFFSET
-                                    as i32;
+                                crate::runtime::global_object::GLOBAL_PROPERTY_VALID_OFFSET as i32;
                             // Global property pointer repatching:
                             // imm64 starts null (miss), patched to
                             // the GlobalProperty address on fill.
@@ -7415,37 +7440,35 @@ mod x64 {
                                     ; mov QWORD [rcx+dest], rax ; jmp =>done
                                     ; =>patched_miss);
                                 let ic_entry = ops.offset().0 as u32;
-                                patch_sites.push((
-                                    pc, shape_off, 0, jne1, jne2, ic_entry,
-                                ));
+                                patch_sites.push((pc, shape_off, 0, jne1, jne2, ic_entry));
                             }
                             dynasm!(ops
-                                ; mov r9, QWORD [rsp+32] ; mov r9, QWORD [r9+table_off]
-                                ; mov r10, QWORD key
-                                ; cmp QWORD [r9+entry_off], r10 ; jne =>slow
-                                ; test DWORD [r9+entry_off+32], 0x80000 ; jz =>slow
-                                ; mov rax, QWORD [r9+entry_off+16]
-                                ; cmp BYTE [rax+valid_off], BYTE 0 ; je =>slow
-                                ; test BYTE [rax+flags_off], BYTE 8 ; jnz =>slow
-                                ; mov rax, QWORD [rax+value_off]
-                                ; mov QWORD [rcx+dest], rax ; jmp =>done
-                                ; =>slow
-                                ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
-                                ; mov rcx, QWORD [rsp+32] ; mov edx, dest
-                                ; mov r8, QWORD packed ; xor r9d, r9d
-                                );
-                                call_helper!(helper);
-                                dynasm!(ops
+                            ; mov r9, QWORD [rsp+32] ; mov r9, QWORD [r9+table_off]
+                            ; mov r10, QWORD key
+                            ; cmp QWORD [r9+entry_off], r10 ; jne =>slow
+                            ; test DWORD [r9+entry_off+32], 0x80000 ; jz =>slow
+                            ; mov rax, QWORD [r9+entry_off+16]
+                            ; cmp BYTE [rax+valid_off], BYTE 0 ; je =>slow
+                            ; test BYTE [rax+flags_off], BYTE 8 ; jnz =>slow
+                            ; mov rax, QWORD [rax+value_off]
+                            ; mov QWORD [rcx+dest], rax ; jmp =>done
+                            ; =>slow
+                            ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
+                            ; mov rcx, QWORD [rsp+32] ; mov edx, dest
+                            ; mov r8, QWORD packed ; xor r9d, r9d
+                            );
+                            call_helper!(helper);
+                            dynasm!(ops
                                 ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
                                 ; test eax, eax ; jz =>read_miss
                                 ; =>done);
                         } else {
                             dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
-                                ; mov rcx, QWORD [rsp+32] ; mov edx, dest
-                                ; mov r8, QWORD packed ; xor r9d, r9d
-                                );
-                                call_helper!(helper);
-                                dynasm!(ops
+                            ; mov rcx, QWORD [rsp+32] ; mov edx, dest
+                            ; mov r8, QWORD packed ; xor r9d, r9d
+                            );
+                            call_helper!(helper);
+                            dynasm!(ops
                                 ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
                                 ; test eax, eax ; jz =>read_miss);
                         }
@@ -7472,8 +7495,7 @@ mod x64 {
                             OpCode::LoadFromScope => {
                                 let index = instr.get_raw_operand_unsigned(1) as i32;
                                 let depth = instr.get_raw_operand_unsigned(2);
-                                let parent_off =
-                                    crate::runtime::scope::SCOPE_PARENT_OFFSET as i32;
+                                let parent_off = crate::runtime::scope::SCOPE_PARENT_OFFSET as i32;
                                 let data_off =
                                     crate::runtime::scope::SCOPE_SLOTS_DATA_OFFSET as i32;
                                 dynasm!(ops ; mov rax, QWORD [rcx+24]);
@@ -7488,8 +7510,7 @@ mod x64 {
                                 // register in this route's encoding.
                                 let index = instr.get_raw_operand_unsigned(1) as i32;
                                 let depth = instr.get_raw_operand_unsigned(2);
-                                let parent_off =
-                                    crate::runtime::scope::SCOPE_PARENT_OFFSET as i32;
+                                let parent_off = crate::runtime::scope::SCOPE_PARENT_OFFSET as i32;
                                 let data_off =
                                     crate::runtime::scope::SCOPE_SLOTS_DATA_OFFSET as i32;
                                 dynasm!(ops ; mov rax, QWORD [rcx+24]);
@@ -7516,18 +7537,15 @@ mod x64 {
                         let read_miss = ops.new_dynamic_label();
                         let slow = ops.new_dynamic_label();
                         let done = ops.new_dynamic_label();
-                        let array_kind =
-                            crate::runtime::HeapItemKind::ArrayObject as i8;
-                        let dense_kind =
-                            crate::runtime::HeapItemKind::DenseArrayProperties as i8;
+                        let array_kind = crate::runtime::HeapItemKind::ArrayObject as i8;
+                        let dense_kind = crate::runtime::HeapItemKind::DenseArrayProperties as i8;
                         let string_kind = crate::runtime::HeapItemKind::StringValue as i8;
                         let empty_bits = Value::empty().as_raw_bits() as i64;
                         let string_path = ops.new_dynamic_label();
                         let two_byte = ops.new_dynamic_label();
                         let len_off = crate::runtime::string_value::STRING_LEN_OFFSET as i32;
                         let kind_off = crate::runtime::string_value::STRING_KIND_OFFSET as i32;
-                        let data_off =
-                            crate::runtime::string_value::FLAT_STRING_DATA_OFFSET as i32;
+                        let data_off = crate::runtime::string_value::FLAT_STRING_DATA_OFFSET as i32;
                         let one_byte = crate::runtime::string_value::STRING_KIND_ONE_BYTE as i8;
                         let two_byte_kind =
                             crate::runtime::string_value::STRING_KIND_TWO_BYTE as i8;
@@ -7535,56 +7553,56 @@ mod x64 {
                         let not_array = ops.new_dynamic_label();
                         let typed = *typed_get.get_or_insert_with(|| ops.new_dynamic_label());
                         dynasm!(ops
-                            ; mov rax, QWORD [rcx+object]
-                            ; mov r8, rax ; shr r8, BYTE 48
-                            ; test r8d, r8d ; jnz =>slow
-                            ; mov r8, QWORD [rax]
-                            ; cmp BYTE [r8+16], string_kind ; je =>string_path
-                            ; cmp BYTE [r8+16], array_kind ; jne =>not_array
-                            ; mov r9, QWORD [rcx+key]
-                            ; mov r11, r9 ; shr r11, BYTE 48
-                            ; cmp r11d, smi_tag ; jne =>slow
-                            ; test r9d, r9d ; js =>slow
-                            ; mov r9d, r9d
-                            ; mov r10, QWORD [rax+16]
-                            ; mov r11, QWORD [r10]
-                            ; cmp BYTE [r11+16], dense_kind ; jne =>slow
-                            ; cmp r9d, DWORD [r10+8] ; jae =>slow
-                            ; mov rax, QWORD [r10+r9*8+24]
-                            ; mov r11, QWORD empty_bits
-                            ; cmp rax, r11 ; je =>slow
-                            ; mov QWORD [rcx+dest], rax ; jmp =>done
-                            ; =>not_array
-                            ; mov r9, QWORD [rcx+key]
-                            ; call =>typed ; jc =>slow
-                            ; mov QWORD [rcx+dest], rax ; jmp =>done
-                            ; =>string_path
-                            ; mov r9, QWORD [rcx+key]
-                            ; mov r11, r9 ; shr r11, BYTE 48
-                            ; cmp r11d, smi_tag ; jne =>slow
-                            ; test r9d, r9d ; js =>slow
-                            ; mov r9d, r9d
-                            ; cmp r9d, DWORD [rax+len_off] ; jae =>slow
-                            ; cmp BYTE [rax+kind_off], one_byte ; jne =>two_byte
-                            ; movzx eax, BYTE [rax+r9+data_off]
-                            ; jmp >unit_done
-                            ; =>two_byte
-                            ; cmp BYTE [rax+kind_off], two_byte_kind ; jne =>slow
-                            ; movzx eax, WORD [rax+r9*2+data_off]
-                            ; unit_done:
-                            ; cmp eax, 256 ; jae =>slow
-                            ; mov r9, QWORD [rsp+32]
-                            ; mov rax, QWORD [r9+rax*8+units_off]
-                            ; test rax, rax ; jz =>slow
-                            ; mov QWORD [rcx+dest], rax ; jmp =>done
-                            ; =>slow
-                            ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
-                            ; mov rcx, QWORD [rsp+32] ; mov edx, dest
-                            ; mov r8d, object ; mov r9d, key
-                            );
-                            call_helper!(helper);
-                            let collected = collected!();
-                            dynasm!(ops
+                        ; mov rax, QWORD [rcx+object]
+                        ; mov r8, rax ; shr r8, BYTE 48
+                        ; test r8d, r8d ; jnz =>slow
+                        ; mov r8, QWORD [rax]
+                        ; cmp BYTE [r8+16], string_kind ; je =>string_path
+                        ; cmp BYTE [r8+16], array_kind ; jne =>not_array
+                        ; mov r9, QWORD [rcx+key]
+                        ; mov r11, r9 ; shr r11, BYTE 48
+                        ; cmp r11d, smi_tag ; jne =>slow
+                        ; test r9d, r9d ; js =>slow
+                        ; mov r9d, r9d
+                        ; mov r10, QWORD [rax+16]
+                        ; mov r11, QWORD [r10]
+                        ; cmp BYTE [r11+16], dense_kind ; jne =>slow
+                        ; cmp r9d, DWORD [r10+8] ; jae =>slow
+                        ; mov rax, QWORD [r10+r9*8+24]
+                        ; mov r11, QWORD empty_bits
+                        ; cmp rax, r11 ; je =>slow
+                        ; mov QWORD [rcx+dest], rax ; jmp =>done
+                        ; =>not_array
+                        ; mov r9, QWORD [rcx+key]
+                        ; call =>typed ; jc =>slow
+                        ; mov QWORD [rcx+dest], rax ; jmp =>done
+                        ; =>string_path
+                        ; mov r9, QWORD [rcx+key]
+                        ; mov r11, r9 ; shr r11, BYTE 48
+                        ; cmp r11d, smi_tag ; jne =>slow
+                        ; test r9d, r9d ; js =>slow
+                        ; mov r9d, r9d
+                        ; cmp r9d, DWORD [rax+len_off] ; jae =>slow
+                        ; cmp BYTE [rax+kind_off], one_byte ; jne =>two_byte
+                        ; movzx eax, BYTE [rax+r9+data_off]
+                        ; jmp >unit_done
+                        ; =>two_byte
+                        ; cmp BYTE [rax+kind_off], two_byte_kind ; jne =>slow
+                        ; movzx eax, WORD [rax+r9*2+data_off]
+                        ; unit_done:
+                        ; cmp eax, 256 ; jae =>slow
+                        ; mov r9, QWORD [rsp+32]
+                        ; mov rax, QWORD [r9+rax*8+units_off]
+                        ; test rax, rax ; jz =>slow
+                        ; mov QWORD [rcx+dest], rax ; jmp =>done
+                        ; =>slow
+                        ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
+                        ; mov rcx, QWORD [rsp+32] ; mov edx, dest
+                        ; mov r8d, object ; mov r9d, key
+                        );
+                        call_helper!(helper);
+                        let collected = collected!();
+                        dynasm!(ops
                             ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
                             ; cmp eax, BYTE 1 ; jb =>read_miss ; ja =>collected
                             ; =>done);
@@ -7593,14 +7611,13 @@ mod x64 {
                         // effectful helper and resume, instead of
                         // exiting the segment every iteration. Same
                         // exclusions as numeric miss resume.
-                        if !loop_contract
-                            .is_some_and(|(head, backedge, _, _)| (head..=backedge).contains(&index))
-                            && !double_loop.as_ref().is_some_and(|(head, backedge, _, _)| {
-                                (*head..=*backedge).contains(&index)
-                            })
-                            && instructions.get(index + 1).is_some_and(|(instr, pc, route)| {
-                                can_resume_at(*instr, *pc, *route)
-                            })
+                        if !loop_contract.is_some_and(|(head, backedge, _, _)| {
+                            (head..=backedge).contains(&index)
+                        }) && !double_loop.as_ref().is_some_and(|(head, backedge, _, _)| {
+                            (*head..=*backedge).contains(&index)
+                        }) && instructions
+                            .get(index + 1)
+                            .is_some_and(|(instr, pc, route)| can_resume_at(*instr, *pc, *route))
                         {
                             let successor_pc = instructions[index + 1].1;
                             cold.push(ColdBlock::NumericMiss {
@@ -7739,10 +7756,10 @@ mod x64 {
                         });
                     } else {
                         dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
-                            ; mov rcx, QWORD [rsp+32] ; mov edx, dest ; mov r8, QWORD operands ; mov r9d, negate
-                            );
-                            call_helper!(helper);
-                            dynasm!(ops
+                        ; mov rcx, QWORD [rsp+32] ; mov edx, dest ; mov r8, QWORD operands ; mov r9d, negate
+                        );
+                        call_helper!(helper);
+                        dynasm!(ops
                             ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
                             ; test eax, eax ; jz =>fallback);
                     }
@@ -7840,12 +7857,26 @@ mod x64 {
                             && let Some(plan) = getter_plan(pc)
                         {
                             emit_getter_plan(
-                                &mut ops, plan, id, pc, value, object, Some(key), *successor,
+                                &mut ops,
+                                plan,
+                                id,
+                                pc,
+                                value,
+                                object,
+                                Some(key),
+                                *successor,
                                 &mut patch_sites,
                             );
                         }
                         emit_private_op(
-                            &mut ops, op, id, pc, object, key, value, *successor,
+                            &mut ops,
+                            op,
+                            id,
+                            pc,
+                            object,
+                            key,
+                            value,
+                            *successor,
                             |ops, addr| {
                                 let index = match pool.iter().position(|&entry| entry == addr) {
                                     Some(index) => index,
@@ -7907,10 +7938,8 @@ mod x64 {
                         let entry_off = slot * 40;
                         let table_off = jit_bridge::ic_table_offset();
                         let key = ((id << 32) | pc as u64) as i64;
-                        let array_kind =
-                            crate::runtime::HeapItemKind::ArrayObject as i8;
-                        let dense_kind =
-                            crate::runtime::HeapItemKind::DenseArrayProperties as i8;
+                        let array_kind = crate::runtime::HeapItemKind::ArrayObject as i8;
+                        let dense_kind = crate::runtime::HeapItemKind::DenseArrayProperties as i8;
                         let empty_bits = Value::empty().as_raw_bits() as i64;
                         let undefined_bits = Value::undefined().as_raw_bits() as i64;
                         let true_bits = Value::bool(true).as_raw_bits() as i64;
@@ -7967,14 +7996,14 @@ mod x64 {
                             ((next_method as u32 as u64) << 32 | iterator as u32 as u64) as i64;
                         let site = ((id << 32) | pc as u64) as i64;
                         dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
-                            ; mov rcx, QWORD [rsp+32]
-                            ; mov rdx, QWORD dest_offsets
-                            ; mov r8, QWORD source_offsets
-                            ; mov r9, QWORD site
-                            );
-                            call_helper!(helper);
-                            let collected = collected!();
-                            dynasm!(ops
+                        ; mov rcx, QWORD [rsp+32]
+                        ; mov rdx, QWORD dest_offsets
+                        ; mov r8, QWORD source_offsets
+                        ; mov r9, QWORD site
+                        );
+                        call_helper!(helper);
+                        let collected = collected!();
+                        dynasm!(ops
                             ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
                             ; cmp eax, BYTE 1
                             ; je =>labels[&successor_pc] ; ja =>collected);
@@ -8019,16 +8048,13 @@ mod x64 {
                         let key = ((id << 32) | pc as u64) as i64;
                         let len_off = crate::runtime::string_value::STRING_LEN_OFFSET as i32;
                         let kind_off = crate::runtime::string_value::STRING_KIND_OFFSET as i32;
-                        let data_off =
-                            crate::runtime::string_value::FLAT_STRING_DATA_OFFSET as i32;
+                        let data_off = crate::runtime::string_value::FLAT_STRING_DATA_OFFSET as i32;
                         let one_byte = crate::runtime::string_value::STRING_KIND_ONE_BYTE as i8;
                         let two_byte_kind =
                             crate::runtime::string_value::STRING_KIND_TWO_BYTE as i8;
                         let string_kind = crate::runtime::HeapItemKind::StringValue as i8;
-                        let array_kind =
-                            crate::runtime::HeapItemKind::ArrayObject as i8;
-                        let dense_kind =
-                            crate::runtime::HeapItemKind::DenseArrayProperties as i8;
+                        let array_kind = crate::runtime::HeapItemKind::ArrayObject as i8;
+                        let dense_kind = crate::runtime::HeapItemKind::DenseArrayProperties as i8;
                         let nan_bits = Value::number(f64::NAN).as_raw_bits() as i64;
                         let writable_off =
                             crate::runtime::array_object::ARRAY_LENGTH_WRITABLE_OFFSET as i32;
@@ -8180,8 +8206,7 @@ mod x64 {
                             ; mov edx, receiver ; shl rdx, BYTE 32
                             ; mov eax, dest ; or rdx, rax
                             ; mov rcx, QWORD [rsp+32]);
-                        let mapset_helper =
-                            jit_bridge::jit_map_set_call as *const () as i64;
+                        let mapset_helper = jit_bridge::jit_map_set_call as *const () as i64;
                         call_helper!(mapset_helper);
                         dynasm!(ops
                             ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
@@ -8214,8 +8239,7 @@ mod x64 {
                             ; mov edx, receiver ; shl rdx, BYTE 32
                             ; mov eax, dest ; or rdx, rax
                             ; mov rcx, QWORD [rsp+32]);
-                        let splitjoin_helper =
-                            jit_bridge::jit_split_join_call as *const () as i64;
+                        let splitjoin_helper = jit_bridge::jit_split_join_call as *const () as i64;
                         call_helper!(splitjoin_helper);
                         dynasm!(ops
                             ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
@@ -8231,8 +8255,7 @@ mod x64 {
                             ; mov edx, receiver ; shl rdx, BYTE 32
                             ; mov eax, dest ; or rdx, rax
                             ; mov rcx, QWORD [rsp+32]);
-                        let regexp_helper =
-                            jit_bridge::jit_regexp_call as *const () as i64;
+                        let regexp_helper = jit_bridge::jit_regexp_call as *const () as i64;
                         call_helper!(regexp_helper);
                         dynasm!(ops
                             ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
@@ -8248,8 +8271,7 @@ mod x64 {
                             ; mov edx, receiver ; shl rdx, BYTE 32
                             ; mov eax, dest ; or rdx, rax
                             ; mov rcx, QWORD [rsp+32]);
-                        let number_helper =
-                            jit_bridge::jit_number_call as *const () as i64;
+                        let number_helper = jit_bridge::jit_number_call as *const () as i64;
                         call_helper!(number_helper);
                         dynasm!(ops
                             ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
@@ -8267,8 +8289,7 @@ mod x64 {
                             ; mov edx, receiver ; shl rdx, BYTE 32
                             ; mov eax, dest ; or rdx, rax
                             ; mov rcx, QWORD [rsp+32]);
-                        let builtin_op_helper =
-                            jit_bridge::jit_builtin_op_call as *const () as i64;
+                        let builtin_op_helper = jit_bridge::jit_builtin_op_call as *const () as i64;
                         call_helper!(builtin_op_helper);
                         dynasm!(ops
                             ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
@@ -8310,8 +8331,7 @@ mod x64 {
                             ; mov edx, argv ; shl rdx, BYTE 32
                             ; mov eax, dest ; or rdx, rax
                             ; mov rcx, QWORD [rsp+32]);
-                        let number_helper =
-                            jit_bridge::jit_number_call as *const () as i64;
+                        let number_helper = jit_bridge::jit_number_call as *const () as i64;
                         call_helper!(number_helper);
                         let collected = collected!();
                         dynasm!(ops
@@ -8335,21 +8355,20 @@ mod x64 {
                         let successor_pc = *successor_pc;
                         let slow = ops.new_dynamic_label();
                         let helper_path = ops.new_dynamic_label();
-                        let string_kind =
-                            crate::runtime::HeapItemKind::StringValue as i8;
+                        let string_kind = crate::runtime::HeapItemKind::StringValue as i8;
                         dynasm!(ops
-                            ; mov rax, QWORD [rcx+source]
-                            ; mov r8, rax ; shr r8, BYTE 48
-                            ; test r8d, r8d ; jnz =>helper_path
-                            ; mov r8, QWORD [rax]
-                            ; cmp BYTE [r8+16], string_kind ; jne =>slow
-                            ; mov QWORD [rcx+dest], rax
-                            ; jmp =>labels[&successor_pc]
-                            ; =>helper_path
-                            ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
-                            ; mov rcx, QWORD [rsp+32] ; mov edx, dest
-                            ; mov r8d, source ; xor r9d, r9d
-                            );
+                        ; mov rax, QWORD [rcx+source]
+                        ; mov r8, rax ; shr r8, BYTE 48
+                        ; test r8d, r8d ; jnz =>helper_path
+                        ; mov r8, QWORD [rax]
+                        ; cmp BYTE [r8+16], string_kind ; jne =>slow
+                        ; mov QWORD [rcx+dest], rax
+                        ; jmp =>labels[&successor_pc]
+                        ; =>helper_path
+                        ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
+                        ; mov rcx, QWORD [rsp+32] ; mov edx, dest
+                        ; mov r8d, source ; xor r9d, r9d
+                        );
                         let helper = jit_bridge::jit_to_string_fast as *const () as i64;
                         call_helper!(helper);
                         let collected = collected!();
@@ -8374,8 +8393,7 @@ mod x64 {
                         let source = reg(1)?;
                         let successor_pc = *successor_pc;
                         let slow = ops.new_dynamic_label();
-                        let shape_kind =
-                            crate::runtime::HeapItemKind::Shape as i8;
+                        let shape_kind = crate::runtime::HeapItemKind::Shape as i8;
                         dynasm!(ops
                             ; mov rax, QWORD [rcx+source]
                             ; mov r8, rax ; shr r8, BYTE 48
@@ -8405,10 +8423,10 @@ mod x64 {
                         dynasm!(ops ; mov r9d, JitNamedStoreResume::Ineligible as i32);
                     }
                     dynasm!(ops ; mov rcx, QWORD [rsp+32] ; mov r8, QWORD [rsp+56]
-                        ; mov DWORD [r8+helper_remaining_offset], edx ; mov edx, pc as i32
-                        );
-                        call_helper!(call);
-                        dynasm!(ops
+                    ; mov DWORD [r8+helper_remaining_offset], edx ; mov edx, pc as i32
+                    );
+                    call_helper!(call);
+                    dynasm!(ops
                         ; mov edx, DWORD [rsp+48]);
                     emit_effect_exit(
                         &mut ops,
@@ -8435,10 +8453,8 @@ mod x64 {
                     let can_resume = can_resume_at(successor, successor_pc, successor_route);
                     let miss = ops.new_dynamic_label();
                     let miss_save = ops.new_dynamic_label();
-                    let array_kind =
-                        crate::runtime::HeapItemKind::ArrayObject as i8;
-                    let dense_kind =
-                        crate::runtime::HeapItemKind::DenseArrayProperties as i8;
+                    let array_kind = crate::runtime::HeapItemKind::ArrayObject as i8;
+                    let dense_kind = crate::runtime::HeapItemKind::DenseArrayProperties as i8;
                     let empty_bits = Value::empty().as_raw_bits() as i64;
                     let is_append = instr.opcode() == OpCode::SetArrayProperty;
                     // Stats mode keeps counting typed array stores as
@@ -8497,15 +8513,14 @@ mod x64 {
                         // Remaining typed array stores and string-key
                         // own-existing stores, before the generic
                         // effectful helper.
-                        let set_helper =
-                            jit_bridge::jit_set_element as *const () as i64;
+                        let set_helper = jit_bridge::jit_set_element as *const () as i64;
                         dynasm!(ops
-                            ; mov rcx, QWORD [rsp+32] ; mov edx, object
-                            ; mov r8d, key ; mov r9d, value
-                            );
-                            call_helper!(set_helper);
-                            let collected = collected!();
-                            dynasm!(ops
+                        ; mov rcx, QWORD [rsp+32] ; mov edx, object
+                        ; mov r8d, key ; mov r9d, value
+                        );
+                        call_helper!(set_helper);
+                        let collected = collected!();
+                        dynasm!(ops
                             ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
                             ; cmp eax, BYTE 1
                             ; je =>labels[&successor_pc] ; ja =>collected);
@@ -8538,8 +8553,8 @@ mod x64 {
                     };
                     let (successor, successor_pc, successor_route) =
                         *instructions.get(index + 1)?;
-                    let combined_named_store = combined_named_store
-                        && instr.opcode() == OpCode::SetNamedProperty;
+                    let combined_named_store =
+                        combined_named_store && instr.opcode() == OpCode::SetNamedProperty;
                     let can_resume = resume_named_store
                         && can_resume_at(successor, successor_pc, successor_route);
                     let after_pc = i32::try_from(successor_pc).ok()?;
@@ -8550,9 +8565,8 @@ mod x64 {
                     } else {
                         0xff_ffff
                     };
-                    let packed = ((cache_index as u64)
-                        | ((pc as u64) << 20)
-                        | (ic_id << 40)) as i64;
+                    let packed =
+                        ((cache_index as u64) | ((pc as u64) << 20) | (ic_id << 40)) as i64;
                     if !combined_named_store
                         && tier.is_none()
                         && !collect_stats
@@ -8582,8 +8596,7 @@ mod x64 {
                         let mega_helper =
                             jit_bridge::jit_set_named_property_mega as *const () as i64;
                         let site = ((pc as u64) | (id << 20)) as i64;
-                        let slots =
-                            ((object as u32 as u64) | ((value as u32 as u64) << 32)) as i64;
+                        let slots = ((object as u32 as u64) | ((value as u32 as u64) << 32)) as i64;
                         let is_set = instr.opcode() == OpCode::SetNamedProperty;
                         if is_set {
                             // Store guard repatching, mirroring reads.
@@ -8609,9 +8622,7 @@ mod x64 {
                                 ; jmp =>after_helper
                                 ; =>patched_miss);
                             let ic_entry = ops.offset().0 as u32;
-                            patch_sites.push((
-                                pc, shape_off, disp_off, jne1, jne2, ic_entry,
-                            ));
+                            patch_sites.push((pc, shape_off, disp_off, jne1, jne2, ic_entry));
                         }
                         dynasm!(ops
                             ; mov rax, QWORD [rcx+object]
@@ -8665,21 +8676,21 @@ mod x64 {
                             ; mov QWORD [rax], r10 ; jmp =>after_helper
                             ; =>slow);
                         dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
-                            ; mov rcx, QWORD [rsp+32] ; mov edx, object ; mov r8d, value
-                            ; mov r9, QWORD packed
-                            );
-                            call_helper!(helper);
-                            dynasm!(ops
+                        ; mov rcx, QWORD [rsp+32] ; mov edx, object ; mov r8d, value
+                        ; mov r9, QWORD packed
+                        );
+                        call_helper!(helper);
+                        dynasm!(ops
                             ; test eax, eax ; jnz =>done_restore);
                         if is_set {
                             dynasm!(ops ; mov rcx, QWORD [rsp+40]
-                                ; mov rax, QWORD [rcx+32]
-                                ; mov r8, QWORD [rax+name_index*8+data_off]
-                                ; mov rcx, QWORD [rsp+32] ; mov rdx, QWORD site
-                                ; mov r9, QWORD slots
-                                );
-                                call_helper!(mega_helper);
-                                dynasm!(ops
+                            ; mov rax, QWORD [rcx+32]
+                            ; mov r8, QWORD [rax+name_index*8+data_off]
+                            ; mov rcx, QWORD [rsp+32] ; mov rdx, QWORD site
+                            ; mov r9, QWORD slots
+                            );
+                            call_helper!(mega_helper);
+                            dynasm!(ops
                                 ; test eax, eax ; jz =>miss_restore);
                         } else {
                             dynasm!(ops ; jmp =>miss_restore);
@@ -8712,19 +8723,19 @@ mod x64 {
                                 ; cmp DWORD [rsp+48], BYTE 0 ; cmovz rax, r10 ; or r8, rax);
                         }
                         dynasm!(ops ; mov eax, DWORD [rsp+48] ; mov DWORD [r9+helper_remaining_offset], eax
-                            );
-                            call_helper!(combined);
-                            dynasm!(ops
+                        );
+                        call_helper!(combined);
+                        dynasm!(ops
                             ; mov edx, DWORD [rsp+48]
                             ; test eax, eax ; jnz =>miss
                             ; mov rcx, QWORD [rsp+40]);
                     } else {
                         dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
-                            ; mov rcx, QWORD [rsp+32] ; mov edx, object ; mov r8d, value
-                            ; mov r9, QWORD packed
-                            );
-                            call_helper!(helper);
-                            dynasm!(ops
+                        ; mov rcx, QWORD [rsp+32] ; mov edx, object ; mov r8d, value
+                        ; mov r9, QWORD packed
+                        );
+                        call_helper!(helper);
+                        dynasm!(ops
                             ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
                             ; test eax, eax ; jz =>miss);
                     }
@@ -8743,9 +8754,7 @@ mod x64 {
                     if !dead_writes.contains(&index) {
                         let d = reg(0)?;
                         let s = reg(1)?;
-                        if must_double(d)
-                            && !must_double(s)
-                            && !const_double_known.contains_key(&s)
+                        if must_double(d) && !must_double(s) && !const_double_known.contains_key(&s)
                         {
                             // Convert a SMI. Adding -0 changes no number.
                             emit_double_binary(
@@ -8765,23 +8774,23 @@ mod x64 {
                 Route::Immediate => {
                     if !dead_writes.contains(&index) {
                         let d = reg(0)?;
-                        let v = Value::raw_smi(instr.get_raw_operand_signed(1) as i32)
-                            .as_raw_bits() as i64;
+                        let v = Value::raw_smi(instr.get_raw_operand_signed(1) as i32).as_raw_bits()
+                            as i64;
                         dynasm!(ops ; mov rax, QWORD v ; mov QWORD [rcx+d], rax);
                     }
                 }
                 Route::Literal => {
                     if !dead_writes.contains(&index) {
-                    let d = reg(0)?;
-                    let v = match instr.opcode() {
-                        OpCode::LoadTrue => Value::bool(true),
-                        OpCode::LoadFalse => Value::bool(false),
-                        OpCode::LoadNull => Value::null(),
-                        OpCode::LoadEmpty => Value::empty(),
-                        _ => Value::undefined(),
-                    }
-                    .as_raw_bits() as i64;
-                    dynasm!(ops ; mov rax, QWORD v ; mov QWORD [rcx+d], rax);
+                        let d = reg(0)?;
+                        let v = match instr.opcode() {
+                            OpCode::LoadTrue => Value::bool(true),
+                            OpCode::LoadFalse => Value::bool(false),
+                            OpCode::LoadNull => Value::null(),
+                            OpCode::LoadEmpty => Value::empty(),
+                            _ => Value::undefined(),
+                        }
+                        .as_raw_bits() as i64;
+                        dynasm!(ops ; mov rax, QWORD v ; mov QWORD [rcx+d], rax);
                     }
                 }
                 Route::Numeric => {
@@ -8877,8 +8886,8 @@ mod x64 {
                         // Division inlines like the numeric slow path;
                         // non-numbers take the guard exit.
                         let rhs = if immediate {
-                            Ok(Value::number(instr.get_raw_operand_signed(2) as i32)
-                                .as_raw_bits() as i64)
+                            Ok(Value::number(instr.get_raw_operand_signed(2) as i32).as_raw_bits()
+                                as i64)
                         } else {
                             Err(reg(2)?)
                         };
@@ -8941,8 +8950,8 @@ mod x64 {
                         }
                         let empty = Value::empty().as_raw_bits() as i64;
                         dynasm!(ops ; mov rcx, rax ; mov r8d, op );
-                            call_helper!(helper);
-                            dynasm!(ops
+                        call_helper!(helper);
+                        dynasm!(ops
                             ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
                             ; mov r8, QWORD empty ; cmp rax, r8 ; je =>miss_target
                             ; mov QWORD [rcx+d], rax);
@@ -8983,9 +8992,7 @@ mod x64 {
                     // path below converts doubles via ToInt32
                     // instead of guard-exiting every iteration.
                     let operands_proven_smi = smi_known.contains(&l)
-                        && (immediate
-                            || imm_known.contains_key(&r)
-                            || smi_known.contains(&r));
+                        && (immediate || imm_known.contains_key(&r) || smi_known.contains(&r));
                     if codegen == Codegen::C && operands_proven_smi {
                         stencil_count += 1;
                         // Known-immediate supernode for bitwise ops.
@@ -9003,19 +9010,19 @@ mod x64 {
                             (emit, imm)
                         } else {
                             let emit = match instr.opcode() {
-                            OpCode::BitAnd => c_and_reg,
-                            OpCode::BitAndImm => c_and_imm,
-                            OpCode::BitOr => c_or_reg,
-                            OpCode::BitOrImm => c_or_imm,
-                            OpCode::BitXor => c_xor_reg,
-                            OpCode::BitXorImm => c_xor_imm,
-                            OpCode::ShiftLeft => c_shl_reg,
-                            OpCode::ShiftLeftImm => c_shl_imm,
-                            OpCode::ShiftRightArithmetic => c_sar_reg,
-                            OpCode::ShiftRightArithmeticImm => c_sar_imm,
-                            OpCode::ShiftRightLogical => c_shr_reg,
-                            OpCode::ShiftRightLogicalImm => c_shr_imm,
-                            _ => unreachable!(),
+                                OpCode::BitAnd => c_and_reg,
+                                OpCode::BitAndImm => c_and_imm,
+                                OpCode::BitOr => c_or_reg,
+                                OpCode::BitOrImm => c_or_imm,
+                                OpCode::BitXor => c_xor_reg,
+                                OpCode::BitXorImm => c_xor_imm,
+                                OpCode::ShiftLeft => c_shl_reg,
+                                OpCode::ShiftLeftImm => c_shl_imm,
+                                OpCode::ShiftRightArithmetic => c_sar_reg,
+                                OpCode::ShiftRightArithmeticImm => c_sar_imm,
+                                OpCode::ShiftRightLogical => c_shr_reg,
+                                OpCode::ShiftRightLogicalImm => c_shr_imm,
+                                _ => unreachable!(),
                             };
                             (emit, r)
                         };
@@ -9155,8 +9162,7 @@ mod x64 {
                         } else {
                             DoubleOperand::Unknown(l)
                         };
-                        let rhs = if matches!(instr.opcode(), OpCode::AddImm | OpCode::SubImm)
-                        {
+                        let rhs = if matches!(instr.opcode(), OpCode::AddImm | OpCode::SubImm) {
                             DoubleOperand::Imm(instr.get_raw_operand_signed(2) as i32)
                         } else {
                             let r = reg(2)?;
@@ -9211,18 +9217,66 @@ mod x64 {
                             // Known-immediate supernode: LoadImmediate
                             // + Add/Sub uses the immediate stencil,
                             // skipping the rhs slot load/tag check.
-                            OpCode::Add if imm_known.contains_key(&r) => {
-                                c_add_imm(&mut ops, d, l, imm_known[&r], smi_tag, tag, numeric_slow, numeric_slow)
-                            }
-                            OpCode::Sub if imm_known.contains_key(&r) => {
-                                c_sub_imm(&mut ops, d, l, imm_known[&r], smi_tag, tag, numeric_slow, numeric_slow)
-                            }
-                            OpCode::Add => c_add_reg(&mut ops, d, l, r, smi_tag, tag, numeric_slow, numeric_slow),
-                            OpCode::Sub => c_sub_reg(&mut ops, d, l, r, smi_tag, tag, numeric_slow, numeric_slow),
-                            OpCode::AddImm => {
-                                c_add_imm(&mut ops, d, l, r, smi_tag, tag, numeric_slow, numeric_slow)
-                            }
-                            _ => c_sub_imm(&mut ops, d, l, r, smi_tag, tag, numeric_slow, numeric_slow),
+                            OpCode::Add if imm_known.contains_key(&r) => c_add_imm(
+                                &mut ops,
+                                d,
+                                l,
+                                imm_known[&r],
+                                smi_tag,
+                                tag,
+                                numeric_slow,
+                                numeric_slow,
+                            ),
+                            OpCode::Sub if imm_known.contains_key(&r) => c_sub_imm(
+                                &mut ops,
+                                d,
+                                l,
+                                imm_known[&r],
+                                smi_tag,
+                                tag,
+                                numeric_slow,
+                                numeric_slow,
+                            ),
+                            OpCode::Add => c_add_reg(
+                                &mut ops,
+                                d,
+                                l,
+                                r,
+                                smi_tag,
+                                tag,
+                                numeric_slow,
+                                numeric_slow,
+                            ),
+                            OpCode::Sub => c_sub_reg(
+                                &mut ops,
+                                d,
+                                l,
+                                r,
+                                smi_tag,
+                                tag,
+                                numeric_slow,
+                                numeric_slow,
+                            ),
+                            OpCode::AddImm => c_add_imm(
+                                &mut ops,
+                                d,
+                                l,
+                                r,
+                                smi_tag,
+                                tag,
+                                numeric_slow,
+                                numeric_slow,
+                            ),
+                            _ => c_sub_imm(
+                                &mut ops,
+                                d,
+                                l,
+                                r,
+                                smi_tag,
+                                tag,
+                                numeric_slow,
+                                numeric_slow,
+                            ),
                         }
                     } else if codegen == Codegen::B {
                         stencil_count += 1;
@@ -9286,8 +9340,7 @@ mod x64 {
                         && contract_slot != Some(d)
                         && (must_double(d)
                             || double_known.contains(&l)
-                            || (instr.opcode() == OpCode::Mul
-                                && double_known.contains(&reg(2)?)));
+                            || (instr.opcode() == OpCode::Mul && double_known.contains(&reg(2)?)));
                     if double_path {
                         let lhs = if let Some(&bits) = const_double_known.get(&l) {
                             DoubleOperand::ConstDouble(bits)
@@ -9315,9 +9368,7 @@ mod x64 {
                         emit_double_binary(&mut ops, d, lhs, rhs, 5, miss_target, None);
                     } else if codegen == Codegen::C {
                         stencil_count += 1;
-                        if instr.opcode() == OpCode::Mul
-                            && imm_known.contains_key(&reg(2)?)
-                        {
+                        if instr.opcode() == OpCode::Mul && imm_known.contains_key(&reg(2)?) {
                             c_mul_imm(
                                 &mut ops,
                                 d,
@@ -9401,8 +9452,8 @@ mod x64 {
                     // Double compare: bool materializes and a fused
                     // branch simply falls through to the branch
                     // instruction (budget charge already moved).
-                    let double_path = double_delay
-                        && (double_known.contains(&l) || double_known.contains(&r));
+                    let double_path =
+                        double_delay && (double_known.contains(&l) || double_known.contains(&r));
                     if double_path {
                         let lhs = if let Some(&bits) = const_double_known.get(&l) {
                             DoubleOperand::ConstDouble(bits)
@@ -9428,19 +9479,17 @@ mod x64 {
                             OpCode::GreaterThan => 8,
                             _ => 9,
                         };
-                        let fused = fused_branch.get(&index).map(
-                            |&(target_pc, jump_on_true)| {
-                                let target = match (loop_contract, contract_body_label) {
-                                    (Some((_, _, _, head_pc)), Some(body_label))
-                                        if head_pc == target_pc && contract_slot.is_some() =>
-                                    {
-                                        body_label
-                                    }
-                                    _ => labels[&target_pc],
-                                };
-                                (target, labels[&instructions[index + 2].1], jump_on_true)
-                            },
-                        );
+                        let fused = fused_branch.get(&index).map(|&(target_pc, jump_on_true)| {
+                            let target = match (loop_contract, contract_body_label) {
+                                (Some((_, _, _, head_pc)), Some(body_label))
+                                    if head_pc == target_pc && contract_slot.is_some() =>
+                                {
+                                    body_label
+                                }
+                                _ => labels[&target_pc],
+                            };
+                            (target, labels[&instructions[index + 2].1], jump_on_true)
+                        });
                         emit_double_binary(&mut ops, d, lhs, rhs, op, miss_target, fused);
                     } else if let Some(&imm) = imm_known.get(&r) {
                         if contract_slot == Some(l) {
@@ -9468,8 +9517,11 @@ mod x64 {
                                 _ => labels[&target_pc],
                             };
                             let next = labels[&instructions[index + 2].1];
-                            let (taken, other) =
-                                if jump_on_true { (target, next) } else { (next, target) };
+                            let (taken, other) = if jump_on_true {
+                                (target, next)
+                            } else {
+                                (next, target)
+                            };
                             match instr.opcode() {
                                 OpCode::LessThan => dynasm!(ops ; jl =>taken),
                                 OpCode::LessThanOrEqual => dynasm!(ops ; jle =>taken),
@@ -9528,8 +9580,11 @@ mod x64 {
                             _ => labels[&target_pc],
                         };
                         let next = labels[&instructions[index + 2].1];
-                        let (taken, other) =
-                            if jump_on_true { (target, next) } else { (next, target) };
+                        let (taken, other) = if jump_on_true {
+                            (target, next)
+                        } else {
+                            (next, target)
+                        };
                         match instr.opcode() {
                             OpCode::LessThan => dynasm!(ops ; jl =>taken),
                             OpCode::LessThanOrEqual => dynasm!(ops ; jle =>taken),
@@ -9550,13 +9605,15 @@ mod x64 {
                     let mut threaded_branch = None;
                     let loop_ranges = [
                         loop_contract.map(|(head, backedge, _, _)| (head, backedge)),
-                        double_loop.as_ref().map(|(head, backedge, _, _)| (*head, *backedge)),
+                        double_loop
+                            .as_ref()
+                            .map(|(head, backedge, _, _)| (*head, *backedge)),
                     ];
                     let loop_ranges: Vec<_> = loop_ranges.into_iter().flatten().collect();
                     if !collect_stats {
                         for _ in 0..8 {
-                            let Ok(idx) = instructions
-                                .binary_search_by_key(&target, |(_, p, _)| *p)
+                            let Ok(idx) =
+                                instructions.binary_search_by_key(&target, |(_, p, _)| *p)
                             else {
                                 break;
                             };
@@ -9590,18 +9647,16 @@ mod x64 {
                                     head == idx && !(head..=backedge).contains(&index)
                                 })
                             {
-                                threaded_branch =
-                                    Some((idx, target_pc, branch_target));
+                                threaded_branch = Some((idx, target_pc, branch_target));
                             }
                             break;
                         }
                     }
                     if let Some((branch_idx, branch_pc, branch_target)) = threaded_branch {
                         let branch_instr = instructions[branch_idx].0;
-                        let c = i32::try_from(
-                            branch_instr.get_raw_operand_signed(0).checked_mul(8)?,
-                        )
-                        .ok()?;
+                        let c =
+                            i32::try_from(branch_instr.get_raw_operand_signed(0).checked_mul(8)?)
+                                .ok()?;
                         let budget_label = ops.new_dynamic_label();
                         cold.push(ColdBlock::Budget {
                             label: budget_label,
@@ -9610,12 +9665,11 @@ mod x64 {
                         });
                         let taken = labels[&branch_target];
                         let fallthrough = labels[&instructions[branch_idx + 1].1];
-                        let (on_true, on_false) =
-                            if branch_instr.opcode() == OpCode::JumpTrue {
-                                (taken, fallthrough)
-                            } else {
-                                (fallthrough, taken)
-                            };
+                        let (on_true, on_false) = if branch_instr.opcode() == OpCode::JumpTrue {
+                            (taken, fallthrough)
+                        } else {
+                            (fallthrough, taken)
+                        };
                         dynasm!(ops ; dec edx ; js =>budget_label);
                         if bool_known.contains(&c) {
                             dynasm!(ops ; mov eax, DWORD [rcx+c] ; test eax, eax
@@ -9805,7 +9859,10 @@ mod x64 {
             if matches!(route, Route::AddSub | Route::Mul | Route::Relational) {
                 let immediate = matches!(
                     instr.opcode(),
-                    OpCode::DivImm | OpCode::RemImm | OpCode::AddImm | OpCode::SubImm
+                    OpCode::DivImm
+                        | OpCode::RemImm
+                        | OpCode::AddImm
+                        | OpCode::SubImm
                         | OpCode::MulImm
                 );
                 let op = match instr.opcode() {
@@ -9826,15 +9883,13 @@ mod x64 {
                     fallback: miss_target,
                     dest: reg(0)?,
                     lhs: reg(1)?,
-                    string_add: (op == 3 && !immediate && numeric_miss.is_some()).then(|| collected!()),
+                    string_add: (op == 3 && !immediate && numeric_miss.is_some())
+                        .then(|| collected!()),
                     string_chain: op == 3
-                        && instructions.get(index + 1).is_some_and(
-                            |(next, _, _)| {
-                                next.opcode() == OpCode::Add
-                                    && next.get_raw_operand_signed(1)
-                                        == instr.get_raw_operand_signed(0)
-                            },
-                        ),
+                        && instructions.get(index + 1).is_some_and(|(next, _, _)| {
+                            next.opcode() == OpCode::Add
+                                && next.get_raw_operand_signed(1) == instr.get_raw_operand_signed(0)
+                        }),
                     rhs: if immediate {
                         Ok(Value::number(instr.get_raw_operand_signed(2) as i32).as_raw_bits()
                             as i64)
@@ -9859,19 +9914,14 @@ mod x64 {
             }
             {
                 // CSE maintenance (see cse_reads declaration).
-                if route == Route::SlotAccess
-                    && instr.opcode() == OpCode::GetNamedProperty
-                {
+                if route == Route::SlotAccess && instr.opcode() == OpCode::GetNamedProperty {
                     cse_reads.clear();
                     // A getter runs on every read.
                     if let (Some(dest), Some(object)) = (reg(0), reg(1))
                         && dest != object
                         && getter_plan(pc).is_none()
                     {
-                        cse_reads.insert(
-                            (object, instr.get_raw_operand_unsigned(3)),
-                            dest,
-                        );
+                        cse_reads.insert((object, instr.get_raw_operand_unsigned(3)), dest);
                     }
                 } else if route.uses_helper()
                     || matches!(
@@ -9898,9 +9948,7 @@ mod x64 {
                             | Route::Vm
                     )
                 {
-                    cse_reads.retain(|(object, _), value| {
-                        *object != written && *value != written
-                    });
+                    cse_reads.retain(|(object, _), value| *object != written && *value != written);
                 }
                 // Fact update: unconditional producers set a fact,
                 // any other write to a slot drops it. Store/Branch/
@@ -9917,10 +9965,7 @@ mod x64 {
                     | Route::CheckEmpty
                     | Route::Vm => None,
                     Route::ScopeOp
-                        if matches!(
-                            instr.opcode(),
-                            OpCode::StoreToScope | OpCode::PopScope
-                        ) =>
+                        if matches!(instr.opcode(), OpCode::StoreToScope | OpCode::PopScope) =>
                     {
                         None
                     }
@@ -9992,23 +10037,19 @@ mod x64 {
                     smi_known.remove(&dest);
                     bool_known.remove(&dest);
                     imm_known.remove(&dest);
-                    let source_const_double = if matches!(route, Route::Mov)
-                        && instr.num_operands() > 1
-                    {
-                        reg(1).and_then(|slot| const_double_known.get(&slot).copied())
-                    } else {
-                        None
-                    };
+                    let source_const_double =
+                        if matches!(route, Route::Mov) && instr.num_operands() > 1 {
+                            reg(1).and_then(|slot| const_double_known.get(&slot).copied())
+                        } else {
+                            None
+                        };
                     double_known.remove(&dest);
                     const_double_known.remove(&dest);
                     noncanonical.remove(&dest);
                     match route {
                         Route::Immediate => {
                             smi_known.insert(dest);
-                            imm_known.insert(
-                                dest,
-                                instr.get_raw_operand_signed(1) as i32,
-                            );
+                            imm_known.insert(dest, instr.get_raw_operand_signed(1) as i32);
                         }
                         Route::BitNot => {
                             smi_known.insert(dest);
@@ -10016,8 +10057,7 @@ mod x64 {
                         Route::Bitwise
                             if !matches!(
                                 instr.opcode(),
-                                OpCode::ShiftRightLogical
-                                    | OpCode::ShiftRightLogicalImm
+                                OpCode::ShiftRightLogical | OpCode::ShiftRightLogicalImm
                             ) =>
                         {
                             smi_known.insert(dest);
@@ -10050,23 +10090,21 @@ mod x64 {
                             if double_delay {
                                 double_known.insert(dest);
                                 if let Some(table) = function.constant_table_ptr() {
-                                    let value = table.get_constant(
-                                        instr.get_raw_operand_unsigned(1),
-                                    );
+                                    let value =
+                                        table.get_constant(instr.get_raw_operand_unsigned(1));
                                     const_double_known
                                         .insert(dest, value.as_number().to_bits() as i64);
                                 }
                             }
                         }
                         Route::Literal
-                            if matches!(
-                                instr.opcode(),
-                                OpCode::LoadTrue | OpCode::LoadFalse
-                            ) =>
+                            if matches!(instr.opcode(), OpCode::LoadTrue | OpCode::LoadFalse) =>
                         {
                             bool_known.insert(dest);
                         }
-                        Route::Relational | Route::Compare | Route::StrictCompare
+                        Route::Relational
+                        | Route::Compare
+                        | Route::StrictCompare
                         | Route::LogNot => {
                             bool_known.insert(dest);
                         }
@@ -10102,12 +10140,8 @@ mod x64 {
                                     OpCode::BitAnd => Some(lhs & rhs),
                                     OpCode::BitOr => Some(lhs | rhs),
                                     OpCode::BitXor => Some(lhs ^ rhs),
-                                    OpCode::ShiftLeft => {
-                                        Some(lhs << (rhs & 31))
-                                    }
-                                    OpCode::ShiftRightArithmetic => {
-                                        Some(lhs >> (rhs & 31))
-                                    }
+                                    OpCode::ShiftLeft => Some(lhs << (rhs & 31)),
+                                    OpCode::ShiftRightArithmetic => Some(lhs >> (rhs & 31)),
                                     _ => None,
                                 };
                                 if let Some(folded) = folded {
@@ -10177,9 +10211,9 @@ mod x64 {
                         dynasm!(ops ; =>label);
                         emit_canonicalize_slots(&mut ops, &noncanonical_global);
                         dynasm!(ops ; mov rcx, QWORD [rsp+32] ; mov edx, pc as i32
-                            );
-                            call_helper!(helper);
-                            dynasm!(ops
+                        );
+                        call_helper!(helper);
+                        dynasm!(ops
                             ; mov rax, QWORD ((2u64 << 32) | pc as u64) as i64
                             ; add rsp, BYTE 72 ; ret);
                     } else {
@@ -10200,7 +10234,17 @@ mod x64 {
                         dynasm!(ops ; mov eax, pc as i32 ; jmp =>shared);
                     }
                 }
-                ColdBlock::Numeric { label, fallback, dest, lhs, rhs, op, after, string_add, string_chain } => {
+                ColdBlock::Numeric {
+                    label,
+                    fallback,
+                    dest,
+                    lhs,
+                    rhs,
+                    op,
+                    after,
+                    string_add,
+                    string_chain,
+                } => {
                     dynasm!(ops ; =>label);
                     if let Some(collected) = string_add
                         && let Err(rhs_slot) = rhs
@@ -10214,31 +10258,30 @@ mod x64 {
                         // returns 0 before any side effect for
                         // object/Symbol operands, falling through
                         // to the numeric slow path and generic miss.
-                        let string_kind =
-                            crate::runtime::HeapItemKind::StringValue as i8;
+                        let string_kind = crate::runtime::HeapItemKind::StringValue as i8;
                         let concat = ops.new_dynamic_label();
                         let numeric_path = ops.new_dynamic_label();
                         let rhs_check = ops.new_dynamic_label();
                         dynasm!(ops
-                            ; mov rax, QWORD [rcx+lhs]
-                            ; mov r8, rax ; shr r8, BYTE 48
-                            ; test r8d, r8d ; jnz =>rhs_check
-                            ; mov r8, QWORD [rax]
-                            ; cmp BYTE [r8+16], string_kind ; je =>concat
-                            ; =>rhs_check
-                            ; mov rax, QWORD [rcx+rhs_slot]
-                            ; mov r8, rax ; shr r8, BYTE 48
-                            ; test r8d, r8d ; jnz =>numeric_path
-                            ; mov r8, QWORD [rax]
-                            ; cmp BYTE [r8+16], string_kind ; jne =>numeric_path
-                            ; mov rax, QWORD [rcx+lhs]
-                            ; shr rax, BYTE 48
-                            ; test eax, eax ; jz =>numeric_path
-                            ; =>concat
-                            ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
-                            ; mov rcx, QWORD [rsp+32] ; mov edx, dest
-                            ; mov r8d, lhs ; mov r9d, rhs_slot
-                            );
+                        ; mov rax, QWORD [rcx+lhs]
+                        ; mov r8, rax ; shr r8, BYTE 48
+                        ; test r8d, r8d ; jnz =>rhs_check
+                        ; mov r8, QWORD [rax]
+                        ; cmp BYTE [r8+16], string_kind ; je =>concat
+                        ; =>rhs_check
+                        ; mov rax, QWORD [rcx+rhs_slot]
+                        ; mov r8, rax ; shr r8, BYTE 48
+                        ; test r8d, r8d ; jnz =>numeric_path
+                        ; mov r8, QWORD [rax]
+                        ; cmp BYTE [r8+16], string_kind ; jne =>numeric_path
+                        ; mov rax, QWORD [rcx+lhs]
+                        ; shr rax, BYTE 48
+                        ; test eax, eax ; jz =>numeric_path
+                        ; =>concat
+                        ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
+                        ; mov rcx, QWORD [rsp+32] ; mov edx, dest
+                        ; mov r8d, lhs ; mov r9d, rhs_slot
+                        );
                         let helper = if string_chain {
                             jit_bridge::jit_string_add_chain as *const () as i64
                         } else {
@@ -10266,8 +10309,8 @@ mod x64 {
                         Err(r) => dynasm!(ops ; mov rdx, QWORD [rcx+r]),
                     }
                     dynasm!(ops ; mov rcx, rax ; mov r8d, op );
-                            call_helper!(helper);
-                            dynasm!(ops
+                    call_helper!(helper);
+                    dynasm!(ops
                         ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
                         ; mov r8, QWORD empty ; cmp rax, r8 ; je =>fallback
                         ; mov QWORD [rcx+dest], rax);
@@ -10302,10 +10345,10 @@ mod x64 {
                         None => dynasm!(ops ; jmp =>trap),
                     }
                     dynasm!(ops ; =>helper_path ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
-                        ; mov rcx, QWORD [rsp+32] ; mov edx, dest ; mov r8, QWORD operands ; mov r9d, negate
-                        );
-                        call_helper!(helper);
-                        dynasm!(ops
+                    ; mov rcx, QWORD [rsp+32] ; mov edx, dest ; mov r8, QWORD operands ; mov r9d, negate
+                    );
+                    call_helper!(helper);
+                    dynasm!(ops
                         ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
                         ; test eax, eax ; jz =>fallback);
                     match after {
@@ -10315,10 +10358,10 @@ mod x64 {
                 }
                 ColdBlock::HelperRead { label, fallback, dest, arg1, arg2, helper, after } => {
                     dynasm!(ops ; =>label ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
-                        ; mov rcx, QWORD [rsp+32] ; mov edx, dest ; mov r8d, arg1 ; mov r9d, arg2
-                        );
-                        call_helper!(helper);
-                        dynasm!(ops
+                    ; mov rcx, QWORD [rsp+32] ; mov edx, dest ; mov r8d, arg1 ; mov r9d, arg2
+                    );
+                    call_helper!(helper);
+                    dynasm!(ops
                         ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
                         ; test eax, eax ; jz =>fallback);
                     match after {
@@ -10329,8 +10372,8 @@ mod x64 {
                 ColdBlock::LogNot { label, dest, source, helper, after } => {
                     dynasm!(ops ; =>label ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
                         ; mov rcx, QWORD [rcx+source] );
-                            call_helper!(helper);
-                            dynasm!(ops
+                    call_helper!(helper);
+                    dynasm!(ops
                         ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
                         ; mov QWORD [rcx+dest], rax);
                     match after {
@@ -10356,8 +10399,8 @@ mod x64 {
                         ; and r8d, 0xfffd ; cmp r8d, 0x8004 ; je =>false_value
                         ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
                         ; mov rcx, rax );
-                            call_helper!(helper);
-                            dynasm!(ops
+                    call_helper!(helper);
+                    dynasm!(ops
                         ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
                         ; test eax, eax ; jz =>false_value ; jmp =>truthy
                         ; =>smi_path ; test eax, eax ; jz =>false_value ; jmp =>truthy);
@@ -10383,11 +10426,11 @@ mod x64 {
                             dynasm!(ops ; mov r9d, JitNamedStoreResume::Ineligible as i32);
                         }
                         dynasm!(ops
-                            ; mov rcx, QWORD [rsp+32] ; mov r8, QWORD [rsp+56]
-                            ; mov DWORD [r8+helper_remaining_offset], edx ; mov edx, pc as i32
-                            );
-                            call_helper!(effectful);
-                            dynasm!(ops
+                        ; mov rcx, QWORD [rsp+32] ; mov r8, QWORD [rsp+56]
+                        ; mov DWORD [r8+helper_remaining_offset], edx ; mov edx, pc as i32
+                        );
+                        call_helper!(effectful);
+                        dynasm!(ops
                             ; mov edx, DWORD [rsp+48]);
                     }
                     // The effectful helper returns PreflightMiss
@@ -10398,14 +10441,7 @@ mod x64 {
                     // interpreter re-executes it; without the retry
                     // pc the exit carried after_pc and the store was
                     // silently dropped.
-                    emit_effect_exit(
-                        &mut ops,
-                        successor,
-                        Some(pc as u32),
-                        after_pc,
-                        None,
-                        None,
-                    );
+                    emit_effect_exit(&mut ops, successor, Some(pc as u32), after_pc, None, None);
                     // emit_effect_exit always exits or resumes at the
                     // successor; this point is unreachable.
                     match after {
@@ -10422,16 +10458,16 @@ mod x64 {
                     let eligible = JitNamedStoreResume::Eligible as i32;
                     let exhausted = JitNamedStoreResume::BudgetExhausted as i32;
                     dynasm!(ops
-                        ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
-                        ; lea r10d, [edx+refund]
-                        ; mov r9d, eligible ; mov eax, exhausted
-                        ; test r10d, r10d ; cmovz r9d, eax
-                        ; mov rcx, QWORD [rsp+32] ; mov r8, QWORD [rsp+56]
-                        ; mov DWORD [r8+helper_remaining_offset], r10d
-                        ; mov edx, pc as i32
-                        );
-                        call_helper!(helper);
-                        dynasm!(ops
+                    ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
+                    ; lea r10d, [edx+refund]
+                    ; mov r9d, eligible ; mov eax, exhausted
+                    ; test r10d, r10d ; cmovz r9d, eax
+                    ; mov rcx, QWORD [rsp+32] ; mov r8, QWORD [rsp+56]
+                    ; mov DWORD [r8+helper_remaining_offset], r10d
+                    ; mov edx, pc as i32
+                    );
+                    call_helper!(helper);
+                    dynasm!(ops
                         ; mov edx, DWORD [rsp+48]
                         ; cmp eax, super::JIT_RESUME_NATIVE as i32 ; je >numeric_resume
                         ; add edx, refund
@@ -10464,13 +10500,13 @@ mod x64 {
             // Preserve the packed exit across the helper; on success the helper
             // publishes a validated body address in this activation's result.
             dynasm!(ops ; =>direct_link_stub
-                ; shl rdx, BYTE 40 ; or rax, rdx
-                ; mov QWORD [rsp+64], rax
-                ; test rdx, rdx ; jz >direct_link_exit
-                ; mov r8, rax ; mov rcx, QWORD [rsp+32] ; mov rdx, QWORD [rsp+56]
-                );
-                call_helper!(helper);
-                dynasm!(ops
+            ; shl rdx, BYTE 40 ; or rax, rdx
+            ; mov QWORD [rsp+64], rax
+            ; test rdx, rdx ; jz >direct_link_exit
+            ; mov r8, rax ; mov rcx, QWORD [rsp+32] ; mov rdx, QWORD [rsp+56]
+            );
+            call_helper!(helper);
+            dynasm!(ops
                 ; test rax, rax ; jz >direct_link_exit
                 ; mov rcx, rax ; mov rdx, QWORD [rsp+64] ; shr rdx, BYTE 40
                 ; mov r9, QWORD [rsp+56] ; jmp QWORD [r9+target]
@@ -10484,8 +10520,7 @@ mod x64 {
             let pool_base = code.len();
             for (disp_offset, index) in &pool_patches {
                 let disp = (pool_base + index * 8) as i64 - (*disp_offset as i64 + 4);
-                code[*disp_offset..*disp_offset + 4]
-                    .copy_from_slice(&(disp as i32).to_le_bytes());
+                code[*disp_offset..*disp_offset + 4].copy_from_slice(&(disp as i32).to_le_bytes());
             }
             for (index, addr) in pool.iter().enumerate() {
                 relocations.push(((pool_base + index * 8) as u32, *addr));
@@ -10966,7 +11001,12 @@ mod x64 {
                 calls: u32,
                 status: u32,
             }
-            extern "win64" fn helper(fp: usize, budget: u32, vm: usize, record: *mut Record) -> u32 {
+            extern "win64" fn helper(
+                fp: usize,
+                budget: u32,
+                vm: usize,
+                record: *mut Record,
+            ) -> u32 {
                 let record = unsafe { &mut *record };
                 record.fp = fp;
                 record.budget = budget;
@@ -11068,42 +11108,43 @@ mod x64 {
             }
             #[cfg(target_os = "windows")]
             {
-            let pc = code.buffer.as_ptr() as u64;
-            let mut base = 0;
-            let entry = unsafe { RtlLookupFunctionEntry(pc + 4, &mut base, std::ptr::null_mut()) };
-            assert!(!entry.is_null());
-            assert_eq!(base, pc);
-            #[repr(align(16))]
-            struct Context([u8; 1232]);
-            for control_pc in [pc + 4, pc + transfer_offset as u64] {
-                let mut context = Context([0; 1232]);
-                let mut stack = [0u64; 16];
-                stack[9] = 0x1234_5678;
-                let rsp = stack.as_mut_ptr() as u64;
-                unsafe {
-                    let info = std::slice::from_raw_parts(
-                        (base as *const u8).add((*entry).unwind_data as usize),
-                        8,
-                    );
-                    assert_eq!(info, &[1, 4, 1, 0, 4, 0x82, 0, 0]);
-                    *(context.0.as_mut_ptr().add(152) as *mut u64) = rsp;
-                    *(context.0.as_mut_ptr().add(248) as *mut u64) = control_pc;
-                    let mut data = std::ptr::null_mut();
-                    let mut establisher = 0;
-                    RtlVirtualUnwind(
-                        0,
-                        base,
-                        control_pc,
-                        entry,
-                        context.0.as_mut_ptr(),
-                        &mut data,
-                        &mut establisher,
-                        std::ptr::null_mut(),
-                    );
-                    assert_eq!(*(context.0.as_ptr().add(152) as *const u64), rsp + 80);
-                    assert_eq!(*(context.0.as_ptr().add(248) as *const u64), 0x1234_5678);
+                let pc = code.buffer.as_ptr() as u64;
+                let mut base = 0;
+                let entry =
+                    unsafe { RtlLookupFunctionEntry(pc + 4, &mut base, std::ptr::null_mut()) };
+                assert!(!entry.is_null());
+                assert_eq!(base, pc);
+                #[repr(align(16))]
+                struct Context([u8; 1232]);
+                for control_pc in [pc + 4, pc + transfer_offset as u64] {
+                    let mut context = Context([0; 1232]);
+                    let mut stack = [0u64; 16];
+                    stack[9] = 0x1234_5678;
+                    let rsp = stack.as_mut_ptr() as u64;
+                    unsafe {
+                        let info = std::slice::from_raw_parts(
+                            (base as *const u8).add((*entry).unwind_data as usize),
+                            8,
+                        );
+                        assert_eq!(info, &[1, 4, 1, 0, 4, 0x82, 0, 0]);
+                        *(context.0.as_mut_ptr().add(152) as *mut u64) = rsp;
+                        *(context.0.as_mut_ptr().add(248) as *mut u64) = control_pc;
+                        let mut data = std::ptr::null_mut();
+                        let mut establisher = 0;
+                        RtlVirtualUnwind(
+                            0,
+                            base,
+                            control_pc,
+                            entry,
+                            context.0.as_mut_ptr(),
+                            &mut data,
+                            &mut establisher,
+                            std::ptr::null_mut(),
+                        );
+                        assert_eq!(*(context.0.as_ptr().add(152) as *const u64), rsp + 80);
+                        assert_eq!(*(context.0.as_ptr().add(248) as *const u64), 0x1234_5678);
+                    }
                 }
-            }
             }
         }
 
@@ -11161,18 +11202,16 @@ mod x64 {
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) use x64::{
-    BAIL, MATCH, RegExpCode, RegExpContext, RegExpEntry, compile_regexp,
-    GETTER_IC_KEY, GETTER_PATCH_KEY, MAX_APPLY_ARGS, PlanVia,
-    Code, FusionMethod, FusionPlan, InlineInstr, InlinePlan, PLAN_BUILTIN_CHAR_CODE_AT,
-    PLAN_BUILTIN_DELETE, PLAN_BUILTIN_HAS, PLAN_BUILTIN_JOIN, PLAN_BUILTIN_JOIN_NOARG,
-    PLAN_BUILTIN_MAP_GET, PLAN_BUILTIN_MAP_SET, PLAN_BUILTIN_POP, PLAN_BUILTIN_PUSH,
-    PLAN_BUILTIN_REPLACE, PLAN_BUILTIN_REPLACE_ALL, PLAN_BUILTIN_REPLACE_ALL_COMPILED,
-    PLAN_BUILTIN_REPLACE_COMPILED, PLAN_BUILTIN_SEARCH, PLAN_BUILTIN_SEARCH_COMPILED,
-    PLAN_BUILTIN_SET_ADD, PLAN_BUILTIN_SPLIT, PLAN_BUILTIN_SPLIT_LIMIT,
-    PLAN_BUILTIN_SPLIT_NOARG, PLAN_BUILTIN_TEST, PLAN_BUILTIN_TEST_COMPILED,
-    PLAN_BUILTIN_MATCH, PLAN_BUILTIN_EXEC, PLAN_BUILTIN_MATCH_COMPILED,
-    PLAN_BUILTIN_EXEC_COMPILED, PLAN_BUILTIN_TO_FIXED,
-    PLAN_BUILTIN_TO_FIXED_NOARG, PLAN_BUILTIN_TO_STRING,
-    PLAN_BUILTIN_TO_STRING_NOARG,
-    analyze_inline, compile, compile_comparator_stub, compile_for_each_stub,
+    BAIL, Code, FusionMethod, FusionPlan, GETTER_IC_KEY, GETTER_PATCH_KEY, InlineInstr, InlinePlan,
+    MATCH, MAX_APPLY_ARGS, PLAN_BUILTIN_CHAR_CODE_AT, PLAN_BUILTIN_DELETE, PLAN_BUILTIN_EXEC,
+    PLAN_BUILTIN_EXEC_COMPILED, PLAN_BUILTIN_HAS, PLAN_BUILTIN_JOIN, PLAN_BUILTIN_JOIN_NOARG,
+    PLAN_BUILTIN_MAP_GET, PLAN_BUILTIN_MAP_SET, PLAN_BUILTIN_MATCH, PLAN_BUILTIN_MATCH_COMPILED,
+    PLAN_BUILTIN_POP, PLAN_BUILTIN_PUSH, PLAN_BUILTIN_REPLACE, PLAN_BUILTIN_REPLACE_ALL,
+    PLAN_BUILTIN_REPLACE_ALL_COMPILED, PLAN_BUILTIN_REPLACE_COMPILED, PLAN_BUILTIN_SEARCH,
+    PLAN_BUILTIN_SEARCH_COMPILED, PLAN_BUILTIN_SET_ADD, PLAN_BUILTIN_SPLIT,
+    PLAN_BUILTIN_SPLIT_LIMIT, PLAN_BUILTIN_SPLIT_NOARG, PLAN_BUILTIN_TEST,
+    PLAN_BUILTIN_TEST_COMPILED, PLAN_BUILTIN_TO_FIXED, PLAN_BUILTIN_TO_FIXED_NOARG,
+    PLAN_BUILTIN_TO_STRING, PLAN_BUILTIN_TO_STRING_NOARG, PlanVia, RegExpCode, RegExpContext,
+    RegExpEntry, analyze_inline, compile, compile_comparator_stub, compile_for_each_stub,
+    compile_regexp,
 };

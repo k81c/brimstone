@@ -35,14 +35,15 @@ pub(in crate::runtime::bytecode) use self::{
 use self::{
     builtin_op::{jit_try_builtin_op, op_index},
     map_set::{jit_map_set_op, jit_try_map_set},
-    number::{jit_number_op, jit_number_to_string_value, jit_try_number_global, jit_try_number_method},
+    number::{
+        jit_number_op, jit_number_to_string_value, jit_try_number_global, jit_try_number_method,
+    },
     regexp::{
         jit_regexp_compiled_op, jit_regexp_op, jit_string_literal_compiled_op,
         jit_string_literal_op, jit_try_regexp, jit_try_string_literal,
     },
     split_join::{jit_join_op, jit_split_op, jit_try_split_join},
 };
-
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 use super::super::jit::PlanVia;
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -142,8 +143,8 @@ pub(in crate::runtime::bytecode) fn helper_remaining_offset() -> i32 {
 /// Byte offset of the string-unit cache array from the VM pointer.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(in crate::runtime::bytecode) fn string_units_offset() -> i32 {
-    (std::mem::offset_of!(VM, jit)
-        + std::mem::offset_of!(super::jit_state::JitState, string_units)) as i32
+    (std::mem::offset_of!(VM, jit) + std::mem::offset_of!(super::jit_state::JitState, string_units))
+        as i32
 }
 
 /// Direct JIT safepoint: generated code has already spilled all live values to
@@ -179,13 +180,7 @@ unsafe extern "win64" fn jit_direct_gc(vm: *mut VM, next_offset: u32) {
 /// replace the last way so earlier ways stay hot. The ways are the
 /// aligned slot group.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-fn fill_ic(
-    vm: &mut VM,
-    code_id: u64,
-    pc: usize,
-    ways: usize,
-    entry: super::jit_state::IcEntry,
-) {
+fn fill_ic(vm: &mut VM, code_id: u64, pc: usize, ways: usize, entry: super::jit_state::IcEntry) {
     let base = super::jit_state::ic_slot(code_id, pc) & !(ways - 1);
     let way = super::jit_state::ic_way(&vm.jit.ic_table[base..base + ways], &entry);
     let slot = base + way;
@@ -193,11 +188,7 @@ fn fill_ic(
         .iter()
         .any(|candidate| candidate.key == entry.key && candidate.shape != entry.shape);
     vm.jit.ic_table[slot] = entry;
-    if polymorphic
-        || entry.proto != 0
-        || entry.guard != 0
-        || entry.location >= (1 << 16)
-    {
+    if polymorphic || entry.proto != 0 || entry.guard != 0 || entry.location >= (1 << 16) {
         vm.jit.code.flip_guard_to_ic(code_id, pc);
     }
     // In-place guard repatching for own-inline reads: patch the
@@ -234,9 +225,7 @@ fn seed_ic_from_caches(
     fn location_bits(location: CachedPropertyLocation) -> u32 {
         match location {
             CachedPropertyLocation::Inline { byte_offset } => u32::from(byte_offset),
-            CachedPropertyLocation::External { byte_offset } => {
-                u32::from(byte_offset) | (1 << 16)
-            }
+            CachedPropertyLocation::External { byte_offset } => u32::from(byte_offset) | (1 << 16),
         }
     }
     for &(pc, cache_index, is_store) in seeds {
@@ -430,9 +419,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_get_named_property
     let pc = (site & 0xf_ffff) as usize;
     let location = match location {
         CachedPropertyLocation::Inline { byte_offset } => u32::from(byte_offset),
-        CachedPropertyLocation::External { byte_offset } => {
-            u32::from(byte_offset) | (1 << 16)
-        }
+        CachedPropertyLocation::External { byte_offset } => u32::from(byte_offset) | (1 << 16),
     };
     fill_ic(
         vm,
@@ -492,9 +479,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_set_named_property
     let pc = (site & 0xf_ffff) as usize;
     let location = match location {
         CachedPropertyLocation::Inline { byte_offset } => u32::from(byte_offset),
-        CachedPropertyLocation::External { byte_offset } => {
-            u32::from(byte_offset) | (1 << 16)
-        }
+        CachedPropertyLocation::External { byte_offset } => u32::from(byte_offset) | (1 << 16),
     };
     fill_ic(
         vm,
@@ -557,10 +542,9 @@ unsafe extern "win64" fn jit_set_named_property<const POLYMORPHIC: bool>(
             guard,
             new_shape,
             location,
-        }) if cached_shape.ptr_eq(&shape) => (
-            Store::Transition { new_shape, guard, location },
-            false,
-        ),
+        }) if cached_shape.ptr_eq(&shape) => {
+            (Store::Transition { new_shape, guard, location }, false)
+        }
         Cache::Polymorphic(entries) if POLYMORPHIC => {
             let mut found = None;
             for entry in entries.as_slice() {
@@ -919,9 +903,7 @@ fn jit_short_flat_concat(vm: &mut VM, left: Value, right: Value) -> Option<Value
     const MAX_FLAT_CONCAT_LEN: usize = 32;
     let left_flat = left.as_string().as_flat_if_available()?;
     let right_flat = right.as_string().as_flat_if_available()?;
-    if left_flat.width() != StringWidth::OneByte
-        || right_flat.width() != StringWidth::OneByte
-    {
+    if left_flat.width() != StringWidth::OneByte || right_flat.width() != StringWidth::OneByte {
         return None;
     }
     let total = left_flat.len() as usize + right_flat.len() as usize;
@@ -947,8 +929,7 @@ fn jit_short_flat_concat(vm: &mut VM, left: Value, right: Value) -> Option<Value
         for &byte in &buf[..total] {
             hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
         }
-        let slot = (hash ^ (hash >> 32)) as usize
-            & (super::jit_state::SHORT_STRING_SLOTS - 1);
+        let slot = (hash ^ (hash >> 32)) as usize & (super::jit_state::SHORT_STRING_SLOTS - 1);
         let entry = vm.jit.short_strings[slot];
         if entry.len as usize == total
             && entry.bytes[..total] == buf[..total]
@@ -960,19 +941,13 @@ fn jit_short_flat_concat(vm: &mut VM, left: Value, right: Value) -> Option<Value
     } else {
         None
     };
-    let flat = crate::runtime::string_value::FlatString::from_one_byte_slice(
-        cx,
-        &buf[..total],
-    )
-    .ok()?;
+    let flat =
+        crate::runtime::string_value::FlatString::from_one_byte_slice(cx, &buf[..total]).ok()?;
     if let Some(slot) = slot {
         let mut bytes = [0u8; 16];
         bytes[..total].copy_from_slice(&buf[..total]);
-        vm.jit.short_strings[slot] = super::jit_state::ShortStringEntry {
-            flat: Some(flat),
-            len: total as u8,
-            bytes,
-        };
+        vm.jit.short_strings[slot] =
+            super::jit_state::ShortStringEntry { flat: Some(flat), len: total as u8, bytes };
     }
     Some(Value::from(flat.as_string()))
 }
@@ -1055,11 +1030,7 @@ unsafe fn jit_string_add_inner(
     {
         flat
     } else {
-        match crate::runtime::string_value::StringValue::concat(
-            cx,
-            left_handle,
-            right_handle,
-        ) {
+        match crate::runtime::string_value::StringValue::concat(cx, left_handle, right_handle) {
             Ok(concat) => *concat.as_value(),
             Err(_) => return 0,
         }
@@ -1095,7 +1066,9 @@ unsafe extern "win64" fn jit_load_global(vm: *mut VM, dest: i32, packed: u64, _:
                     location: 1 << 19,
                     _pad: 0,
                 };
-                vm.jit.code.patch_guard(code_id, pc, property.as_ptr().addr(), 0);
+                vm.jit
+                    .code
+                    .patch_guard(code_id, pc, property.as_ptr().addr(), 0);
             }
             unsafe {
                 *(vm.fp().cast::<u8>().offset(dest as isize) as *mut Value) = property.value()
@@ -1123,9 +1096,9 @@ fn record_getter(
         Some(GetNamedPropertyCache::Own { shape, location, is_accessor: true }) => {
             (shape, 0, 0, location)
         }
-        Some(GetNamedPropertyCache::Proto {
-            shape, guard, proto, location, is_accessor: true
-        }) => (shape, proto.as_ptr().addr(), guard.inner_ptr(), location),
+        Some(GetNamedPropertyCache::Proto { shape, guard, proto, location, is_accessor: true }) => {
+            (shape, proto.as_ptr().addr(), guard.inner_ptr(), location)
+        }
         _ => return,
     };
     let location = match location {
@@ -1161,8 +1134,19 @@ fn record_getter_at(
     };
     record_inline_site(vm, pc as u32, code_id, getter, Some(receiver), &[], PlanVia::Getter);
     // Only a site with a plan reads the entry.
-    let base = vm.stack_frame().closure().function_ptr().bytecode().as_ptr().addr();
-    if vm.jit.inline_sites.get(&(base, pc as usize)).is_some_and(|site| site.plan.is_some()) {
+    let base = vm
+        .stack_frame()
+        .closure()
+        .function_ptr()
+        .bytecode()
+        .as_ptr()
+        .addr();
+    if vm
+        .jit
+        .inline_sites
+        .get(&(base, pc as usize))
+        .is_some_and(|site| site.plan.is_some())
+    {
         let slot = super::jit_state::ic_slot(code_id, pc as usize);
         vm.jit.ic_table[slot] = super::jit_state::IcEntry {
             key: super::super::jit::GETTER_IC_KEY | (code_id << 32) | pc,
@@ -1204,11 +1188,9 @@ unsafe extern "win64" fn jit_get_named_property<
             if code_id != 0xff_ffff {
                 let pc = ((packed >> 20) & 0xf_ffff) as usize;
                 let filled = match entry {
-                    Some(GetNamedPropertyCache::Own {
-                        shape,
-                        location,
-                        is_accessor: false,
-                    }) => Some((shape.as_ptr().addr(), 0, 0, location)),
+                    Some(GetNamedPropertyCache::Own { shape, location, is_accessor: false }) => {
+                        Some((shape.as_ptr().addr(), 0, 0, location))
+                    }
                     Some(GetNamedPropertyCache::Proto {
                         shape,
                         guard,
@@ -1431,10 +1413,7 @@ unsafe extern "win64" fn jit_get_index_or_string<const STATS: bool, const STRING
 /// scan on every access. Own data properties only; anything else
 /// falls through to the chain walk / generic machinery.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-fn strkey_slot(
-    shape: usize,
-    flat: HeapPtr<crate::runtime::string_value::FlatString>,
-) -> usize {
+fn strkey_slot(shape: usize, flat: HeapPtr<crate::runtime::string_value::FlatString>) -> usize {
     let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ (shape as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     for i in 0..flat.len() {
         hash ^= u64::from(flat.code_unit_at(i));
@@ -1498,13 +1477,9 @@ fn strkey_location_bits(location: CachedPropertyLocation) -> u32 {
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 fn strkey_cached_location(bits: u32) -> CachedPropertyLocation {
     if bits & (1 << 16) != 0 {
-        CachedPropertyLocation::External {
-            byte_offset: (bits & 0xffff) as u16,
-        }
+        CachedPropertyLocation::External { byte_offset: (bits & 0xffff) as u16 }
     } else {
-        CachedPropertyLocation::Inline {
-            byte_offset: bits as u16,
-        }
+        CachedPropertyLocation::Inline { byte_offset: bits as u16 }
     }
 }
 
@@ -1584,20 +1559,16 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_set_element(
     let value = unsafe { *(fp.offset(value_slot as isize) as *const Value) };
     let key = PropertyKey::from_raw_value(name.as_string().into());
     let Some(def) = shape.lookup_own_property(key) else {
-        return strkey_transition_fill(state, receiver, shape, name, key, object, value_slot, epoch);
+        return strkey_transition_fill(
+            state, receiver, shape, name, key, object, value_slot, epoch,
+        );
     };
     if def.attributes.is_accessor() || !def.attributes.is_writable() {
         return 0;
     }
     let location = ObjectValue::cached_location(def.location);
     receiver.set_cached_location_unchecked(location, value);
-    strkey_fill(
-        state,
-        shape.as_ptr().addr(),
-        name,
-        strkey_location_bits(location),
-        true,
-    );
+    strkey_fill(state, shape.as_ptr().addr(), name, strkey_location_bits(location), true);
     jit_done_status(state, epoch)
 }
 
@@ -1619,8 +1590,7 @@ fn strkey_transition_store(
             return 0;
         }
     }
-    let new_shape =
-        HeapPtr::from_ptr(entry.new_shape as *mut crate::runtime::shape::Shape);
+    let new_shape = HeapPtr::from_ptr(entry.new_shape as *mut crate::runtime::shape::Shape);
     if entry.location & (1 << 16) != 0 {
         let index = (entry.location & 0xffff) as usize;
         if receiver.named_properties_map_opt().is_some() {
@@ -1687,7 +1657,9 @@ fn strkey_transition_fill(
                 MapModeCachedLocation::Uncacheable => return 0,
             }
         } else {
-            proto_shape.lookup_own_property(key).map(|def| def.attributes)
+            proto_shape
+                .lookup_own_property(key)
+                .map(|def| def.attributes)
         };
         if let Some(flags) = found {
             if flags.is_accessor() || !flags.is_writable() {
@@ -1980,7 +1952,12 @@ unsafe extern "win64" fn jit_get_dense_index<const STATS: bool>(
 }
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-unsafe extern "win64" fn jit_strict_compare(vm: *mut VM, dest: i32, operands: u64, negate: u32) -> u32 {
+unsafe extern "win64" fn jit_strict_compare(
+    vm: *mut VM,
+    dest: i32,
+    operands: u64,
+    negate: u32,
+) -> u32 {
     let vm = unsafe { &mut *vm };
     let fp = vm.fp() as *mut u8;
     let left = unsafe { *(fp.offset(operands as u32 as i32 as isize) as *const Value) };
@@ -2059,7 +2036,10 @@ unsafe extern "win64" fn jit_set_named_property_combined(
     let object = offsets as u32 as i32;
     let value = (offsets >> 32) as u32 as i32;
     let cache = site as u32;
-    if unsafe { jit_set_named_property::<false>(vm, object, value, u64::from(cache) | (0xff_ffff << 40)) } != 0 {
+    if unsafe {
+        jit_set_named_property::<false>(vm, object, value, u64::from(cache) | (0xff_ffff << 40))
+    } != 0
+    {
         return 0;
     }
     let offset = ((site >> NAMED_STORE_PC_SHIFT) & ((1 << NAMED_STORE_PC_BITS) - 1)) as u32;
@@ -2510,8 +2490,7 @@ fn jit_try_copy_data_properties<W: Width>(
     // shape transitions and external-array growth may GC.
     let source_handle = source.as_object().to_handle();
     let mut dest_handle = dest_object.to_handle();
-    let mut entries: Vec<(Handle<PropertyKey>, Handle<Value>)> =
-        Vec::with_capacity(props.len());
+    let mut entries: Vec<(Handle<PropertyKey>, Handle<Value>)> = Vec::with_capacity(props.len());
     for (key, location) in props {
         let value = source_handle.lookup_location_unchecked(location);
         entries.push((key.to_handle(cx), value.to_handle(cx)));
@@ -2552,26 +2531,26 @@ fn jit_try_get_iterator<W: Width>(vm: &mut VM, instr: &GetIteratorInstruction<W>
     let object = iterable.as_object();
     // Intrinsic is not Copy; rebuild the tuple per use.
     let intrinsics = |kind: HeapItemKind| match kind {
-            HeapItemKind::ArrayObject => Some((
-                Intrinsic::ArrayPrototype,
-                RuntimeFunction::ArrayPrototype_values,
-                Intrinsic::ArrayIteratorPrototype,
-                RuntimeFunction::ArrayIteratorPrototype_next,
-            )),
-            HeapItemKind::MapObject => Some((
-                Intrinsic::MapPrototype,
-                RuntimeFunction::MapPrototype_entries,
-                Intrinsic::MapIteratorPrototype,
-                RuntimeFunction::MapIteratorPrototype_next,
-            )),
-            HeapItemKind::SetObject => Some((
-                Intrinsic::SetPrototype,
-                RuntimeFunction::SetPrototype_values,
-                Intrinsic::SetIteratorPrototype,
-                RuntimeFunction::SetIteratorPrototype_next,
-            )),
-            _ => None,
-        };
+        HeapItemKind::ArrayObject => Some((
+            Intrinsic::ArrayPrototype,
+            RuntimeFunction::ArrayPrototype_values,
+            Intrinsic::ArrayIteratorPrototype,
+            RuntimeFunction::ArrayIteratorPrototype_next,
+        )),
+        HeapItemKind::MapObject => Some((
+            Intrinsic::MapPrototype,
+            RuntimeFunction::MapPrototype_entries,
+            Intrinsic::MapIteratorPrototype,
+            RuntimeFunction::MapIteratorPrototype_next,
+        )),
+        HeapItemKind::SetObject => Some((
+            Intrinsic::SetPrototype,
+            RuntimeFunction::SetPrototype_values,
+            Intrinsic::SetIteratorPrototype,
+            RuntimeFunction::SetIteratorPrototype_next,
+        )),
+        _ => None,
+    };
     let kind = object.shape_ptr().kind();
     let Some((proto, iterator_runtime, iter_proto, next_runtime)) = intrinsics(kind) else {
         return false;
@@ -2785,8 +2764,11 @@ unsafe fn jit_execute_effectful<W: Width>(
         ),
         OpCode::DeleteProperty => execute!(DeletePropertyInstruction, execute_delete_property),
         OpCode::CopyDataProperties => {
-            let instr =
-                unsafe { operands.cast::<CopyDataPropertiesInstruction<W>>().read_unaligned() };
+            let instr = unsafe {
+                operands
+                    .cast::<CopyDataPropertiesInstruction<W>>()
+                    .read_unaligned()
+            };
             let after_pc =
                 unsafe { operands.add(std::mem::size_of::<CopyDataPropertiesInstruction<W>>()) };
             let vm = unsafe { &mut *vm };
@@ -2803,8 +2785,13 @@ unsafe fn jit_execute_effectful<W: Width>(
         }
         OpCode::ForInNext => execute!(ForInNextInstruction, execute_for_in_next),
         OpCode::GetIterator => {
-            let instr = unsafe { operands.cast::<GetIteratorInstruction<W>>().read_unaligned() };
-            let after_pc = unsafe { operands.add(std::mem::size_of::<GetIteratorInstruction<W>>()) };
+            let instr = unsafe {
+                operands
+                    .cast::<GetIteratorInstruction<W>>()
+                    .read_unaligned()
+            };
+            let after_pc =
+                unsafe { operands.add(std::mem::size_of::<GetIteratorInstruction<W>>()) };
             let vm = unsafe { &mut *vm };
             vm.publish_pc(after_pc);
             let after_pc = after_pc.addr();
@@ -2819,8 +2806,11 @@ unsafe fn jit_execute_effectful<W: Width>(
             execute!(IteratorUnpackResultInstruction, execute_iterator_unpack_result)
         }
         OpCode::IteratorClose => {
-            let instr =
-                unsafe { operands.cast::<IteratorCloseInstruction<W>>().read_unaligned() };
+            let instr = unsafe {
+                operands
+                    .cast::<IteratorCloseInstruction<W>>()
+                    .read_unaligned()
+            };
             let after_pc =
                 unsafe { operands.add(std::mem::size_of::<IteratorCloseInstruction<W>>()) };
             let vm = unsafe { &mut *vm };
@@ -2982,13 +2972,9 @@ fn fusion_plan_for(
         }
     }
     let stub = if method == FusionMethod::Sort {
-        Some(std::rc::Rc::new(
-            super::super::jit::compile_comparator_stub(&plan)?,
-        ))
+        Some(std::rc::Rc::new(super::super::jit::compile_comparator_stub(&plan)?))
     } else if stub_driver {
-        Some(std::rc::Rc::new(
-            super::super::jit::compile_for_each_stub(&plan)?,
-        ))
+        Some(std::rc::Rc::new(super::super::jit::compile_for_each_stub(&plan)?))
     } else {
         None
     };
@@ -3046,16 +3032,18 @@ impl BuiltinFastPath {
                     SetPrototype_for_each,
                 ],
             ),
-            (
-                Self::Reflective,
-                &[FunctionPrototype_call_intrinsic, FunctionPrototype_apply],
-            ),
+            (Self::Reflective, &[FunctionPrototype_call_intrinsic, FunctionPrototype_apply]),
             (Self::CharCodeAt, &[StringPrototype_char_code_at]),
             (Self::ArrayPush, &[ArrayPrototype_push]),
             (Self::ArrayPop, &[ArrayPrototype_pop]),
             (
                 Self::Math,
-                &[MathObject_floor, MathObject_ceil, MathObject_trunc, MathObject_abs],
+                &[
+                    MathObject_floor,
+                    MathObject_ceil,
+                    MathObject_trunc,
+                    MathObject_abs,
+                ],
             ),
             (
                 Self::MapSet,
@@ -3199,7 +3187,9 @@ fn record_reflective_call<W: Width>(
     callee: Value,
 ) {
     use crate::runtime::intrinsics::rust_runtime::is_builtin_function;
-    let GenericCallArgs::Stack { argv, argc } = instr.args() else { return };
+    let GenericCallArgs::Stack { argv, argc } = instr.args() else {
+        return;
+    };
     let argc_value = argc.value().to_usize();
     if vm.jit.stats_enabled
         || vm.cx().options.jit_read_tier.is_some()
@@ -3251,7 +3241,13 @@ fn record_inline_site(
     args_rev: &[Value],
     via: PlanVia,
 ) {
-    let base = vm.stack_frame().closure().function_ptr().bytecode().as_ptr().addr();
+    let base = vm
+        .stack_frame()
+        .closure()
+        .function_ptr()
+        .bytecode()
+        .as_ptr()
+        .addr();
     let with_receiver = receiver.is_some();
     let argc = args_rev.len();
     let closure_addr = closure.function_ptr().as_ptr().addr();
@@ -3361,9 +3357,7 @@ fn record_inline_site(
                 // would otherwise pay for a failed comparison and guard
                 // patching before every ordinary call.
                 site.guard_misses = site.guard_misses.saturating_add(1);
-                if site.guard_misses >= 512
-                    && vm.jit.inline_invalidations < 32
-                {
+                if site.guard_misses >= 512 && vm.jit.inline_invalidations < 32 {
                     site.plan = None;
                     just_matured = true;
                 }
@@ -3411,8 +3405,7 @@ fn record_inline_site(
         .get(&key)
         .is_some_and(|site| site.plan.is_none())
     {
-        vm.jit.last_planless_inline_site =
-            Some((base, offset as usize, closure_addr));
+        vm.jit.last_planless_inline_site = Some((base, offset as usize, closure_addr));
     }
     if just_matured {
         vm.jit.invalidate_code_keep_inline_plans();
@@ -3421,7 +3414,9 @@ fn record_inline_site(
     // Patch the receiver shape/disp guard for mature this-prop
     // plans. Runs only on guard misses (this helper), so the
     // steady-state inline path never pays for it.
-    let Some(site) = vm.jit.inline_sites.get(&key) else { return };
+    let Some(site) = vm.jit.inline_sites.get(&key) else {
+        return;
+    };
     if !site.mature {
         return;
     }
@@ -3456,12 +3451,8 @@ fn record_inline_site(
                 // External locations encode as -8-byte_offset
                 // (see GetArgProp emission).
                 let disp = match ObjectValue::cached_location(def.location) {
-                    CachedPropertyLocation::Inline { byte_offset } => {
-                        i32::from(byte_offset)
-                    }
-                    CachedPropertyLocation::External { byte_offset } => {
-                        -8 - i32::from(byte_offset)
-                    }
+                    CachedPropertyLocation::Inline { byte_offset } => i32::from(byte_offset),
+                    CachedPropertyLocation::External { byte_offset } => -8 - i32::from(byte_offset),
                 };
                 vm.jit.code.patch_guard_key(
                     code_id,
@@ -3492,7 +3483,9 @@ fn record_inline_site(
     let mut disps = [0i32; 4];
     for (prop, &name_bits) in plan.this_prop_names.iter().enumerate() {
         let key_prop = PropertyKey::from_raw_value(Value::from_raw_bits(name_bits));
-        let Some(def) = shape.lookup_own_property(key_prop) else { return };
+        let Some(def) = shape.lookup_own_property(key_prop) else {
+            return;
+        };
         if def.attributes.is_accessor()
             || (plan.this_prop_set_mask & (1 << prop) != 0
                 && !def.attributes.is_writable()
@@ -3521,7 +3514,6 @@ fn record_inline_site(
         .code
         .patch_guard(code_id, patch_key, shape.as_ptr().addr(), 0);
 }
-
 
 /// JIT-side reproduction of the default ArraySpeciesCreate check
 /// (the original is private in array_object.rs). Re-checked on
@@ -3558,20 +3550,15 @@ fn fusion_default_species(cx: Context, object: HeapPtr<ObjectValue>) -> bool {
     let Some(accessor) = array_constructor.get_named_accessor(cx.symbols.species()) else {
         return false;
     };
-    accessor
-        .get
-        .is_some_and(|getter| is_builtin_function(getter.as_value(), RuntimeFunction::ReturnThis, None))
+    accessor.get.is_some_and(|getter| {
+        is_builtin_function(getter.as_value(), RuntimeFunction::ReturnThis, None)
+    })
 }
 
 /// Decode a CallWithReceiver site's register operands.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-fn fusion_site_operands(
-    vm: &VM,
-    offset: u32,
-) -> Option<(isize, isize, isize, usize, usize)> {
-    use super::super::{
-        instruction::decode_width_and_opcode_at_index, width::WidthEnum,
-    };
+fn fusion_site_operands(vm: &VM, offset: u32) -> Option<(isize, isize, isize, usize, usize)> {
+    use super::super::{instruction::decode_width_and_opcode_at_index, width::WidthEnum};
     let function = vm.stack_frame().closure().function_ptr();
     let bytes = function.bytecode();
     // Decode manually with unaligned reads: an InstructionIterator
@@ -3616,13 +3603,7 @@ fn fusion_site_operands(
             ]) as isize,
         }
     };
-    Some((
-        signed(0),
-        signed(2),
-        signed(3),
-        unsigned(4),
-        operands + 5 * width,
-    ))
+    Some((signed(0), signed(2), signed(3), unsigned(4), operands + 5 * width))
 }
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -3674,8 +3655,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_string_method
     op: u32,
     state: *mut u64,
 ) -> u64 {
-    let _scope =
-        JitHelperHandleScope::new(unsafe { &*vm }.cx(), std::ptr::null_mut());
+    let _scope = JitHelperHandleScope::new(unsafe { &*vm }.cx(), std::ptr::null_mut());
     let vm = unsafe { &mut *vm };
     let receiver = Value::from_raw_bits(receiver_bits);
     if !receiver.is_string() {
@@ -3699,9 +3679,18 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_string_method
     let result = match op {
         0 => string.to_upper_case(cx).ok().map(|flat| flat.as_value()),
         1 => string.to_lower_case(cx).ok().map(|flat| flat.as_value()),
-        2 => string.trim(cx, true, true).ok().map(|value| value.as_value()),
-        3 => string.trim(cx, true, false).ok().map(|value| value.as_value()),
-        4 => string.trim(cx, false, true).ok().map(|value| value.as_value()),
+        2 => string
+            .trim(cx, true, true)
+            .ok()
+            .map(|value| value.as_value()),
+        3 => string
+            .trim(cx, true, false)
+            .ok()
+            .map(|value| value.as_value()),
+        4 => string
+            .trim(cx, false, true)
+            .ok()
+            .map(|value| value.as_value()),
         _ => return 0,
     };
     if let Some((result_value, this_arg)) = rooted_state {
@@ -3731,8 +3720,7 @@ fn plan_proto_method_intact(
     runtime: crate::runtime::intrinsics::rust_runtime::RuntimeFunction,
 ) -> bool {
     use crate::runtime::{
-        bytecode::cache::CachedPropertyLocation,
-        intrinsics::rust_runtime::is_builtin_function,
+        bytecode::cache::CachedPropertyLocation, intrinsics::rust_runtime::is_builtin_function,
     };
     let prototype = cx.get_intrinsic_ptr(intrinsic);
     let shape = prototype.shape_ptr();
@@ -3749,26 +3737,20 @@ fn plan_proto_method_intact(
         && entry.shape == shape.as_ptr().addr()
     {
         let location = if entry.location & (1 << 16) != 0 {
-            CachedPropertyLocation::External {
-                byte_offset: (entry.location & 0xffff) as u16,
-            }
+            CachedPropertyLocation::External { byte_offset: (entry.location & 0xffff) as u16 }
         } else {
-            CachedPropertyLocation::Inline {
-                byte_offset: entry.location as u16,
-            }
+            CachedPropertyLocation::Inline { byte_offset: entry.location as u16 }
         };
-        return prototype.lookup_cached_location_unchecked(location).as_raw_bits()
+        return prototype
+            .lookup_cached_location_unchecked(location)
+            .as_raw_bits()
             == entry.method_bits;
     }
     if shape.is_map_mode() {
         let Some(property) = prototype.get_property(cx, name) else {
             return false;
         };
-        return is_builtin_function(
-            *property.value(),
-            runtime,
-            Some(cx.current_realm_ptr()),
-        );
+        return is_builtin_function(*property.value(), runtime, Some(cx.current_realm_ptr()));
     }
     let Some(def) = shape.lookup_own_property(*name) else {
         return false;
@@ -3786,9 +3768,7 @@ fn plan_proto_method_intact(
         shape: shape.as_ptr().addr(),
         location: match location {
             CachedPropertyLocation::Inline { byte_offset } => u32::from(byte_offset),
-            CachedPropertyLocation::External { byte_offset } => {
-                u32::from(byte_offset) | (1 << 16)
-            }
+            CachedPropertyLocation::External { byte_offset } => u32::from(byte_offset) | (1 << 16),
         },
         method_bits: value.as_raw_bits(),
         runtime_id: u32::from(runtime.to_id()),
@@ -3815,8 +3795,7 @@ fn plan_receiver_proto(
     object
         .prototype()
         .is_some_and(|proto| proto.ptr_eq(&prototype))
-        && (object.shape_ptr().num_properties() == 0
-            || !object.has_named_property(name))
+        && (object.shape_ptr().num_properties() == 0 || !object.has_named_property(name))
 }
 
 /// BuiltinCall plan helper: validate method identity and
@@ -3842,8 +3821,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_builtin_call(
 ) -> u64 {
     use super::super::jit::*;
     use crate::runtime::intrinsics::rust_runtime::RuntimeFunction;
-    let _scope =
-        JitHelperHandleScope::new(unsafe { &*vm }.cx(), std::ptr::null_mut());
+    let _scope = JitHelperHandleScope::new(unsafe { &*vm }.cx(), std::ptr::null_mut());
     let vm = unsafe { &mut *vm };
     let cx = vm.cx();
     // Root operands: a first op attempt may allocate (flatten)
@@ -3869,9 +3847,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_builtin_call(
     // global/sticky test on a materialized RegExp miss here.
     // (Compiled-literal forms use a fresh unobservable RegExp.)
     let regexp_flags = |value: Value| {
-        if value.is_object()
-            && value.as_object().shape_ptr().kind() == HeapItemKind::RegExpObject
-        {
+        if value.is_object() && value.as_object().shape_ptr().kind() == HeapItemKind::RegExpObject {
             Some(
                 value
                     .as_object()
@@ -3892,9 +3868,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_builtin_call(
                     cx.names.join(),
                     RuntimeFunction::ArrayPrototype_join,
                 ))
-            .then(|| {
-                jit_join_op(vm, *receiver_handle, *arg0_handle, op == PLAN_BUILTIN_JOIN)
-            })
+            .then(|| jit_join_op(vm, *receiver_handle, *arg0_handle, op == PLAN_BUILTIN_JOIN))
             .flatten()
         }
         PLAN_BUILTIN_PUSH => {
@@ -3911,17 +3885,14 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_builtin_call(
                 None
             } else {
                 let object = receiver.as_object();
-                let writable = unsafe {
-                    *(object.as_ptr() as *const u8).add(ARRAY_LENGTH_WRITABLE_OFFSET)
-                };
+                let writable =
+                    unsafe { *(object.as_ptr() as *const u8).add(ARRAY_LENGTH_WRITABLE_OFFSET) };
                 if object.shape_ptr().kind() != HeapItemKind::ArrayObject
                     || !object.shape_ptr().is_extensible()
                     || writable == 0
                 {
                     None
-                } else if let Some(mut dense) =
-                    object.array_properties().as_dense_opt()
-                {
+                } else if let Some(mut dense) = object.array_properties().as_dense_opt() {
                     let len = dense.len();
                     dense
                         .try_append(len, arg0)
@@ -3945,17 +3916,14 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_builtin_call(
                 None
             } else {
                 let object = receiver.as_object();
-                let writable = unsafe {
-                    *(object.as_ptr() as *const u8).add(ARRAY_LENGTH_WRITABLE_OFFSET)
-                };
+                let writable =
+                    unsafe { *(object.as_ptr() as *const u8).add(ARRAY_LENGTH_WRITABLE_OFFSET) };
                 if object.shape_ptr().kind() != HeapItemKind::ArrayObject
                     || !object.shape_ptr().is_extensible()
                     || writable == 0
                 {
                     None
-                } else if let Some(mut dense) =
-                    object.array_properties().as_dense_opt()
-                {
+                } else if let Some(mut dense) = object.array_properties().as_dense_opt() {
                     let len = dense.len();
                     if len == 0 {
                         Some(Value::undefined())
@@ -3966,8 +3934,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_builtin_call(
                         } else {
                             dense.set_unchecked(len - 1, Value::empty());
                             unsafe {
-                                *((dense.as_ptr() as *mut u8).add(8) as *mut u32) =
-                                    len - 1;
+                                *((dense.as_ptr() as *mut u8).add(8) as *mut u32) = len - 1;
                             }
                             Some(element)
                         }
@@ -3977,30 +3944,29 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_builtin_call(
                 }
             }
         }
-        PLAN_BUILTIN_SPLIT | PLAN_BUILTIN_SPLIT_LIMIT | PLAN_BUILTIN_SPLIT_NOARG => {
-            (receiver.is_string()
-                && plan_proto_method_intact(
-                    vm,
-                    cx,
-                    Intrinsic::StringPrototype,
-                    cx.names.split(),
-                    RuntimeFunction::StringPrototype_split,
-                ))
-            .then(|| {
-                jit_split_op(
-                    vm,
-                    *receiver_handle,
-                    if op == PLAN_BUILTIN_SPLIT_NOARG {
-                        Value::undefined()
-                    } else {
-                        *arg0_handle
-                    },
-                    *arg1_handle,
-                    op == PLAN_BUILTIN_SPLIT_LIMIT,
-                )
-            })
-            .flatten()
-        }
+        PLAN_BUILTIN_SPLIT | PLAN_BUILTIN_SPLIT_LIMIT | PLAN_BUILTIN_SPLIT_NOARG => (receiver
+            .is_string()
+            && plan_proto_method_intact(
+                vm,
+                cx,
+                Intrinsic::StringPrototype,
+                cx.names.split(),
+                RuntimeFunction::StringPrototype_split,
+            ))
+        .then(|| {
+            jit_split_op(
+                vm,
+                *receiver_handle,
+                if op == PLAN_BUILTIN_SPLIT_NOARG {
+                    Value::undefined()
+                } else {
+                    *arg0_handle
+                },
+                *arg1_handle,
+                op == PLAN_BUILTIN_SPLIT_LIMIT,
+            )
+        })
+        .flatten(),
         PLAN_BUILTIN_REPLACE
         | PLAN_BUILTIN_REPLACE_ALL
         | PLAN_BUILTIN_SEARCH
@@ -4008,52 +3974,50 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_builtin_call(
         | PLAN_BUILTIN_REPLACE_ALL_COMPILED
         | PLAN_BUILTIN_SEARCH_COMPILED => {
             let (name, runtime, literal_op) = match op {
-                PLAN_BUILTIN_REPLACE | PLAN_BUILTIN_REPLACE_COMPILED => (
-                    cx.names.replace(),
-                    RuntimeFunction::StringPrototype_replace,
-                    0,
-                ),
-                PLAN_BUILTIN_REPLACE_ALL | PLAN_BUILTIN_REPLACE_ALL_COMPILED => (
-                    cx.names.replace_all(),
-                    RuntimeFunction::StringPrototype_replace_all,
-                    1,
-                ),
-                _ => (
-                    cx.names.search(),
-                    RuntimeFunction::StringPrototype_search,
-                    2,
-                ),
+                PLAN_BUILTIN_REPLACE | PLAN_BUILTIN_REPLACE_COMPILED => {
+                    (cx.names.replace(), RuntimeFunction::StringPrototype_replace, 0)
+                }
+                PLAN_BUILTIN_REPLACE_ALL | PLAN_BUILTIN_REPLACE_ALL_COMPILED => {
+                    (cx.names.replace_all(), RuntimeFunction::StringPrototype_replace_all, 1)
+                }
+                _ => (cx.names.search(), RuntimeFunction::StringPrototype_search, 2),
             };
             if !receiver.is_string()
-                || !plan_proto_method_intact(
-                    vm,
-                    cx,
-                    Intrinsic::StringPrototype,
-                    name,
-                    runtime,
-                )
+                || !plan_proto_method_intact(vm, cx, Intrinsic::StringPrototype, name, runtime)
             {
                 None
             } else if op >= PLAN_BUILTIN_REPLACE_COMPILED {
-                jit_string_literal_compiled_op(vm, *receiver_handle, arg0_bits, *arg1_handle, literal_op)
+                jit_string_literal_compiled_op(
+                    vm,
+                    *receiver_handle,
+                    arg0_bits,
+                    *arg1_handle,
+                    literal_op,
+                )
+                .or_else(|| {
+                    jit_regexp_compiled_op(
+                        vm,
+                        *receiver_handle,
+                        arg0_bits,
+                        *arg1_handle,
+                        [2, 3, 4][literal_op],
+                    )
+                })
+            } else if literal_op == 0
+                && regexp_flags(arg0).is_some_and(|flags| flags.is_sticky() && !flags.is_global())
+            {
+                None
+            } else {
+                jit_string_literal_op(vm, *receiver_handle, *arg0_handle, *arg1_handle, literal_op)
                     .or_else(|| {
-                        jit_regexp_compiled_op(
+                        jit_regexp_op(
                             vm,
                             *receiver_handle,
-                            arg0_bits,
+                            *arg0_handle,
                             *arg1_handle,
                             [2, 3, 4][literal_op],
                         )
                     })
-            } else if literal_op == 0
-                && regexp_flags(arg0)
-                    .is_some_and(|flags| flags.is_sticky() && !flags.is_global())
-            {
-                None
-            } else {
-                jit_string_literal_op(vm, *receiver_handle, *arg0_handle, *arg1_handle, literal_op).or_else(|| {
-                    jit_regexp_op(vm, *receiver_handle, *arg0_handle, *arg1_handle, [2, 3, 4][literal_op])
-                })
             }
         }
         PLAN_BUILTIN_TEST | PLAN_BUILTIN_TEST_COMPILED => {
@@ -4069,7 +4033,9 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_builtin_call(
                 // Receiver bits are the CompiledRegExp constant;
                 // arg0 is the text.
                 jit_string_literal_compiled_op(vm, *arg0_handle, receiver_bits, *arg1_handle, 3)
-                    .or_else(|| jit_regexp_compiled_op(vm, *arg0_handle, receiver_bits, *arg1_handle, 5))
+                    .or_else(|| {
+                        jit_regexp_compiled_op(vm, *arg0_handle, receiver_bits, *arg1_handle, 5)
+                    })
             } else if !plan_receiver_proto(
                 cx,
                 receiver,
@@ -4138,35 +4104,19 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_builtin_call(
         | PLAN_BUILTIN_TO_STRING
         | PLAN_BUILTIN_TO_STRING_NOARG => {
             let (name, runtime, number_op) = match op {
-                PLAN_BUILTIN_TO_FIXED => (
-                    cx.names.to_fixed(),
-                    RuntimeFunction::NumberPrototype_to_fixed,
-                    0,
-                ),
-                PLAN_BUILTIN_TO_FIXED_NOARG => (
-                    cx.names.to_fixed(),
-                    RuntimeFunction::NumberPrototype_to_fixed,
-                    8,
-                ),
-                PLAN_BUILTIN_TO_STRING => (
-                    cx.names.to_string(),
-                    RuntimeFunction::NumberPrototype_to_string,
-                    2,
-                ),
-                _ => (
-                    cx.names.to_string(),
-                    RuntimeFunction::NumberPrototype_to_string,
-                    1,
-                ),
+                PLAN_BUILTIN_TO_FIXED => {
+                    (cx.names.to_fixed(), RuntimeFunction::NumberPrototype_to_fixed, 0)
+                }
+                PLAN_BUILTIN_TO_FIXED_NOARG => {
+                    (cx.names.to_fixed(), RuntimeFunction::NumberPrototype_to_fixed, 8)
+                }
+                PLAN_BUILTIN_TO_STRING => {
+                    (cx.names.to_string(), RuntimeFunction::NumberPrototype_to_string, 2)
+                }
+                _ => (cx.names.to_string(), RuntimeFunction::NumberPrototype_to_string, 1),
             };
             if !receiver.is_number()
-                || !plan_proto_method_intact(
-                    vm,
-                    cx,
-                    Intrinsic::NumberPrototype,
-                    name,
-                    runtime,
-                )
+                || !plan_proto_method_intact(vm, cx, Intrinsic::NumberPrototype, name, runtime)
             {
                 None
             } else {
@@ -4200,17 +4150,9 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_builtin_call(
         }
         PLAN_BUILTIN_MAP_GET | PLAN_BUILTIN_MAP_SET => {
             let (name, runtime, map_op) = if op == PLAN_BUILTIN_MAP_GET {
-                (
-                    cx.names.get(),
-                    RuntimeFunction::MapPrototype_get,
-                    0,
-                )
+                (cx.names.get(), RuntimeFunction::MapPrototype_get, 0)
             } else {
-                (
-                    cx.names.set_(),
-                    RuntimeFunction::MapPrototype_set,
-                    3,
-                )
+                (cx.names.set_(), RuntimeFunction::MapPrototype_set, 3)
             };
             (plan_receiver_proto(cx, receiver, Intrinsic::MapPrototype, name)
                 && plan_proto_method_intact(vm, cx, Intrinsic::MapPrototype, name, runtime))
@@ -4243,20 +4185,10 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_builtin_call(
                 let (name, runtime, map_op) = if op == PLAN_BUILTIN_HAS {
                     (cx.names.has(), RuntimeFunction::MapPrototype_has, 1)
                 } else {
-                    (
-                        cx.names.delete(),
-                        RuntimeFunction::MapPrototype_delete,
-                        2,
-                    )
+                    (cx.names.delete(), RuntimeFunction::MapPrototype_delete, 2)
                 };
                 (plan_receiver_proto(cx, receiver, Intrinsic::MapPrototype, name)
-                    && plan_proto_method_intact(
-                        vm,
-                        cx,
-                        Intrinsic::MapPrototype,
-                        name,
-                        runtime,
-                    ))
+                    && plan_proto_method_intact(vm, cx, Intrinsic::MapPrototype, name, runtime))
                 .then(|| jit_map_set_op(vm, *receiver_handle, *arg0_handle, *arg1_handle, map_op))
                 .flatten()
             } else if receiver.is_object()
@@ -4265,20 +4197,10 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_builtin_call(
                 let (name, runtime, set_op) = if op == PLAN_BUILTIN_HAS {
                     (cx.names.has(), RuntimeFunction::SetPrototype_has, 4)
                 } else {
-                    (
-                        cx.names.delete(),
-                        RuntimeFunction::SetPrototype_delete,
-                        5,
-                    )
+                    (cx.names.delete(), RuntimeFunction::SetPrototype_delete, 5)
                 };
                 (plan_receiver_proto(cx, receiver, Intrinsic::SetPrototype, name)
-                    && plan_proto_method_intact(
-                        vm,
-                        cx,
-                        Intrinsic::SetPrototype,
-                        name,
-                        runtime,
-                    ))
+                    && plan_proto_method_intact(vm, cx, Intrinsic::SetPrototype, name, runtime))
                 .then(|| jit_map_set_op(vm, *receiver_handle, *arg0_handle, *arg1_handle, set_op))
                 .flatten()
             } else {
@@ -4325,8 +4247,7 @@ fn fusion_prepare(
     let _scope = JitHelperHandleScope::new(unsafe { &*vm }.cx(), result);
     let vm = unsafe { &mut *vm };
     unsafe { &mut *result }.account_helper(vm);
-    let Some((_dest, receiver_reg, argv_reg, argc, _after)) =
-        fusion_site_operands(vm, offset)
+    let Some((_dest, receiver_reg, argv_reg, argc, _after)) = fusion_site_operands(vm, offset)
     else {
         return 0;
     };
@@ -4499,9 +4420,8 @@ fn fusion_resume(
         } else {
             cx.undefined()
         };
-        let (result_bits, length, index, mut result_index) = unsafe {
-            (*state, *state.add(1), *state.add(2) as i64, *state.add(11))
-        };
+        let (result_bits, length, index, mut result_index) =
+            unsafe { (*state, *state.add(1), *state.add(2) as i64, *state.add(11)) };
         let result_value = Value::from_raw_bits(result_bits).to_handle(cx);
         if !src.is_object() || !callback.is_object() {
             return Ok(after_pc);
@@ -4554,8 +4474,7 @@ fn fusion_resume(
                             )?;
                             if crate::runtime::type_utilities::to_boolean(*selected) {
                                 let mut result_key = index_key;
-                                result_key
-                                    .replace(PropertyKey::from_u64(cx, result_index)?);
+                                result_key.replace(PropertyKey::from_u64(cx, result_index)?);
                                 create_data_property_or_throw(
                                     cx,
                                     result_value.as_object(),
@@ -4569,12 +4488,7 @@ fn fusion_resume(
                         | FusionMethod::Sort
                         | FusionMethod::MapForEach
                         | FusionMethod::SetForEach => {
-                            call_object(
-                                cx,
-                                callback,
-                                this_arg,
-                                &[value, index_value, src.into()],
-                            )?;
+                            call_object(cx, callback, this_arg, &[value, index_value, src.into()])?;
                         }
                         FusionMethod::Reduce | FusionMethod::ReduceRight => {
                             accumulator = call_object(
@@ -4584,15 +4498,17 @@ fn fusion_resume(
                                 &[accumulator, value, index_value, src.into()],
                             )?;
                         }
-                        FusionMethod::Some | FusionMethod::Every | FusionMethod::Find | FusionMethod::FindIndex => {
+                        FusionMethod::Some
+                        | FusionMethod::Every
+                        | FusionMethod::Find
+                        | FusionMethod::FindIndex => {
                             let test = call_object(
                                 cx,
                                 callback,
                                 this_arg,
                                 &[value, index_value, src.into()],
                             )?;
-                            let truthy =
-                                crate::runtime::type_utilities::to_boolean(*test);
+                            let truthy = crate::runtime::type_utilities::to_boolean(*test);
                             match (method, truthy) {
                                 (FusionMethod::Some, true) => return Ok(cx.bool(true)),
                                 (FusionMethod::Every, false) => return Ok(cx.bool(false)),
@@ -4608,7 +4524,11 @@ fn fusion_resume(
             Ok(match method {
                 FusionMethod::Map | FusionMethod::Filter => result_value,
                 FusionMethod::Reduce | FusionMethod::ReduceRight => accumulator,
-                FusionMethod::ForEach | FusionMethod::Find | FusionMethod::Sort | FusionMethod::MapForEach | FusionMethod::SetForEach => cx.undefined(),
+                FusionMethod::ForEach
+                | FusionMethod::Find
+                | FusionMethod::Sort
+                | FusionMethod::MapForEach
+                | FusionMethod::SetForEach => cx.undefined(),
                 FusionMethod::Some => cx.bool(false),
                 FusionMethod::Every => cx.bool(true),
                 FusionMethod::FindIndex => cx.negative_one(),
@@ -4655,9 +4575,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_load_global(
     function_addr: usize,
     cache_index: u32,
 ) -> u64 {
-    let function = HeapPtr::<BytecodeFunction>::from_ptr(
-        function_addr as *mut BytecodeFunction,
-    );
+    let function = HeapPtr::<BytecodeFunction>::from_ptr(function_addr as *mut BytecodeFunction);
     let Some(caches) = function.caches_ptr() else {
         return 0;
     };
@@ -4831,15 +4749,51 @@ macro_rules! fusion_helpers {
     };
 }
 
-fusion_helpers!(jit_fusion_prepare_map, jit_fusion_resume_map, super::super::jit::FusionMethod::Map);
-fusion_helpers!(jit_fusion_prepare_filter, jit_fusion_resume_filter, super::super::jit::FusionMethod::Filter);
-fusion_helpers!(jit_fusion_prepare_for_each, jit_fusion_resume_for_each, super::super::jit::FusionMethod::ForEach);
-fusion_helpers!(jit_fusion_prepare_reduce, jit_fusion_resume_reduce, super::super::jit::FusionMethod::Reduce);
-fusion_helpers!(jit_fusion_prepare_reduce_right, jit_fusion_resume_reduce_right, super::super::jit::FusionMethod::ReduceRight);
-fusion_helpers!(jit_fusion_prepare_some, jit_fusion_resume_some, super::super::jit::FusionMethod::Some);
-fusion_helpers!(jit_fusion_prepare_every, jit_fusion_resume_every, super::super::jit::FusionMethod::Every);
-fusion_helpers!(jit_fusion_prepare_find, jit_fusion_resume_find, super::super::jit::FusionMethod::Find);
-fusion_helpers!(jit_fusion_prepare_find_index, jit_fusion_resume_find_index, super::super::jit::FusionMethod::FindIndex);
+fusion_helpers!(
+    jit_fusion_prepare_map,
+    jit_fusion_resume_map,
+    super::super::jit::FusionMethod::Map
+);
+fusion_helpers!(
+    jit_fusion_prepare_filter,
+    jit_fusion_resume_filter,
+    super::super::jit::FusionMethod::Filter
+);
+fusion_helpers!(
+    jit_fusion_prepare_for_each,
+    jit_fusion_resume_for_each,
+    super::super::jit::FusionMethod::ForEach
+);
+fusion_helpers!(
+    jit_fusion_prepare_reduce,
+    jit_fusion_resume_reduce,
+    super::super::jit::FusionMethod::Reduce
+);
+fusion_helpers!(
+    jit_fusion_prepare_reduce_right,
+    jit_fusion_resume_reduce_right,
+    super::super::jit::FusionMethod::ReduceRight
+);
+fusion_helpers!(
+    jit_fusion_prepare_some,
+    jit_fusion_resume_some,
+    super::super::jit::FusionMethod::Some
+);
+fusion_helpers!(
+    jit_fusion_prepare_every,
+    jit_fusion_resume_every,
+    super::super::jit::FusionMethod::Every
+);
+fusion_helpers!(
+    jit_fusion_prepare_find,
+    jit_fusion_resume_find,
+    super::super::jit::FusionMethod::Find
+);
+fusion_helpers!(
+    jit_fusion_prepare_find_index,
+    jit_fusion_resume_find_index,
+    super::super::jit::FusionMethod::FindIndex
+);
 
 /// Callback fusion Phase 3: Array.prototype.sort with a leaf
 /// comparator. The merge driver lives here in Rust (same split /
@@ -4860,8 +4814,9 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_sort(
     result: *mut JitHelperResult,
     state: *mut u64,
 ) -> u32 {
-    use super::super::jit::{FusionMethod, JitNamedStoreResume};
     use std::cmp::Ordering;
+
+    use super::super::jit::{FusionMethod, JitNamedStoreResume};
     // Per-element gather handles plus comparator fallback / writeback
     // handles: all consumed (written back / dest slot) before return.
     let _scope = JitHelperHandleScope::new(unsafe { &*vm }.cx(), result);
@@ -4997,8 +4952,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_sort(
                 values.copy_from_slice(&scratch[..len]);
                 Ok(())
             }
-            let mut scratch: Vec<Handle<Value>> =
-                vec![cx.undefined(); values.len()];
+            let mut scratch: Vec<Handle<Value>> = vec![cx.undefined(); values.len()];
             let mut compare = |vm: &mut VM,
                                cx: Context,
                                a: Handle<Value>,
@@ -5020,10 +4974,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_sort(
                         vm.instructions_since_safepoint = 0;
                     }
                     if vm.jit.gc_stress || vm.jit.direct_gc_stress {
-                        crate::runtime::gc::Heap::run_gc(
-                            cx,
-                            crate::runtime::gc::GcType::Normal,
-                        );
+                        crate::runtime::gc::Heap::run_gc(cx, crate::runtime::gc::GcType::Normal);
                         vm.jit.stats.gc_safepoints += 1;
                         // Collection invalidated code/plans and
                         // patched shape guards; finish generically.
@@ -5034,21 +4985,14 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_sort(
                 if stub_enabled {
                     let mut out: u64 = 0;
                     let hit = unsafe {
-                        stub_fn(
-                            callback.as_raw_bits(),
-                            a.as_raw_bits(),
-                            b.as_raw_bits(),
-                            &mut out,
-                        )
+                        stub_fn(callback.as_raw_bits(), a.as_raw_bits(), b.as_raw_bits(), &mut out)
                     };
                     if hit != 0 {
                         result_value = Some(Value::from_raw_bits(out).to_handle(cx));
                     } else if current_epoch(vm) == epoch {
                         // Patch arg-prop shape guards from the
                         // operands and retry once.
-                        for (prop, &name_bits) in
-                            plan.callback.arg_prop_names.iter().enumerate()
-                        {
+                        for (prop, &name_bits) in plan.callback.arg_prop_names.iter().enumerate() {
                             for operand in [a, b] {
                                 if !operand.is_object() {
                                     continue;
@@ -5058,30 +5002,23 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_sort(
                                 if shape.is_map_mode() || shape.is_prototype_object() {
                                     continue;
                                 }
-                                let key = PropertyKey::from_raw_value(
-                                    Value::from_raw_bits(name_bits),
-                                );
+                                let key =
+                                    PropertyKey::from_raw_value(Value::from_raw_bits(name_bits));
                                 let Some(def) = shape.lookup_own_property(key) else {
                                     continue;
                                 };
                                 if def.attributes.is_accessor() {
                                     continue;
                                 }
-                                let disp = match ObjectValue::cached_location(
-                                    def.location,
-                                ) {
-                                    CachedPropertyLocation::Inline {
-                                        byte_offset,
-                                    } => i32::from(byte_offset),
-                                    CachedPropertyLocation::External {
-                                        byte_offset,
-                                    } => -8 - i32::from(byte_offset),
+                                let disp = match ObjectValue::cached_location(def.location) {
+                                    CachedPropertyLocation::Inline { byte_offset } => {
+                                        i32::from(byte_offset)
+                                    }
+                                    CachedPropertyLocation::External { byte_offset } => {
+                                        -8 - i32::from(byte_offset)
+                                    }
                                 };
-                                stub.patch_guard_key(
-                                    (prop + 1) << 32,
-                                    shape.as_ptr().addr(),
-                                    disp,
-                                );
+                                stub.patch_guard_key((prop + 1) << 32, shape.as_ptr().addr(), disp);
                                 break;
                             }
                         }
@@ -5094,20 +5031,14 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_sort(
                             )
                         };
                         if hit != 0 {
-                            result_value =
-                                Some(Value::from_raw_bits(out).to_handle(cx));
+                            result_value = Some(Value::from_raw_bits(out).to_handle(cx));
                         }
                     }
                 }
                 let result_value = match result_value {
                     Some(value) => value,
                     None => {
-                        let value = call_object(
-                            cx,
-                            callback.as_object(),
-                            cx.undefined(),
-                            &[a, b],
-                        )?;
+                        let value = call_object(cx, callback.as_object(), cx.undefined(), &[a, b])?;
                         if current_epoch(vm) != epoch {
                             stub_enabled = false;
                         }
@@ -5321,10 +5252,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_map_set_for
                         vm.instructions_since_safepoint = 0;
                     }
                     if vm.jit.gc_stress || vm.jit.direct_gc_stress {
-                        crate::runtime::gc::Heap::run_gc(
-                            cx,
-                            crate::runtime::gc::GcType::Normal,
-                        );
+                        crate::runtime::gc::Heap::run_gc(cx, crate::runtime::gc::GcType::Normal);
                         vm.jit.stats.gc_safepoints += 1;
                         // Collection invalidated code/plans and
                         // patched shape guards; finish generically.
@@ -5349,14 +5277,10 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_map_set_for
                     if hit != 0 {
                         return Ok(());
                     }
-                    if current_epoch(vm) == epoch
-                        && !plan.callback.arg_prop_names.is_empty()
-                    {
+                    if current_epoch(vm) == epoch && !plan.callback.arg_prop_names.is_empty() {
                         // Patch arg-prop shape guards from the
                         // operands and retry once.
-                        for (prop, &name_bits) in
-                            plan.callback.arg_prop_names.iter().enumerate()
-                        {
+                        for (prop, &name_bits) in plan.callback.arg_prop_names.iter().enumerate() {
                             for operand in [value, key, receiver] {
                                 if !operand.is_object() {
                                     continue;
@@ -5366,11 +5290,9 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_map_set_for
                                 if shape.is_map_mode() || shape.is_prototype_object() {
                                     continue;
                                 }
-                                let key_prop = PropertyKey::from_raw_value(
-                                    Value::from_raw_bits(name_bits),
-                                );
-                                let Some(def) = shape.lookup_own_property(key_prop)
-                                else {
+                                let key_prop =
+                                    PropertyKey::from_raw_value(Value::from_raw_bits(name_bits));
+                                let Some(def) = shape.lookup_own_property(key_prop) else {
                                     continue;
                                 };
                                 if def.attributes.is_accessor() {
@@ -5492,9 +5414,13 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_call_bytecode(
             WidthEnum::Wide => {
                 jit_execute_call_bytecode::<Wide>(vm, decoded.opcode, operands, code_id, offset)
             }
-            WidthEnum::ExtraWide => {
-                jit_execute_call_bytecode::<ExtraWide>(vm, decoded.opcode, operands, code_id, offset)
-            }
+            WidthEnum::ExtraWide => jit_execute_call_bytecode::<ExtraWide>(
+                vm,
+                decoded.opcode,
+                operands,
+                code_id,
+                offset,
+            ),
         }
     };
     let vm = unsafe { &mut *vm };
@@ -5721,9 +5647,7 @@ fn jit_try_array_push<W: Width>(
     {
         return false;
     }
-    let writable = unsafe {
-        *(receiver.as_ptr() as *const u8).add(ARRAY_LENGTH_WRITABLE_OFFSET)
-    };
+    let writable = unsafe { *(receiver.as_ptr() as *const u8).add(ARRAY_LENGTH_WRITABLE_OFFSET) };
     if writable == 0 {
         return false;
     }
@@ -5757,7 +5681,6 @@ fn jit_try_array_push<W: Width>(
     true
 }
 
-
 /// Fast path for Array.prototype.pop with no arguments on a dense,
 /// extensible, length-writable array. Fills the inline cache
 /// (bit 24, guard 1; push is guard 0) for generated code; holes
@@ -5788,9 +5711,7 @@ fn jit_try_array_pop<W: Width>(
     {
         return false;
     }
-    let writable = unsafe {
-        *(receiver.as_ptr() as *const u8).add(ARRAY_LENGTH_WRITABLE_OFFSET)
-    };
+    let writable = unsafe { *(receiver.as_ptr() as *const u8).add(ARRAY_LENGTH_WRITABLE_OFFSET) };
     if writable == 0 {
         return false;
     }
@@ -6204,8 +6125,8 @@ impl VM {
         };
         let mut budget = super::super::jit::BUDGET;
         if self.control.requires_poll() {
-            let available = DEFAULT_SAFEPOINT_INTERVAL
-                .saturating_sub(1 + self.instructions_since_safepoint);
+            let available =
+                DEFAULT_SAFEPOINT_INTERVAL.saturating_sub(1 + self.instructions_since_safepoint);
             budget = budget.min(available as u32);
             if budget < 64 {
                 // A segment this short cannot pay for its entry. Dispatch in
@@ -6285,24 +6206,26 @@ impl VM {
                 // on_call already decided admission for this function entry;
                 // checking again would double-count warmup and cooldown.
                 Some(verdict) => verdict,
-                None => match self.jit.admission_check(
-                    base,
-                    admission_offset,
-                    threshold,
-                    auto_short,
-                ) {
-                    Admission::Proceed(ready) => (ready, false),
-                    Admission::ProceedAfterCooldown => (true, true),
-                    Admission::Suppress | Admission::SuppressCounting => return None,
-                    Admission::SuppressCooldown(_) => {
-                        self.jit.backoff_stats.suppressed_entries += 1;
-                        return None;
+                None => {
+                    match self
+                        .jit
+                        .admission_check(base, admission_offset, threshold, auto_short)
+                    {
+                        Admission::Proceed(ready) => (ready, false),
+                        Admission::ProceedAfterCooldown => (true, true),
+                        Admission::Suppress | Admission::SuppressCounting => return None,
+                        Admission::SuppressCooldown(_) => {
+                            self.jit.backoff_stats.suppressed_entries += 1;
+                            return None;
+                        }
                     }
-                },
+                }
             };
             if after_cooldown {
                 if let Some(entry) =
-                    self.jit.code.enter_site_after_cooldown(base, offset, is_function)
+                    self.jit
+                        .code
+                        .enter_site_after_cooldown(base, offset, is_function)
                 {
                     self.jit.backoff_stats.retries += u64::from(entry.1);
                     entry
@@ -6358,7 +6281,8 @@ impl VM {
                         FunctionWarmup::AwaitingLink => (ADMISSION_AWAITING_LINK, 0),
                         FunctionWarmup::Rejected => (ADMISSION_REJECTED, 0),
                     };
-                    self.jit.admission_record(base, admission_offset, synced.0, synced.1);
+                    self.jit
+                        .admission_record(base, admission_offset, synced.0, synced.1);
                     match synced {
                         (ADMISSION_COUNTING, count) if count < threshold => return None,
                         (ADMISSION_AWAITING_LINK, _) if auto_short => {}
@@ -6371,17 +6295,14 @@ impl VM {
                     }
                     let count = self.jit.hot.entry(key).or_default();
                     if *count == u32::MAX {
-                        self.jit.admission_record(
-                            base,
-                            admission_offset,
-                            ADMISSION_REJECTED,
-                            0,
-                        );
+                        self.jit
+                            .admission_record(base, admission_offset, ADMISSION_REJECTED, 0);
                         return None;
                     }
                     *count = count.saturating_add(1).min(threshold);
                     let count = *count;
-                    self.jit.admission_record(base, admission_offset, ADMISSION_COUNTING, count);
+                    self.jit
+                        .admission_record(base, admission_offset, ADMISSION_COUNTING, count);
                     if count < threshold {
                         return None;
                     }
@@ -6543,15 +6464,10 @@ impl VM {
                         }
                         return None;
                     };
-                    if self.jit.stats.native_entries == 0
-                        && {
-                            static TIMING: std::sync::OnceLock<bool> =
-                                std::sync::OnceLock::new();
-                            *TIMING.get_or_init(|| {
-                                std::env::var_os("BRIMSTONE_JIT_TIMING").is_some()
-                            })
-                        }
-                    {
+                    if self.jit.stats.native_entries == 0 && {
+                        static TIMING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                        *TIMING.get_or_init(|| std::env::var_os("BRIMSTONE_JIT_TIMING").is_some())
+                    } {
                         first_entry_start = Some(std::time::Instant::now());
                     }
                     if self.cx().options.jit_read_tier.is_none() && !self.jit.stats_enabled {
@@ -6565,7 +6481,8 @@ impl VM {
                         self.jit.admission_clear_base(old);
                         self.jit.code_epoch = self.jit.code_epoch.wrapping_add(1);
                     }
-                    self.jit.admission_record(base, admission_offset, ADMISSION_READY, 0);
+                    self.jit
+                        .admission_record(base, admission_offset, ADMISSION_READY, 0);
                     self.jit.admission_epoch = self.jit.admission_epoch.wrapping_add(1);
                     self.jit.next_code_id = self.jit.next_code_id.saturating_add(1);
                     self.jit.stats.compilations += 1;
@@ -6643,21 +6560,10 @@ impl VM {
             return pc;
         }
         let decoded = super::super::jit::decode_jit_exit(result, helper_result.segment.budget);
-        debug_assert!(matches!(
-            decoded.kind,
-            JitExitKind::FrameHandoff | JitExitKind::Return
-        ));
-        let completed = decoded
-            .completed
-            .expect("linked exits are accounted");
+        debug_assert!(matches!(decoded.kind, JitExitKind::FrameHandoff | JitExitKind::Return));
+        let completed = decoded.completed.expect("linked exits are accounted");
         helper_result.account(self, completed);
-        let NativeSegment {
-            ref code,
-            base,
-            origin,
-            generation,
-            ..
-        } = helper_result.segment;
+        let NativeSegment { ref code, base, origin, generation, .. } = helper_result.segment;
         let entry_pc = helper_result.entry_pc;
         let is_function = origin == JitEntryOrigin::Function;
         let is_entry = matches!(origin, JitEntryOrigin::Osr | JitEntryOrigin::Function);
@@ -6949,12 +6855,7 @@ impl VM {
                     .expect("handoff has an origin") as usize
             };
             if is_entry && LINKED {
-                code.record_link(
-                    entry_pc,
-                    is_function,
-                    self.jit.adaptive_backoff,
-                    generation,
-                );
+                code.record_link(entry_pc, is_function, self.jit.adaptive_backoff, generation);
             } else if is_entry {
                 code.record_exit(
                     entry_pc,

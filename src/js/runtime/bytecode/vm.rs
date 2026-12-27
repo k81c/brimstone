@@ -3,12 +3,12 @@ pub(super) mod jit_bridge;
 mod jit_dispatch;
 mod jit_state;
 
-use jit_state::JitState;
-
 use std::{
     collections::HashSet,
     mem::{MaybeUninit, transmute},
 };
+
+use jit_state::JitState;
 
 #[cfg(all(test, feature = "alloc_error"))]
 #[path = "vm_alloc_failure_tests.rs"]
@@ -819,9 +819,9 @@ impl VM {
         // The entry frame is already on the VM stack. A stop at this first
         // safepoint must unwind it just like a stop during dispatch.
         self.nested_dispatch_depth += 1;
-        let result = self.safepoint(0).and_then(|()| {
-            handle_scope!(self.cx(), self.dispatch_loop_inner())
-        });
+        let result = self
+            .safepoint(0)
+            .and_then(|()| handle_scope!(self.cx(), self.dispatch_loop_inner()));
         self.nested_dispatch_depth -= 1;
 
         match result {
@@ -945,10 +945,16 @@ impl VM {
 
                     // Publish and reload PC around the potentially allocating call
                     self.publish_pc_after(instr);
-                    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+                    #[cfg(all(
+                        any(target_os = "windows", target_os = "linux"),
+                        target_arch = "x86_64"
+                    ))]
                     let caller_fp = self.fp().addr();
                     let new_pc = maybe_throw!(self.$func::<$width>(instr));
-                    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+                    #[cfg(all(
+                        any(target_os = "windows", target_os = "linux"),
+                        target_arch = "x86_64"
+                    ))]
                     if self.fp().addr() != caller_fp {
                         jit.on_call(self);
                     }
@@ -963,7 +969,10 @@ impl VM {
 
                     // Does not allocate or throw so the use the local PC
                     let new_pc = self.$func(local_pc, instr);
-                    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+                    #[cfg(all(
+                        any(target_os = "windows", target_os = "linux"),
+                        target_arch = "x86_64"
+                    ))]
                     jit.on_branch(self, local_pc, new_pc);
                     set_local_pc!(new_pc)
                 }};
@@ -985,7 +994,10 @@ impl VM {
                             let after_pc = self.get_pc_after(instr);
                             let new_pc =
                                 self.try_fuse_conditional_jump(after_pc, instr.dest(), result);
-                            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+                            #[cfg(all(
+                                any(target_os = "windows", target_os = "linux"),
+                                target_arch = "x86_64"
+                            ))]
                             jit.on_branch(self, after_pc, new_pc);
                             set_local_pc!(new_pc);
                         }
@@ -1006,7 +1018,10 @@ impl VM {
                     let return_value = self.read_register(instr.return_value());
 
                     return_!(return_value);
-                    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+                    #[cfg(all(
+                        any(target_os = "windows", target_os = "linux"),
+                        target_arch = "x86_64"
+                    ))]
                     jit.on_return(self, local_pc);
                 }};
             }

@@ -801,7 +801,8 @@ struct FlatStringNoInteriorMutability {
 }
 
 impl FlatString {
-    pub(crate) const DATA_OFFSET: usize = std::mem::offset_of!(FlatStringNoInteriorMutability, data);
+    pub(crate) const DATA_OFFSET: usize =
+        std::mem::offset_of!(FlatStringNoInteriorMutability, data);
 
     fn new_one_byte(cx: Context, one_byte_slice: &[u8]) -> EvalResult<HeapPtr<FlatString>> {
         let len = check_string_length(cx, one_byte_slice.len() as u64)?;

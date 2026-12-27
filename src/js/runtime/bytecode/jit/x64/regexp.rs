@@ -20,19 +20,17 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, VecAssembler, dynasm, x64::X64Relocation};
 
 use super::{Code, publish_with_frame};
-use crate::{
-    runtime::{
-        HeapPtr,
-        regexp::{
-            compiled_regexp::CompiledRegExp,
-            instruction::{
-                AssertWordBoundaryInstruction, BackreferenceInstruction, BranchInstruction,
-                ClearCaptureInstruction, CodePointLiteralInstruction, CodePointSetInstruction,
-                GreedyLoopInstruction, Instruction, InstructionIterator, JumpInstruction,
-                LookaroundInstruction, LoopInstruction, MarkCapturePointInstruction,
-                OneByteStringLiteralInstruction, OpCode, ProgressInstruction,
-                SetProgressInstruction, TwoByteStringLiteralInstruction,
-            },
+use crate::runtime::{
+    HeapPtr,
+    regexp::{
+        compiled_regexp::CompiledRegExp,
+        instruction::{
+            AssertWordBoundaryInstruction, BackreferenceInstruction, BranchInstruction,
+            ClearCaptureInstruction, CodePointLiteralInstruction, CodePointSetInstruction,
+            GreedyLoopInstruction, Instruction, InstructionIterator, JumpInstruction,
+            LookaroundInstruction, LoopInstruction, MarkCapturePointInstruction,
+            OneByteStringLiteralInstruction, OpCode, ProgressInstruction, SetProgressInstruction,
+            TwoByteStringLiteralInstruction,
         },
     },
 };
@@ -128,7 +126,9 @@ impl Set {
     }
 
     fn contains(&self, unit: u32) -> bool {
-        self.0.iter().any(|range| range.0 <= unit && unit <= range.1)
+        self.0
+            .iter()
+            .any(|range| range.0 <= unit && unit <= range.1)
     }
 
     fn newlines(max: u32) -> Set {
@@ -234,7 +234,12 @@ pub fn compile_regexp(regexp: HeapPtr<CompiledRegExp>, two_byte: bool) -> Option
     };
     compiler.analyze(0, Mode { forward: true, accept: Accept::Match })?;
     let start = compiler.first(0, true);
-    let num_start_units: u32 = start.units.0.iter().map(|range| range.1 - range.0 + 1).sum();
+    let num_start_units: u32 = start
+        .units
+        .0
+        .iter()
+        .map(|range| range.1 - range.0 + 1)
+        .sum();
     let can_search = num_start_units > 3;
     compiler.emit(can_search.then_some(&start))?;
     let num_registers = first_lookaround as usize + compiler.lookarounds.len();
@@ -264,7 +269,10 @@ impl Compiler<'_> {
                 vec![instr.first_branch(), instr.second_branch()]
             }
             OpCode::Loop => {
-                vec![self.next_pc(pc), instr.cast::<LoopInstruction>().end_branch()]
+                vec![
+                    self.next_pc(pc),
+                    instr.cast::<LoopInstruction>().end_branch(),
+                ]
             }
             _ => vec![self.next_pc(pc)],
         }
@@ -286,11 +294,15 @@ impl Compiler<'_> {
             let instr = self.instruction(pc);
             match instr.opcode() {
                 OpCode::MarkCapturePoint => {
-                    let index = instr.cast::<MarkCapturePointInstruction>().capture_point_index();
+                    let index = instr
+                        .cast::<MarkCapturePointInstruction>()
+                        .capture_point_index();
                     writes.insert(index);
                 }
                 OpCode::ClearCapture => {
-                    let group = instr.cast::<ClearCaptureInstruction>().capture_group_index();
+                    let group = instr
+                        .cast::<ClearCaptureInstruction>()
+                        .capture_group_index();
                     writes.extend([group * 2, group * 2 + 1]);
                 }
                 OpCode::Progress => {
@@ -306,14 +318,17 @@ impl Compiler<'_> {
                     writes.insert(self.first_loop + index);
                 }
                 OpCode::Backreference
-                    if instr.cast::<BackreferenceInstruction>().is_case_insensitive() =>
+                    if instr
+                        .cast::<BackreferenceInstruction>()
+                        .is_case_insensitive() =>
                 {
                     return None;
                 }
                 OpCode::Lookaround => {
                     let instr = instr.cast::<LookaroundInstruction>();
                     let index = self.lookarounds.len();
-                    self.lookarounds.push(Lookaround { pc, writes: BTreeSet::new() });
+                    self.lookarounds
+                        .push(Lookaround { pc, writes: BTreeSet::new() });
                     let mode =
                         Mode { forward: instr.is_ahead(), accept: Accept::Lookaround(index) };
                     let body_writes = self.analyze(instr.body_branch(), mode)?;
@@ -345,7 +360,11 @@ impl Compiler<'_> {
             ranges.extend(boundaries.chunks(2).map(|range| (range[0], range[1] - 1)));
         }
         let set = Set::normalized(ranges, self.max_unit);
-        if inverted { set.inverted(self.max_unit) } else { set }
+        if inverted {
+            set.inverted(self.max_unit)
+        } else {
+            set
+        }
     }
 
     /// The set of a single code unit bytecode, or None for other bytecodes.
@@ -357,7 +376,9 @@ impl Compiler<'_> {
                 Set::normalized(vec![(unit, unit)], self.max_unit)
             }
             OpCode::CodePointSet => {
-                let set = instr.cast::<CodePointSetInstruction>().set_data(self.constants);
+                let set = instr
+                    .cast::<CodePointSetInstruction>()
+                    .set_data(self.constants);
                 self.set_at(
                     set.encoded_base,
                     set.flags.has_two_byte_ranges(),
@@ -422,7 +443,11 @@ impl Compiler<'_> {
                     None => nothing,
                     Some(units) if units.is_empty() => return anything,
                     Some(units) => {
-                        let unit = if forward { units[0] } else { units[units.len() - 1] };
+                        let unit = if forward {
+                            units[0]
+                        } else {
+                            units[units.len() - 1]
+                        };
                         Set(vec![(unit, unit)])
                     }
                 };
@@ -524,8 +549,11 @@ impl Compiler<'_> {
     fn test_set(&mut self, set: &Set, inside: bool, target: DynamicLabel) -> Option<()> {
         let inverted = set.inverted(self.max_unit);
         // Both sets have the same edges. Test the one with fewer ranges.
-        let (set, inside) =
-            if inverted.0.len() < set.0.len() { (&inverted, !inside) } else { (set, inside) };
+        let (set, inside) = if inverted.0.len() < set.0.len() {
+            (&inverted, !inside)
+        } else {
+            (set, inside)
+        };
         match set.0.as_slice() {
             [] => {
                 if !inside {
@@ -550,7 +578,11 @@ impl Compiler<'_> {
             }
             ranges => {
                 let done = self.ops.new_dynamic_label();
-                let (yes, no) = if inside { (target, done) } else { (done, target) };
+                let (yes, no) = if inside {
+                    (target, done)
+                } else {
+                    (done, target)
+                };
                 if self.two_byte {
                     let wide: Vec<_> = ranges.iter().filter(|range| range.1 >= 256).collect();
                     if wide.len() > MAX_WIDE_RANGES {
@@ -619,7 +651,9 @@ impl Compiler<'_> {
         }
         block_starts.insert(0);
         block_starts.extend(self.lookarounds.iter().map(|lookaround| {
-            self.instruction(lookaround.pc).cast::<LookaroundInstruction>().body_branch()
+            self.instruction(lookaround.pc)
+                .cast::<LookaroundInstruction>()
+                .body_branch()
         }));
 
         let (backtrack, refuel) = (self.backtrack, self.refuel);
@@ -788,7 +822,11 @@ impl Compiler<'_> {
             }
             Handler::LookaroundFailed(index) => {
                 let pc = self.lookarounds[index].pc;
-                if self.instruction(pc).cast::<LookaroundInstruction>().is_positive() {
+                if self
+                    .instruction(pc)
+                    .cast::<LookaroundInstruction>()
+                    .is_positive()
+                {
                     dynasm!(self.ops ; jmp =>backtrack);
                 } else {
                     let next = self.labels[&self.next_pc(pc)];
@@ -823,7 +861,11 @@ impl Compiler<'_> {
                     let pc = self.lookarounds[index].pc;
                     dynasm!(self.ops
                         ; mov eax, r13d ; sub eax, DWORD [r15+offset] ; sub r13, rax);
-                    if self.instruction(pc).cast::<LookaroundInstruction>().is_positive() {
+                    if self
+                        .instruction(pc)
+                        .cast::<LookaroundInstruction>()
+                        .is_positive()
+                    {
                         let next = self.labels[&self.next_pc(pc)];
                         dynasm!(self.ops
                             ; sub r13, 16 ; mov edi, DWORD [r13] ; jmp =>next);
@@ -910,13 +952,17 @@ impl Compiler<'_> {
                 self.jump(pc, first_pc);
             }
             OpCode::MarkCapturePoint => {
-                let index = instr.cast::<MarkCapturePointInstruction>().capture_point_index();
+                let index = instr
+                    .cast::<MarkCapturePointInstruction>()
+                    .capture_point_index();
                 let offset = index as i32 * 4;
                 self.save_register(index);
                 dynasm!(self.ops ; mov DWORD [r15+offset], edi);
             }
             OpCode::ClearCapture => {
-                let group = instr.cast::<ClearCaptureInstruction>().capture_group_index();
+                let group = instr
+                    .cast::<ClearCaptureInstruction>()
+                    .capture_group_index();
                 let offset = group as i32 * 8;
                 let handler = self.new_handler(Handler::RestorePair(group * 2));
                 dynasm!(self.ops ; mov r8, QWORD [r15+offset]);
@@ -992,7 +1038,9 @@ impl Compiler<'_> {
                 }
             }
             OpCode::Backreference => {
-                let group = instr.cast::<BackreferenceInstruction>().capture_group_index();
+                let group = instr
+                    .cast::<BackreferenceInstruction>()
+                    .capture_group_index();
                 self.emit_backreference(group, forward);
             }
             OpCode::Lookaround => {
@@ -1028,7 +1076,10 @@ impl Compiler<'_> {
             dynasm!(self.ops ; cmp rdi, count ; jb =>backtrack ; sub rdi, count);
         }
         let bytes: Vec<u8> = if self.two_byte {
-            units.iter().flat_map(|&unit| (unit as u16).to_le_bytes()).collect()
+            units
+                .iter()
+                .flat_map(|&unit| (unit as u16).to_le_bytes())
+                .collect()
         } else {
             units.iter().map(|&unit| unit as u8).collect()
         };

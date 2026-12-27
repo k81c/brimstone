@@ -1,5 +1,4 @@
 use super::OpCode;
-
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 use super::{Handle, HeapPtr, VM, Value};
 
@@ -47,8 +46,7 @@ impl AdmissionSlot {
         self.packed = (self.packed & !(0xff << 32)) | (u64::from(state) << 32);
     }
     fn set_count(&mut self, count: u32) {
-        self.packed =
-            (self.packed & ((1 << 40) - 1)) | (u64::from(count.min(0xff_ffff)) << 40);
+        self.packed = (self.packed & ((1 << 40) - 1)) | (u64::from(count.min(0xff_ffff)) << 40);
     }
 }
 
@@ -237,7 +235,9 @@ pub(super) struct ShortStringEntry {
 }
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 impl Default for ShortStringEntry {
-    fn default() -> Self { Self { flat: None, len: 0, bytes: [0; 16] } }
+    fn default() -> Self {
+        Self { flat: None, len: 0, bytes: [0; 16] }
+    }
 }
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) const SHORT_STRING_SLOTS: usize = 1024;
@@ -446,7 +446,11 @@ impl JitState {
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     #[inline]
     pub(super) fn osr_threshold(&self) -> u32 {
-        if self.short_osr_streak >= 8 { 4 * OSR_THRESHOLD } else { OSR_THRESHOLD }
+        if self.short_osr_streak >= 8 {
+            4 * OSR_THRESHOLD
+        } else {
+            OSR_THRESHOLD
+        }
     }
 
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -568,7 +572,9 @@ impl JitState {
         self.code.clear(&mut self.stats);
         self.hot.clear();
         self.function_hot.clear();
-        for slot in self.admission.iter() { slot.set(AdmissionSlot::default()); }
+        for slot in self.admission.iter() {
+            slot.set(AdmissionSlot::default());
+        }
         self.ic_table.fill(IcEntry::default());
         self.link_call_cache = None;
         self.link_return_cache = None;
@@ -597,7 +603,8 @@ impl JitState {
         self.last_planless_inline_site = None;
         self.fusion_sites.clear();
         self.strkey_table.fill(StrKeyEntry::default());
-        self.plan_builtin_cache.fill(PlanBuiltinCacheEntry::default());
+        self.plan_builtin_cache
+            .fill(PlanBuiltinCacheEntry::default());
         self.short_strings.fill(ShortStringEntry::default());
     }
 }

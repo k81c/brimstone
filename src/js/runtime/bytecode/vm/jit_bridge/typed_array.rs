@@ -79,10 +79,7 @@ pub(super) fn try_set_element(object: Value, key: Value, value: Value) -> bool {
 /// intrinsic one and the receiver is a typed array. The getter runs no user
 /// code, so the read can finish without leaving native code.
 #[inline]
-pub(super) fn try_length_getter(
-    receiver: Value,
-    getter: HeapPtr<ObjectValue>,
-) -> Option<Value> {
+pub(super) fn try_length_getter(receiver: Value, getter: HeapPtr<ObjectValue>) -> Option<Value> {
     if !receiver.is_object() || !receiver.as_object().is_typed_array() {
         return None;
     }
@@ -94,9 +91,8 @@ pub(super) fn try_length_getter(
     let array = receiver.as_pointer().cast::<UInt8ArrayObject>();
     // Length-tracking arrays derive their length from the element size.
     let length = array.array_length()?;
-    let bytes = unsafe {
-        *(array.as_ptr().cast::<u8>().add(BYTE_LENGTH_VALUE_OFFSET) as *const usize)
-    };
+    let bytes =
+        unsafe { *(array.as_ptr().cast::<u8>().add(BYTE_LENGTH_VALUE_OFFSET) as *const usize) };
     let buffer = array.viewed_array_buffer_ptr();
     if buffer.is_detached() || array.byte_offset() + bytes > buffer.byte_length() {
         return Some(Value::smi(0));
@@ -132,7 +128,11 @@ mod tests {
                 let key = cx.alloc_string(name).ok().unwrap();
                 let key = PropertyKey::string_handle(cx, key).unwrap();
                 let global = cx.initial_realm().global_object_ptr().to_handle().into();
-                get(cx, global, key).ok().unwrap().as_pointer().cast::<UInt8ArrayObject>()
+                get(cx, global, key)
+                    .ok()
+                    .unwrap()
+                    .as_pointer()
+                    .cast::<UInt8ArrayObject>()
             };
 
             let array = read("fixed");
