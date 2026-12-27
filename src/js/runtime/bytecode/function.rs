@@ -337,32 +337,43 @@ impl Handle<ClosureObject> {
             return Ok(());
         }
 
-        // Collect the lazy definitions (key, external index) up front; the
-        // shape may move during allocation but definitions do not change.
+        #[derive(Clone, Copy, PartialEq)]
+        enum LazyProperty {
+            Length,
+            Name,
+            Prototype,
+        }
+
+        // Collect the lazy definitions (property, external index) up front.
+        // The allocations below may move the shape and the key strings, so
+        // neither may be used after them, but the definitions stay the same.
         let shape = self.shape_ptr();
         debug_assert!(!shape.is_map_mode());
-        let mut lazy_defs: [(PropertyKey, usize); 3] =
-            [(*cx.names.length(), 0); 3];
+        let mut lazy_defs = [(LazyProperty::Length, 0); 3];
         let mut num_lazy_defs = 0;
         let mut num_external = 0;
         for def in shape.property_definitions_slice() {
             if let PropertyLocation::ExternalArray { index } = def.location {
                 num_external = num_external.max(index as usize + 1);
-                if def.key == *cx.names.length()
-                    || def.key == *cx.names.name()
-                    || def.key == *cx.names.prototype()
-                {
-                    lazy_defs[num_lazy_defs] = (def.key, index as usize);
-                    num_lazy_defs += 1;
-                }
+                let property = if def.key == *cx.names.length() {
+                    LazyProperty::Length
+                } else if def.key == *cx.names.name() {
+                    LazyProperty::Name
+                } else if def.key == *cx.names.prototype() {
+                    LazyProperty::Prototype
+                } else {
+                    continue;
+                };
+                lazy_defs[num_lazy_defs] = (property, index as usize);
+                num_lazy_defs += 1;
             }
         }
 
         // Create the prototype object first if it is still unfilled; it is
         // the only default value that allocates.
         let mut prototype_value: Option<Handle<Value>> = None;
-        for &(key, index) in &lazy_defs[..num_lazy_defs] {
-            if key != *cx.names.prototype() || self.external_slot_is_filled(index) {
+        for &(property, index) in &lazy_defs[..num_lazy_defs] {
+            if property != LazyProperty::Prototype || self.external_slot_is_filled(index) {
                 continue;
             }
             let function = self.function();
@@ -402,19 +413,19 @@ impl Handle<ClosureObject> {
         }
 
         // Fill unfilled lazy slots with their creation-time defaults.
-        for &(key, index) in &lazy_defs[..num_lazy_defs] {
+        for &(property, index) in &lazy_defs[..num_lazy_defs] {
             if self.external_slot_is_filled(index) {
                 continue;
             }
-            let value = if key == *cx.names.length() {
-                Value::number(self.function_ptr().function_length())
-            } else if key == *cx.names.name() {
-                match self.function().name() {
+            let value = match property {
+                LazyProperty::Length => Value::number(self.function_ptr().function_length()),
+                LazyProperty::Name => match self.function().name() {
                     Some(name) => *name.as_value(),
                     None => *cx.names.empty_string().as_string().as_value(),
+                },
+                LazyProperty::Prototype => {
+                    *prototype_value.expect("prototype object created above")
                 }
-            } else {
-                *prototype_value.expect("prototype object created above")
             };
             self.as_object().named_properties_array().as_mut_slice()[index] = value;
         }
