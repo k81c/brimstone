@@ -9130,3 +9130,42 @@ fn set_add_growth_tombstones_and_map_zero_keys() {
         );
     }
 }
+
+#[test]
+fn short_receiver_predicate_preserves_coercions_and_short_circuiting() {
+    let script = include_str!("../../jit-bench/micro/predicate_correct.js");
+    run(script, false, false);
+    // Stats disable speculative inlining, so use the production path here.
+    for stress in [false, true] {
+        with_test_context(
+            OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(stress),
+            |cx| eval_checked(cx, script),
+        );
+    }
+    // Integrated-only shapes: known-double operand must miss (not
+    // compare delayed-double payload bits), and a side-effecting
+    // body must not plan (no double-run on coercion miss).
+    let extra = r#"
+        function Box(x) { this.x = x; }
+        Box.prototype.halfZero = function () { return (this.x / 2) == 0; };
+        Box.prototype.bumpEq = function () { this.y = (this.y | 0) + 1; return this.x == 0; };
+        let s = 0;
+        const boxes = [new Box(0), new Box(2), new Box("0"), new Box(0.5)];
+        for (let i = 0; i < 4000; i++) {
+            const b = boxes[i & 3];
+            if (b.halfZero()) s++;
+            if (b.bumpEq()) s += 10;
+        }
+        // halfZero true for x=0 and x="0" (coerced): 2000.
+        // bumpEq true for x=0 and x="0": 2000 * 10.
+        if (s !== 22000) throw Error("smi-eq extra " + s);
+        for (const b of boxes) if ((b.y | 0) !== 1000) throw Error("bump count " + b.y);
+    "#;
+    run(extra, false, false);
+    for stress in [false, true] {
+        with_test_context(
+            OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(stress),
+            |cx| eval_checked(cx, extra),
+        );
+    }
+}

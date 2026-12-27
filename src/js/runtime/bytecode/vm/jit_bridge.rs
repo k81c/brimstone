@@ -4178,7 +4178,7 @@ fn record_inline_target(
                 && entry
                     .plan
                     .as_ref()
-                    .is_some_and(|plan| plan.has_recursive_call)
+                    .is_some_and(|plan| plan.has_recursive_call || plan.has_smi_eq)
             {
                 // Mature recursive plan missed again (mutual
                 // recursion identity, persistent type/shape
