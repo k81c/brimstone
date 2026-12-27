@@ -1366,6 +1366,11 @@ impl ArrayPrototype {
         let object = to_object(cx, this_value)?;
         let length = length_of_array_like(cx, object)?;
 
+        // Nothing to sort, so elements are neither read nor written
+        if length <= 1 {
+            return Ok(object.as_value());
+        }
+
         let sorted_values = sort_indexed_properties::<IGNORE_HOLES, REGULAR_ARRAY>(
             cx,
             object,
