@@ -366,7 +366,10 @@ impl ArrayPrototype {
         };
 
         if let Some(mut dense) = fast_dense_properties(*object, length) {
-            dense.fill_range(start_index as u32, end_index as u32, *value);
+            // The end may be before the start, in which case nothing is filled
+            if start_index < end_index {
+                dense.fill_range(start_index as u32, end_index as u32, *value);
+            }
             return Ok(object.as_value());
         }
 
