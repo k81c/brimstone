@@ -3464,10 +3464,6 @@ mod x64 {
             Some(hash)
         }
 
-        fn path(key: u64) -> Option<std::path::PathBuf> {
-            Some(dir()?.join(format!("{key:016x}.jitcache")))
-        }
-
         struct Writer(Vec<u8>);
         impl Writer {
             fn u32(&mut self, value: u32) {
@@ -3715,19 +3711,11 @@ mod x64 {
         }
 
         pub fn load(key: u64) -> Option<Cached> {
-            if let Some(container) = container() {
-                let record = {
-                    let container = container.lock().ok()?;
-                    let &(offset, len) = container.index.get(&key)?;
-                    container.bytes.get(offset..offset + len)?.to_vec()
-                };
-                if let Some(cached) = parse_record(&record, key) {
-                    return Some(cached);
-                }
-            }
-            // Legacy per-function file fallback.
-            let bytes = std::fs::read(path(key)?).ok()?;
-            parse_record(&bytes, key)
+            // Container only; legacy per-function files are
+            // ignored (perf 9f53a6e2).
+            let container = container()?.lock().ok()?;
+            let &(offset, len) = container.index.get(&key)?;
+            parse_record(container.bytes.get(offset..offset + len)?, key)
         }
 
         // Open lazily and keep the append handle; reopening once
@@ -9431,8 +9419,12 @@ mod x64 {
             return None;
         }
         let instructions: Vec<_> = InstructionIterator::new(bytes)
+            .take(4097)
             .map(|(instr, pc)| (instr, pc, route(instr, tier, pc, allowed_call_pc)))
             .collect();
+        if instructions.len() > 4096 {
+            return None;
+        }
         let seeds: Vec<(usize, usize, bool)> = instructions
             .iter()
             .filter_map(|(instr, pc, _)| match instr.opcode() {
@@ -9445,9 +9437,6 @@ mod x64 {
                 _ => None,
             })
             .collect();
-        if instructions.len() > 4096 {
-            return None;
-        }
         let entry_index = instructions
             .binary_search_by_key(&entry, |(_, pc, _)| *pc)
             .ok()?;
@@ -9578,7 +9567,9 @@ mod x64 {
             direct_gc || has_helper || collect_stats || direct_link || function_entry;
         // Persistent cache: helper identity is the position in this
         // list, constructed identically on store and load.
-        let helper_identities: [i64; 31] = [
+        // Helper identities are indices into this list on both
+        // store and load; build it only on cache paths.
+        let helper_identities = || -> [i64; 31] { [
             read_helper as *const () as i64,
             index_helper as *const () as i64,
             scope_helper as *const () as i64,
@@ -9610,7 +9601,7 @@ mod x64 {
             jit_bridge::jit_string_add as *const () as i64,
             jit_bridge::jit_string_add_chain as *const () as i64,
             jit_bridge::jit_alloc_bytecode as *const () as i64,
-        ];
+        ] };
         let regcache_enabled = {
             static ENABLED: std::sync::OnceLock<bool> =
                 std::sync::OnceLock::new();
@@ -9656,7 +9647,7 @@ mod x64 {
         {
             let mut relocatable = true;
             for &(offset, identity) in &cached.relocations {
-                match helper_identities.get(identity as usize) {
+                match helper_identities().get(identity as usize) {
                     Some(addr) => {
                         cached.code[offset as usize..offset as usize + 8]
                             .copy_from_slice(&addr.to_le_bytes());
@@ -9677,9 +9668,9 @@ mod x64 {
                     code.entries = cached.entries;
                     code.entry_is_function = cached.entry_is_function;
                     code.accepts_links = cached.accepts_links;
-                    code.seeds = seeds.clone();
-                    code.patch_sites = cached.patch_sites.clone();
-                    code.epoch_sites = cached.epoch_sites.clone();
+                    code.seeds = seeds;
+                    code.patch_sites = cached.patch_sites;
+                    code.epoch_sites = cached.epoch_sites;
                     if timing.is_some() {
                         eprintln!("jit-cache-hit id={id}");
                     }
@@ -16489,7 +16480,7 @@ mod x64 {
             let mut mapped: Vec<(u32, u32)> = Vec::with_capacity(relocations.len());
             let mut known = true;
             for &(offset, addr) in &relocations {
-                match helper_identities.iter().position(|&entry| entry == addr) {
+                match helper_identities().iter().position(|&entry| entry == addr) {
                     Some(identity) => mapped.push((offset, identity as u32)),
                     None => known = false,
                 }

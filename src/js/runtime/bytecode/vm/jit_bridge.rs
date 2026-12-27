@@ -8885,20 +8885,20 @@ fn jit_number_to_string_value(mut cx: Context, value: Value) -> Option<Value> {
 /// two-byte strings (generic path handles unicode whitespace
 /// and digits; ASCII subsets are exact).
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-fn jit_ascii_string_units(cx: Context, value: Value) -> Option<Vec<u8>> {
+fn jit_ascii_flat(
+    cx: Context,
+    value: Value,
+) -> Option<HeapPtr<crate::runtime::string_value::FlatString>> {
     use crate::common::string::StringWidth;
     if !value.is_string() {
         return None;
     }
+    // Borrow the flat units instead of copying them (perf
+    // 75909023). No allocation happens between flattening and
+    // the caller's slice use, so the raw pointer stays valid.
     let flat = value.to_handle(cx).as_string().flatten().ok()?;
-    if flat.width() != StringWidth::OneByte {
-        return None;
-    }
-    let units = flat.as_one_byte_slice().to_vec();
-    if units.iter().any(|&byte| byte >= 0x80) {
-        return None;
-    }
-    Some(units)
+    (flat.width() == StringWidth::OneByte && flat.as_one_byte_slice().is_ascii())
+        .then_some(flat)
 }
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -9058,27 +9058,21 @@ fn jit_number_op(vm: &mut VM, receiver: Value, arg0: Value, arg1: Value, op: usi
             } else {
                 return None;
             };
-            let mut number = receiver.as_number();
-            if !number.is_finite() {
+            let number = receiver.as_number();
+            if !number.is_finite() || number.abs() >= 1e21 {
                 return jit_number_to_string_value(cx, receiver);
             }
-            let is_negative = number < 0.0;
-            if is_negative {
-                number = -number;
-            }
-            let mut text = if number >= 1e21 {
-                crate::runtime::type_utilities::number_to_string(number)
+            let mut buf = ryu_js::Buffer::new();
+            let text = buf.format_to_fixed(number.abs(), digits);
+            // -0 formats as zero, but a negative value rounded
+            // to zero keeps its sign.
+            if number < 0.0 {
+                cx.alloc_string(&format!("-{text}"))
+                    .ok()
+                    .map(|s| *s.as_value())
             } else {
-                if number == 0.0 {
-                    number = 0.0;
-                }
-                let mut buf = ryu_js::Buffer::new();
-                buf.format_to_fixed(number, digits).to_string()
-            };
-            if is_negative {
-                text = format!("-{text}");
+                cx.alloc_string(text).ok().map(|s| *s.as_value())
             }
-            cx.alloc_string(&text).ok().map(|s| *s.as_value())
         }
         // toString: number primitive, radix undefined/10 only.
         1 | 2 => {
@@ -9091,11 +9085,12 @@ fn jit_number_op(vm: &mut VM, receiver: Value, arg0: Value, arg1: Value, op: usi
             jit_number_to_string_value(cx, receiver)
         }
         3 => {
-            let units = jit_ascii_string_units(cx, arg0)?;
-            jit_parse_float_units(&units).map(Value::number)
+            let flat = jit_ascii_flat(cx, arg0)?;
+            jit_parse_float_units(flat.as_one_byte_slice()).map(Value::number)
         }
         4 | 5 => {
-            let units = jit_ascii_string_units(cx, arg0)?;
+            let flat = jit_ascii_flat(cx, arg0)?;
+            let units = flat.as_one_byte_slice();
             let mut radix = if op == 4 || arg1.is_undefined() {
                 0i32
             } else if arg1.is_smi() {
@@ -9151,7 +9146,8 @@ fn jit_number_op(vm: &mut VM, receiver: Value, arg0: Value, arg1: Value, op: usi
             if arg0.is_number() {
                 Some(arg0)
             } else if arg0.is_string() {
-                let units = jit_ascii_string_units(cx, arg0)?;
+                let flat = jit_ascii_flat(cx, arg0)?;
+            let units = flat.as_one_byte_slice();
                 jit_number_from_string_units(&units).map(Value::number)
             } else if arg0.is_bool() {
                 Some(Value::smi(i32::from(arg0.as_bool())))
