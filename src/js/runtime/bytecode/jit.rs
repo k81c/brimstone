@@ -3415,6 +3415,55 @@ mod x64 {
             dir().is_some()
         }
 
+        // Include all constant-table information consulted during
+        // code generation (perf 9f53a6e2). Heap pointers are
+        // excluded: ordinary object/string constants are loaded
+        // from the live frame, while double bits and branch
+        // offsets affect instructions/control flow directly.
+        // Without this, `s += 1.25` and `s += 2.25` bodies share
+        // a key and the second process reuses the first constant.
+        pub fn key(
+            function: super::HeapPtr<super::BytecodeFunction>,
+            instructions: &[(&dyn super::Instruction, usize, super::Route)],
+            flags: &[u64],
+        ) -> Option<u64> {
+            static EXE: std::sync::OnceLock<Option<(u64, u128)>> =
+                std::sync::OnceLock::new();
+            let (size, modified) = (*EXE.get_or_init(|| {
+                let meta = std::fs::metadata(std::env::current_exe().ok()?).ok()?;
+                let mtime = meta
+                    .modified()
+                    .ok()?
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()?;
+                Some((meta.len(), mtime.as_nanos()))
+            }))?;
+            let mut hash = hash_parts(&[
+                b"integrated-v2",
+                env!("CARGO_PKG_VERSION").as_bytes(),
+                &size.to_le_bytes(),
+                &modified.to_le_bytes(),
+                function.bytecode(),
+            ]);
+            for flag in flags {
+                hash = fnv(&flag.to_le_bytes(), hash);
+            }
+            for &(instr, _, _) in instructions {
+                if instr.opcode() == super::OpCode::LoadConstant {
+                    let value = function
+                        .constant_table_ptr()?
+                        .get_constant(instr.get_raw_operand_unsigned(1));
+                    hash = fnv(&[u8::from(value.is_double())], hash);
+                    if value.is_double() {
+                        hash = fnv(&value.as_raw_bits().to_le_bytes(), hash);
+                    }
+                } else if let Some(delta) = super::get_jump_offset(function, instr) {
+                    hash = fnv(&delta.to_le_bytes(), hash);
+                }
+            }
+            Some(hash)
+        }
+
         fn path(key: u64) -> Option<std::path::PathBuf> {
             Some(dir()?.join(format!("{key:016x}.jitcache")))
         }
@@ -3471,7 +3520,14 @@ mod x64 {
         // payloads are hash-checked on load exactly as before.
         // A torn or invalid tail (concurrent append, crash) ends
         // the scan and is ignored.
+        const MAX_BYTES: usize = 64 << 20;
+
         struct Container {
+            writer: Option<std::fs::File>,
+            // A torn/invalid tail leaves complete records readable
+            // but disables further appends in this process
+            // (perf 9f53a6e2).
+            writable: bool,
             bytes: Vec<u8>,
             index: std::collections::HashMap<u64, (usize, usize)>,
         }
@@ -3482,12 +3538,19 @@ mod x64 {
             CONTAINER
                 .get_or_init(|| {
                     let path = dir()?.join("container.jitcache");
-                    let bytes = std::fs::read(&path).unwrap_or_default();
-                    if bytes.len() > 64 << 20 {
-                        return Some(std::sync::Mutex::new(Container {
-                            bytes: Vec::new(),
-                            index: Default::default(),
-                        }));
+                    use std::io::Read;
+                    let mut bytes = Vec::new();
+                    match std::fs::File::open(&path) {
+                        Ok(file) => {
+                            file.take(MAX_BYTES as u64 + 1)
+                                .read_to_end(&mut bytes)
+                                .ok()?;
+                            if bytes.len() > MAX_BYTES {
+                                return None;
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(_) => return None,
                     }
                     let mut index = std::collections::HashMap::new();
                     let mut pos = 0usize;
@@ -3509,7 +3572,12 @@ mod x64 {
                         index.insert(key, (pos, 32 + payload_len));
                         pos += 32 + payload_len;
                     }
-                    Some(std::sync::Mutex::new(Container { bytes, index }))
+                    Some(std::sync::Mutex::new(Container {
+                        writable: pos == bytes.len(),
+                        writer: None,
+                        bytes,
+                        index,
+                    }))
                 })
                 .as_ref()
         }
@@ -3662,6 +3730,24 @@ mod x64 {
             parse_record(&bytes, key)
         }
 
+        // Open lazily and keep the append handle; reopening once
+        // per compilation dominates cold startup on Windows.
+        // Never change an existing directory's mode.
+        fn open_writer(dir: &std::path::Path) -> std::io::Result<std::fs::File> {
+            let mut dirs = std::fs::DirBuilder::new();
+            dirs.recursive(true);
+            let mut options = std::fs::OpenOptions::new();
+            options.create(true).append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+                dirs.mode(0o700);
+                options.mode(0o600);
+            }
+            dirs.create(dir)?;
+            options.open(dir.join("container.jitcache"))
+        }
+
         pub fn store(key: u64, cached: &Cached) {
             let Some(dir) = dir() else { return };
             let mut payload = Writer(Vec::new());
@@ -3712,36 +3798,25 @@ mod x64 {
             out.u64(payload.0.len() as u64);
             out.u64(hash_parts(&[&payload.0]));
             out.0.extend_from_slice(&payload.0);
-            if std::fs::create_dir_all(&dir).is_err() {
-                return;
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ =
-                    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-            }
             let Some(container) = container() else { return };
             let Ok(mut container) = container.lock() else { return };
-            if container.index.contains_key(&key)
-                || container.bytes.len() + out.0.len() > 64 << 20
+            if !container.writable
+                || container.index.contains_key(&key)
+                || container.bytes.len() + out.0.len() > MAX_BYTES
+                || payload.0.len() > 1 << 20
             {
                 return;
             }
             use std::io::Write;
-            let path = dir.join("container.jitcache");
-            let mut options = std::fs::OpenOptions::new();
-            options.create(true).append(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
+            if container.writer.is_none() {
+                container.writer = open_writer(&dir).ok();
             }
-            let Ok(mut file) = options.open(&path) else { return };
-            // Single append write: concurrent processes may
-            // interleave only at record granularity on POSIX
-            // O_APPEND, and a torn tail is ignored on scan.
-            if file.write_all(&out.0).is_err() {
+            if !container
+                .writer
+                .as_mut()
+                .is_some_and(|file| file.write_all(&out.0).is_ok())
+            {
+                container.writable = false;
                 return;
             }
             let offset = container.bytes.len();
@@ -9472,25 +9547,13 @@ mod x64 {
                     .unwrap_or(true)
             })
         };
-        let cache_key = {
-            static EXE: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
-            let exe = *EXE.get_or_init(|| {
-                std::env::current_exe()
-                    .ok()
-                    .and_then(|path| std::fs::metadata(path).ok())
-                    .map(|meta| {
-                        let modified = meta
-                            .modified()
-                            .ok()
-                            .and_then(|time| {
-                                time.duration_since(std::time::UNIX_EPOCH).ok()
-                            })
-                            .map(|duration| duration.as_secs())
-                            .unwrap_or(0);
-                        (meta.len(), modified)
-                    })
-                    .unwrap_or((0, 0))
-            });
+        // Skip all cache preparation when the opt-in disk cache is
+        // disabled or the body carries plans (perf 9f53a6e2).
+        let cache_key = if inline_plans.is_empty()
+            && fusion_plans.is_empty()
+            && call_site.is_none()
+            && persistent_cache::enabled()
+        {
             let flags = [
                 entry as u64,
                 u64::from(is_function),
@@ -9505,38 +9568,17 @@ mod x64 {
                 codegen as u64,
                 u64::from(regcache_enabled),
                 u64::from(dense_loops),
-                // Generated-code ABI version: 2 = pinned callee-saved
-                // registers (RBX/R12/R13/R14) in helper-tier bodies;
-                // 3 = epoch read preludes (reserved regions);
-                // 4 = inline bump allocation (alloc table + region);
-                // 5 = chain calls (call table, inline frame push,
-                // chained return, short Linkable function entries);
-                // 6 = loop register cache (RBP/RSI/RDI/R15 saved in
-                // the pinned prologue, multi-slot loop contracts);
-                // 7 = feedback word in BytecodeFunction (bytecode
-                // offset shifted by eight); 8 = chain construct
-                // (96-byte call-table stride, construct flag in
-                // the pushed chain word); 9 = typed array subroutines
-                // and builtin operation calls; 10 = helper status 2
-                // (done, but a collection ran).
+                // Generated-code ABI version (see history): 10 =
+                // helper status 2 (done, but a collection ran).
                 10,
-                exe.0,
-                exe.1,
             ];
-            let mut flag_bytes = Vec::new();
-            for flag in flags {
-                flag_bytes.extend_from_slice(&flag.to_le_bytes());
-            }
-            persistent_cache::hash_parts(&[
-                env!("CARGO_PKG_VERSION").as_bytes(),
-                bytes,
-                &flag_bytes,
-            ])
+            persistent_cache::key(function, &instructions, &flags)
+        } else {
+            None
         };
         // Bodies with inline plans embed closure addresses; they
         // must never round-trip through the persistent cache.
-        if inline_plans.is_empty()
-            && fusion_plans.is_empty()
+        if let Some(cache_key) = cache_key
             && let Some(mut cached) = persistent_cache::load(cache_key)
         {
             let mut relocatable = true;
@@ -9565,6 +9607,9 @@ mod x64 {
                     code.seeds = seeds.clone();
                     code.patch_sites = cached.patch_sites.clone();
                     code.epoch_sites = cached.epoch_sites.clone();
+                    if timing.is_some() {
+                        eprintln!("jit-cache-hit id={id}");
+                    }
                     code
                 });
             }
@@ -16367,10 +16412,7 @@ mod x64 {
         }
         // Store for the persistent cache before publishing consumes
         // the code bytes. Unknown helper addresses skip the store.
-        let cache_store = if persistent_cache::enabled()
-            && inline_plans.is_empty()
-            && fusion_plans.is_empty()
-        {
+        let cache_store = if cache_key.is_some() {
             let mut mapped: Vec<(u32, u32)> = Vec::with_capacity(relocations.len());
             let mut known = true;
             for &(offset, addr) in &relocations {
@@ -16426,6 +16468,7 @@ mod x64 {
             );
         }
         if result.is_some()
+            && let Some(cache_key) = cache_key
             && let Some(cached) = &cache_store
         {
             persistent_cache::store(cache_key, cached);
