@@ -8782,3 +8782,281 @@ fn evicted_bodies_do_not_thrash_recompile() {
         "evicted bodies recompiled thrashily: {stats:?}"
     );
 }
+
+#[test]
+fn builtin_call_site_switches_between_cached_and_uncached_builtins() {
+    // One call site alternates between builtins with a dedicated
+    // helper, builtins without one, a fused method and a JS function.
+    // Helper selection must follow the callee of each call, including
+    // coercion and the exceptions of the generic path.
+    for gc_stress in [false, true] {
+        with_test_context(
+            OptionsBuilder::new()
+                .jit(true)
+                .jit_stats(false)
+                .jit_gc_stress(gc_stress),
+            |cx| {
+                eval_checked(
+                    cx,
+                    r#"
+                    const receiver = {
+                        floor: Math.floor, sqrt: Math.sqrt, max: Math.max,
+                        isArray: Array.isArray, own: x => x + 1,
+                        text: String.fromCharCode, parse: parseInt,
+                    };
+                    const names = Object.keys(receiver);
+                    const expected = [16, 4, 16, false, 17, "\u0010", 16];
+                    let bad = 0;
+                    for (let i = 0; i < 4000; i++) {
+                        const k = i % names.length;
+                        if (receiver[names[k]](16) !== expected[k]) bad++;
+                    }
+                    const text = "hello world";
+                    const list = [1, 2, 3, 4];
+                    let coerced = 0, thrown = 0;
+                    const box = { valueOf() { coerced++; return 9; } };
+                    for (let i = 0; i < 2000; i++) {
+                        if (text.indexOf("world") !== 6) bad++;
+                        if (text.replace("l", "L") !== "heLlo world") bad++;
+                        if (text.replace(/l+/, "L") !== "heLo world") bad++;
+                        if (list.includes(3) !== true || list.indexOf(9) !== -1) bad++;
+                        if (list.map(x => x * 2).join("-") !== "2-4-6-8") bad++;
+                        if (Math.sqrt(box) !== 3 || Math.floor(box) !== 9) bad++;
+                        try { Math.sqrt(1n); } catch (e) { if (e instanceof TypeError) thrown++; }
+                    }
+                    if (coerced !== 4000 || thrown !== 2000) bad++;
+                    // More prototype-read sites than one IC group holds.
+                    function Wide() {}
+                    let body = "0";
+                    for (let i = 0; i < 80; i++) {
+                        Wide.prototype["m" + i] = i;
+                        body += "+o.m" + i;
+                    }
+                    const read = new Function("o", "n",
+                        "let s=0;for(let i=0;i<n;i++)s+=" + body + ";return s");
+                    if (read(new Wide, 500) !== 3160 * 500) bad++;
+                    Wide.prototype.m0 = 1;
+                    if (read(new Wide, 500) !== 3161 * 500) bad++;
+                    if (bad !== 0) throw Error("bad " + bad);
+                    "#,
+                );
+            },
+        );
+    }
+}
+
+#[test]
+fn typed_array_elements_and_length() {
+    // Element values are checked against DataView, which converts through
+    // the generic runtime functions.
+    for (gc_stress, stats) in [(false, false), (true, false), (false, true)] {
+        with_test_context(
+            OptionsBuilder::new()
+                .jit(true)
+                .jit_stats(stats)
+                .jit_gc_stress(gc_stress),
+            |cx| {
+                eval_checked(cx, include_str!("../../jit-bench/micro/typed_array_correct.js"));
+            },
+        );
+    }
+}
+
+#[test]
+fn builtin_operations_match_generic_calls() {
+    // Every hot call is compared with Reflect.apply, which always runs
+    // the generic builtin. The small heap collects inside the allocating
+    // operations, so segments have to leave after them.
+    for (gc_stress, stats, heap) in [
+        (false, false, None),
+        (true, false, None),
+        (false, true, None),
+        (false, false, Some(8 * 1024 * 1024)),
+    ] {
+        let mut options = OptionsBuilder::new()
+            .jit(true)
+            .jit_stats(stats)
+            .jit_gc_stress(gc_stress);
+        if let Some(size) = heap {
+            options = options.min_heap_size(size).max_heap_size(size);
+        }
+        with_test_context(options, |cx| {
+            eval_checked(cx, include_str!("../../jit-bench/micro/builtin_op_correct.js"));
+        });
+    }
+}
+
+#[test]
+fn dense_loop_recompiles_for_typed_arrays() {
+    // The loop register cache assumes a dense array. A typed array fails
+    // that guard at the loop head, which must not leave the loop to the
+    // interpreter for good, and dense arrays must keep working after it.
+    for gc_stress in [false, true] {
+        with_test_context(
+            OptionsBuilder::new()
+                .jit(true)
+                .jit_stats(false)
+                .jit_gc_stress(gc_stress),
+            |cx| {
+                eval_checked(
+                    cx,
+                    r#"
+                    function sum(a) { let s = 0; for (let i = 0; i < a.length; i++) s += a[i]; return s; }
+                    const dense = [], typed = new Uint8Array(1000), doubles = new Float64Array(1000);
+                    for (let i = 0; i < 1000; i++) { dense[i] = i; typed[i] = i; doubles[i] = i / 2; }
+                    let bytes = 0; for (let i = 0; i < 1000; i++) bytes += i & 255;
+                    function check(a, want) { if (sum(a) !== want) throw Error("sum " + sum(a) + " " + want); }
+                    for (let i = 0; i < 40; i++) check(dense, 499500);
+                    for (let i = 0; i < 40; i++) check(typed, bytes);
+                    for (let i = 0; i < 40; i++) { check(dense, 499500); check(typed, bytes); check(doubles, 249750); }
+                    dense[10] = "x";
+                    if (sum(dense) !== "45x" + dense.slice(11).join("")) throw Error("string element");
+                    "#,
+                );
+            },
+        );
+    }
+}
+
+#[test]
+fn reflective_calls_and_getters_inline() {
+    // f.call, f.apply and getters expand the target at the site. Covers
+    // sloppy receivers, holes, redefined getters and changing targets.
+    for gc_stress in [false, true] {
+        with_test_context(
+            OptionsBuilder::new()
+                .jit(true)
+                .jit_stats(false)
+                .jit_gc_stress(gc_stress),
+            |cx| {
+                eval_checked(
+                    cx,
+                    include_str!("../../jit-bench/micro/reflective_getter_correct.js"),
+                );
+            },
+        );
+    }
+}
+
+#[test]
+fn lazy_closures_cache_inherited_properties() {
+    for gc_stress in [false, true] {
+        with_test_context(
+            OptionsBuilder::new()
+                .jit(true)
+                .jit_stats(false)
+                .jit_gc_stress(gc_stress),
+            |cx| {
+                eval_checked(
+                    cx,
+                    include_str!("../../jit-bench/micro/lazy_closure_inherited_correct.js"),
+                );
+            },
+        );
+    }
+}
+
+fn run_with_small_heap(stats: bool, script: &str) {
+    let size = 4 * 1024 * 1024;
+    let options = OptionsBuilder::new()
+        .jit(true)
+        .jit_stats(stats)
+        .min_heap_size(size)
+        .max_heap_size(size);
+    with_test_context(options, |cx| eval_checked(cx, script));
+}
+
+// Global property and shape addresses patched into a running body are stale
+// after a collection. The 4MB heap makes every allocating helper collect
+// inside native segments, so the body has to exit after each of them.
+const GC_EXIT: &str = include_str!("../../jit-bench/micro/gc_exit_correct.js");
+
+#[test]
+fn segments_exit_after_a_helper_collects() {
+    run_with_small_heap(false, GC_EXIT);
+}
+
+#[test]
+fn segments_exit_after_a_helper_collects_stats() {
+    // Stats mode patches no addresses, but reads elements through a separate
+    // code path that has to accept the status of a helper that collected.
+    run_with_small_heap(true, GC_EXIT);
+}
+
+#[test]
+fn stale_shape_guard_does_not_match_another_shape() {
+    run_with_small_heap(
+        false,
+        include_str!("../../jit-bench/micro/gc_swapped_shapes_correct.js"),
+    );
+}
+
+#[test]
+fn private_elements_and_instanceof_preserve_semantics() {
+    // Class copies with their own private names, stamped objects, brand
+    // checks, accessors, changed prototypes and custom hasInstance.
+    for gc_stress in [false, true] {
+        with_test_context(
+            OptionsBuilder::new()
+                .jit(true)
+                .jit_stats(false)
+                .jit_gc_stress(gc_stress),
+            |cx| {
+                eval_checked(
+                    cx,
+                    include_str!("../../jit-bench/micro/private_instanceof_correct.js"),
+                );
+            },
+        );
+    }
+}
+
+#[test]
+fn native_regexp_matches_the_interpreter() {
+    // Fixed and random patterns, cold against hot. The low step budget makes
+    // many of the random matches fail, which has to happen in both.
+    for (gc_stress, max_steps) in [(false, 10_000_000), (true, 1_000_000), (false, 200_000)] {
+        with_test_context(
+            OptionsBuilder::new()
+                .jit(true)
+                .jit_stats(false)
+                .jit_gc_stress(gc_stress)
+                .max_regex_steps(max_steps),
+            |cx| {
+                eval_checked(
+                    cx,
+                    include_str!("../../jit-bench/micro/regexp_native_correct.js"),
+                );
+            },
+        );
+    }
+}
+
+#[test]
+fn native_regexp_keeps_the_step_budget() {
+    // Every length around the point where the budget runs out behaves the same
+    // before and after compilation.
+    with_test_context(
+        OptionsBuilder::new().jit(true).jit_stats(false).max_regex_steps(3000),
+        |cx| {
+            eval_checked(
+                cx,
+                r#"
+                function run(re, s) { try { return String(re.exec(s)); } catch (e) { return e.name; } }
+                let errors = 0, results = 0;
+                for (const source of ["^(a+)+$", "(a|b)*c", "(?:a?){12}b", "[ab]+x|a*b*y"]) {
+                    for (let n = 1; n < 600; n = n < 24 ? n + 1 : n + 37) {
+                        const re = new RegExp(source), s = "a".repeat(n) + "!", cold = run(re, s);
+                        cold === "RangeError" ? errors++ : results++;
+                        for (let i = 0; i < 60; i++) {
+                            const hot = run(re, s);
+                            if (hot !== cold) throw Error(source + " " + n + " " + cold + " " + hot);
+                        }
+                    }
+                }
+                if (errors < 10 || results < 10) throw Error(errors + " " + results);
+                "#,
+            );
+        },
+    );
+}

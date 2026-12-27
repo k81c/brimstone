@@ -238,6 +238,12 @@ pub(super) fn call_slot(code_id: u64, pc: usize) -> usize {
 }
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+/// IcEntry location of a cached builtin operation: function value bits in
+/// proto, operation and argument count in guard. Generated code tests bit 23,
+/// and bit 22 tells GC repair these apart from IteratorNext entries.
+pub(super) const BUILTIN_OP_LOCATION: u32 = 1 << 23 | 1 << 22;
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) fn ic_slot(code_id: u64, pc: usize) -> usize {
     let mixed = code_id.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (pc as u64).wrapping_mul(0x85eb_ca6b);
     (mixed ^ (mixed >> 29)) as usize & (IC_SLOTS - 1)
@@ -494,6 +500,8 @@ pub(super) struct JitState {
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) ic_table: Box<[IcEntry]>,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) regexp_programs: super::jit_bridge::regexp_native::Programs,
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) alloc_table: Box<[AllocEntry]>,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) call_table: Box<[CallEntry]>,
@@ -550,6 +558,10 @@ pub(super) struct JitState {
     /// GC repair/invalidate with the epoch bump.
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) plan_invalidated: rustc_hash::FxHashSet<u64>,
+    /// Functions (by bytecode base) with a loop over a typed array. They are
+    /// compiled without the dense array assumption of the loop cache.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) typed_array_loops: rustc_hash::FxHashSet<usize>,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) strkey_table: Box<[StrKeyEntry]>,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -646,6 +658,8 @@ impl JitState {
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             ic_table: vec![IcEntry::default(); IC_SLOTS].into_boxed_slice(),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+            regexp_programs: Default::default(),
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             alloc_table: vec![AllocEntry::default(); ALLOC_SLOTS].into_boxed_slice(),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             call_table: (0..CALL_SLOTS).map(|_| CallEntry::default()).collect::<Vec<_>>().into_boxed_slice(),
@@ -674,6 +688,8 @@ impl JitState {
             inline_invalidations: 0,
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             plan_invalidated: rustc_hash::FxHashSet::default(),
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+            typed_array_loops: rustc_hash::FxHashSet::default(),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             strkey_table: vec![StrKeyEntry::default(); STRKEY_SLOTS].into_boxed_slice(),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -983,6 +999,14 @@ impl JitState {
     /// and every other body/IC/warmup state survives.
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) fn evict_caller_for_plan(&mut self, base: usize) {
+        self.evict_body(base);
+        self.inline_invalidations += 1;
+    }
+
+    /// Evict one body whose assumptions changed, so that its next entry
+    /// recompiles.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) fn evict_body(&mut self, base: usize) {
         if let Some(id) = self.code.code_id_of(&base) {
             self.plan_invalidated.insert(id);
         }
@@ -1009,7 +1033,6 @@ impl JitState {
         self.link_return_cache = None;
         self.link_recorded_entry = None;
         self.link_recorded_return = None;
-        self.inline_invalidations += 1;
     }
 
     /// Moving-GC weak-table repair, called by the collector after
@@ -1035,6 +1058,7 @@ impl JitState {
         if !self.enabled {
             return;
         }
+        self.regexp_programs.forget_addresses();
         if !self.gc_survive {
             self.invalidate_for_gc();
             return;
@@ -1061,6 +1085,10 @@ impl JitState {
         self.function_hot = std::mem::take(&mut self.function_hot)
             .into_iter()
             .filter_map(|(base, warmup)| resolve_base(base).map(|base| (base, warmup)))
+            .collect();
+        self.typed_array_loops = std::mem::take(&mut self.typed_array_loops)
+            .into_iter()
+            .filter_map(resolve_base)
             .collect();
         for slot in self.admission.iter() {
             let mut entry = slot.get();
@@ -1270,6 +1298,7 @@ impl JitState {
         self.inline_sites.clear();
         self.last_planless_inline_site = None;
         self.fusion_sites.clear();
+        self.typed_array_loops.clear();
         self.strkey_table.fill(StrKeyEntry::default());
         self.plan_builtin_cache.fill(PlanBuiltinCacheEntry::default());
         self.short_strings.fill(ShortStringEntry::default());
@@ -1321,9 +1350,11 @@ fn repair_ic_entry(entry: &mut IcEntry, resolve: &dyn Fn(usize) -> Option<usize>
             | 0x1000_0000
             | 0x2000_0000
             | 0x4000_0000
+            | BUILTIN_OP_LOCATION
     ) {
         // Builtin identity entries (charCodeAt, push/pop, Math,
-        // Map/Set, literal replace, split/join, RegExp, Number):
+        // Map/Set, literal replace, split/join, RegExp, Number,
+        // builtin operations):
         // function value bits in proto, op code in guard.
         bits(&mut entry.proto, resolve)
     } else if location == 1 << 21 {

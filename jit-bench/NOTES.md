@@ -3312,3 +3312,177 @@ pass (link/runtime unverified).
    Recommended: merge 3f289317 whole, then these fixes, full
    integration + jshint soak; perf 4006ab16 private-elements port
    after. Merge NOT done pending user decision.
+## Builtin calls without a dedicated helper (2026-12-26, ported from jit/perf c230b4c)
+
+Calls to runtime functions without a JIT helper (Math.sqrt, Array.isArray,
+String.prototype.indexOf, ...) compared the callee with twelve fusion
+methods and tried up to nine helpers before the generic call, so they ran
+slower than the interpreter. BuiltinFastPath now selects the one helper to
+try from the runtime function ID. Helpers still check identity and realm;
+host function IDs fall outside the table.
+
+Instructions per iteration (callgrind), interp / before / after:
+sqrt 723/1373/935, max 823/1372/1000, isArray 744/1287/875,
+fromCharCode 886/1500/1062, indexOf 1065/1703/1295. Wall time is about
+interpreter parity (micro/builtin_gap.js). record_inline_site still decodes
+the call a second time here; jit/perf reuses the decoded operands (7590902),
+which explains most of the remaining difference to its 743-1160.
+
+valgrind needs --smc-check=all: guards are patched through the RW alias, and
+without it stale translations show IC misses that do not happen.
+
+Tests: core 38/38. Integration 155 passed, 5 failed, the same five without
+the change (three release-only stats tests that pass in debug, two snapshot
+tests). Correctness micros match the interpreter under --jit and
+--jit-gc-stress. Windows msvc type-check passes (runtime unverified).
+
+## Typed arrays and builtin operations (2026-12-26, ported from jit/perf 596e4b2 and 1c9c5ef)
+
+Same design as on jit/perf (see its NOTES): one read and one store
+subroutine per body for typed array elements, length without leaving the
+segment, and a cached helper for twenty Math, String and Array builtins.
+Differences here:
+- String operations read sliced strings in place (parent and offset), since
+  slices of 16 or more units share storage on this branch. SlicedString
+  gained two accessors; nothing else outside the JIT files changed.
+- Array slice copies the source elements kind.
+- The IC location of builtin operations has bit 22 set as well as bit 23, so
+  GC repair does not take it for an IteratorNext entry.
+- The loop register cache assumes a dense array when a loop reads both
+  a.length and a[i]. A typed array failed that guard at every loop entry, so
+  the loop ran in the interpreter. The first such exit now evicts the body
+  and records the function, which then compiles without the assumption. A
+  function that sees both kinds loses the dense hoist. Bodies loaded from
+  the persistent cache do not carry the loop record and keep the old
+  behavior until recompiled.
+- Generated-code ABI version 9.
+
+Numbers (1M operations, best of 4, one run, ms; interp / before / after; the
+machine alternates between two speeds, so ratios are approximate):
+  read_Uint8Array 18/25/6
+  write_Uint8Array 16/28/6
+  read_Float64Array 20/28/9
+  write_Float64Array 16/29/6
+  rmw_f64 30/58/13
+  len_loop 78/92/15
+  sqrt 90/93/13
+  round 79/79/17
+  sign 40/68/12
+  clz32 34/64/10
+  imul 39/65/11
+  max 50/94/11
+  min_dbl 51/106/16
+  random 47/89/14
+  fromCharCode 57/113/13
+  charAt 95/98/28
+  indexOf 87/93/17
+  includes 75/73/17
+  startsWith 104/88/26
+  endsWith 113/97/26
+  slice 68/61/32
+  substring 96/60/29
+  isArray 62/37/10
+  arrIndexOf 87/49/15
+  arrIncludes 62/48/14
+  arrSlice 109/114/73
+Instruction counts: realworld.js +0.06%. bench.js varies between runs under
+valgrind because profitability trials are timed, and shows no increase.
+Tests: core 40/40; integration 158 passed with the same five failures as
+before (three release-only stats tests, two snapshot tests); correctness
+micros match the interpreter under --jit, --jit-gc-stress and
+--jit-direct-gc-stress. Windows msvc type-check passes (runtime unverified).
+
+## f.call, f.apply and getters, ported from jit/perf (2026-12-26)
+Same design as on jit/perf (see its NOTES). Differences here:
+- Plans survive a moving GC, so repair_for_gc also moves the address of
+  Function.prototype.call/apply that a plan holds. A site can hold up to four
+  targets, getters included; each plan has its own patch keys.
+- cache.rs: a closure whose length/name/prototype are not created yet could
+  not cache any property read. `f.call` therefore missed on every use, left
+  generated code, and never reached the call helper. Names the closure does
+  not own are now cached on the prototype chain as for other objects. Own
+  lazy properties are handled as before.
+
+Bug fixed: a sloppy function that used `this` was inlined without converting
+a primitive receiver ((5).method() saw a number, not a Number object).
+
+Numbers (micro/reflective_getter.js, 500k operations, best of 4, one run,
+ms; interp / before / after; the machine alternates between two speeds):
+call 94/105/4, call with this 77/106/4, apply 87/115/4, apply with an array
+literal 150/149/13, getter 92/67/3, double getter 95/67/6, own getter
+88/63/3. A target without a plan: call_scope 74/95/76.
+Instruction counts: realworld.js +0.01%. bench.js wall time is within noise.
+Tests: core 40/40; integration 160 passed with the same five failures as
+before. All correctness micros match the interpreter under --jit and
+--jit-gc-stress. Windows msvc type-check passes (runtime unverified).
+
+## Running bodies after a collection (2026-12-26)
+Port of the jit/perf fix (a5ef608). A helper that allocates can collect
+while its segment runs. Bodies without plans are repaired in place, but
+bodies with plans, and all bodies under BRIMSTONE_JIT_GC_SURVIVE=0, are
+dropped while they still run. Nothing updates the addresses patched into them
+any more. After one collection a patched global property pointer leads into
+the old semispace. After two, a patched shape can match another shape.
+- Helpers that finish an operation which may allocate return
+  jit_done_status, 1 or 2 (2 = collected). Generated code leaves at the
+  successor on 2, also from a chained callee. Covered: string literal,
+  regexp, split/join, number and Map/Set calls, Map/Set iterator pairs,
+  string Add, ToString, element read and write with a string key, and method
+  fetch on a primitive receiver. Fusion prepare misses instead.
+- The exit is taken for repaired bodies too. The epoch does not tell them
+  apart, and effectful helpers already do the same.
+- current_epoch reads the epoch volatile. The collector writes it behind the
+  helper's `&mut VM`, and on jit/perf a release build folded a plain
+  before/after comparison to "unchanged".
+- f.call, f.apply and getter plans need nothing extra: a plan helper that
+  collects misses, and the ordinary call or read then leaves the body.
+Results with a 4MB heap, gc_exit_correct.js split into one file per path:
+9 of 23 crash at 028f898, none now. With BRIMSTONE_JIT_GC_SURVIVE=0, 17 of
+23 crash there and gc_swapped_shapes_correct.js reads wrong slots, none now.
+By default that last script also passes at 028f898, since its body has no
+plans and is repaired.
+Tests: core 40/40, integration 168 passed. Correctness micros match the
+interpreter under --jit, --jit-gc-stress, --jit-direct-gc-stress and a 16MB
+heap. Instruction counts: bench.js unchanged (57.874G in most runs, up to
+60.4G in single runs of either build, so repeat it), realworld.js +0.18%.
+
+## Private elements, instanceof and native RegExp, ported from jit/perf (2026-12-26)
+Same design and limits as on jit/perf (see its NOTES). Differences here:
+- An inline plan holds the value bits of a private name, so repair_for_gc
+  moves them. Private element and instanceof cache entries use the encoding
+  of named reads, which the GC already repairs.
+- Closures whose length/name/prototype are not created yet take the previous
+  path for private elements and instanceof.
+- RegExp code embeds no heap address and needs no repair. Only the table from
+  address to pattern is cleared by a GC.
+- regexp/matcher.rs::run_matcher has the same hook as on jit/perf.
+
+Numbers (500k operations, best of 4, one run, ms; interp / before / after;
+the machine alternates between two speeds): private read 9/14/2, write
+11/17/1, in 10/12/2, method call 18/29/3, getter 53/89/4, method reading
+this.#x 16/36/2, instanceof 57/98/10 (base class), 55/68/9 (Array).
+RegExp (micro/regexp_native.js with 4 times the iterations, best of 3): email
+132/100/20, ip 47/33/15, test_date 34/24/11, exec_date 74/46/31, match_words
+57/33/23, replace_ws 106/37/20, look 26/19/8. micro/regexp_generic.js:
+matchAll 44/30/25, replace with $ patterns 35/21/12.
+Instruction counts: realworld.js -2.0%.
+Tests: core 40/40; integration 166 passed with the same five failures as
+before. All correctness micros match the interpreter under --jit and
+--jit-gc-stress. 24,000 random patterns gave the same results as Node 22.
+Windows msvc type-check passes (runtime unverified).
+
+## Merge of remote b1bdbdf0 into local 461fdefb (2026-12-27)
+
+Remote jit/integrated b1bdbdf0 (builtin fast paths, typed-array
+native, f.call/apply/getter inline, collection-exit 2cabca53,
+private elements/instanceof/native RegExp port) merged into the
+local jshint/P1/risk-fix stack. Conflicts (3): jit.rs miss-capable
+match union (LogNot/GetProperty/shift + ToNumeric), NOTES
+append-append (both kept), jit_bridge charAt dispatch.
+charAt A/B on a hot charAt+charCodeAt scan micro (interleaved,
+median ms): remote dispatch (charAt via builtin_op helper IC)
+462, local native bit-20 IC routing 369, pre-merge local 358.
+Kept native IC first with builtin_op fallback for shapes the IC
+cannot take (out of bounds, ropes): BuiltinFastPath::CharAtOrCode
+covers char_at+char_code_at, dispatch tries
+jit_try_char_at_or_code then jit_try_builtin_op.

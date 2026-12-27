@@ -855,6 +855,11 @@ mod x64 {
         ops.extend(copy.iter().copied());
     }
 
+    use super::super::vm::jit_bridge::object_op::{PRIVATE_WAYS, PrivateOp};
+    mod regexp;
+    pub use regexp::{
+        BAIL, MATCH, RegExpCode, RegExpContext, RegExpEntry, compile_regexp,
+    };
     use super::super::{
         function::BytecodeFunction,
         instruction::{Instruction, InstructionIterator, OpCode, get_jump_offset},
@@ -1692,6 +1697,10 @@ mod x64 {
         /// bodies contain no movable heap pointers besides the
         /// recorded patch-site immediates and survive.
         pub has_plans: bool,
+        /// Head and array slot of a loop compiled for a dense array. The
+        /// bridge recompiles without that assumption when the loop fails its
+        /// guard on a typed array. Not kept in the persistent cache.
+        pub dense_loop: Option<(usize, i32)>,
     }
 
     impl Code {
@@ -2515,6 +2524,166 @@ mod x64 {
         if fallthrough {
             dynasm!(ops ; =>after);
         }
+    }
+
+    /// Shared entry of the typed array subroutines.
+    ///
+    /// In: RAX receiver, R8 its shape, R9 key value. Out: R8D kind minus the
+    /// first typed array kind, R9 index, R11 address of element zero. Jumps to
+    /// `miss` unless the receiver is a fixed-length typed array and the index
+    /// is in bounds of a live buffer. Clobbers RAX.
+    fn emit_typed_array_address(
+        ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>,
+        miss: dynasmrt::DynamicLabel,
+    ) {
+        use crate::runtime::HeapItemKind;
+        use jit_bridge::typed_array as layout;
+        let first = HeapItemKind::Int8ArrayObject as i32;
+        let last = HeapItemKind::Float64ArrayObject as i32 - first;
+        let buffer = layout::BUFFER_OFFSET as i32;
+        let byte_length = layout::BYTE_LENGTH_VALUE_OFFSET as i32;
+        let length_tag = layout::ARRAY_LENGTH_TAG_OFFSET as i32;
+        let length = layout::ARRAY_LENGTH_VALUE_OFFSET as i32;
+        let byte_offset = layout::BYTE_OFFSET_OFFSET as i32;
+        let buffer_length = layout::BUFFER_BYTE_LENGTH_OFFSET as i32;
+        let buffer_data = layout::BUFFER_DATA_OFFSET as i32;
+        let bytes = layout::BYTE_ARRAY_DATA_OFFSET as i32;
+        dynasm!(ops
+            ; movzx r8d, BYTE [r8+16]
+            ; sub r8d, first ; cmp r8d, last ; ja =>miss
+            ; mov r11, r9 ; shr r11, BYTE 48
+            ; cmp r11d, 0x8001 ; jne =>miss
+            // A negative index becomes a large unsigned one.
+            ; mov r9d, r9d
+            ; cmp QWORD [rax+length_tag], BYTE 0 ; je =>miss
+            ; cmp r9, QWORD [rax+length] ; jae =>miss
+            ; mov r11, QWORD [rax+buffer]
+            // A resizable buffer may have shrunk below the array's end,
+            // which makes every index invalid.
+            ; mov r11, QWORD [r11+buffer_length]
+            ; sub r11, QWORD [rax+byte_offset] ; jb =>miss
+            ; cmp r11, QWORD [rax+byte_length] ; jb =>miss
+            ; mov r11, QWORD [rax+buffer]
+            ; mov r11, QWORD [r11+buffer_data]
+            ; test r11, r11 ; jz =>miss
+            ; add r11, QWORD [rax+byte_offset]
+            ; add r11, bytes);
+    }
+
+    /// Kind relative to the first typed array kind, as left in R8D.
+    fn typed_array_kind(kind: crate::runtime::HeapItemKind) -> i8 {
+        kind as i8 - crate::runtime::HeapItemKind::Int8ArrayObject as i8
+    }
+
+    /// Subroutine: read a typed array element.
+    ///
+    /// In: RAX receiver, R8 its shape, R9 key value. Out: RAX the canonical
+    /// value with carry clear, or carry set to take the helper. BigInt
+    /// elements allocate and Float16 is rare, so both take the helper.
+    /// Preserves RCX (frame) and EDX (budget).
+    fn emit_typed_array_get(
+        ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>,
+        entry: dynasmrt::DynamicLabel,
+    ) {
+        use crate::runtime::HeapItemKind::*;
+        let kind = typed_array_kind;
+        let miss = ops.new_dynamic_label();
+        let tag = Value::raw_smi(0).as_raw_bits() as i64;
+        let nan_bits = Value::number(f64::NAN).as_raw_bits() as i64;
+        dynasm!(ops ; =>entry);
+        emit_typed_array_address(ops, miss);
+        dynasm!(ops
+            ; cmp r8b, kind(Float64ArrayObject) ; je >f64
+            ; cmp r8b, kind(UInt8ArrayObject) ; je >u8
+            ; cmp r8b, kind(Int32ArrayObject) ; je >i32
+            ; cmp r8b, kind(Float32ArrayObject) ; je >f32
+            ; cmp r8b, kind(UInt32ArrayObject) ; je >u32
+            ; cmp r8b, kind(UInt16ArrayObject) ; je >u16
+            ; cmp r8b, kind(UInt8ClampedArrayObject) ; je >u8
+            ; cmp r8b, kind(Int16ArrayObject) ; je >i16
+            ; cmp r8b, kind(Int8ArrayObject) ; je >i8
+            ; =>miss ; stc ; ret
+            ; i8: ; movsx eax, BYTE [r11+r9] ; jmp >smi
+            ; i16: ; movsx eax, WORD [r11+r9*2] ; jmp >smi
+            ; u16: ; movzx eax, WORD [r11+r9*2] ; jmp >smi
+            ; u32: ; mov eax, DWORD [r11+r9*4] ; test eax, eax ; jns >smi
+            ; xorps xmm0, xmm0 ; cvtsi2sd xmm0, rax ; jmp >double
+            ; i32: ; mov eax, DWORD [r11+r9*4] ; jmp >smi
+            ; u8: ; movzx eax, BYTE [r11+r9]
+            ; smi: ; mov r8, QWORD tag ; or rax, r8 ; clc ; ret
+            ; f32: ; xorps xmm0, xmm0 ; cvtss2sd xmm0, DWORD [r11+r9*4] ; jmp >number
+            ; f64: ; movsd xmm0, QWORD [r11+r9*8]
+            // Canonicalize like Value::number: NaN has one encoding and
+            // integral i32 values except -0 are SMIs.
+            ; number:
+            ; ucomisd xmm0, xmm0 ; jp >nan
+            ; cvttsd2si eax, xmm0
+            ; xorps xmm1, xmm1 ; cvtsi2sd xmm1, eax
+            ; ucomisd xmm0, xmm1 ; jne >double
+            ; test eax, eax ; jnz <smi
+            ; movq r8, xmm0 ; test r8, r8 ; jns <smi
+            ; double: ; movq rax, xmm0 ; not rax ; clc ; ret
+            ; nan: ; mov rax, QWORD nan_bits ; clc ; ret);
+    }
+
+    /// Subroutine: store a number to a typed array element.
+    ///
+    /// In: RAX receiver, R8 its shape, R9 key value, R10 value. Carry clear if
+    /// stored, set to take the helper. The helper handles everything that is
+    /// not a plain in bounds number store, including clamping a double and
+    /// doubles outside the i64 range. Preserves RCX (frame) and EDX (budget).
+    fn emit_typed_array_set(
+        ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>,
+        entry: dynasmrt::DynamicLabel,
+    ) {
+        use crate::runtime::HeapItemKind::*;
+        let kind = typed_array_kind;
+        let miss = ops.new_dynamic_label();
+        dynasm!(ops ; =>entry);
+        emit_typed_array_address(ops, miss);
+        dynasm!(ops
+            ; mov rax, r10 ; shr rax, BYTE 48
+            ; cmp eax, 0x8001 ; je >smi
+            // Pointers, bool, null, empty and undefined are not numbers.
+            // NaN (0x8007) decodes like any double.
+            ; test eax, eax ; jz =>miss
+            ; cmp eax, 0x8002 ; jb >decode
+            ; cmp eax, 0x8006 ; jbe =>miss
+            ; decode:
+            ; not r10 ; movq xmm0, r10
+            ; cmp r8b, kind(Float64ArrayObject) ; je >f64
+            ; cmp r8b, kind(Float32ArrayObject) ; je >f32
+            ; cmp r8b, kind(UInt8ClampedArrayObject) ; je =>miss
+            // Modular conversion keeps the low bits of the truncated value.
+            // Out of range and NaN give i64::MIN.
+            ; cvttsd2si r10, xmm0
+            ; mov rax, QWORD i64::MIN ; cmp r10, rax ; je =>miss
+            ; jmp >integer
+            ; smi:
+            ; cmp r8b, kind(Float64ArrayObject) ; je >smi_float
+            ; cmp r8b, kind(Float32ArrayObject) ; je >smi_float
+            ; cmp r8b, kind(UInt8ClampedArrayObject) ; jne >integer
+            ; xor eax, eax
+            ; test r10d, r10d ; cmovs r10d, eax
+            ; mov eax, 255
+            ; cmp r10d, eax ; cmovg r10d, eax
+            ; jmp >store8
+            ; smi_float:
+            ; xorps xmm0, xmm0 ; cvtsi2sd xmm0, r10d
+            ; cmp r8b, kind(Float32ArrayObject) ; je >f32
+            ; f64: ; movsd QWORD [r11+r9*8], xmm0 ; clc ; ret
+            ; f32: ; cvtsd2ss xmm0, xmm0 ; movss DWORD [r11+r9*4], xmm0 ; clc ; ret
+            ; integer:
+            ; cmp r8b, kind(UInt8ArrayObject) ; je >store8
+            ; cmp r8b, kind(Int8ArrayObject) ; je >store8
+            ; cmp r8b, kind(Int32ArrayObject) ; je >store32
+            ; cmp r8b, kind(UInt32ArrayObject) ; je >store32
+            ; cmp r8b, kind(UInt16ArrayObject) ; je >store16
+            ; cmp r8b, kind(Int16ArrayObject) ; je >store16
+            ; =>miss ; stc ; ret
+            ; store8: ; mov BYTE [r11+r9], r10b ; clc ; ret
+            ; store16: ; mov WORD [r11+r9*2], r10w ; clc ; ret
+            ; store32: ; mov DWORD [r11+r9*4], r10d ; clc ; ret);
     }
 
     /// Canonicalize frame slots that may hold a non-canonical double
@@ -3699,6 +3868,10 @@ mod x64 {
             arg1: InlineLoc,
         },
         LoadScope { dest: InlineLoc, index: u32, depth: u32 },
+        /// Scope load of a private name. Misses if the closure belongs to
+        /// another evaluation of the class than the analyzed one, whose name
+        /// has these value bits.
+        LoadPrivateName { dest: InlineLoc, index: u32, depth: u32, bits: u64 },
         /// Global property load through the callee function's
         /// own cache (helper-validated; miss re-executes).
         LoadGlobal { dest: InlineLoc, cache_index: u32 },
@@ -3783,7 +3956,33 @@ mod x64 {
     pub const PLAN_BUILTIN_CHAR_AT: u32 = 29;
     pub const PLAN_BUILTIN_CHAR_AT_NOARG: u32 = 30;
 
+    /// How a site reaches the function its plan expands.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum PlanVia {
+        /// The site calls the function.
+        Direct,
+        /// `f.call(this, ...args)`. Holds the value bits of
+        /// Function.prototype.call.
+        Call(u64),
+        /// `f.apply(this, array)` with a dense array of `len` elements. Holds
+        /// the value bits of Function.prototype.apply.
+        Apply { apply: u64, len: u32 },
+        /// A named property read that finds the function as a getter.
+        Getter,
+    }
+
+    /// Longest array that `f.apply(this, array)` expands.
+    pub const MAX_APPLY_ARGS: usize = 4;
+
+    /// Marks patch keys of a getter plan, whose site also has a guard of its
+    /// own under the plain pc.
+    pub const GETTER_PATCH_KEY: usize = 1 << 56;
+    /// Marks the cache entry of a getter, so that the property read walk of
+    /// the same site cannot take it for a data property.
+    pub const GETTER_IC_KEY: u64 = 1 << 63;
+
     pub struct InlinePlan {
+        pub via: PlanVia,
         /// BytecodeFunction address guard: distinct closures of the
     /// same function (e.g. recreated per outer call) all inline;
     /// scope is loaded from the actual closure at runtime.
@@ -3960,6 +4159,15 @@ mod x64 {
                 return false;
             };
             self.function = function;
+            match &mut self.via {
+                PlanVia::Direct | PlanVia::Getter => {}
+                PlanVia::Call(bits) | PlanVia::Apply { apply: bits, .. } => {
+                    let Some(repaired) = repair_value_bits(*bits, resolve) else {
+                        return false;
+                    };
+                    *bits = repaired;
+                }
+            }
             for name in self
                 .this_prop_names
                 .iter_mut()
@@ -4015,6 +4223,13 @@ mod x64 {
                     | InlineInstr::StringMethod { dest, .. }
                     | InlineInstr::LoadScope { dest, .. }
                     | InlineInstr::LoadGlobal { dest, .. } => loc(dest, resolve),
+                    InlineInstr::LoadPrivateName { dest, bits, .. } => {
+                        match repair_value_bits(*bits, resolve) {
+                            Some(repaired) => *bits = repaired,
+                            None => return false,
+                        }
+                        loc(dest, resolve)
+                    }
                     InlineInstr::SetThis { src, .. }
                     | InlineInstr::StoreScope { src, .. } => loc(src, resolve),
                     InlineInstr::BuiltinCall {
@@ -4391,6 +4606,8 @@ mod x64 {
         // later reads rewrite to the snapshot spill slot
         // (num_locals + 17 + prop; num_locals + 16 holds the
         // receiver for multi-this-prop plans).
+        // Registers holding a private name, with its value bits.
+        let mut private_names: HashMap<isize, u64> = HashMap::new();
         let mut deferred_snapshot = [false; 4];
         let mut arg_prop_names: Vec<u64> = Vec::new();
         let mut uses_scope = false;
@@ -4467,6 +4684,21 @@ mod x64 {
         for (index, (instr, pc)) in raw.iter().enumerate() {
             let op = instr.opcode();
             let reg = |n: usize, write: bool| loc(instr.get_raw_operand_signed(n), write);
+            if jump_target_indices.contains(&index) {
+                private_names.clear();
+            }
+            let private_name = match op {
+                OpCode::GetPrivateProperty => {
+                    private_names.get(&instr.get_raw_operand_signed(2)).copied()
+                }
+                OpCode::SetPrivateProperty => {
+                    private_names.get(&instr.get_raw_operand_signed(1)).copied()
+                }
+                _ => None,
+            };
+            if instr.num_operands() > 0 {
+                private_names.remove(&instr.get_raw_operand_signed(0));
+            }
             if jump_target_indices.contains(&index) {
                 // Facts are path-sensitive; a join may arrive
                 // from a path where they were never proven.
@@ -4569,6 +4801,7 @@ mod x64 {
                     | OpCode::ShiftLeftImm
                     | OpCode::ShiftRightArithmeticImm
                     | OpCode::ShiftRightLogicalImm
+                    | OpCode::ToNumeric
             );
             if miss_capable && seen_side_effect && !proven_miss_free {
                 return None;
@@ -4886,6 +5119,71 @@ mod x64 {
                         });
                     }
                 }
+                OpCode::ToNumeric => instrs.push(InlineInstr::BinImm {
+                    // Returns numbers as they are and misses on the rest.
+                    op: InlineBinOp::Sub,
+                    dest: reg(0, true)?,
+                    l: reg(1, false)?,
+                    imm: 0,
+                }),
+                OpCode::GetPrivateProperty | OpCode::SetPrivateProperty => {
+                    // A private name is unique, so it works like the name of
+                    // an own property behind the same shape guards.
+                    let bits = private_name?;
+                    let is_get = op == OpCode::GetPrivateProperty;
+                    let object = instr.get_raw_operand_signed(if is_get { 1 } else { 0 });
+                    if object == 8 && with_receiver {
+                        let prop = match this_prop_names.iter().position(|&n| n == bits) {
+                            Some(position) => position,
+                            None if this_prop_names.len() < 4 => {
+                                this_prop_names.push(bits);
+                                this_prop_names.len() - 1
+                            }
+                            None => return None,
+                        };
+                        if !is_get {
+                            this_prop_set_mask |= 1 << prop;
+                            deferred_snapshot[prop] |= defer_this_stores;
+                            seen_side_effect |= !defer_this_stores;
+                            instrs.push(InlineInstr::SetThis {
+                                src: reg(2, false)?,
+                                prop: prop as u32,
+                                deferred: defer_this_stores,
+                            });
+                        } else if deferred_snapshot[prop] {
+                            instrs.push(InlineInstr::Mov {
+                                dest: reg(0, true)?,
+                                src: InlineLoc::Spill(num_locals + 17 + prop as u32),
+                            });
+                        } else {
+                            instrs.push(InlineInstr::GetThis {
+                                dest: reg(0, true)?,
+                                prop: prop as u32,
+                            });
+                        }
+                    } else if is_get
+                        && object >= 9
+                        && ((object - 9) as usize) < argc
+                        && !seen_side_effect
+                        && !seen_nonidempotent
+                    {
+                        let prop = match arg_prop_names.iter().position(|&n| n == bits) {
+                            Some(position) => position,
+                            None if arg_prop_names.len() < 4 => {
+                                arg_prop_names.push(bits);
+                                arg_prop_names.len() - 1
+                            }
+                            None => return None,
+                        };
+                        instrs.push(InlineInstr::GetArgProp {
+                            dest: reg(0, true)?,
+                            arg: (object - 9) as u32,
+                            prop: prop as u32,
+                        });
+                    } else {
+                        return None;
+                    }
+                }
                 OpCode::GetNamedProperty | OpCode::SetNamedProperty => {
                     let object = if op == OpCode::GetNamedProperty { 1 } else { 0 };
                     let object_signed = instr.get_raw_operand_signed(object);
@@ -4974,6 +5272,7 @@ mod x64 {
                                                             | InlineInstr::GetArgLength { dest, .. }
                                                             | InlineInstr::StringMethod { dest, .. }
                                                             | InlineInstr::BuiltinCall { dest, .. }
+                                                            | InlineInstr::LoadPrivateName { dest, .. }
                                                             | InlineInstr::LoadScope { dest, .. } => {
                                                                 *dest == target
                                                             }
@@ -5331,7 +5630,26 @@ mod x64 {
                     if let InlineLoc::Spill(slot) = dest {
                         last_scope_load.insert((0, slot), (scope_index, depth));
                     }
-                    instrs.push(InlineInstr::LoadScope { dest, index: scope_index, depth });
+                    let mut scope = closure.scope_ptr();
+                    for _ in 0..depth {
+                        scope = scope.parent_ptr();
+                    }
+                    let value = scope.get_slot(scope_index as usize);
+                    if value.is_symbol() && value.as_symbol().is_private() {
+                        if seen_side_effect || seen_nonidempotent {
+                            return None;
+                        }
+                        let bits = value.as_raw_bits();
+                        private_names.insert(instr.get_raw_operand_signed(0), bits);
+                        instrs.push(InlineInstr::LoadPrivateName {
+                            dest,
+                            index: scope_index,
+                            depth,
+                            bits,
+                        });
+                    } else {
+                        instrs.push(InlineInstr::LoadScope { dest, index: scope_index, depth });
+                    }
                 }
                 OpCode::StoreToScope => {
                     uses_scope = true;
@@ -5931,6 +6249,7 @@ mod x64 {
                 _ => false,
             });
         Some(InlinePlan {
+            via: PlanVia::Direct,
             function: closure.function_ptr().as_ptr().addr(),
             instrs,
             num_spill: num_locals + 21 + if seen_recursive { 3 } else { 0 },
@@ -5990,7 +6309,8 @@ mod x64 {
         if plan.has_recursive_call
             && (!pinned
                 || matches!(dest_off, InlineAddr::Stack(_))
-                || matches!(argv_off, InlineAddr::Stack(_)))
+                || matches!(argv_off, InlineAddr::Stack(_))
+                || matches!(function_off, InlineAddr::Stack(_)))
         {
             // No segment budget/refill contract (stub/fusion
             // drivers exclude recursive plans at recording;
@@ -6135,6 +6455,24 @@ mod x64 {
             ; mov r9, QWORD [rax+32]
             ; mov r10, QWORD function
             ; cmp r9, r10 ; jne =>miss);
+        // A sloppy function sees a primitive receiver converted to an object
+        // and a nullish one replaced, which only the ordinary call does. Plans
+        // with this-props check the shape of an object below.
+        if plan.uses_this
+            && !plan.is_strict
+            && plan.this_prop_names.is_empty()
+            && let Some(receiver_off) = receiver_off
+        {
+            let shape_kind = crate::runtime::HeapItemKind::Shape as i8;
+            match receiver_off {
+                InlineAddr::Frame(off) => dynasm!(ops ; mov r9, QWORD [rcx+off]),
+                InlineAddr::Stack(off) => dynasm!(ops ; mov r9, QWORD [rsp+off]),
+            }
+            dynasm!(ops
+                ; mov r10, r9 ; shr r10, BYTE 48 ; test r10d, r10d ; jnz =>miss
+                ; mov r9, QWORD [r9]
+                ; cmp BYTE [r9+16], shape_kind ; jae =>miss);
+        }
         if plan.uses_scope {
             dynasm!(ops ; mov r11, QWORD [rax+40]);
         }
@@ -6493,6 +6831,7 @@ mod x64 {
                 | InlineInstr::LoadGlobal { dest, .. }
                 | InlineInstr::RecursiveCall { dest, .. }
                 | InlineInstr::CallArg { dest, .. }
+                | InlineInstr::LoadPrivateName { dest, .. }
                 | InlineInstr::LoadScope { dest, .. } => {
                     // Operand facts are read before this in arms
                     // that need them via l_known/r_known snapshots;
@@ -7262,6 +7601,19 @@ mod x64 {
                     dynasm!(ops ; mov rax, QWORD [rax+slot_off]);
                     store_loc!(dest, rax);
                 }
+                InlineInstr::LoadPrivateName { dest, index, depth, bits } => {
+                    let parent_off = crate::runtime::scope::SCOPE_PARENT_OFFSET as i32;
+                    let slot_off = crate::runtime::scope::SCOPE_SLOTS_DATA_OFFSET as i32
+                        + (index * 8) as i32;
+                    dynasm!(ops ; mov rax, r11);
+                    for _ in 0..depth {
+                        dynasm!(ops ; mov rax, QWORD [rax+parent_off]);
+                    }
+                    dynasm!(ops ; mov rax, QWORD [rax+slot_off]
+                        ; mov r9, QWORD bits as i64
+                        ; cmp rax, r9 ; jne =>miss);
+                    store_loc!(dest, rax);
+                }
                 InlineInstr::StoreScope { src, index, depth } => {
                     let parent_off = crate::runtime::scope::SCOPE_PARENT_OFFSET as i32;
                     let slot_off = crate::runtime::scope::SCOPE_SLOTS_DATA_OFFSET as i32
@@ -7655,6 +8007,248 @@ mod x64 {
                 ; mov QWORD [rcx+dest], r9
                 ; jmp rax);
         }
+    }
+
+    /// Bytes an inline plan reserves below its entry RSP. Stack addresses
+    /// passed to `emit_inline_plan` are relative to the RSP after that.
+    fn plan_spill_size(plan: &InlinePlan) -> i32 {
+        ((plan.num_spill * 8 + 15) / 16 * 16) as i32
+    }
+
+    /// Emit the plan of a call site. A miss falls through to the ordinary
+    /// call emission.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_call_site_plan(
+        ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>,
+        plan: &InlinePlan,
+        pc: usize,
+        patch_key: usize,
+        dest: i32,
+        function: i32,
+        receiver: Option<i32>,
+        argv: i32,
+        successor: dynasmrt::DynamicLabel,
+        patch_sites: &mut Vec<(usize, u32, u32, u32, u32, u32)>,
+    ) {
+        let after = ops.new_dynamic_label();
+        // Reflective calls: check the callee, then expand the function that
+        // sits in the receiver slot. The first argument is its receiver.
+        let guard_bits = match plan.via {
+            PlanVia::Direct => None,
+            PlanVia::Call(bits) | PlanVia::Apply { apply: bits, .. } => Some(bits as i64),
+            // Getter plans belong to property reads.
+            PlanVia::Getter => return,
+        };
+        if let Some(bits) = guard_bits {
+            dynasm!(ops
+                ; mov r10, QWORD bits
+                ; cmp QWORD [rcx+function], r10 ; jne =>after);
+        }
+        let frame = InlineAddr::Frame;
+        match (plan.via, receiver) {
+            (PlanVia::Call(_), Some(target)) => emit_inline_plan(
+                ops, plan, pc, patch_key, frame(dest), frame(target), Some(frame(argv)),
+                frame(argv - 8), successor, patch_sites, true, None,
+            ),
+            (PlanVia::Apply { len, .. }, Some(target)) => {
+                // Copy the elements to the stack, where the plan reads them
+                // as arguments. Holes read the prototype chain, so they miss.
+                let array_kind = crate::runtime::HeapItemKind::ArrayObject as i8;
+                let dense_kind = crate::runtime::HeapItemKind::DenseArrayProperties as i8;
+                let empty_bits = Value::empty().as_raw_bits() as i64;
+                let size = (len as i32 * 8 + 15) / 16 * 16;
+                let copied = ops.new_dynamic_label();
+                let release = ops.new_dynamic_label();
+                dynasm!(ops
+                    ; mov rax, QWORD [rcx+argv-8]
+                    ; mov r8, rax ; shr r8, BYTE 48 ; test r8d, r8d ; jnz =>after
+                    ; mov r8, QWORD [rax]
+                    ; cmp BYTE [r8+16], array_kind ; jne =>after
+                    ; mov r10, QWORD [rax+16]
+                    ; mov r8, QWORD [r10]
+                    ; cmp BYTE [r8+16], dense_kind ; jne =>after
+                    ; cmp DWORD [r10+8], len as i32 ; jne =>after
+                    ; mov r9, QWORD empty_bits
+                    ; sub rsp, size);
+                for index in 0..len as i32 {
+                    dynasm!(ops
+                        ; mov rax, QWORD [r10+index*8+24]
+                        ; cmp rax, r9 ; je =>release
+                        ; mov QWORD [rsp+index*8], rax);
+                }
+                emit_inline_plan(
+                    ops, plan, pc, patch_key, frame(dest), frame(target), Some(frame(argv)),
+                    InlineAddr::Stack(plan_spill_size(plan)), copied, patch_sites,
+                    true, None,
+                );
+                dynasm!(ops
+                    ; =>release ; add rsp, size ; jmp =>after
+                    ; =>copied ; add rsp, size ; jmp =>successor);
+            }
+            _ => emit_inline_plan(
+                ops, plan, pc, patch_key, frame(dest), frame(function), receiver.map(frame),
+                frame(argv), successor, patch_sites, true, None,
+            ),
+        }
+        dynasm!(ops ; =>after);
+    }
+
+    /// Emit a getter plan at a named property read. The cache entry gives the
+    /// place of the accessor for the receiver shape, and the getter is read
+    /// from it on every use. A miss falls through to the ordinary read.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_getter_plan(
+        ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>,
+        plan: &InlinePlan,
+        id: u64,
+        pc: usize,
+        patch_key: usize,
+        dest: i32,
+        object: i32,
+        // Register of the private name at a private read.
+        private_name: Option<i32>,
+        successor: dynasmrt::DynamicLabel,
+        patch_sites: &mut Vec<(usize, u32, u32, u32, u32, u32)>,
+    ) {
+        let entry_off = jit_bridge::ic_slot(id, pc) as i32 * 40;
+        let table_off = jit_bridge::ic_table_offset();
+        let key = (GETTER_IC_KEY | (id << 32) | pc as u64) as i64;
+        let true_bits = Value::bool(true).as_raw_bits() as i64;
+        let get_off = std::mem::offset_of!(crate::runtime::accessor::Accessor, get) as i32;
+        let after = ops.new_dynamic_label();
+        let release = ops.new_dynamic_label();
+        dynasm!(ops
+            ; mov rax, QWORD [rcx+object]
+            ; mov r8, rax ; shr r8, BYTE 48 ; test r8d, r8d ; jnz =>after
+            ; mov r8, QWORD [rax]
+            ; mov r9, QWORD [r12+table_off]
+            ; lea r9, [r9+entry_off]
+            ; mov r10, QWORD key
+            ; cmp QWORD [r9], r10 ; jne =>after
+            ; cmp QWORD [r9+8], r8 ; jne =>after
+            ; mov r10, QWORD [r9+24]);
+        if let Some(name) = private_name {
+            dynasm!(ops ; cmp QWORD [rcx+name], r10 ; jne =>after);
+        } else {
+            dynasm!(ops
+                ; test r10, r10 ; jz >own
+                ; mov r11, QWORD true_bits
+                ; cmp QWORD [r10+8], r11 ; jne =>after
+                ; mov rax, QWORD [r9+16]
+                ; own:);
+        }
+        dynasm!(ops
+            ; mov r10d, DWORD [r9+32]
+            ; test r10d, 0x10000 ; jz >inline_slot
+            ; mov rax, QWORD [rax+8]
+            ; inline_slot:
+            ; movzx r10d, r10w
+            ; mov rax, QWORD [rax+r10]
+            ; mov rax, QWORD [rax+get_off]
+            ; test rax, rax ; jz =>after
+            ; sub rsp, 16 ; mov QWORD [rsp], rax);
+        emit_inline_plan(
+            ops,
+            plan,
+            pc,
+            patch_key | GETTER_PATCH_KEY,
+            InlineAddr::Frame(dest),
+            InlineAddr::Stack(plan_spill_size(plan)),
+            Some(InlineAddr::Frame(object)),
+            InlineAddr::Frame(object),
+            release,
+            patch_sites,
+            true,
+            None,
+        );
+        dynasm!(ops
+            ; add rsp, 16 ; jmp =>after
+            ; =>release ; add rsp, 16 ; jmp =>successor
+            ; =>after);
+    }
+
+    /// Emit a private element access: a check of the receiver's shape and the
+    /// private name against the site's cache entries, then the helper that
+    /// fills them. Falls through if the interpreter has to run the bytecode.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_private_op(
+        ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>,
+        op: PrivateOp,
+        id: u64,
+        pc: usize,
+        object: i32,
+        key: i32,
+        value: i32,
+        successor: dynasmrt::DynamicLabel,
+        // Emits a call through the literal pool.
+        call_helper: impl FnOnce(&mut VecAssembler<dynasmrt::x64::X64Relocation>, i64),
+    ) {
+        let base = jit_bridge::ic_slot(id, pc) & !(PRIVATE_WAYS - 1);
+        let table_off = jit_bridge::ic_table_offset();
+        let site_key = ((id << 32) | pc as u64) as i64;
+        let registers = ((object as u32 as u64) | ((key as u32 as u64) << 32)) as i64;
+        let site = ((id << 32) | ((op as u64) << 28) | pc as u64) as i64;
+        let after = ops.new_dynamic_label();
+        dynasm!(ops
+            ; mov rax, QWORD [rcx+object]
+            ; mov r8, rax ; shr r8, BYTE 48 ; test r8d, r8d ; jnz =>after
+            ; mov r8, QWORD [rax]
+            ; mov r11, QWORD [rcx+key]);
+        if op == PrivateOp::In {
+            // The left side of `in` is mostly a string.
+            let symbol_kind = crate::runtime::HeapItemKind::SymbolValue as i8;
+            dynasm!(ops
+                ; mov r9, r11 ; shr r9, BYTE 48 ; test r9d, r9d ; jnz =>after
+                ; mov r9, QWORD [r11]
+                ; cmp BYTE [r9+16], symbol_kind ; jne =>after);
+        }
+        dynasm!(ops
+            ; mov r9, QWORD [r12+table_off]
+            ; mov r10, QWORD site_key);
+        for way in 0..PRIVATE_WAYS {
+            let entry = ((base + way) * 40) as i32;
+            let next = ops.new_dynamic_label();
+            let external = ops.new_dynamic_label();
+            dynasm!(ops
+                ; cmp QWORD [r9+entry], r10 ; jne =>next
+                ; cmp QWORD [r9+entry+8], r8 ; jne =>next
+                ; cmp QWORD [r9+entry+16], r11 ; jne =>next
+                ; mov r9d, DWORD [r9+entry+32]);
+            if op == PrivateOp::In {
+                let false_bits = Value::bool(false).as_raw_bits() as i64;
+                dynasm!(ops
+                    ; mov rax, QWORD false_bits ; or rax, r9
+                    ; mov QWORD [rcx+value], rax
+                    ; jmp =>successor
+                    ; =>next);
+                continue;
+            }
+            dynasm!(ops ; test r9d, 0x10000 ; jnz =>external);
+            for is_external in [false, true] {
+                if is_external {
+                    dynasm!(ops ; =>external
+                        ; movzx r9d, r9w ; mov rax, QWORD [rax+8]);
+                }
+                if op == PrivateOp::Set {
+                    dynasm!(ops ; mov r8, QWORD [rcx+value] ; mov QWORD [rax+r9], r8);
+                } else {
+                    dynasm!(ops ; mov rax, QWORD [rax+r9] ; mov QWORD [rcx+value], rax);
+                }
+                dynasm!(ops ; jmp =>successor);
+            }
+            dynasm!(ops ; =>next);
+        }
+        dynasm!(ops
+            ; mov r14d, edx
+            ; mov rcx, r12
+            ; mov rdx, QWORD registers
+            ; mov r8d, value
+            ; mov r9, QWORD site);
+        call_helper(ops, jit_bridge::object_op::jit_private_op as *const () as i64);
+        dynasm!(ops
+            ; mov rcx, rbx ; mov edx, r14d
+            ; test eax, eax ; jnz =>successor
+            ; =>after);
     }
 
     /// Emit the callback fusion loop driver at a call site.
@@ -8643,6 +9237,7 @@ mod x64 {
         link_short_functions: bool,
         inline_plans: &[(usize, usize, std::rc::Rc<InlinePlan>)],
         fusion_plans: &[(usize, std::rc::Rc<FusionPlan>)],
+        dense_loops: bool,
     ) -> Option<Code> {
         // Environment switches are read once; checking them per
         // compile would tax the startup path they measure.
@@ -8857,7 +9452,7 @@ mod x64 {
             jit_number_binary as *const () as i64,
             jit_bridge::jit_direct_link as *const () as i64,
             jit_bridge::jit_effectful_bytecode as *const () as i64,
-            jit_bridge::jit_set_string_property as *const () as i64,
+            jit_bridge::jit_set_element as *const () as i64,
             jit_bridge::jit_map_set_call as *const () as i64,
             jit_bridge::jit_string_literal_call as *const () as i64,
             jit_bridge::jit_split_join_call as *const () as i64,
@@ -8909,6 +9504,7 @@ mod x64 {
                 u64::from(link_short_functions),
                 codegen as u64,
                 u64::from(regcache_enabled),
+                u64::from(dense_loops),
                 // Generated-code ABI version: 2 = pinned callee-saved
                 // registers (RBX/R12/R13/R14) in helper-tier bodies;
                 // 3 = epoch read preludes (reserved regions);
@@ -8920,8 +9516,10 @@ mod x64 {
                 // 7 = feedback word in BytecodeFunction (bytecode
                 // offset shifted by eight); 8 = chain construct
                 // (96-byte call-table stride, construct flag in
-                // the pushed chain word).
-                8,
+                // the pushed chain word); 9 = typed array subroutines
+                // and builtin operation calls; 10 = helper status 2
+                // (done, but a collection ran).
+                10,
                 exe.0,
                 exe.1,
             ];
@@ -9059,8 +9657,9 @@ mod x64 {
                 op: i32,
                 after: Option<dynasmrt::DynamicLabel>,
                 // Add with a string operand takes the dedicated
-                // concat helper before the numeric slow path.
-                string_add: bool,
+                // concat helper before the numeric slow path. Holds
+                // the exit for a concat that collected.
+                string_add: Option<dynasmrt::DynamicLabel>,
                 // Result feeds the next Add (template chain):
                 // rope instead of short flat copy.
                 string_chain: bool,
@@ -9141,6 +9740,10 @@ mod x64 {
             },
         }
         let mut cold: Vec<ColdBlock> = Vec::new();
+        // Subroutines for typed array elements, emitted once per body when a
+        // dynamic read or store needs them.
+        let mut typed_get: Option<dynasmrt::DynamicLabel> = None;
+        let mut typed_set: Option<dynasmrt::DynamicLabel> = None;
         let trap = ops.new_dynamic_label();
         if nonleaf {
             // Every activation shares this prologue, including return
@@ -9573,7 +10176,8 @@ mod x64 {
                     && elem_sites.is_empty()
                 {
                     None
-                } else if !length_sites.is_empty()
+                } else if dense_loops
+                    && !length_sites.is_empty()
                     && !elem_sites.is_empty()
                     && length_sites
                         .iter()
@@ -10516,6 +11120,15 @@ mod x64 {
         // (getter) could mutate other properties; any helper,
         // store, or call clears it.
         let mut cse_reads: std::collections::HashMap<(i32, usize), i32> = Default::default();
+        let getter_plans = |pc: usize| {
+            inline_plans.iter().filter(move |(plan_pc, _, plan)| {
+                *plan_pc == pc
+                    && plan.via == PlanVia::Getter
+                    && tier.is_none()
+                    && !collect_stats
+                    && id < 0xff_ffff
+            })
+        };
         // Slots proven to hold a double encoding (or canonical
         // NaN), possibly non-canonical; and slots currently holding
         // a delayed-canonicalization result in emission order.
@@ -10739,6 +11352,15 @@ mod x64 {
                 None
             };
             let miss_target = numeric_miss.unwrap_or(fallback);
+            // Exit after a helper that finished this instruction but
+            // collected (status 2, see jit_bridge::jit_done_status).
+            // Created by the paths that call such a helper.
+            let mut collected: Option<dynasmrt::DynamicLabel> = None;
+            macro_rules! collected {
+                () => {
+                    *collected.get_or_insert_with(|| ops.new_dynamic_label())
+                };
+            }
             // Delayed-canonicalization escape points: anything that
             // can run a helper/JS, store to the heap, compare for
             // equality, or leave the segment sees canonical slots.
@@ -11218,6 +11840,16 @@ mod x64 {
                         }
                     } else if instr.opcode() == OpCode::GetNamedProperty {
                         let object = reg(1)?;
+                        if let Some((_, successor_pc, _)) = instructions.get(index + 1)
+                            && let Some(successor) = labels.get(successor_pc)
+                        {
+                            for (_, patch_key, plan) in getter_plans(pc) {
+                                emit_getter_plan(
+                                    &mut ops, plan, id, pc, *patch_key, dest, object, None,
+                                    *successor, &mut patch_sites,
+                                );
+                            }
+                        }
                         let cache_index = instr.get_raw_operand_unsigned(3);
                         let helper = read_helper as *const () as i64;
                         let read_miss = ops.new_dynamic_label();
@@ -11421,6 +12053,7 @@ mod x64 {
                                     ; add r9, BYTE 40 ; jmp =>prim_check
                                     ; =>prim_helper);
                             }
+                            let collected = collected!();
                             dynasm!(ops ; mov r14d, edx
                                 ; mov rcx, r12 ; mov edx, dest ; mov r8d, object
                                 ; mov r9, QWORD packed
@@ -11439,6 +12072,7 @@ mod x64 {
                                 ; test eax, eax ; jz =>read_miss_restore
                                 ; =>done_restore
                                 ; mov rcx, rbx ; mov edx, r14d
+                                ; cmp eax, BYTE 1 ; ja =>collected
                                 ; jmp =>done
                                 ; =>read_miss_restore
                                 ; mov rcx, rbx ; mov edx, r14d
@@ -11658,13 +12292,15 @@ mod x64 {
                         let slice_parent_off =
                             crate::runtime::string_value::SLICED_PARENT_OFFSET as i32;
                         let units_off = jit_bridge::string_units_offset();
+                        let not_array = ops.new_dynamic_label();
+                        let typed = *typed_get.get_or_insert_with(|| ops.new_dynamic_label());
                         dynasm!(ops
                             ; mov rax, QWORD [rcx+object]
                             ; mov r8, rax ; shr r8, BYTE 48
                             ; test r8d, r8d ; jnz =>slow
                             ; mov r8, QWORD [rax]
                             ; cmp BYTE [r8+16], string_kind ; je =>string_path
-                            ; cmp BYTE [r8+16], array_kind ; jne =>slow
+                            ; cmp BYTE [r8+16], array_kind ; jne =>not_array
                             ; mov r9, QWORD [rcx+key]
                             ; mov r11, r9 ; shr r11, BYTE 48
                             ; cmp r11d, smi_tag ; jne =>slow
@@ -11677,6 +12313,10 @@ mod x64 {
                             ; mov rax, QWORD [r10+r9*8+24]
                             ; mov r11, QWORD empty_bits
                             ; cmp rax, r11 ; je =>slow
+                            ; mov QWORD [rcx+dest], rax ; jmp =>done
+                            ; =>not_array
+                            ; mov r9, QWORD [rcx+key]
+                            ; call =>typed ; jc =>slow
                             ; mov QWORD [rcx+dest], rax ; jmp =>done
                             ; =>string_path
                             ; mov r9, QWORD [rcx+key]
@@ -11720,9 +12360,10 @@ mod x64 {
                             ; mov r8d, object ; mov r9d, key
                             );
                             call_helper!(helper);
+                            let collected = collected!();
                             dynasm!(ops
                             ; mov rcx, rbx ; mov edx, r14d
-                            ; test eax, eax ; jz =>read_miss
+                            ; cmp eax, BYTE 1 ; jb =>read_miss ; ja =>collected
                             ; =>done);
                         // Helper miss (getter, proto accessor, coercion,
                         // ...): execute the single bytecode via the
@@ -11812,6 +12453,10 @@ mod x64 {
                         }
                         if codegen != Codegen::C {
                             dynasm!(ops ; jz =>read_miss);
+                        }
+                        if instr.opcode() == OpCode::GetProperty {
+                            let collected = collected!();
+                            dynasm!(ops ; cmp eax, BYTE 1 ; ja =>collected);
                         }
                         cold.push(ColdBlock::Packed { label: read_miss, kind: 4, pc, refund: 0 });
                     }
@@ -12051,27 +12696,81 @@ mod x64 {
                             if *plan_pc != pc {
                                 continue;
                             }
-                            emit_inline_plan(
+                            emit_call_site_plan(
                                 &mut ops,
                                 plan,
                                 pc,
                                 *patch_key,
-                                InlineAddr::Frame(reg(0)?),
-                                InlineAddr::Frame(reg(1)?),
-                                if with_receiver {
-                                    Some(InlineAddr::Frame(reg(2)?))
-                                } else {
-                                    None
-                                },
-                                InlineAddr::Frame(
-                                    reg(if with_receiver { 3 } else { 2 })?,
-                                ),
+                                reg(0)?,
+                                reg(1)?,
+                                if with_receiver { Some(reg(2)?) } else { None },
+                                reg(if with_receiver { 3 } else { 2 })?,
                                 *successor,
                                 &mut patch_sites,
-                                true,
-                                None,
                             );
                         }
+                    }
+                    let private_op = match instr.opcode() {
+                        OpCode::GetPrivateProperty => {
+                            Some((PrivateOp::Get, reg(1)?, reg(2)?, reg(0)?))
+                        }
+                        OpCode::SetPrivateProperty => {
+                            Some((PrivateOp::Set, reg(0)?, reg(1)?, reg(2)?))
+                        }
+                        OpCode::In => Some((PrivateOp::In, reg(1)?, reg(2)?, reg(0)?)),
+                        _ => None,
+                    };
+                    if let Some((op, object, key, value)) = private_op
+                        && tier.is_none()
+                        && !collect_stats
+                        && id < 0xff_ffff
+                        && pc < (1 << 28)
+                        && let Some((_, successor_pc, _)) = instructions.get(index + 1)
+                        && let Some(successor) = labels.get(successor_pc)
+                    {
+                        if op == PrivateOp::Get {
+                            for (_, patch_key, plan) in getter_plans(pc) {
+                                emit_getter_plan(
+                                    &mut ops, plan, id, pc, *patch_key, value, object,
+                                    Some(key), *successor, &mut patch_sites,
+                                );
+                            }
+                        }
+                        emit_private_op(
+                            &mut ops, op, id, pc, object, key, value, *successor,
+                            |ops, addr| {
+                                let index = match pool.iter().position(|&entry| entry == addr) {
+                                    Some(index) => index,
+                                    None => {
+                                        pool.push(addr);
+                                        pool.len() - 1
+                                    }
+                                };
+                                pool_patches.push((ops.offset().0 + 2, index));
+                                ops.extend([0xff, 0x15, 0, 0, 0, 0]);
+                            },
+                        );
+                    }
+                    if instr.opcode() == OpCode::InstanceOf
+                        && tier.is_none()
+                        && !collect_stats
+                        && id < 0xff_ffff
+                        && let Some((_, successor_pc, _)) = instructions.get(index + 1)
+                        && let Some(successor) = labels.get(successor_pc)
+                    {
+                        let (dest, object, constructor) = (reg(0)?, reg(1)?, reg(2)?);
+                        let registers =
+                            ((object as u32 as u64) | ((constructor as u32 as u64) << 32)) as i64;
+                        let site = ((id << 32) | pc as u64) as i64;
+                        let helper = jit_bridge::object_op::jit_instance_of as *const () as i64;
+                        dynasm!(ops
+                            ; mov r14d, edx
+                            ; mov rcx, r12 ; mov edx, dest
+                            ; mov r8, QWORD registers ; mov r9, QWORD site);
+                        call_helper!(helper);
+                        dynasm!(ops
+                            ; mov rcx, rbx ; mov edx, r14d
+                            ; test eax, eax ; jnz =>*successor);
                     }
                     if instr.opcode() == OpCode::IteratorNext
                         && tier.is_none()
@@ -12168,9 +12867,11 @@ mod x64 {
                             ; mov r9, QWORD site
                             );
                             call_helper!(helper);
+                            let collected = collected!();
                             dynasm!(ops
                             ; mov rcx, rbx ; mov edx, r14d
-                            ; test eax, eax ; jnz =>labels[&successor_pc]);
+                            ; cmp eax, BYTE 1
+                            ; je =>labels[&successor_pc] ; ja =>collected);
                     }
                     if instr.opcode() == OpCode::CallWithReceiver
                         && matches!(instr.get_raw_operand_unsigned(4), 0 | 1 | 2)
@@ -12204,6 +12905,8 @@ mod x64 {
                         let regexp_path = ops.new_dynamic_label();
                         let number_path = ops.new_dynamic_label();
                         let array_path = ops.new_dynamic_label();
+                        let builtin_op_path = ops.new_dynamic_label();
+                        let collected = collected!();
                         let pop_empty = ops.new_dynamic_label();
                         let slot = jit_bridge::ic_slot(id, pc) as i32;
                         let entry_off = slot * 40;
@@ -12245,11 +12948,14 @@ mod x64 {
                             ; test DWORD [r9+32], 0x40000000 ; jnz =>number_path
                             ; test DWORD [r9+32], 0x1000000 ; jnz =>array_path);
                         if instr.get_raw_operand_unsigned(4) != 1 {
-                            dynasm!(ops ; jmp =>slow);
+                            dynasm!(ops
+                                ; test DWORD [r9+32], 0x800000 ; jnz =>builtin_op_path
+                                ; jmp =>slow);
                         }
                         dynasm!(ops
                             ; test DWORD [r9+32], 0x2000000 ; jnz =>math_path
                             ; test DWORD [r9+32], 0x100000 ; jnz =>char_path
+                            ; test DWORD [r9+32], 0x800000 ; jnz =>builtin_op_path
                             ; jmp =>slow
                             ; =>array_path
                             ; mov rax, QWORD [rcx+function]
@@ -12419,8 +13125,9 @@ mod x64 {
                         call_helper!(mapset_helper);
                         dynasm!(ops
                             ; mov rcx, rbx ; mov edx, r14d
-                            ; test eax, eax ; jz =>slow
-                            ; jmp =>labels[&successor_pc]
+                            ; cmp eax, BYTE 1
+                            ; je =>labels[&successor_pc] ; ja =>collected
+                            ; jmp =>slow
                             ; =>literal_path
                             ; mov rax, QWORD [rcx+function]
                             ; cmp QWORD [r9+16], rax ; jne =>slow
@@ -12435,8 +13142,9 @@ mod x64 {
                         call_helper!(literal_helper);
                         dynasm!(ops
                             ; mov rcx, rbx ; mov edx, r14d
-                            ; test eax, eax ; jz =>slow
-                            ; jmp =>labels[&successor_pc]
+                            ; cmp eax, BYTE 1
+                            ; je =>labels[&successor_pc] ; ja =>collected
+                            ; jmp =>slow
                             ; =>splitjoin_path
                             ; mov rax, QWORD [rcx+function]
                             ; cmp QWORD [r9+16], rax ; jne =>slow
@@ -12451,8 +13159,9 @@ mod x64 {
                         call_helper!(splitjoin_helper);
                         dynasm!(ops
                             ; mov rcx, rbx ; mov edx, r14d
-                            ; test eax, eax ; jz =>slow
-                            ; jmp =>labels[&successor_pc]
+                            ; cmp eax, BYTE 1
+                            ; je =>labels[&successor_pc] ; ja =>collected
+                            ; jmp =>slow
                             ; =>regexp_path
                             ; mov rax, QWORD [rcx+function]
                             ; cmp QWORD [r9+16], rax ; jne =>slow
@@ -12467,8 +13176,9 @@ mod x64 {
                         call_helper!(regexp_helper);
                         dynasm!(ops
                             ; mov rcx, rbx ; mov edx, r14d
-                            ; test eax, eax ; jz =>slow
-                            ; jmp =>labels[&successor_pc]
+                            ; cmp eax, BYTE 1
+                            ; je =>labels[&successor_pc] ; ja =>collected
+                            ; jmp =>slow
                             ; =>number_path
                             ; mov rax, QWORD [rcx+function]
                             ; cmp QWORD [r9+16], rax ; jne =>slow
@@ -12483,8 +13193,27 @@ mod x64 {
                         call_helper!(number_helper);
                         dynasm!(ops
                             ; mov rcx, rbx ; mov edx, r14d
-                            ; test eax, eax ; jz =>slow
-                            ; jmp =>labels[&successor_pc]
+                            ; cmp eax, BYTE 1
+                            ; je =>labels[&successor_pc] ; ja =>collected
+                            ; jmp =>slow
+                            // Math, String and Array operations (bit 23,
+                            // operation and argument count in guard).
+                            ; =>builtin_op_path
+                            ; mov rax, QWORD [rcx+function]
+                            ; cmp QWORD [r9+16], rax ; jne =>slow
+                            ; mov r14d, edx
+                            ; mov r8, QWORD [r9+24] ; shl r8, BYTE 32
+                            ; mov eax, argv ; or r8, rax
+                            ; mov edx, receiver ; shl rdx, BYTE 32
+                            ; mov eax, dest ; or rdx, rax
+                            ; mov rcx, r12);
+                        let builtin_op_helper =
+                            jit_bridge::jit_builtin_op_call as *const () as i64;
+                        call_helper!(builtin_op_helper);
+                        dynasm!(ops
+                            ; mov rcx, rbx ; mov edx, r14d
+                            ; cmp eax, BYTE 1
+                            ; je =>labels[&successor_pc] ; ja =>collected
                             ; =>slow);
                     }
                     if instr.opcode() == OpCode::Call
@@ -12524,10 +13253,11 @@ mod x64 {
                         let number_helper =
                             jit_bridge::jit_number_call as *const () as i64;
                         call_helper!(number_helper);
+                        let collected = collected!();
                         dynasm!(ops
                             ; mov rcx, rbx ; mov edx, r14d
-                            ; test eax, eax ; jz =>slow
-                            ; jmp =>labels[&successor_pc]
+                            ; cmp eax, BYTE 1
+                            ; je =>labels[&successor_pc] ; ja =>collected
                             ; =>slow);
                     }
                     if instr.opcode() == OpCode::ToString
@@ -12562,9 +13292,11 @@ mod x64 {
                             );
                         let helper = jit_bridge::jit_to_string_fast as *const () as i64;
                         call_helper!(helper);
+                        let collected = collected!();
                         dynasm!(ops
                             ; mov rcx, rbx ; mov edx, r14d
-                            ; test eax, eax ; jnz =>labels[&successor_pc]
+                            ; cmp eax, BYTE 1
+                            ; je =>labels[&successor_pc] ; ja =>collected
                             ; =>slow);
                     }
                     if instr.opcode() == OpCode::ToObject
@@ -12985,12 +13717,21 @@ mod x64 {
                         crate::runtime::HeapItemKind::DenseArrayProperties as i8;
                     let empty_bits = Value::empty().as_raw_bits() as i64;
                     let is_append = instr.opcode() == OpCode::SetArrayProperty;
+                    // Stats mode keeps counting typed array stores as
+                    // effectful helper calls.
+                    let typed_store = (!is_append && !collect_stats).then(|| {
+                        (
+                            ops.new_dynamic_label(),
+                            *typed_set.get_or_insert_with(|| ops.new_dynamic_label()),
+                        )
+                    });
+                    let not_array = typed_store.map_or(miss_save, |(label, _)| label);
                     dynasm!(ops
                         ; mov rax, QWORD [rcx+object]
                         ; mov r8, rax ; shr r8, BYTE 48
                         ; test r8d, r8d ; jnz =>miss_save
                         ; mov r8, QWORD [rax]
-                        ; cmp BYTE [r8+16], array_kind ; jne =>miss_save
+                        ; cmp BYTE [r8+16], array_kind ; jne =>not_array
                         ; mov r9, QWORD [rcx+key]
                         ; mov r11, r9 ; shr r11, BYTE 48
                         ; cmp r11d, smi_tag ; jne =>miss_save
@@ -13055,6 +13796,13 @@ mod x64 {
                             ; mov QWORD [r10+r9*8+24], rax
                             ; jmp =>labels[&successor_pc]);
                     }
+                    if let Some((label, typed)) = typed_store {
+                        dynasm!(ops
+                            ; =>label
+                            ; mov r9, QWORD [rcx+key]
+                            ; mov r10, QWORD [rcx+value]
+                            ; call =>typed ; jnc =>labels[&successor_pc]);
+                    }
                     dynasm!(ops
                         ; =>miss_save
                         ; mov r14d, edx);
@@ -13062,15 +13810,17 @@ mod x64 {
                         // String-key own-existing store fast path
                         // before the generic effectful helper.
                         let set_helper =
-                            jit_bridge::jit_set_string_property as *const () as i64;
+                            jit_bridge::jit_set_element as *const () as i64;
                         dynasm!(ops
                             ; mov rcx, r12 ; mov edx, object
                             ; mov r8d, key ; mov r9d, value
                             );
                             call_helper!(set_helper);
+                            let collected = collected!();
                             dynasm!(ops
                             ; mov rcx, rbx ; mov edx, r14d
-                            ; test eax, eax ; jnz =>labels[&successor_pc]);
+                            ; cmp eax, BYTE 1
+                            ; je =>labels[&successor_pc] ; ja =>collected);
                     }
                     dynasm!(ops ; jmp =>miss);
                     cold.push(ColdBlock::StoreMiss {
@@ -14516,7 +15266,7 @@ mod x64 {
                     fallback: miss_target,
                     dest: reg(0)?,
                     lhs: reg(1)?,
-                    string_add: op == 3 && numeric_miss.is_some(),
+                    string_add: (op == 3 && !immediate && numeric_miss.is_some()).then(|| collected!()),
                     string_chain: op == 3
                         && instructions.get(index + 1).is_some_and(
                             |(next, _, _)| {
@@ -14558,6 +15308,8 @@ mod x64 {
                             })
                         });
                     if !hoist_length
+                        // A getter runs on every read.
+                        && getter_plans(pc).next().is_none()
                         && let (Some(dest), Some(object)) = (reg(0), reg(1))
                         && dest != object
                     {
@@ -14993,6 +15745,12 @@ mod x64 {
                     }
                 }
             }
+            if let Some(label) = collected {
+                // The instruction is done, so leave between instructions
+                // like a budget exit does.
+                let successor_pc = instructions[index + 1].1;
+                cold.push(ColdBlock::Packed { label, kind: 2, pc: successor_pc, refund });
+            }
             cold.push(ColdBlock::Packed { label: fallback, kind: 1, pc, refund });
             if route == Route::Vm {
                 cold.push(ColdBlock::Packed { label: unsupported, kind: 3, pc, refund });
@@ -15006,6 +15764,12 @@ mod x64 {
         // The final instruction cannot fall through, as checked above. Trap if
         // this invariant is ever broken instead of retrying a completed opcode.
         dynasm!(ops ; =>trap ; ud2);
+        if let Some(entry) = typed_get {
+            emit_typed_array_get(&mut ops, entry);
+        }
+        if let Some(entry) = typed_set {
+            emit_typed_array_set(&mut ops, entry);
+        }
         // Shared exit stubs per kind: each cold block loads only
         // its pc into EAX and jumps here to add the kind bits,
         // instead of materializing a 64-bit packed immediate.
@@ -15061,7 +15825,9 @@ mod x64 {
                 }
                 ColdBlock::Numeric { label, fallback, dest, lhs, rhs, op, after, string_add, string_chain } => {
                     dynasm!(ops ; =>label);
-                    if string_add && let Err(rhs_slot) = rhs {
+                    if let Some(collected) = string_add
+                        && let Err(rhs_slot) = rhs
+                    {
                         // String concatenation (template chains,
                         // `s += ...`): the SMI stencil already
                         // missed, so this check costs numeric code
@@ -15261,7 +16027,7 @@ mod x64 {
                         call_helper!(helper);
                         dynasm!(ops
                             ; mov rcx, rbx ; mov edx, r14d
-                            ; test eax, eax ; jz =>numeric_path);
+                            ; cmp eax, BYTE 1 ; jb =>numeric_path ; ja =>collected);
                         match after {
                             Some(after) => dynasm!(ops ; jmp =>after),
                             None => dynasm!(ops ; jmp =>trap),
@@ -15642,6 +16408,9 @@ mod x64 {
                 code.patch_sites = patch_sites;
                 code.epoch_sites = epoch_sites;
                 code.has_plans = !inline_plans.is_empty() || !fusion_plans.is_empty();
+                code.dense_loop = loop_cache.as_ref().and_then(|cache| {
+                    cache.dense.as_ref().map(|dense| (cache.head_pc, dense.object))
+                });
                 code
             });
         if result.is_some() {
@@ -15785,6 +16554,7 @@ mod x64 {
             patch_sites: Vec::new(),
             epoch_sites: Vec::new(),
             has_plans: false,
+            dense_loop: None,
         })
     }
 
@@ -16648,6 +17418,8 @@ mod x64 {
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) use x64::{
+    BAIL, MATCH, RegExpCode, RegExpContext, RegExpEntry, compile_regexp,
+    GETTER_IC_KEY, GETTER_PATCH_KEY, MAX_APPLY_ARGS, PlanVia,
     Code, EpochVariant, FusionMethod, FusionPlan, InlineInstr, InlinePlan,
     PLAN_BUILTIN_CHAR_AT, PLAN_BUILTIN_CHAR_AT_NOARG, PLAN_BUILTIN_CHAR_CODE_AT,
     PLAN_BUILTIN_DELETE, PLAN_BUILTIN_HAS, PLAN_BUILTIN_JOIN, PLAN_BUILTIN_JOIN_NOARG,

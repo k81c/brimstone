@@ -1251,7 +1251,7 @@ fn match_lexer_stream(
 }
 
 pub fn run_matcher(
-    cx: Context,
+    mut cx: Context,
     regexp: Handle<CompiledRegExp>,
     target_string: Handle<StringValue>,
     start_index: u32,
@@ -1270,6 +1270,10 @@ pub fn run_matcher(
     let regexp = *regexp;
     let start = offset as usize;
     let end = start + len as usize;
+
+    if let Some(result) = cx.vm().try_native_regexp(regexp, flat_string, start_index, search) {
+        return Ok(result);
+    }
 
     let result = match flat_string.width() {
         StringWidth::OneByte => {

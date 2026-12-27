@@ -4,9 +4,26 @@
 use super::*;
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+mod builtin_op;
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 mod direct_link;
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) mod object_op;
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(super) mod regexp_native;
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) mod typed_array;
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) use self::builtin_op::jit_builtin_op_call;
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+use self::builtin_op::{jit_try_builtin_op, op_index};
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(in crate::runtime::bytecode) use direct_link::jit_direct_link;
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+use super::super::jit::PlanVia;
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+use crate::runtime::intrinsics::rust_runtime::RuntimeFunction;
 
 /// Handle scope for one generated-code helper invocation.
 ///
@@ -54,6 +71,30 @@ impl Drop for JitHelperHandleScope {
             scope.exit();
         }
     }
+}
+
+/// Status of a helper that finished an operation which may have allocated:
+/// 1 when done, 2 when done but a collection cleared the code cache since
+/// `epoch` was read. The running body is orphaned then. Its patched shape and
+/// global property addresses are never updated again and point into the old
+/// semispace, so generated code must leave at the next instruction.
+/// A helper that returns 0 needs no check: every such path ends in an exit or
+/// in an effectful helper, which compares the epoch of the whole segment.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+#[inline(always)]
+fn jit_done_status(vm: &VM, epoch: u64) -> u32 {
+    if current_epoch(vm) == epoch { 1 } else { 2 }
+}
+
+/// Read the code epoch for a comparison across an allocation or a call.
+/// The collector reaches the VM through the context and bumps the epoch while
+/// the helper holds `&mut VM`. The compiler may assume that no such write
+/// happens and fold a plain before/after comparison to "unchanged" (it did in
+/// `jit_try_iterator_next`), so both reads must be volatile.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+#[inline(always)]
+fn current_epoch(vm: &VM) -> u64 {
+    unsafe { std::ptr::read_volatile(&raw const vm.jit.code_epoch) }
 }
 
 /// Slot of a GetNamedProperty site in the JIT inline-cache table.
@@ -491,8 +532,10 @@ fn seed_ic_from_caches(
 /// would exit to the interpreter forever. This helper derives the
 /// own data-property location directly from the receiver shape,
 /// fills the eight-way JIT inline cache, and serves the value.
-/// No allocation and no JS entry; anything else returns 0 and the
-/// interpreter executes the original instruction.
+/// No JS entry; anything else returns 0 and the interpreter
+/// executes the original instruction. Only the primitive receiver
+/// path allocates (its validity guard), and it returns 2 if that
+/// collected (see jit_done_status).
 /// site = pc | code_id << 20; slots = dest | object << 32 (i32s);
 /// name_bits is the property-key constant value.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -538,6 +581,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_get_named_property
             return 0;
         }
         let location = ObjectValue::cached_location(def.location);
+        let epoch = current_epoch(vm);
         let Ok(guard) = prototype.request_own_validity_guard(cx) else {
             return 0;
         };
@@ -568,7 +612,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_get_named_property
             Some((shape.as_ptr().addr(), shape.validity_epoch())),
         );
         unsafe { *(fp.offset(dest as isize) as *mut Value) = value };
-        return 1;
+        return jit_done_status(vm, epoch);
     }
     let receiver = receiver.as_object();
     let shape = receiver.shape_ptr();
@@ -1062,6 +1106,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_to_string_fast(
     super::super::p1::helper(12);
     let vm = unsafe { &mut *vm };
     let _scope = JitHelperHandleScope::new(vm.cx(), std::ptr::null_mut());
+    let epoch = current_epoch(vm);
     let fp = vm.fp().cast::<u8>();
     let value = unsafe { *(fp.offset(source as isize) as *const Value) };
     let Some(result) = jit_primitive_to_string_value(vm, value) else {
@@ -1070,7 +1115,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_to_string_fast(
     // Allocation may have moved the frame; re-read fp before writing.
     let fp = vm.fp().cast::<u8>();
     unsafe { *(fp.offset(dest as isize) as *mut Value) = result };
-    1
+    jit_done_status(vm, epoch)
 }
 
 /// Short one-byte concatenation built directly as a flat string
@@ -1198,6 +1243,7 @@ unsafe fn jit_string_add_inner(
     let vm = unsafe { &mut *vm };
     let cx = vm.cx();
     let _scope = JitHelperHandleScope::new(cx, std::ptr::null_mut());
+    let epoch = current_epoch(vm);
     let fp = vm.fp().cast::<u8>();
     let left = unsafe { *(fp.offset(lhs as isize) as *const Value) };
     let right = unsafe { *(fp.offset(rhs as isize) as *const Value) };
@@ -1240,7 +1286,7 @@ unsafe fn jit_string_add_inner(
     if !prefer_rope {
         jit_maybe_reserve_alloc_region(vm);
     }
-    1
+    jit_done_status(vm, epoch)
 }
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -1289,6 +1335,77 @@ unsafe extern "win64" fn jit_load_global(vm: *mut VM, dest: i32, packed: u64, _:
         }
     }
     0
+}
+
+/// Record a getter found by a named read as an inline candidate, and cache
+/// where its accessor lives for the generated guard. The read itself still
+/// goes to the interpreter.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn record_getter(
+    vm: &mut VM,
+    packed: u64,
+    receiver: Value,
+    getter: HeapPtr<ObjectValue>,
+    entry: Option<GetNamedPropertyCache>,
+) {
+    let code_id = packed >> 40;
+    let pc = (packed >> 20) & 0xf_ffff;
+    let (shape, proto, guard, location) = match entry {
+        Some(GetNamedPropertyCache::Own { shape, location, is_accessor: true }) => {
+            (shape, 0, 0, location)
+        }
+        Some(GetNamedPropertyCache::Proto {
+            shape, guard, proto, location, is_accessor: true
+        }) => (shape, proto.as_ptr().addr(), guard.inner_ptr(), location),
+        _ => return,
+    };
+    let location = match location {
+        CachedPropertyLocation::Inline { byte_offset } => u32::from(byte_offset),
+        CachedPropertyLocation::External { byte_offset } => u32::from(byte_offset) | (1 << 16),
+    };
+    record_getter_at(vm, code_id, pc, receiver, getter, shape, proto, guard, location);
+}
+
+/// `guard` is the validity guard of the prototype chain, or the private name
+/// at a private read.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+#[allow(clippy::too_many_arguments)]
+fn record_getter_at(
+    vm: &mut VM,
+    code_id: u64,
+    pc: u64,
+    receiver: Value,
+    getter: HeapPtr<ObjectValue>,
+    shape: HeapPtr<Shape>,
+    proto: usize,
+    guard: usize,
+    location: u32,
+) {
+    if code_id == 0xff_ffff || vm.cx().options.jit_read_tier.is_some() || !receiver.is_object() {
+        return;
+    }
+    let Some(getter) = getter
+        .as_opt::<ClosureObject>()
+        .filter(|getter| getter.function_ptr().runtime_function_id().is_none())
+    else {
+        return;
+    };
+    record_inline_target(vm, pc as u32, code_id, getter, Some(receiver), &[], PlanVia::Getter);
+    // Only a site with a plan reads the entry.
+    let base = vm.stack_frame().closure().function_ptr().bytecode().as_ptr().addr();
+    if vm.jit.inline_sites.get(&(base, pc as usize)).is_some_and(|site| {
+        site.entries.iter().any(|entry| entry.plan.is_some())
+    }) {
+        let slot = super::jit_state::ic_slot(code_id, pc as usize);
+        vm.jit.ic_table[slot] = super::jit_state::IcEntry {
+            key: super::super::jit::GETTER_IC_KEY | (code_id << 32) | pc,
+            shape: shape.as_ptr().addr(),
+            proto,
+            guard,
+            location,
+            _pad: 0,
+        };
+    }
 }
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -1409,6 +1526,14 @@ unsafe extern "win64" fn jit_get_named_property<
                 }
             }
             Some(value)
+        } else if !STATS
+            && let Some((GetNamedPropertyCacheResult::Accessor(getter), entry)) = result
+        {
+            let length = typed_array::try_length_getter(receiver, getter);
+            if length.is_none() {
+                record_getter(vm, packed, receiver, getter, entry);
+            }
+            length
         } else {
             None
         }
@@ -1526,17 +1651,25 @@ unsafe extern "win64" fn jit_get_index_or_string<const STATS: bool, const STRING
         return 0;
     }
     if !key_value.is_string() {
+        if !STATS
+            && state.jit.read_tier.is_none()
+            && let Some(value) = typed_array::try_get_element(receiver, key_value)
+        {
+            unsafe { *(fp.offset(dest as isize) as *mut Value) = value };
+            return 1;
+        }
         return unsafe { jit_get_dense_index::<STATS>(vm, dest, object, key) };
     }
     // Interning inside the chain walk allocates and creates handles;
     // the returned raw value is written to the dest slot immediately.
+    let epoch = current_epoch(state);
     let value = {
         let _scope = JitHelperHandleScope::new(state.cx(), std::ptr::null_mut());
         try_get_string_property_chain::<STATS>(state, receiver, key_value.as_string())
     };
     if let Some(value) = value {
         unsafe { *(fp.offset(dest as isize) as *mut Value) = value };
-        1
+        jit_done_status(state, epoch)
     } else {
         if STATS {
             state.jit.backoff_stats.native_string_own_misses += 1;
@@ -1641,7 +1774,7 @@ fn strkey_cached_location(bits: u32) -> CachedPropertyLocation {
 /// anything exotic return 0 before any side effect and take the
 /// generic path, which also handles strict-mode errors.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_set_string_property(
+pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_set_element(
     vm: *mut VM,
     object: i32,
     key: i32,
@@ -1653,8 +1786,12 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_set_string_propert
     let fp = state.fp() as *mut u8;
     let receiver = unsafe { *(fp.offset(object as isize) as *const Value) };
     let key_value = unsafe { *(fp.offset(key as isize) as *const Value) };
-    if !receiver.is_object() || !key_value.is_string() {
+    if !receiver.is_object() {
         return 0;
+    }
+    if !key_value.is_string() {
+        let value = unsafe { *(fp.offset(value as isize) as *const Value) };
+        return u32::from(typed_array::try_set_element(receiver, key_value, value));
     }
     let string = key_value.as_string();
     if !string.is_flat() {
@@ -1686,6 +1823,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_set_string_propert
     // never interned and the cache could never fill. Interning
     // may allocate/GC, so re-read receiver and value from frame
     // slots afterwards (moving GC updates the slots in place).
+    let epoch = current_epoch(state);
     let name = match crate::runtime::interned_strings::InternedStrings::get(state.cx(), flat) {
         Ok(name) => name,
         Err(_) => return 0,
@@ -1703,7 +1841,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_set_string_propert
     let value = unsafe { *(fp.offset(value_slot as isize) as *const Value) };
     let key = PropertyKey::from_raw_value(name.as_string().into());
     let Some(def) = shape.lookup_own_property(key) else {
-        return strkey_transition_fill(state, receiver, shape, name, key, object, value_slot);
+        return strkey_transition_fill(state, receiver, shape, name, key, object, value_slot, epoch);
     };
     if def.attributes.is_accessor() || !def.attributes.is_writable() {
         return 0;
@@ -1717,7 +1855,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_set_string_propert
         strkey_location_bits(location),
         true,
     );
-    1
+    jit_done_status(state, epoch)
 }
 
 /// Perform a cached transition store. No allocation: the external
@@ -1775,6 +1913,7 @@ fn strkey_transition_fill(
     key: PropertyKey,
     object_slot: i32,
     value_slot: i32,
+    epoch: u64,
 ) -> u32 {
     use crate::runtime::shape::DefinePropertyLocation;
 
@@ -1917,7 +2056,7 @@ fn strkey_transition_fill(
         guard,
         transition: true,
     };
-    1
+    jit_done_status(state, epoch)
 }
 
 // Walk only ordinary objects, without calling JS (key interning may allocate). Digit-leading
@@ -2331,7 +2470,7 @@ impl JitEffectActivation {
     }
 
     fn can_resume(self, vm: &VM, epoch: u64, code_id: u64, after_pc: usize) -> bool {
-        vm.jit.code_epoch == epoch
+        current_epoch(vm) == epoch
             && !vm.jit.plan_invalidated.contains(&code_id)
             && vm.fp().addr() == self.fp
             && vm.sp().addr() == self.sp
@@ -3581,6 +3720,165 @@ fn analyze_entry(
     Some(std::rc::Rc::new(plan))
 }
 
+/// The call helper that can handle a runtime function. Calls to every other
+/// runtime function go straight to the generic call.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+#[derive(Clone, Copy, PartialEq)]
+enum BuiltinFastPath {
+    None,
+    Fusion,
+    /// Function.prototype.call and apply, whose target may be inlined.
+    Reflective,
+    /// charAt/charCodeAt: native bit-20 IC first (generated code
+    /// reads the single-char cache), builtin_op as fallback for
+    /// the shapes the IC cannot take (out of bounds, ropes).
+    CharAtOrCode,
+    ArrayPush,
+    ArrayPop,
+    Math,
+    MapSet,
+    /// Literal patterns first, then the general RegExp helper.
+    StringLiteralOrRegExp,
+    RegExp,
+    SplitJoin,
+    NumberMethod,
+    NumberGlobal,
+    /// Operations listed in the builtin_op module.
+    BuiltinOp,
+}
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+impl BuiltinFastPath {
+    const FAMILIES: &[(Self, &[RuntimeFunction])] = {
+        use RuntimeFunction::*;
+        &[
+            (
+                Self::Fusion,
+                &[
+                    ArrayPrototype_map,
+                    ArrayPrototype_filter,
+                    ArrayPrototype_for_each,
+                    ArrayPrototype_reduce,
+                    ArrayPrototype_reduce_right,
+                    ArrayPrototype_some,
+                    ArrayPrototype_every,
+                    ArrayPrototype_find,
+                    ArrayPrototype_find_index,
+                    ArrayPrototype_sort,
+                    MapPrototype_for_each,
+                    SetPrototype_for_each,
+                ],
+            ),
+            (
+                Self::Reflective,
+                &[FunctionPrototype_call_intrinsic, FunctionPrototype_apply],
+            ),
+            (Self::CharAtOrCode, &[StringPrototype_char_code_at, StringPrototype_char_at]),
+            (Self::ArrayPush, &[ArrayPrototype_push]),
+            (Self::ArrayPop, &[ArrayPrototype_pop]),
+            (
+                Self::Math,
+                &[MathObject_floor, MathObject_ceil, MathObject_trunc, MathObject_abs],
+            ),
+            (
+                Self::MapSet,
+                &[
+                    MapPrototype_get,
+                    MapPrototype_has,
+                    MapPrototype_delete,
+                    MapPrototype_set,
+                    SetPrototype_has,
+                    SetPrototype_delete,
+                    SetPrototype_add,
+                ],
+            ),
+            (
+                Self::StringLiteralOrRegExp,
+                &[
+                    StringPrototype_replace,
+                    StringPrototype_replace_all,
+                    StringPrototype_search,
+                    RegExpPrototype_test,
+                ],
+            ),
+            (Self::RegExp, &[StringPrototype_match_, RegExpPrototype_exec]),
+            (
+                Self::SplitJoin,
+                &[
+                    StringPrototype_split,
+                    ArrayPrototype_join,
+                    ObjectConstructor_values,
+                    ObjectConstructor_keys,
+                    ObjectConstructor_entries,
+                ],
+            ),
+            (Self::NumberMethod, &[NumberPrototype_to_fixed, NumberPrototype_to_string]),
+            (
+                Self::NumberGlobal,
+                &[
+                    global_object_parse_float,
+                    global_object_parse_int,
+                    NumberConstructor_construct,
+                    StringConstructor_construct,
+                ],
+            ),
+        ]
+    };
+
+    const LEN: usize = {
+        let mut len = 0;
+        let mut family = 0;
+        while family < Self::FAMILIES.len() {
+            let functions = Self::FAMILIES[family].1;
+            let mut i = 0;
+            while i < functions.len() {
+                if functions[i] as usize >= len {
+                    len = functions[i] as usize + 1;
+                }
+                i += 1;
+            }
+            family += 1;
+        }
+        len
+    };
+
+    const TABLE: [Self; Self::LEN] = {
+        let mut table = [Self::None; Self::LEN];
+        let mut family = 0;
+        while family < Self::FAMILIES.len() {
+            let (path, functions) = Self::FAMILIES[family];
+            let mut i = 0;
+            while i < functions.len() {
+                table[functions[i] as usize] = path;
+                i += 1;
+            }
+            family += 1;
+        }
+        table
+    };
+
+    /// Only selects which helper to try; that helper still checks exact
+    /// identity and realm.
+    #[inline]
+    fn for_callee(callee: Value) -> Self {
+        callee
+            .as_opt::<ClosureObject>()
+            .and_then(|closure| closure.function_ptr().runtime_function_id())
+            .map_or(Self::None, Self::for_id)
+    }
+
+    /// IDs past the table, including every host function registered by an
+    /// embedder, have no fast path.
+    #[inline]
+    fn for_id(id: RuntimeFunctionId) -> Self {
+        static TABLE: [BuiltinFastPath; BuiltinFastPath::LEN] = BuiltinFastPath::TABLE;
+        match TABLE.get(usize::from(id)) {
+            None | Some(Self::None) if op_index(id).is_some() => Self::BuiltinOp,
+            path => path.copied().unwrap_or(Self::None),
+        }
+    }
+}
+
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 /// Recordings needed before an inline/fusion plan matures.
 /// Feedback seeds formation: a callee already proven hot with a
@@ -3637,9 +3935,24 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
         return;
     };
     let argv_signed = instr.get_raw_operand_signed(if with_receiver { 3 } else { 2 });
-    let argv_value = |index: u32| -> Value {
-        unsafe { *(fp.offset(((argv_signed - index as isize) * 8) as isize) as *const Value) }
-    };
+    let mut args = [Value::undefined(); 8];
+    for (index, arg) in args.iter_mut().enumerate().take(argc) {
+        *arg = unsafe {
+            *(fp.offset(((argv_signed - index as isize) * 8) as isize) as *const Value)
+        };
+    }
+    let args = &args[..argc];
+    if closure.function_ptr().runtime_function_id().is_some() {
+        match BuiltinFastPath::for_callee(callee) {
+            BuiltinFastPath::Fusion => {}
+            BuiltinFastPath::Reflective if with_receiver => {
+                record_reflective_call(vm, offset, code_id, callee, read_reg(2), args);
+                return;
+            }
+            // Other runtime functions have no bytecode to inline or fuse.
+            _ => return,
+        }
+    }
     let closure_addr = closure.function_ptr().as_ptr().addr();
     let key = (base, offset as usize);
     if vm.jit.last_planless_inline_site == Some((base, offset as usize, closure_addr)) {
@@ -3755,6 +4068,84 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
             }
         }
     }
+    let receiver = with_receiver.then(|| read_reg(2));
+    record_inline_target(vm, offset, code_id, closure, receiver, args, PlanVia::Direct);
+}
+
+/// Record `f.call(this, ...args)` or `f.apply(this, array)` as a call of `f`,
+/// so that a small `f` is inlined without the nested call the builtin makes.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn record_reflective_call(
+    vm: &mut VM,
+    offset: u32,
+    code_id: u64,
+    callee: Value,
+    target: Value,
+    args: &[Value],
+) {
+    use crate::runtime::intrinsics::rust_runtime::is_builtin_function;
+    let Some(target) = target
+        .as_opt::<ClosureObject>()
+        .filter(|target| target.function_ptr().runtime_function_id().is_none())
+    else {
+        return;
+    };
+    let Some((&this, rest)) = args.split_first() else { return };
+    if is_builtin_function(callee, RuntimeFunction::FunctionPrototype_call_intrinsic, None) {
+        let via = PlanVia::Call(callee.as_raw_bits());
+        record_inline_target(vm, offset, code_id, target, Some(this), rest, via);
+    } else if let [array] = rest
+        && array.is_pointer()
+        && array.as_pointer().shape().kind() == HeapItemKind::ArrayObject
+        && let Some(elements) = array.as_object().array_properties().as_dense_opt()
+        && elements.len() as usize <= super::super::jit::MAX_APPLY_ARGS
+    {
+        let len = elements.len();
+        let mut args = [Value::undefined(); super::super::jit::MAX_APPLY_ARGS];
+        for index in 0..len {
+            let element = elements.get_unchecked(index);
+            if element.is_empty() {
+                return;
+            }
+            args[index as usize] = element;
+        }
+        let via = PlanVia::Apply { apply: callee.as_raw_bits(), len };
+        let args = &args[..len as usize];
+        record_inline_target(vm, offset, code_id, target, Some(this), args, via);
+    }
+}
+
+/// Record a call of `closure` at a site of the current function, whichever way
+/// the site reaches it, and patch the guards of a plan that missed.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn record_inline_target(
+    vm: &mut VM,
+    offset: u32,
+    code_id: u64,
+    closure: HeapPtr<ClosureObject>,
+    receiver: Option<Value>,
+    args: &[Value],
+    via: PlanVia,
+) {
+    let caller_closure = vm.stack_frame().closure();
+    let base = caller_closure.function_ptr().bytecode().as_ptr().addr();
+    let closure_addr = closure.function_ptr().as_ptr().addr();
+    let key = (base, offset as usize);
+    if vm.jit.last_planless_inline_site == Some((base, offset as usize, closure_addr)) {
+        return;
+    }
+    let with_receiver = receiver.is_some();
+    let argc = args.len();
+    let analyze = || {
+        let argv_value = |index: u32| args[index as usize];
+        analyze_entry(closure, caller_closure, argc, with_receiver, argv_value)
+            // Recursive plans rebuild the frame slots of a direct call.
+            .filter(|plan| via == PlanVia::Direct || !plan.has_recursive_call)
+            .map(|mut plan| {
+                std::rc::Rc::get_mut(&mut plan).expect("new plan is not shared").via = via;
+                plan
+            })
+    };
     // Polymorphic inline plans: up to four callee functions per
     // site, each with its own plan; emission tries them in
     // frequency order behind identity guards. A site matures
@@ -3784,7 +4175,10 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
         if let Some(index) = site
             .entries
             .iter()
-            .position(|entry| entry.closure == closure_addr)
+            .position(|entry| {
+                entry.closure == closure_addr
+                    && entry.plan.as_ref().is_none_or(|plan| plan.via == via)
+            })
         {
             entry_index = index;
             let entry = &mut site.entries[index];
@@ -3793,7 +4187,7 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
                 super::super::p1::record_planless_visit(base, offset as usize, closure_addr);
             }
             if entry.stale_plan {
-                entry.plan = analyze_entry(closure, caller_closure, argc, with_receiver, argv_value);
+                entry.plan = analyze();
                 entry.stale_plan = false;
                 if site.mature && entry.plan.is_some() {
                     just_matured = true;
@@ -3844,7 +4238,7 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
             super::super::p1::record_site_reject(base, offset as usize, "megamorphic");
             return;
         } else {
-            let plan = analyze_entry(closure, caller_closure, argc, with_receiver, argv_value);
+            let plan = analyze();
             entry_index = site.entries.len();
             // Feedback-seeded formation can mature on first
             // recording; once the callee body is resident the
@@ -3916,16 +4310,14 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
     let Some(entry) = site.entries.get(entry_index) else { return };
     let Some(plan) = &entry.plan else { return };
     // Patch-site key base for this entry's plan (see emission).
-    let patch_key = offset as usize + (entry_index << 48);
+    let patch_key = offset as usize
+        + (entry_index << 48)
+        + if via == PlanVia::Getter { super::super::jit::GETTER_PATCH_KEY } else { 0 };
     // Patch arg-prop shape/disp guards from the argument
     // objects (own data property, inline location only).
     if !plan.arg_prop_names.is_empty() {
-        let argv_signed = instr.get_raw_operand_signed(if with_receiver { 3 } else { 2 });
         for (prop, &name_bits) in plan.arg_prop_names.iter().enumerate() {
-            for arg in 0..argc {
-                let operand = unsafe {
-                    *(fp.offset(((argv_signed - arg as isize) * 8) as isize) as *const Value)
-                };
+            for &operand in args {
                 if !operand.is_object() {
                     continue;
                 }
@@ -3963,10 +4355,10 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
             }
         }
     }
-    if plan.this_prop_names.is_empty() || !with_receiver {
+    if plan.this_prop_names.is_empty() {
         return;
     }
-    let receiver = read_reg(2);
+    let Some(receiver) = receiver else { return };
     if !receiver.is_object() {
         return;
     }
@@ -3985,7 +4377,10 @@ fn record_inline_site(vm: &mut VM, offset: u32, opcode: OpCode, code_id: u64) {
         let Some(def) = shape.lookup_own_property(key_prop) else { return };
         if def.attributes.is_accessor()
             || (plan.this_prop_set_mask & (1 << prop) != 0
-                && !def.attributes.is_writable())
+                && !def.attributes.is_writable()
+                && !def
+                    .attributes
+                    .contains(crate::runtime::property::PropertyFlags::IS_PRIVATE_FIELD))
         {
             return;
         }
@@ -4176,7 +4571,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_string_method
     if state.is_null() && !fusion_string_methods_intact(cx, 1 << op) {
         return 0;
     }
-    let epoch = vm.jit.code_epoch;
+    let epoch = current_epoch(vm);
     let rooted_state = (!state.is_null()).then(|| {
         (
             Value::from_raw_bits(unsafe { *state }).to_handle(cx),
@@ -4198,7 +4593,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_string_method
             *state.add(7) = this_arg.as_raw_bits();
         }
     }
-    if vm.jit.code_epoch != epoch {
+    if current_epoch(vm) != epoch {
         return u64::MAX;
     }
     match result {
@@ -4342,7 +4737,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_builtin_call(
     let arg1_handle = Value::from_raw_bits(arg1_bits).to_handle(cx);
     let receiver = *receiver_handle;
     let arg0 = *arg0_handle;
-    let epoch = vm.jit.code_epoch;
+    let epoch = current_epoch(vm);
     let rooted_state: Vec<(usize, Handle<Value>)> = if state.is_null() {
     super::super::p1::helper(28);
         Vec::new()
@@ -4823,7 +5218,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_builtin_call(
     for (i, value) in rooted_state {
         unsafe { *state.add(i) = value.as_raw_bits() };
     }
-    if vm.jit.code_epoch != epoch {
+    if current_epoch(vm) != epoch {
         return u64::MAX;
     }
     match result {
@@ -4921,6 +5316,7 @@ fn fusion_prepare(
     // here would otherwise leave it stale. Receiver/callback
     // are re-read from caller frame slots by the driver.
     let this_arg_handle = this_arg.to_handle(cx);
+    let epoch = current_epoch(vm);
     // Allocation may GC; receiver/callback/accumulator
     // are rooted in caller frame slots, result handles root
     // themselves.
@@ -4983,6 +5379,12 @@ fn fusion_prepare(
         }
         _ => (Value::undefined().as_raw_bits(), 0),
     };
+    if current_epoch(vm) != epoch {
+        // The driver embeds the callback address and patched shape
+        // guards, and jumps to the successor when done. Nothing has
+        // happened yet, so let the generic call run and exit.
+        return 0;
+    }
     unsafe {
         *state = result_bits;
         *state.add(1) = u64::from(length);
@@ -5228,7 +5630,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_recursive_refill(
     let _scope = JitHelperHandleScope::new(unsafe { &*vm }.cx(), result);
     let vm = unsafe { &mut *vm };
     let result = unsafe { &mut *result };
-    let epoch = vm.jit.code_epoch;
+    let epoch = current_epoch(vm);
     let remaining = result.helper_remaining.min(result.segment.budget);
     let completed = result.segment.budget - remaining;
     vm.instructions_since_safepoint += u64::from(completed - result.accounted);
@@ -5251,7 +5653,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_recursive_refill(
         vm.jit.stats.gc_safepoints += 1;
         return 0;
     }
-    if vm.jit.code_epoch != epoch {
+    if current_epoch(vm) != epoch {
         return 0;
     }
     let target = if vm.control.requires_poll() {
@@ -5483,7 +5885,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_sort(
         let stub = plan.stub.clone().expect("checked above");
         let stub_fn: unsafe extern "win64" fn(u64, u64, u64, *mut u64) -> u32 =
             unsafe { std::mem::transmute(stub.stub_entry()) };
-        let epoch = vm.jit.code_epoch;
+        let epoch = current_epoch(vm);
         let mut stub_enabled = true;
         let mut comparisons: u64 = 0;
         vm.jit.effectful_depth += 1;
@@ -5585,7 +5987,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_sort(
                     };
                     if hit != 0 {
                         result_value = Some(Value::from_raw_bits(out).to_handle(cx));
-                    } else if vm.jit.code_epoch == epoch {
+                    } else if current_epoch(vm) == epoch {
                         // Patch arg-prop shape guards from the
                         // operands and retry once.
                         for (prop, &name_bits) in
@@ -5653,7 +6055,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_sort(
                             cx.undefined(),
                             &[a, b],
                         )?;
-                        if vm.jit.code_epoch != epoch {
+                        if current_epoch(vm) != epoch {
                             stub_enabled = false;
                         }
                         value
@@ -5666,7 +6068,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_sort(
                     result_value.as_number()
                 } else {
                     let converted = to_number(cx, result_value)?;
-                    if vm.jit.code_epoch != epoch {
+                    if current_epoch(vm) != epoch {
                         stub_enabled = false;
                     }
                     converted.as_number()
@@ -5842,7 +6244,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_map_set_for
         let stub = plan.stub.clone().expect("checked above");
         let stub_fn: unsafe extern "win64" fn(u64, *const u64, u64, *mut u64) -> u32 =
             unsafe { std::mem::transmute(stub.stub_entry()) };
-        let epoch = vm.jit.code_epoch;
+        let epoch = current_epoch(vm);
         let mut stub_enabled = true;
         let mut entries: u64 = 0;
         // Share key/value handles during iteration, like the
@@ -5895,7 +6297,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_map_set_for
                     if hit != 0 {
                         return Ok(());
                     }
-                    if vm.jit.code_epoch == epoch
+                    if current_epoch(vm) == epoch
                         && !plan.callback.arg_prop_names.is_empty()
                     {
                         // Patch arg-prop shape guards from the
@@ -5954,7 +6356,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_map_set_for
                     }
                 }
                 call_object(cx, callback.as_object(), this_arg, &[value, key, receiver])?;
-                if vm.jit.code_epoch != epoch {
+                if current_epoch(vm) != epoch {
                     stub_enabled = false;
                 }
                 Ok(())
@@ -6028,7 +6430,7 @@ fn jit_pick_chain_slot(
 ) -> Option<usize> {
     use super::jit_state::CallEntry;
     let group = super::jit_state::call_slot(caller_code_id, offset as usize) & !1;
-    let epoch = vm.jit.code_epoch;
+    let epoch = current_epoch(vm);
     let fresh = |slot: usize| {
         let entry = &vm.jit.call_table[slot];
         entry.key != 0 && entry.epoch == epoch
@@ -6158,7 +6560,7 @@ fn jit_fill_chain_entry(vm: &mut VM, offset: u32, opcode: OpCode, caller_code_id
         function: function.as_ptr().addr(),
         target: target.addr(),
         receiver_bits,
-        epoch: vm.jit.code_epoch,
+        epoch: current_epoch(vm),
         bytecode_base: base,
         meta,
         code: Some(code),
@@ -6293,7 +6695,7 @@ fn jit_fill_construct_entry<W: Width>(
         function: function.as_ptr().addr(),
         target: target.addr(),
         receiver_bits: 0,
-        epoch: vm.jit.code_epoch,
+        epoch: current_epoch(vm),
         bytecode_base: base,
         meta,
         code: Some(code),
@@ -6508,7 +6910,10 @@ unsafe fn jit_execute_call_bytecode<W: Width>(
             let after = unsafe { operands.add(std::mem::size_of::<CallInstruction<W>>()) };
             let vm = unsafe { &mut *vm };
             vm.publish_pc(after);
-            if jit_try_number_global(vm, &instr, code_id, pc) {
+            let path = BuiltinFastPath::for_callee(vm.read_register(instr.function()));
+            if path == BuiltinFastPath::NumberGlobal
+                && jit_try_number_global(vm, &instr, code_id, pc)
+            {
                 Ok(after)
             } else {
                 vm.execute_generic_call(&instr)
@@ -6524,16 +6929,29 @@ unsafe fn jit_execute_call_bytecode<W: Width>(
                 unsafe { operands.add(std::mem::size_of::<CallWithReceiverInstruction<W>>()) };
             let vm = unsafe { &mut *vm };
             vm.publish_pc(after);
-            if jit_try_char_at_or_code(vm, &instr, code_id, pc)
-                || jit_try_array_push(vm, &instr, code_id, pc)
-                || jit_try_array_pop(vm, &instr, code_id, pc)
-                || jit_try_math(vm, &instr, code_id, pc)
-                || jit_try_map_set(vm, &instr, code_id, pc)
-                || jit_try_string_literal(vm, &instr, code_id, pc)
-                || jit_try_split_join(vm, &instr, code_id, pc)
-                || jit_try_regexp(vm, &instr, code_id, pc)
-                || jit_try_number_method(vm, &instr, code_id, pc)
-            {
+            let handled = match BuiltinFastPath::for_callee(vm.read_register(instr.function())) {
+                BuiltinFastPath::None
+                | BuiltinFastPath::Fusion
+                | BuiltinFastPath::Reflective
+                | BuiltinFastPath::NumberGlobal => false,
+                BuiltinFastPath::CharAtOrCode => {
+                    jit_try_char_at_or_code(vm, &instr, code_id, pc)
+                        || jit_try_builtin_op(vm, &instr, code_id, pc)
+                }
+                BuiltinFastPath::ArrayPush => jit_try_array_push(vm, &instr, code_id, pc),
+                BuiltinFastPath::ArrayPop => jit_try_array_pop(vm, &instr, code_id, pc),
+                BuiltinFastPath::Math => jit_try_math(vm, &instr, code_id, pc),
+                BuiltinFastPath::MapSet => jit_try_map_set(vm, &instr, code_id, pc),
+                BuiltinFastPath::StringLiteralOrRegExp => {
+                    jit_try_string_literal(vm, &instr, code_id, pc)
+                        || jit_try_regexp(vm, &instr, code_id, pc)
+                }
+                BuiltinFastPath::RegExp => jit_try_regexp(vm, &instr, code_id, pc),
+                BuiltinFastPath::SplitJoin => jit_try_split_join(vm, &instr, code_id, pc),
+                BuiltinFastPath::NumberMethod => jit_try_number_method(vm, &instr, code_id, pc),
+                BuiltinFastPath::BuiltinOp => jit_try_builtin_op(vm, &instr, code_id, pc),
+            };
+            if handled {
                 Ok(after)
             } else {
                 vm.execute_generic_call(&instr)
@@ -6612,6 +7030,7 @@ fn jit_map_set_iterator_next(
     }
     let cx = vm.cx();
     let _scope = JitHelperHandleScope::new(cx, std::ptr::null_mut());
+    let epoch = current_epoch(vm);
     let iterator_handle = iterator_value.to_handle(cx);
     let write_result = |vm: &mut VM, value: Value, done: bool| {
         let fp = vm.fp() as *mut u8;
@@ -6709,7 +7128,8 @@ fn jit_map_set_iterator_next(
         *key_handle
     };
     write_result(vm, result, false);
-    1
+    // Only the pair allocation can collect.
+    jit_done_status(vm, epoch)
 }
 
 /// Fast path for IteratorNext over a dense array with the intrinsic
@@ -6964,8 +7384,8 @@ fn jit_map_set_op(
 
 /// Generated-code entry for the Map/Set builtin inline cache.
 /// offsets1 packs dest|receiver frame byte offsets, offsets2 packs
-/// argv offset and the op. Returns 1 when handled (result written to
-/// dest), 0 to fall through to the generic call.
+/// argv offset and the op. Returns 0 to fall through to the generic
+/// call, else jit_done_status (result written to dest).
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_map_set_call(
     vm: *mut VM,
@@ -6974,6 +7394,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_map_set_call(
 ) -> u32 {
     super::super::p1::helper(36);
     let vm = unsafe { &mut *vm };
+    let epoch = current_epoch(vm);
     let fp = vm.fp() as *mut u8;
     let read = |offset: u64| unsafe {
         *(fp.offset(offset as u32 as i32 as isize) as *const Value)
@@ -6991,7 +7412,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_map_set_call(
             unsafe {
                 *(fp.offset(offsets1 as u32 as i32 as isize) as *mut Value) = result;
             }
-            1
+            jit_done_status(vm, epoch)
         }
         None => 0,
     }
@@ -7602,7 +8023,8 @@ fn jit_string_literal_execute(
 
 /// Generated-code entry for the literal string/regexp inline cache
 /// (bit 27). offsets1 packs dest|receiver, offsets2 packs argv and
-/// the op. Returns 1 when handled, 0 for the generic call.
+/// the op. Returns 0 for the generic call, else
+/// jit_done_status.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_string_literal_call(
     vm: *mut VM,
@@ -7611,6 +8033,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_string_literal_cal
 ) -> u32 {
     super::super::p1::helper(37);
     let vm = unsafe { &mut *vm };
+    let epoch = current_epoch(vm);
     let fp = vm.fp() as *mut u8;
     let read = |offset: u64| unsafe { *(fp.offset(offset as u32 as i32 as isize) as *const Value) };
     let receiver = read(offsets1 >> 32);
@@ -7625,7 +8048,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_string_literal_cal
             unsafe {
                 *(fp.offset(offsets1 as u32 as i32 as isize) as *mut Value) = result;
             }
-            1
+            jit_done_status(vm, epoch)
         }
         None => 0,
     }
@@ -8235,7 +8658,8 @@ fn jit_regexp_compiled_op(
 
 /// Generated-code entry for the general RegExp inline cache
 /// (bit 29). offsets1 packs dest|receiver, offsets2 packs argv
-/// and the op. Returns 1 when handled, 0 for the generic call.
+/// and the op. Returns 0 for the generic call, else
+/// jit_done_status.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_regexp_call(
     vm: *mut VM,
@@ -8246,6 +8670,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_regexp_call(
     let _scope =
         JitHelperHandleScope::new(unsafe { &*vm }.cx(), std::ptr::null_mut());
     let vm = unsafe { &mut *vm };
+    let epoch = current_epoch(vm);
     let fp = vm.fp() as *mut u8;
     let read = |offset: u64| unsafe { *(fp.offset(offset as u32 as i32 as isize) as *const Value) };
     let receiver = read(offsets1 >> 32);
@@ -8260,7 +8685,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_regexp_call(
             unsafe {
                 *(fp.offset(offsets1 as u32 as i32 as isize) as *mut Value) = result;
             }
-            1
+            jit_done_status(vm, epoch)
         }
         None => 0,
     }
@@ -8679,7 +9104,8 @@ fn jit_number_op(vm: &mut VM, receiver: Value, arg0: Value, arg1: Value, op: usi
 
 /// Generated-code entry for the number/global inline cache
 /// (bit 30). offsets1 packs dest|receiver, offsets2 packs argv
-/// and the op. Returns 1 when handled, 0 for the generic call.
+/// and the op. Returns 0 for the generic call, else
+/// jit_done_status.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_number_call(
     vm: *mut VM,
@@ -8690,6 +9116,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_number_call(
     let _scope =
         JitHelperHandleScope::new(unsafe { &*vm }.cx(), std::ptr::null_mut());
     let vm = unsafe { &mut *vm };
+    let epoch = current_epoch(vm);
     let fp = vm.fp() as *mut u8;
     let read = |offset: u64| unsafe { *(fp.offset(offset as u32 as i32 as isize) as *const Value) };
     let receiver = read(offsets1 >> 32);
@@ -8704,7 +9131,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_number_call(
             unsafe {
                 *(fp.offset(offsets1 as u32 as i32 as isize) as *mut Value) = result;
             }
-            1
+            jit_done_status(vm, epoch)
         }
         None => 0,
     }
@@ -9285,7 +9712,8 @@ fn jit_object_own_op(vm: &mut VM, arg: Value, op: usize) -> Option<Value> {
 
 /// Generated-code entry for the split/join inline cache (bit 28).
 /// offsets1 packs dest|receiver, offsets2 packs argv and the op.
-/// Returns 1 when handled, 0 for the generic call.
+/// Returns 0 for the generic call, else
+/// jit_done_status.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_split_join_call(
     vm: *mut VM,
@@ -9294,6 +9722,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_split_join_call(
 ) -> u32 {
     super::super::p1::helper(40);
     let vm = unsafe { &mut *vm };
+    let epoch = current_epoch(vm);
     let fp = vm.fp() as *mut u8;
     let read = |offset: u64| unsafe { *(fp.offset(offset as u32 as i32 as isize) as *const Value) };
     let receiver = read(offsets1 >> 32);
@@ -9314,7 +9743,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_split_join_call(
             unsafe {
                 *(fp.offset(offsets1 as u32 as i32 as isize) as *mut Value) = result;
             }
-            1
+            jit_done_status(vm, epoch)
         }
         None => 0,
     }
@@ -9826,6 +10255,25 @@ unsafe extern "win64" fn jit_call_with_receiver<const STATS: bool>(
         alloc_failure_tests::observe_method_alloc();
     }
     outcome.status()
+}
+
+impl VM {
+    /// Hook of the RegExp matcher. None is to run the matcher itself.
+    #[inline]
+    pub(in crate::runtime) fn try_native_regexp(
+        &mut self,
+        regexp: HeapPtr<crate::runtime::regexp::compiled_regexp::CompiledRegExp>,
+        text: HeapPtr<crate::runtime::string_value::FlatString>,
+        start: u32,
+        search: crate::runtime::regexp::matcher::MatchSearch,
+    ) -> Option<Option<crate::runtime::regexp::matcher::Match>> {
+        #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+        if self.cx().options.jit {
+            return regexp_native::try_run(self.cx(), regexp, text, start, search);
+        }
+        let _ = (regexp, text, start, search);
+        None
+    }
 }
 
 impl VM {
@@ -10423,6 +10871,7 @@ impl VM {
                                 site.plan.clone().map(|plan| (*site_pc, plan))
                             })
                             .collect::<Vec<_>>(),
+                        !self.jit.typed_array_loops.contains(&base),
                     ) else {
                         // Retry once if a later compiled caller demonstrates a
                         // repeated opportunity for a short function entry.
@@ -11076,6 +11525,23 @@ impl VM {
                     .opcode
             },
         );
+        // A loop compiled for a dense array met a typed array: compile the
+        // function again without assuming one. `base` is only valid while no
+        // collection ran, and a chained callee may own the current frame.
+        if decoded.kind == JitExitKind::Guard
+            && let Some((head, slot)) = code.dense_loop
+            && head == next
+            && helper_result.code_epoch == current_epoch(self)
+            && bytes.as_ptr().addr() == base
+            && let object = unsafe {
+                *((self.fp() as *const u8).offset(slot as isize) as *const Value)
+            }
+            && object.is_object()
+            && object.as_object().is_typed_array()
+            && self.jit.typed_array_loops.insert(base)
+        {
+            self.jit.evict_body(base);
+        }
         if matches!(decoded.kind, JitExitKind::Guard | JitExitKind::Unsupported) {
             let is_guard = decoded.kind == JitExitKind::Guard;
             if is_guard {
@@ -11284,5 +11750,25 @@ impl VM {
         let instr = unsafe { instr.read() };
         handle_scope!(cx, unsafe { (&mut *vm).execute_set_named_property_slow(&instr) })
             .map(|()| after_pc)
+    }
+}
+
+#[cfg(all(test, any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+mod builtin_fast_path_tests {
+    use super::{BuiltinFastPath, RuntimeFunction, RuntimeFunctionId};
+
+    #[test]
+    fn runtime_functions_select_one_fast_path() {
+        for (path, functions) in BuiltinFastPath::FAMILIES {
+            for function in *functions {
+                assert!(BuiltinFastPath::for_id(function.to_id()) == *path);
+            }
+        }
+        assert!(
+            BuiltinFastPath::for_id(RuntimeFunction::MathObject_sqrt.to_id())
+                == BuiltinFastPath::BuiltinOp
+        );
+        // Host functions are registered past the builtin IDs.
+        assert!(BuiltinFastPath::for_id(RuntimeFunctionId::MAX) == BuiltinFastPath::None);
     }
 }
