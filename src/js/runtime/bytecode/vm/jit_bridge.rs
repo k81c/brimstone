@@ -155,6 +155,7 @@ pub(in crate::runtime::bytecode) fn chain_returns_offset() -> i32 {
         + std::mem::offset_of!(super::jit_state::JitState, chain_returns)) as i32
 }
 
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(in crate::runtime::bytecode) fn chain_calls_offset() -> i32 {
     (std::mem::offset_of!(VM, jit)
         + std::mem::offset_of!(super::jit_state::JitState, chain_calls)) as i32
@@ -235,6 +236,7 @@ pub(in crate::runtime::bytecode) fn helper_remaining_offset() -> i32 {
     std::mem::offset_of!(JitHelperResult, helper_remaining) as i32
 }
 
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(in crate::runtime::bytecode) fn string_units_offset() -> i32 {
     (std::mem::offset_of!(VM, jit)
         + std::mem::offset_of!(super::jit_state::JitState, string_units)) as i32
@@ -1215,6 +1217,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_string_add(
     unsafe { jit_string_add_inner(vm, dest, lhs, rhs, false) }
 }
 
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 /// Add whose result feeds the next Add (template-literal
 /// chains): prefer a rope node over a short flat copy. The
 /// flat copy is allocation + memcpy garbage that the next
@@ -1233,6 +1236,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_string_add_chain(
     unsafe { jit_string_add_inner(vm, dest, lhs, rhs, true) }
 }
 
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 unsafe fn jit_string_add_inner(
     vm: *mut VM,
     dest: i32,
@@ -3900,6 +3904,7 @@ fn feedback_mature_at(
     }
 }
 
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 fn record_inline_site(
     vm: &mut VM,
     offset: u32,
@@ -4236,21 +4241,24 @@ fn record_inline_target(
                 site.mature = true;
                 just_matured = true;
             }
-            super::super::p1::record_plan_outcome(
-                base,
-                offset as usize,
-                closure_addr,
-                match &plan {
-                    None => Some(super::super::p1::classify_reject(
-                        closure.function_ptr(),
-                        argc,
-                        with_receiver,
-                    )),
-                    Some(plan) if plan.partial => Some("partial_bail".to_string()),
-                    Some(_) => None,
-                },
-                plan.as_ref().is_some_and(|plan| plan.partial),
-            );
+            // Classifying a rejection walks and formats the bytecode.
+            if super::super::p1::enabled() {
+                super::super::p1::record_plan_outcome(
+                    base,
+                    offset as usize,
+                    closure_addr,
+                    match &plan {
+                        None => Some(super::super::p1::classify_reject(
+                            closure.function_ptr(),
+                            argc,
+                            with_receiver,
+                        )),
+                        Some(plan) if plan.partial => Some("partial_bail".to_string()),
+                        Some(_) => None,
+                    },
+                    plan.as_ref().is_some_and(|plan| plan.partial),
+                );
+            }
             site.entries.push(super::jit_state::InlineEntry {
                 closure: closure_addr,
                 count: 1,
@@ -4537,12 +4545,12 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_string_method
     op: u32,
     state: *mut u64,
 ) -> u64 {
+    super::super::p1::helper(27);
     let _scope =
         JitHelperHandleScope::new(unsafe { &*vm }.cx(), std::ptr::null_mut());
     let vm = unsafe { &mut *vm };
     let receiver = Value::from_raw_bits(receiver_bits);
     if !receiver.is_string() {
-    super::super::p1::helper(27);
         return 0;
     }
     let cx = vm.cx();
@@ -5573,6 +5581,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_load_global(
     function_addr: usize,
     cache_index: u32,
 ) -> u64 {
+    super::super::p1::helper(29);
     let function = HeapPtr::<BytecodeFunction>::from_ptr(
         function_addr as *mut BytecodeFunction,
     );
@@ -5580,7 +5589,6 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_load_global(
         return 0;
     };
     if cache_index as usize >= caches.len() {
-    super::super::p1::helper(29);
         return 0;
     }
     if let Cache::GlobalProperty(cache) = caches.get(cache_index as usize)
@@ -5605,6 +5613,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_recursive_refill(
     result: *mut JitHelperResult,
     _remaining: u32,
 ) -> i32 {
+    super::super::p1::helper(30);
     let _scope = JitHelperHandleScope::new(unsafe { &*vm }.cx(), result);
     let vm = unsafe { &mut *vm };
     let result = unsafe { &mut *result };
@@ -5614,7 +5623,6 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_recursive_refill(
     vm.instructions_since_safepoint += u64::from(completed - result.accounted);
     result.accounted = completed;
     if vm.control.requires_poll() {
-    super::super::p1::helper(30);
         let steps = vm.instructions_since_safepoint;
         if vm.safepoint(steps).is_err() {
             return 0;
@@ -5673,6 +5681,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_refill(
     result: *mut JitHelperResult,
     state: *mut u64,
 ) -> i32 {
+    super::super::p1::helper(31);
     // GC-stress rooting handles and a possible safepoint error: the
     // state bits are written back before returning, the error escapes.
     let _scope = JitHelperHandleScope::new(unsafe { &*vm }.cx(), result);
@@ -5686,7 +5695,6 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_refill(
     vm.instructions_since_safepoint += u64::from(completed - result.accounted);
     result.accounted = completed;
     if vm.control.requires_poll() {
-    super::super::p1::helper(31);
         let steps = vm.instructions_since_safepoint;
         if let Err(error) = vm.safepoint(steps) {
             result.error = Some(error);
@@ -6688,6 +6696,7 @@ fn jit_fill_construct_entry<W: Width>(
     jit_maybe_reserve_alloc_region(vm);
 }
 
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_call_bytecode(
     vm: *mut VM,
     offset: u32,
@@ -9147,8 +9156,7 @@ fn jit_number_op(vm: &mut VM, receiver: Value, arg0: Value, arg1: Value, op: usi
                 Some(arg0)
             } else if arg0.is_string() {
                 let flat = jit_ascii_flat(cx, arg0)?;
-            let units = flat.as_one_byte_slice();
-                jit_number_from_string_units(&units).map(Value::number)
+                jit_number_from_string_units(flat.as_one_byte_slice()).map(Value::number)
             } else if arg0.is_bool() {
                 Some(Value::smi(i32::from(arg0.as_bool())))
             } else if arg0.is_null() {

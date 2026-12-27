@@ -2985,9 +2985,11 @@ impl VM {
             // receiver/arguments: no frame push, no receiver
             // coercion, no Arguments materialization. A miss
             // (None) falls through to the generic runtime call
-            // with full semantics; the fast subset is chosen so
-            // it cannot throw or run user code.
-            if let Some(result) = self.try_fast_builtin_call(function_id, receiver, &args)? {
+            // with full semantics. Only RegExp exec can throw or run
+            // user code, through lastIndex.
+            if let Some(result) =
+                self.try_fast_builtin_call(closure_ptr, function_id, receiver, &args)?
+            {
                 // Write through the return value address captured
                 // before the call: `instr` points into movable
                 // bytecode, and the fast builtin may allocate and
@@ -3067,6 +3069,10 @@ impl VM {
             return Ok(None);
         };
         let target_function = target_closure.function_ptr();
+        // Throws in the generic path.
+        if target_function.is_class_constructor() {
+            return Ok(None);
+        }
         if let Some(target_id) = target_function.runtime_function_id() {
             if target_id == RuntimeFunction::BoundFunctionObject_call.to_id() {
                 return Ok(None);
@@ -3106,6 +3112,7 @@ impl VM {
     /// (code units, indices) first.
     fn try_fast_builtin_call<W: Width>(
         &mut self,
+        callee: HeapPtr<ClosureObject>,
         function_id: RuntimeFunctionId,
         receiver: Option<Value>,
         args: &GenericCallArgs<W>,
@@ -3175,8 +3182,10 @@ impl VM {
                 } else {
                     // Allocation happens only here, after the
                     // receiver has been reduced to a code unit.
+                    // Not a miss if it fails: the arguments may have
+                    // moved, so the generic path cannot follow.
                     let mut cx = self.cx();
-                    Ok(cx.single_char_value(unit).ok())
+                    Ok(Some(cx.single_char_value(unit)?))
                 }
             }
             id if id == RuntimeFunction::RegExpPrototype_exec.to_id() => {
@@ -3186,7 +3195,12 @@ impl VM {
                 let Some(receiver) = receiver else {
                     return Ok(None);
                 };
-                if !receiver.is_object() || argc == 0 {
+                // Results and errors belong to the realm of the callee,
+                // which is only current here if it is the caller's.
+                if !receiver.is_object()
+                    || argc == 0
+                    || !callee.realm_ptr().ptr_eq(&self.closure().realm_ptr())
+                {
                     return Ok(None);
                 }
                 let arg0 = arg(self, 0);

@@ -9169,3 +9169,44 @@ fn short_receiver_predicate_preserves_coercions_and_short_circuiting() {
         );
     }
 }
+
+#[test]
+fn builtin_bypasses_preserve_semantics() {
+    // Proxy bind targets, builtins of another realm, and character access
+    // without an argument, interpreted and compiled.
+    for (jit, gc_stress) in [(false, false), (true, false), (true, true)] {
+        with_test_context(
+            OptionsBuilder::new()
+                .jit(jit)
+                .jit_stats(false)
+                .jit_gc_stress(gc_stress)
+                .expose_test_262(true),
+            |cx| {
+                eval_checked(
+                    cx,
+                    include_str!("../../jit-bench/micro/builtin_bypass_correct.js"),
+                );
+            },
+        );
+    }
+}
+
+#[test]
+fn inline_plans_and_loops_keep_values_and_effects() {
+    // Written arguments, single side effects, negative zero, remainders and
+    // register-cached loops, warm and after a change of operand type.
+    for gc_stress in [false, true] {
+        with_test_context(
+            OptionsBuilder::new()
+                .jit(true)
+                .jit_stats(false)
+                .jit_gc_stress(gc_stress),
+            |cx| {
+                eval_checked(
+                    cx,
+                    include_str!("../../jit-bench/micro/plan_and_loop_correct.js"),
+                );
+            },
+        );
+    }
+}

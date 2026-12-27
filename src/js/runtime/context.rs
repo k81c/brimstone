@@ -797,6 +797,7 @@ impl Context {
         {
             return Ok(Value::from(cached.as_string()));
         }
+        crate::handle_scope_guard!(*self);
         let string = FlatString::from_code_unit(*self, code_unit)?;
         if (code_unit as usize) < self.single_char_strings.len() {
             // The cache lives in the (unmoving) ContextCell and

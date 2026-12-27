@@ -3556,3 +3556,40 @@ Workloads single-run: jshint 1.50 -> 1.47, typescript
 1.28/1.33/1.31 -> 0.97/1.28/1.22 (drift; compiles 632 -> 630),
 source-map 1.27 -> 1.47, terser 1.44 -> 1.48. jshint
 small-cache (LIMIT=64) soak 5x clean 1.32-1.42 runs/s.
+
+## Review of the 32 merged commits, and fixes (2026-12-27)
+Regressions of the merged commits:
+- bind on a Proxy target skipped the get trap and used the descriptor.
+- The interpreter's exec bypass created results and errors in the caller's
+  realm. It now runs only if the builtin belongs to that realm.
+- A bound class constructor could be called without new (undefined, or a
+  segfault for a derived class).
+- charAt/at of code units above 255 leaked a handle per call, and a failed
+  allocation fell back with stale values.
+- An inline plan kept facts about an operand that was also the destination
+  (y = y >>> 0), and about the register of a fused builtin call, so a later
+  miss ran a side effect twice.
+- P1 diagnostics formatted bytecode on every compilation when off.
+- charAt() without an argument read an unrelated register in the inline cache.
+Older bugs found by the same review:
+- Dense element reads in a cached loop could index with a tagged SMI (crash).
+- The loop register cache read a SMI as a double (NaN) if a slot's operands
+  were cached as SMIs, or if an instruction in the loop put slots in canonical
+  form. Slots that a loop takes for doubles are now always written as doubles
+  and classified on reads where they may be canonical.
+- % and, in inline plans, * lost -0. % of operands with very different
+  exponents stopped after one fprem step (1e300 % 3 was 4.4e288).
+- The persistent cache key did not tell a read of `length` from other names.
+- A jump from an outside loop is no longer threaded past a loop head's setup
+  (found by reading, not reproduced).
+- Non-x86-64 targets did not compile (missing cfg attributes).
+The Rem payload fact was removed: its slow path can now be taken.
+
+Known and not changed: Array.prototype.sort treats a comparator result of
+undefined, or an object or string that converts to NaN, as greater instead of
+equal (is_nan is tested before to_number; shared with upstream).
+Tests: core 40/40, integration 173 passed with the same five failures as
+before. micro/plan_and_loop_correct.js and micro/builtin_bypass_correct.js are
+new. About 2,000 random programs match Node 22. Windows msvc and aarch64
+type-checks pass (runtime unverified). Best-of-5 wall time against the merged
+state: bench.js 1063 -> 1066 ms, realworld.js 1000 -> 974 ms (noise).

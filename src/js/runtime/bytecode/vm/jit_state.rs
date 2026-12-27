@@ -55,7 +55,6 @@ impl AdmissionSlot {
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) const ADMISSION_COUNTING: u8 = 1;
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) const ADMISSION_REJECTED: u8 = 2;
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) const ADMISSION_READY: u8 = 3;

@@ -3457,6 +3457,17 @@ mod x64 {
                     if value.is_double() {
                         hash = fnv(&value.as_raw_bits().to_le_bytes(), hash);
                     }
+                } else if instr.opcode() == super::OpCode::GetNamedProperty {
+                    // Reads of `length` are compiled differently.
+                    let name = function
+                        .constant_table_ptr()?
+                        .get_constant(instr.get_raw_operand_unsigned(2));
+                    let is_length = name.is_string()
+                        && name
+                            .as_string()
+                            .as_flat_if_available()
+                            .is_some_and(|flat| flat.eq_str("length"));
+                    hash = fnv(&[u8::from(is_length)], hash);
                 } else if let Some(delta) = super::get_jump_offset(function, instr) {
                     hash = fnv(&delta.to_le_bytes(), hash);
                 }
@@ -4973,6 +4984,12 @@ mod x64 {
                 compiled_regs.remove(&instr.get_raw_operand_signed(0));
             }
             if consumed.contains(&index) {
+                // The fused call wrote this register.
+                if let Some(dest) = reg(0, true) {
+                    bool_locs.remove(&dest);
+                    number_locs.remove(&dest);
+                    smi_locs.remove(&dest);
+                }
                 instrs.push(InlineInstr::Mov {
                     dest: InlineLoc::Spill(0),
                     src: InlineLoc::Spill(0),
@@ -6126,6 +6143,8 @@ mod x64 {
                     if was_smi {
                         smi_locs.insert(dest);
                     }
+                    // An operand that is also the destination now holds the
+                    // result, so what was proven about it no longer applies.
                     match op {
                         OpCode::Add
                         | OpCode::Sub
@@ -6137,7 +6156,9 @@ mod x64 {
                         | OpCode::GreaterThan
                         | OpCode::GreaterThanOrEqual => {
                             for n in [1, 2] {
-                                if let Some(operand) = reg(n, false) {
+                                if let Some(operand) = reg(n, false)
+                                    && operand != dest
+                                {
                                     number_locs.insert(operand);
                                 }
                             }
@@ -6159,7 +6180,9 @@ mod x64 {
                         | OpCode::DivImm
                         | OpCode::RemImm
                         | OpCode::Neg => {
-                            if let Some(operand) = reg(1, false) {
+                            if let Some(operand) = reg(1, false)
+                                && operand != dest
+                            {
                                 number_locs.insert(operand);
                             }
                             number_locs.insert(dest);
@@ -6171,7 +6194,9 @@ mod x64 {
                         | OpCode::ShiftRightArithmetic
                         | OpCode::ShiftRightLogical => {
                             for n in [1, 2] {
-                                if let Some(operand) = reg(n, false) {
+                                if let Some(operand) = reg(n, false)
+                                    && operand != dest
+                                {
                                     smi_locs.insert(operand);
                                     number_locs.insert(operand);
                                 }
@@ -6189,7 +6214,9 @@ mod x64 {
                         | OpCode::BitOr
                         | OpCode::BitXor => {
                             for n in [1, 2] {
-                                if let Some(operand) = reg(n, false) {
+                                if let Some(operand) = reg(n, false)
+                                    && operand != dest
+                                {
                                     smi_locs.insert(operand);
                                     number_locs.insert(operand);
                                 }
@@ -6200,7 +6227,9 @@ mod x64 {
                         OpCode::ShiftLeftImm
                         | OpCode::ShiftRightArithmeticImm
                         | OpCode::ShiftRightLogicalImm => {
-                            if let Some(operand) = reg(1, false) {
+                            if let Some(operand) = reg(1, false)
+                                && operand != dest
+                            {
                                 smi_locs.insert(operand);
                                 number_locs.insert(operand);
                             }
@@ -6213,7 +6242,9 @@ mod x64 {
                         | OpCode::BitOrImm
                         | OpCode::BitXorImm
                         | OpCode::BitNot => {
-                            if let Some(operand) = reg(1, false) {
+                            if let Some(operand) = reg(1, false)
+                                && operand != dest
+                            {
                                 smi_locs.insert(operand);
                                 number_locs.insert(operand);
                             }
@@ -6852,7 +6883,12 @@ mod x64 {
                     ; movq QWORD [rsp+8], xmm1
                     ; fld QWORD [rsp+8]
                     ; fld QWORD [rsp]
+                    // Each step reduces the exponent by at most 63. C2 is
+                    // set until the remainder is complete.
+                    ; rem_step:
                     ; fprem
+                    ; fnstsw ax
+                    ; test eax, 0x400 ; jnz <rem_step
                     ; fstp QWORD [rsp]
                     ; fstp QWORD [rsp+8]
                     ; movq xmm0, QWORD [rsp]
@@ -7075,7 +7111,12 @@ mod x64 {
                                     dynasm!(ops ; sub r9d, r10d ; jo =>dbl)
                                 }
                                 InlineBinOp::Mul => {
-                                    dynasm!(ops ; imul r9d, r10d ; jo =>dbl)
+                                    // A zero product with a negative factor is -0.
+                                    dynasm!(ops
+                                        ; mov eax, r9d ; imul r9d, r10d ; jo =>dbl
+                                        ; test r9d, r9d ; jnz >mul_sign_ok
+                                        ; or eax, r10d ; js =>dbl
+                                        ; mul_sign_ok:)
                                 }
                                 InlineBinOp::Rem => {
                                     dynasm!(ops ; test r10d, r10d ; jz =>dbl
@@ -7084,7 +7125,12 @@ mod x64 {
                                         ; rem_ok:
                                         ; mov r8d, edx
                                         ; mov eax, r9d ; cdq ; idiv r10d
-                                        ; mov r9d, edx ; mov edx, r8d);
+                                        ; mov r9d, edx ; mov edx, r8d
+                                        // A zero remainder of a negative dividend is -0.
+                                        ; test r9d, r9d ; jnz >rem_sign_ok
+                                        ; test eax, eax ; jz >rem_sign_ok
+                                        ; xor eax, r10d ; js =>dbl
+                                        ; rem_sign_ok:);
                                 }
                                 _ => unreachable!(),
                             }
@@ -7176,7 +7222,11 @@ mod x64 {
                                     dynasm!(ops ; sub r9d, imm ; jo =>dbl)
                                 }
                                 InlineBinOp::Mul => {
-                                    dynasm!(ops ; imul r9d, r9d, imm ; jo =>dbl)
+                                    dynasm!(ops
+                                        ; mov eax, r9d ; imul r9d, r9d, imm ; jo =>dbl
+                                        ; test r9d, r9d ; jnz >mul_sign_ok
+                                        ; or eax, imm ; js =>dbl
+                                        ; mul_sign_ok:)
                                 }
                                 InlineBinOp::Rem => {
                                     if imm == 0 {
@@ -7188,7 +7238,12 @@ mod x64 {
                                             ; rem_ok:
                                             ; mov r8d, edx
                                             ; mov eax, r9d ; cdq ; idiv r10d
-                                            ; mov r9d, edx ; mov edx, r8d);
+                                            ; mov r9d, edx ; mov edx, r8d
+                                            // A zero remainder of a negative dividend is -0.
+                                            ; test r9d, r9d ; jnz >rem_sign_ok
+                                            ; test eax, eax ; jz >rem_sign_ok
+                                            ; xor eax, r10d ; js =>dbl
+                                            ; rem_sign_ok:);
                                     }
                                 }
                                 _ => unreachable!(),
@@ -11177,6 +11232,18 @@ mod x64 {
                 .and_then(|delta| pc.checked_add_signed(delta))
                 .is_some_and(|target| target < *pc)
         });
+        // Some instructions of a cache loop put all slots in canonical form
+        // first. A double candidate with an integral value then holds a SMI, so
+        // its slot is only known to hold a number. (The XMM registers and the
+        // checks at the loop head and after a cold resume are not affected.)
+        let cache_canonicalizes = loop_cache.as_ref().is_some_and(|cache| {
+            instructions[cache.head..=cache.backedge].iter().any(|(instr, _, route)| {
+                matches!(
+                    route,
+                    Route::Compare | Route::StrictCompare | Route::LogNot | Route::Numeric
+                ) || matches!(instr.opcode(), OpCode::Rem | OpCode::RemImm | OpCode::Exp)
+            })
+        });
         let mut cache_body_label: Option<dynasmrt::DynamicLabel> = None;
         let mut double_body_label: Option<dynasmrt::DynamicLabel> = None;
         // Cold-resume reload stubs for the loop register cache:
@@ -11190,22 +11257,18 @@ mod x64 {
         // Block-local operand facts for the register cache:
         // slots holding a known literal (null/bool/undefined/
         // empty bits), the dense length destination (value in the
-        // hoist length register), the dense element destination
-        // (bits in R8, immediate consumer only), and a Rem result
-        // destination (payload in R9D until an instruction that
-        // clobbers R9). All discarded at merges; length/elem/
-        // payload also die on helper routes and canonicalization
-        // escapes, which clobber R8/R9.
+        // hoist length register), and the dense element destination
+        // (bits in R8, immediate consumer only). All discarded at
+        // merges; length/elem also die on helper routes and
+        // canonicalization escapes, which clobber R8/R9.
         let mut literal_known: std::collections::HashMap<i32, i64> =
             Default::default();
         let mut length_fact: Option<(i32, CacheReg)> = None;
         let mut elem_fact: Option<(i32, usize)> = None;
-        let mut payload_fact: Option<(i32, usize)> = None;
         #[derive(Clone, Copy, PartialEq)]
         enum OperandSrc {
             Cached(CacheReg),
             Length(CacheReg),
-            Payload,
             Elem,
             Imm(i32),
             Slot(i32),
@@ -11285,7 +11348,6 @@ mod x64 {
                 literal_known.clear();
                 length_fact = None;
                 elem_fact = None;
-                payload_fact = None;
                 // Inside a double loop the carried slots stay
                 // double at every merge (entry guard + writes are
                 // numeric-only by construction).
@@ -11472,6 +11534,15 @@ mod x64 {
                     *collected.get_or_insert_with(|| ops.new_dynamic_label())
                 };
             }
+            // Slots that every merge of the loop takes for doubles. A write has to
+            // store a double even if its operands turned out to be SMIs,
+            // for example because the register cache holds them as SMIs.
+            let must_double = |slot: i32| {
+                double_delay
+                    && double_loop.as_ref().is_some_and(|(head, backedge, _, slots)| {
+                        (*head..=*backedge).contains(&index) && slots.contains(&slot)
+                    })
+            };
             // Delayed-canonicalization escape points: anything that
             // can run a helper/JS, store to the heap, compare for
             // equality, or leave the segment sees canonical slots.
@@ -11519,7 +11590,6 @@ mod x64 {
                 if escape {
                     // Canonicalization clobbers R8/R9.
                     elem_fact = None;
-                    payload_fact = None;
                     if has_backward_jump {
                         emit_canonicalize_slots(&mut ops, &noncanonical_global);
                     } else {
@@ -11532,6 +11602,9 @@ mod x64 {
                 } else if matches!(route, Route::Branch | Route::TruthinessBranch)
                     && let Some(condition) = reg(0)
                     && noncanonical_global.contains(&condition)
+                    // The loop relies on its double slots staying doubles, which
+                    // these branches (on nullish and booleans) can read as is.
+                    && !(route == Route::Branch && must_double(condition))
                     && !(in_cache
                         && loop_cache
                             .as_ref()
@@ -11543,8 +11616,7 @@ mod x64 {
                     double_known.remove(&condition);
                 }
             }
-            let (length_fact_now, elem_fact_now, payload_fact_now) =
-                (length_fact, elem_fact, payload_fact);
+            let (length_fact_now, elem_fact_now) = (length_fact, elem_fact);
             let operand_src = |slot: i32| -> OperandSrc {
                 if in_cache
                     && let Some(reg) =
@@ -11557,10 +11629,6 @@ mod x64 {
                     })
                 {
                     OperandSrc::Elem
-                } else if payload_fact_now
-                    .is_some_and(|(dest, _)| dest == slot)
-                {
-                    OperandSrc::Payload
                 } else if let Some((dest, reg)) = length_fact_now
                     && dest == slot
                 {
@@ -11600,11 +11668,6 @@ mod x64 {
                                 false,
                             );
                         }
-                        OperandSrc::Payload => {
-                            if $to_r10 {
-                                dynasm!(ops ; mov r10d, r9d);
-                            }
-                        }
                         OperandSrc::Elem => {
                             dynasm!(ops ; mov rax, r8 ; shr rax, BYTE 48
                                 ; cmp eax, smi_tag ; jne =>$miss);
@@ -11631,22 +11694,13 @@ mod x64 {
                     }
                 }};
             }
-            // Load lhs into R9D and rhs into R10D. A payload rhs
-            // (already in R9D) must be copied out before the lhs
-            // load overwrites R9D.
+            // Load lhs into R9D and rhs into R10D.
             macro_rules! load_operands {
                 ($l:expr, $r:expr, $miss:ident) => {{
                     let lsrc = operand_src($l);
                     let rsrc = operand_src($r);
-                    if matches!(rsrc, OperandSrc::Payload)
-                        && !matches!(lsrc, OperandSrc::Payload)
-                    {
-                        load_src!(rsrc, true, $miss);
-                        load_src!(lsrc, false, $miss);
-                    } else {
-                        load_src!(lsrc, false, $miss);
-                        load_src!(rsrc, true, $miss);
-                    }
+                    load_src!(lsrc, false, $miss);
+                    load_src!(rsrc, true, $miss);
                 }};
             }
             // Store an R9D SMI result to dest, updating its cache
@@ -11663,6 +11717,8 @@ mod x64 {
                     }
                 }};
             }
+            // Double slots that may hold a SMI, see `cache_canonicalizes`.
+            let maybe_canonical = |slot: i32| cache_canonicalizes && must_double(slot);
             // Double operand classification, preferring the XMM
             // cache register over a slot load.
             macro_rules! double_operand {
@@ -11672,7 +11728,7 @@ mod x64 {
                         DoubleOperand::Cached(xmm)
                     } else if let Some(&bits) = const_double_known.get(&slot) {
                         DoubleOperand::ConstDouble(bits)
-                    } else if double_known.contains(&slot) {
+                    } else if double_known.contains(&slot) && !maybe_canonical(slot) {
                         DoubleOperand::Proven(slot)
                     } else if let Some(&imm) = imm_known.get(&slot) {
                         DoubleOperand::Imm(imm)
@@ -11894,6 +11950,8 @@ mod x64 {
                         } else {
                             let key = reg(2)?;
                             load_src!(operand_src(key), false, fallback);
+                            // Drop the tag that a slot load leaves.
+                            dynasm!(ops ; mov r9d, r9d);
                             emit_dense_hoist_elem(
                                 &mut ops,
                                 dense.elem,
@@ -12687,9 +12745,6 @@ mod x64 {
                                     | OperandSrc::Length(reg) => {
                                         emit_cache_cmp_imm(&mut ops, reg, imm);
                                     }
-                                    OperandSrc::Payload => {
-                                        dynasm!(ops ; cmp r9d, imm);
-                                    }
                                     src => {
                                         load_src!(src, false, slow);
                                         dynasm!(ops ; cmp r9d, imm);
@@ -12916,7 +12971,6 @@ mod x64 {
                             crate::runtime::HeapItemKind::DenseArrayProperties as i8;
                         let empty_bits = Value::empty().as_raw_bits() as i64;
                         let undefined_bits = Value::undefined().as_raw_bits() as i64;
-                        let units_off = jit_bridge::string_units_offset();
                         let true_bits = Value::bool(true).as_raw_bits() as i64;
                         let false_bits = Value::bool(false).as_raw_bits() as i64;
                         let array_off = ARRAY_ITERATOR_ARRAY_OFFSET as i32;
@@ -13184,11 +13238,20 @@ mod x64 {
                             ; test r8d, r8d ; jnz =>slow
                             ; mov r8, QWORD [rax]
                             ; cmp BYTE [r8+16], string_kind ; jne =>slow
-                            ; mov r9, QWORD [rcx+argv]
-                            ; mov r11, r9 ; shr r11, BYTE 48
-                            ; cmp r11d, smi_tag ; jne =>slow
-                            ; test r9d, r9d ; js =>slow
-                            ; mov r9d, r9d
+                            );
+                        if instr.get_raw_operand_unsigned(4) == 0 {
+                            // The index defaults to zero, and argv does not
+                            // name an argument.
+                            dynasm!(ops ; xor r9d, r9d);
+                        } else {
+                            dynasm!(ops
+                                ; mov r9, QWORD [rcx+argv]
+                                ; mov r11, r9 ; shr r11, BYTE 48
+                                ; cmp r11d, smi_tag ; jne =>slow
+                                ; test r9d, r9d ; js =>slow
+                                ; mov r9d, r9d);
+                        }
+                        dynasm!(ops
                             ; cmp r9d, DWORD [rax+len_off] ; jae =>slow
                             ; cmp BYTE [rax+kind_off], sliced_kind ; je =>sliced_path
                             ; cmp BYTE [rax+kind_off], one_byte ; jne =>two_byte
@@ -13570,7 +13633,6 @@ mod x64 {
                             scope_off + 8
                         };
                         let undefined_bits = Value::undefined().as_raw_bits() as i64;
-                        let units_off = jit_bridge::string_units_offset();
                         dynasm!(ops
                             ; mov r10, QWORD [r12+table_off]
                             ; lea r10, [r10+entry_off]
@@ -14166,7 +14228,21 @@ mod x64 {
                     if !dead_writes.contains(&index) {
                         let d = reg(0)?;
                         let s = reg(1)?;
-                        if let Some(reg) = smi_cache_reg(d) {
+                        if must_double(d)
+                            && (!must_double(s) || maybe_canonical(s))
+                            && !const_double_known.contains_key(&s)
+                        {
+                            emit_double_binary(
+                                &mut ops,
+                                d,
+                                double_operand!(s),
+                                DoubleOperand::ConstDouble((-0.0f64).to_bits() as i64),
+                                3,
+                                fallback,
+                                None,
+                                double_xmm_of(d),
+                            );
+                        } else if let Some(reg) = smi_cache_reg(d) {
                             // Source is a SMI candidate or immediate
                             // slot by classification; load its
                             // payload with a tag check (the source
@@ -14270,7 +14346,8 @@ mod x64 {
                     };
                     if op == 0
                         && double_delay
-                        && (double_known.contains(&l)
+                        && (must_double(d)
+                            || double_known.contains(&l)
                             || number_known.contains(&l)
                             || (!immediate
                                 && (double_known.contains(&reg(2)?)
@@ -14320,26 +14397,13 @@ mod x64 {
                             ; cmp r9d, -2147483648 ; je =>slow
                             ; rem_go:
                             ; mov r8d, edx ; mov eax, r9d ; cdq ; idiv r10d
-                            ; mov r9d, edx ; mov edx, r8d);
+                            ; mov r9d, edx ; mov edx, r8d
+                            // A zero remainder of a negative dividend is -0.
+                            ; test r9d, r9d ; jnz >rem_sign_ok
+                            ; test eax, eax ; jz >rem_sign_ok
+                            ; xor eax, r10d ; js =>slow
+                            ; rem_sign_ok:);
                         store_smi_dest!(d);
-                        // Payload fact: result payload stays in R9D
-                        // for an immediate consumer. Only when the
-                        // slow path cannot be taken (proven SMI
-                        // lhs, immediate divisor other than 0/-1),
-                        // because a cold resume would leave R9D
-                        // stale.
-                        if immediate
-                            && !collect_stats
-                            && tier.is_none()
-                            && !matches!(operand_src(l), OperandSrc::Slot(_))
-                            && !matches!(
-                                instr.get_raw_operand_signed(2),
-                                0 | -1
-                            )
-                            && smi_cache_reg(d).is_none()
-                        {
-                            payload_fact = Some((d, index));
-                        }
                         cold.push(ColdBlock::NumberHelper {
                             label: slow,
                             fallback: miss_target,
@@ -14541,23 +14605,13 @@ mod x64 {
                                 }
                             }};
                         }
-                        // A payload rhs lives in R9D; copy it out
-                        // before the lhs load overwrites R9D.
-                        if !immediate
-                            && matches!(operand_src(r), OperandSrc::Payload)
-                            && !matches!(operand_src(l), OperandSrc::Payload)
-                        {
-                            load_int32_src!(r, r10, true);
-                            load_int32_src!(l, r9, false);
+                        load_int32_src!(l, r9, false);
+                        if immediate {
+                            dynasm!(ops ; mov r10d, r);
+                        } else if let Some(&imm) = imm_known.get(&r) {
+                            dynasm!(ops ; mov r10d, imm);
                         } else {
-                            load_int32_src!(l, r9, false);
-                            if immediate {
-                                dynasm!(ops ; mov r10d, r);
-                            } else if let Some(&imm) = imm_known.get(&r) {
-                                dynasm!(ops ; mov r10d, imm);
-                            } else {
-                                load_int32_src!(r, r10, true);
-                            }
+                            load_int32_src!(r, r10, true);
                         }
                         match instr.opcode() {
                             OpCode::BitAnd | OpCode::BitAndImm => dynasm!(ops ; and r9d, r10d),
@@ -14605,6 +14659,18 @@ mod x64 {
                             _ => unreachable!("double cache xmm"),
                         }
                         emit_store_double_delayed_xmm(&mut ops, d, xmm);
+                    } else if maybe_canonical(d) {
+                        let step = if instr.opcode() == OpCode::Inc { 1 } else { -1 };
+                        emit_double_binary(
+                            &mut ops,
+                            d,
+                            DoubleOperand::Unknown(d),
+                            DoubleOperand::Imm(step),
+                            3,
+                            fallback,
+                            None,
+                            None,
+                        );
                     } else if double_delay && double_known.contains(&d) {
                         load_double!(ops, d, xmm0);
                         let one = 1.0f64.to_bits() as i64;
@@ -14645,7 +14711,8 @@ mod x64 {
                     let l = reg(1)?;
                     let double_path = double_delay
                         && smi_cache_reg(d).is_none()
-                        && (double_known.contains(&l)
+                        && (must_double(d)
+                            || double_known.contains(&l)
                             || number_known.contains(&l)
                             || (matches!(instr.opcode(), OpCode::Add | OpCode::Sub)
                                 && (double_known.contains(&reg(2)?)
@@ -14768,7 +14835,8 @@ mod x64 {
                     let l = reg(1)?;
                     let double_path = double_delay
                         && smi_cache_reg(d).is_none()
-                        && (double_known.contains(&l)
+                        && (must_double(d)
+                            || double_known.contains(&l)
                             || number_known.contains(&l)
                             || (instr.opcode() == OpCode::Mul
                                 && (double_known.contains(&reg(2)?)
@@ -14924,9 +14992,6 @@ mod x64 {
                             | OperandSrc::Length(reg) => {
                                 emit_cache_cmp_imm(&mut ops, reg, imm);
                             }
-                            OperandSrc::Payload => {
-                                dynasm!(ops ; cmp r9d, imm);
-                            }
                             src => {
                                 load_src!(src, false, numeric_slow);
                                 dynasm!(ops ; cmp r9d, imm);
@@ -15035,6 +15100,11 @@ mod x64 {
                     // jumping to it (garuby opt-5 analogue). The
                     // branch instruction remains for other entries.
                     let mut threaded_branch = None;
+                    let loop_ranges = [
+                        loop_cache.as_ref().map(|cache| (cache.head, cache.backedge)),
+                        double_loop.as_ref().map(|(head, backedge, _, _)| (*head, *backedge)),
+                    ];
+                    let loop_ranges: Vec<_> = loop_ranges.into_iter().flatten().collect();
                     let cache_head_pc = if in_cache {
                         loop_cache.as_ref().map(|cache| cache.head_pc)
                     } else {
@@ -15071,6 +15141,11 @@ mod x64 {
                                 && let Some(branch_target) =
                                     target_pc.checked_add_signed(delta)
                                 && labels.contains_key(&branch_target)
+                                // A loop head has setup that a jump from
+                                // outside must not skip.
+                                && !loop_ranges.iter().any(|&(head, backedge)| {
+                                    head == idx && !(head..=backedge).contains(&index)
+                                })
                                 && cache_head_pc != Some(branch_target)
                                 && cache_head_pc
                                     != instructions
@@ -15483,23 +15558,7 @@ mod x64 {
                     _ if instr.num_operands() > 0 => reg(0),
                     _ => None,
                 };
-                // Payload fact dies on any instruction that
-                // clobbers R9 (its producer excepted); elem fact
-                // only serves the immediate consumer.
-                if payload_fact
-                    .is_some_and(|(_, producer)| producer != index)
-                    && !matches!(
-                        route,
-                        Route::Immediate
-                            | Route::Literal
-                            | Route::Mov
-                            | Route::Branch
-                            | Route::Jump
-                            | Route::CheckEmpty
-                    )
-                {
-                    payload_fact = None;
-                }
+                // The elem fact only serves the immediate consumer.
                 if elem_fact
                     .is_some_and(|(_, producer)| producer + 1 < index)
                 {
@@ -15615,11 +15674,6 @@ mod x64 {
                     {
                         elem_fact = None;
                     }
-                    if payload_fact
-                        .is_some_and(|(_, producer)| producer != index)
-                    {
-                        payload_fact = None;
-                    }
                 } else if dead_writes.contains(&index) {
                     if let Some(dest) = dest {
                         smi_known.remove(&dest);
@@ -15664,7 +15718,9 @@ mod x64 {
                     let source_double = double_delay
                         && matches!(route, Route::Mov)
                         && instr.num_operands() > 1
-                        && reg(1).is_some_and(|slot| double_known.contains(&slot));
+                        && reg(1).is_some_and(|slot| {
+                            double_known.contains(&slot) && !maybe_canonical(slot)
+                        });
                     let source_noncanonical = matches!(route, Route::Mov)
                         && instr.num_operands() > 1
                         && reg(1).is_some_and(|slot| noncanonical.contains(&slot));
@@ -15689,7 +15745,8 @@ mod x64 {
                     double_known.remove(&dest);
                     const_double_known.remove(&dest);
                     number_known.remove(&dest);
-                    if source_number {
+                    // A register-cached SMI stays a SMI whatever it is copied from.
+                    if source_number && smi_cache_reg(dest).is_none() {
                         number_known.insert(dest);
                     }
                     noncanonical.remove(&dest);
@@ -15740,10 +15797,12 @@ mod x64 {
                                     imm_known.insert(dest, value);
                                 }
                             }
-                            if source_double {
+                            if (source_double && smi_cache_reg(dest).is_none())
+                                || must_double(dest)
+                            {
                                 double_known.insert(dest);
                             }
-                            if source_noncanonical {
+                            if source_noncanonical || must_double(dest) {
                                 noncanonical.insert(dest);
                             }
                             if let Some(bits) = source_const_double {
@@ -15818,7 +15877,7 @@ mod x64 {
                             }
                         }
                         Route::AddSub | Route::Mul | Route::Bitwise => {
-                            if (lhs_double || rhs_double)
+                            if (lhs_double || rhs_double || must_double(dest))
                                 && matches!(route, Route::AddSub | Route::Mul)
                             {
                                 double_known.insert(dest);
@@ -15847,7 +15906,7 @@ mod x64 {
                         }
                         Route::NumberBinary
                             if matches!(instr.opcode(), OpCode::Div | OpCode::DivImm)
-                                && (lhs_double || rhs_double) =>
+                                && (lhs_double || rhs_double || must_double(dest)) =>
                         {
                             double_known.insert(dest);
                             noncanonical.insert(dest);
@@ -16521,7 +16580,8 @@ mod x64 {
                 });
                 code
             });
-        if result.is_some() {
+        // Collecting the features walks and formats the bytecode.
+        if result.is_some() && crate::runtime::bytecode::p1::enabled() {
             crate::runtime::bytecode::p1::record_compile(
                 id,
                 crate::runtime::bytecode::p1::features_of(

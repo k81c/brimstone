@@ -148,10 +148,15 @@ impl FunctionPrototype {
         // prototype walks; accessors and inherited values take
         // the generic Get. Define directly on the fresh bound
         // function instead of definePropertyOrThrow machinery.
+        // A proxy target observes both steps of the length lookup
+        // and only the Get of the name.
+        let is_closure = target.as_opt::<ClosureObject>().is_some();
         let mut length = Some(0);
         let own_length = target.get_own_property(cx, cx.names.length())?;
         let target_length_value = match own_length {
-            Some(property) if !property.flags().is_accessor() => Some(property.value()),
+            Some(property) if is_closure && !property.flags().is_accessor() => {
+                Some(property.value())
+            }
             Some(_) => Some(get(cx, target, cx.names.length())?),
             None => None,
         };
@@ -179,7 +184,11 @@ impl FunctionPrototype {
             Property::data(length_value, PropertyFlags::empty().configurable()),
         )?;
 
-        let own_name = target.get_own_property(cx, cx.names.name())?;
+        let own_name = if is_closure {
+            target.get_own_property(cx, cx.names.name())?
+        } else {
+            None
+        };
         let target_name = match own_name {
             Some(property) if !property.flags().is_accessor() => property.value(),
             _ => get(cx, target, cx.names.name())?,
