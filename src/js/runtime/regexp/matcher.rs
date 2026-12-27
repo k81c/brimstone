@@ -1271,7 +1271,7 @@ pub fn run_matcher(
     let start = offset as usize;
     let end = start + len as usize;
 
-    if let Some(result) = cx.vm().try_native_regexp(regexp, flat_string, start_index, search) {
+    if let Some(result) = cx.vm().try_native_regexp(regexp, flat_string, offset, len, start_index, search) {
         return Ok(result);
     }
 

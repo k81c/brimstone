@@ -350,19 +350,25 @@ pub(super) fn try_run(
     cx: Context,
     regexp: HeapPtr<CompiledRegExp>,
     text: HeapPtr<FlatString>,
+    offset: u32,
+    len: u32,
     start: u32,
     search: MatchSearch,
 ) -> Option<Option<Match>> {
+    // The input is the contiguous range [offset, offset + len) of
+    // the parent storage: a sliced string matches over its slice,
+    // not the whole parent. Captures stay relative to the slice.
     let two_byte = text.width() == StringWidth::TwoByte;
-    let remaining = text.len().saturating_sub(start) as usize;
+    let remaining = len.saturating_sub(start) as usize;
     let mut vm_cx = cx;
     let code = vm_cx.vm().jit.regexp_programs.code(regexp, two_byte, remaining)?;
+    let range = offset as usize..(offset + len) as usize;
     if two_byte {
-        let units = text.as_two_byte_slice();
+        let units = &text.as_two_byte_slice()[range];
         let lexer = HeapTwoByteCodeUnitLexerStream::new(units, None);
         run_native(cx, &code, regexp, lexer, units.as_ptr().cast(), start, search)
     } else {
-        let units = text.as_one_byte_slice();
+        let units = &text.as_one_byte_slice()[range];
         let lexer = HeapOneByteLexerStream::new(units);
         run_native(cx, &code, regexp, lexer, units.as_ptr(), start, search)
     }

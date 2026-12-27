@@ -3486,3 +3486,13 @@ Kept native IC first with builtin_op fallback for shapes the IC
 cannot take (out of bounds, ropes): BuiltinFastPath::CharAtOrCode
 covers char_at+char_code_at, dispatch tries
 jit_try_char_at_or_code then jit_try_builtin_op.
+Merge interaction found by workload re-measure: native RegExp
+(b1bdbdf0) received the parent flat string from run_matcher
+without the slice offset/length that the local sliced-string
+matcher (7e0dd38f) had introduced, so sliced inputs matched
+over the whole parent (VirtualFS init ENOENT on every workload
+bundle; minimal repro /^[^/]+$/ on a slice, bad 404/500 after
+the native compile threshold). Fixed by threading offset/len
+through try_native_regexp into regexp_native::try_run, which
+slices the units before lexing; captures stay slice-relative.
+Regression case appended to micro/regexp_native_correct.js.

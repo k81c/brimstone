@@ -10264,14 +10264,16 @@ impl VM {
         &mut self,
         regexp: HeapPtr<crate::runtime::regexp::compiled_regexp::CompiledRegExp>,
         text: HeapPtr<crate::runtime::string_value::FlatString>,
+        offset: u32,
+        len: u32,
         start: u32,
         search: crate::runtime::regexp::matcher::MatchSearch,
     ) -> Option<Option<crate::runtime::regexp::matcher::Match>> {
         #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
         if self.cx().options.jit {
-            return regexp_native::try_run(self.cx(), regexp, text, start, search);
+            return regexp_native::try_run(self.cx(), regexp, text, offset, len, start, search);
         }
-        let _ = (regexp, text, start, search);
+        let _ = (regexp, text, offset, len, start, search);
         None
     }
 }

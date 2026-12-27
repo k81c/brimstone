@@ -79,5 +79,18 @@ for (let p = 0; p < 700; p++) {
   try { re = new RegExp(src, flags); } catch (e) { continue; }
   for (let i = 0; i < 4; i++) same(re, str(i > 1));
 }
+// Sliced input matches over the slice, not the parent storage
+// (merge regression: native RegExp received the parent flat
+// string without the slice offset/length). Repeated past the
+// native compile threshold.
+{
+  const parent = "x".repeat(16) + "bootstrap-4.0.0.css/extra123" + "y".repeat(16);
+  for (let i = 0; i < 500; i++) {
+    const m = /^[^/]+$/.exec(parent.slice(16, 35));
+    if (!m || m[0] !== "bootstrap-4.0.0.css" || m.index !== 0) { fail("sliced", m && m[0]); break; }
+    const m2 = /css$/.exec(parent.slice(16, 35));
+    if (!m2 || m2.index !== 16) { fail("sliced-end", m2 && m2.index); break; }
+  }
+}
 if (fails) throw Error("regexp_native_correct: " + fails + " failures");
 console.log("regexp_native_correct OK");
