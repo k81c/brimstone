@@ -361,14 +361,9 @@ impl CleanupFinalizationRegistryTask {
         let default_realm = cx.initial_realm_ptr();
 
         cx.with_initial_realm_stack_frame(default_realm, |cx| {
-            loop {
-                // Re-fetch the cells on every iteration: the callback may run arbitrary JS,
-                // including a GC that moves the cells object.
-                let held_value = match registry.cells().take_next_empty_target() {
-                    Some(held_value) => held_value,
-                    None => break,
-                };
-
+            // Re-fetch the cells on every iteration: the callback may run arbitrary JS, including a GC
+            // that moves the cells object.
+            while let Some(held_value) = registry.cells().take_next_empty_target() {
                 // Handle the held value before invoking user code, which may allocate.
                 let held_value = held_value.to_handle(cx);
                 let callback = registry.cleanup_callback().to_handle();

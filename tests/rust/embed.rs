@@ -14,8 +14,8 @@ use brimstone_core::{
         options::{ConsoleBuffer, OptionsBuilder},
         wtf_8::Wtf8String,
     },
-    parser::source::Source,
     handle_scope_guard,
+    parser::source::Source,
     runtime::{
         Context, ContextBuilder,
         error::BsError,
@@ -348,7 +348,8 @@ fn initial_realm_frame_survives_gc() {
         if i % 1000 == 0 {
             Heap::run_gc(cx, GcType::Normal);
         }
-        let document = SnapshotValue::Object(vec![("a".to_string(), SnapshotValue::Number(i as f64))]);
+        let document =
+            SnapshotValue::Object(vec![("a".to_string(), SnapshotValue::Number(i as f64))]);
         handle_scope_guard!(cx);
         let called = cx.with_initial_realm_stack_frame(cx.initial_realm_ptr(), |mut cx| {
             let argument = snapshot::build(cx, &document).unwrap_or_else(|_| panic!("build"));
