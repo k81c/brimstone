@@ -2273,11 +2273,11 @@ fn compare_array_elements(
     if !compare_function.is_undefined() {
         let result_value =
             call_object(cx, compare_function.as_object(), cx.undefined(), &[v1, v2])?;
-        if result_value.is_nan() {
+        let result_number = to_number(cx, result_value)?;
+        if result_number.is_nan() {
             return Ok(Ordering::Equal);
         }
 
-        let result_number = to_number(cx, result_value)?;
         let result_number = result_number.as_number();
 
         // Convert from positive/negative/equal number result to Ordering
