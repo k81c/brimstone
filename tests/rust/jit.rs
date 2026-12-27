@@ -8281,3 +8281,23 @@ fn stale_shape_guard_does_not_match_another_shape() {
         include_str!("../../jit-bench/micro/gc_swapped_shapes_correct.js"),
     );
 }
+
+#[test]
+fn inline_plans_and_loops_keep_values_and_effects() {
+    // Written arguments, single side effects, negative zero, remainders and
+    // register-cached loops, warm and after a change of operand type.
+    for gc_stress in [false, true] {
+        with_test_context(
+            OptionsBuilder::new()
+                .jit(true)
+                .jit_stats(false)
+                .jit_gc_stress(gc_stress),
+            |cx| {
+                eval_checked(
+                    cx,
+                    include_str!("../../jit-bench/micro/plan_and_loop_correct.js"),
+                );
+            },
+        );
+    }
+}

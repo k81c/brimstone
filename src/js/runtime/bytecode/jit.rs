@@ -1960,6 +1960,12 @@ mod x64 {
     pub function: usize,
         pub instrs: Vec<InlineInstr>,
         pub num_spill: u32,
+        pub num_locals: u32,
+        /// Arguments at the site.
+        pub argc: u32,
+        /// Bit per argument that the body writes, which lives in the spill
+        /// slot num_locals + index.
+        pub written_args: u32,
         /// Distinct property-name constant bits accessed on
         /// `this`, in first-use order (cap 4); the bridge patches
         /// the entry receiver-shape guard plus one displacement
@@ -2227,17 +2233,31 @@ mod x64 {
         let pc_to_index: HashMap<usize, usize> =
             raw.iter().enumerate().map(|(i, (_, pc))| (*pc, i)).collect();
         let num_locals = function.num_registers();
+        // Arguments that the body writes. They are copied to spill slots
+        // (num_locals + index) on entry, so that writes do not reach the
+        // caller's registers: a later miss runs the whole call again, and the
+        // caller may still use them. Operand 0 is a read in some instructions,
+        // which only makes an unnecessary copy.
+        let written_args: u32 = raw
+            .iter()
+            .filter(|(instr, _)| instr.num_operands() > 0)
+            .map(|(instr, _)| instr.get_raw_operand_signed(0))
+            .filter(|signed| (9..17).contains(signed))
+            .fold(0, |mask, signed| mask | 1 << (signed - 9));
         let loc = |signed: isize, write: bool| -> Option<InlineLoc> {
             if signed < 0 {
                 let index = (-1 - signed) as u32;
                 (index < num_locals).then_some(InlineLoc::Spill(index))
             } else if signed >= 9 {
                 let index = (signed - 9) as u32;
-                if (index as usize) < argc {
-                    Some(InlineLoc::Arg(index))
-                } else if write {
-                    // Writing a missing argument: spill it.
+                if index >= 8 {
+                    None
+                } else if written_args & (1 << index) != 0 {
                     Some(InlineLoc::Spill(num_locals + index))
+                } else if write {
+                    None
+                } else if (index as usize) < argc {
+                    Some(InlineLoc::Arg(index))
                 } else {
                     Some(InlineLoc::Const(Value::undefined().as_raw_bits() as i64))
                 }
@@ -2388,6 +2408,24 @@ mod x64 {
                     | OpCode::ToNumeric
             );
             if miss_capable && seen_side_effect {
+                return None;
+            }
+            // So can a branch on a pointer, a property guard on anything but the
+            // receiver, a global load and a call.
+            if seen_side_effect
+                && (matches!(
+                    op,
+                    OpCode::JumpTrue
+                        | OpCode::JumpFalse
+                        | OpCode::JumpToBooleanTrue
+                        | OpCode::JumpToBooleanFalse
+                        | OpCode::LoadGlobal
+                        | OpCode::LoadGlobalOrUnresolved
+                        | OpCode::Call
+                        | OpCode::CallWithReceiver
+                ) || (op == OpCode::GetNamedProperty
+                    && instr.get_raw_operand_signed(1) != 8))
+            {
                 return None;
             }
             // After a non-idempotent builtin (push/delete) only
@@ -3266,13 +3304,14 @@ mod x64 {
                                 .then_some(InlineLoc::Spill((-1 - signed) as u32))
                         } else if signed >= 9 {
                             ((signed - 9) < argc as isize)
-                                .then_some(InlineLoc::Arg((signed - 9) as u32))
+                                .then(|| loc(signed, false))
+                                .flatten()
                         } else {
                             None
                         }
                     };
                     let dest = reg(0, true)?;
-                    if !matches!(dest, InlineLoc::Spill(_) | InlineLoc::Arg(_)) {
+                    if !matches!(dest, InlineLoc::Spill(_)) {
                         return None;
                     }
                     let receiver = loc(pending.receiver_signed, false)?;
@@ -3411,7 +3450,8 @@ mod x64 {
                                 .then_some(InlineLoc::Spill((-1 - signed) as u32))
                         } else if signed >= 9 {
                             ((signed - 9) < argc as isize)
-                                .then_some(InlineLoc::Arg((signed - 9) as u32))
+                                .then(|| loc(signed, false))
+                                .flatten()
                         } else {
                             None
                         }
@@ -3429,7 +3469,7 @@ mod x64 {
                         instrs.push(InlineInstr::Bail);
                         continue;
                     };
-                    if !matches!(dest, InlineLoc::Spill(_) | InlineLoc::Arg(_)) {
+                    if !matches!(dest, InlineLoc::Spill(_)) {
                         return None;
                     }
                     seen_recursive = true;
@@ -3544,6 +3584,9 @@ mod x64 {
             // (num_locals..+8), receiver (num_locals+8),
             // deferred this-store snapshots (num_locals+9..+13).
             num_spill: num_locals + 13 + if seen_recursive { 3 } else { 0 },
+            num_locals,
+            argc: argc as u32,
+            written_args,
             this_prop_names,
             this_prop_set_mask,
             arg_prop_names,
@@ -3675,6 +3718,25 @@ mod x64 {
         if plan.uses_scope {
             dynasm!(ops ; mov r11, QWORD [rax+40]);
         }
+        for index in (0..8).filter(|index| plan.written_args & (1 << index) != 0) {
+            let shadow = ((plan.num_locals + index) * 8) as i32;
+            if index >= plan.argc {
+                let undefined_bits = Value::undefined().as_raw_bits() as i64;
+                dynasm!(ops ; mov rax, QWORD undefined_bits);
+            } else {
+                match argv_off {
+                    InlineAddr::Frame(base) => {
+                        let off = base - (index * 8) as i32;
+                        dynasm!(ops ; mov rax, QWORD [rcx+off]);
+                    }
+                    InlineAddr::Stack(base) => {
+                        let off = base + (index * 8) as i32;
+                        dynasm!(ops ; mov rax, QWORD [rsp+off]);
+                    }
+                }
+            }
+            dynasm!(ops ; mov QWORD [rsp+shadow], rax);
+        }
         let vm_slot = ((plan.num_spill - 3) * 8) as i32;
         let result_slot = ((plan.num_spill - 2) * 8) as i32;
         let depth_slot = ((plan.num_spill - 1) * 8) as i32;
@@ -3732,6 +3794,10 @@ mod x64 {
                         let off = (slot * 8) as i32;
                         dynasm!(ops ; mov $reg, QWORD [rsp+off]);
                     }
+                    InlineLoc::Arg(index) if plan.written_args & (1 << index) != 0 => {
+                        let off = ((plan.num_locals + index) * 8) as i32;
+                        dynasm!(ops ; mov $reg, QWORD [rsp+off]);
+                    }
                     InlineLoc::Arg(index) => match argv_off {
                         InlineAddr::Frame(base) => {
                             let off = base - (index * 8) as i32;
@@ -3769,17 +3835,7 @@ mod x64 {
                         let off = (slot * 8) as i32;
                         dynasm!(ops ; mov QWORD [rsp+off], $reg);
                     }
-                    InlineLoc::Arg(index) => match argv_off {
-                        InlineAddr::Frame(base) => {
-                            let off = base - (index * 8) as i32;
-                            dynasm!(ops ; mov QWORD [rcx+off], $reg);
-                        }
-                        InlineAddr::Stack(base) => {
-                            let off = base + (index * 8) as i32;
-                            dynasm!(ops ; mov QWORD [rsp+off], $reg);
-                        }
-                    },
-                    _ => unreachable!("inline dest must be spill or arg"),
+                    _ => unreachable!("inline dest must be a spill slot"),
                 }
             };
         }
@@ -3890,7 +3946,12 @@ mod x64 {
                     ; movq QWORD [rsp+8], xmm1
                     ; fld QWORD [rsp+8]
                     ; fld QWORD [rsp]
+                    // Each step reduces the exponent by at most 63. C2 is
+                    // set until the remainder is complete.
+                    ; rem_step:
                     ; fprem
+                    ; fnstsw ax
+                    ; test eax, 0x400 ; jnz <rem_step
                     ; fstp QWORD [rsp]
                     ; fstp QWORD [rsp+8]
                     ; movq xmm0, QWORD [rsp]
@@ -4026,7 +4087,12 @@ mod x64 {
                                     dynasm!(ops ; sub r9d, r10d ; jo =>dbl)
                                 }
                                 InlineBinOp::Mul => {
-                                    dynasm!(ops ; imul r9d, r10d ; jo =>dbl)
+                                    // A zero product with a negative factor is -0.
+                                    dynasm!(ops
+                                        ; mov eax, r9d ; imul r9d, r10d ; jo =>dbl
+                                        ; test r9d, r9d ; jnz >mul_sign_ok
+                                        ; or eax, r10d ; js =>dbl
+                                        ; mul_sign_ok:)
                                 }
                                 InlineBinOp::Rem => {
                                     dynasm!(ops ; test r10d, r10d ; jz =>dbl
@@ -4035,7 +4101,12 @@ mod x64 {
                                         ; rem_ok:
                                         ; mov r8d, edx
                                         ; mov eax, r9d ; cdq ; idiv r10d
-                                        ; mov r9d, edx ; mov edx, r8d);
+                                        ; mov r9d, edx ; mov edx, r8d
+                                        // A zero remainder of a negative dividend is -0.
+                                        ; test r9d, r9d ; jnz >rem_sign_ok
+                                        ; test eax, eax ; jz >rem_sign_ok
+                                        ; xor eax, r10d ; js =>dbl
+                                        ; rem_sign_ok:);
                                 }
                                 _ => unreachable!(),
                             }
@@ -4104,7 +4175,11 @@ mod x64 {
                                     dynasm!(ops ; sub r9d, imm ; jo =>dbl)
                                 }
                                 InlineBinOp::Mul => {
-                                    dynasm!(ops ; imul r9d, r9d, imm ; jo =>dbl)
+                                    dynasm!(ops
+                                        ; mov eax, r9d ; imul r9d, r9d, imm ; jo =>dbl
+                                        ; test r9d, r9d ; jnz >mul_sign_ok
+                                        ; or eax, imm ; js =>dbl
+                                        ; mul_sign_ok:)
                                 }
                                 InlineBinOp::Rem => {
                                     if imm == 0 {
@@ -4116,7 +4191,12 @@ mod x64 {
                                             ; rem_ok:
                                             ; mov r8d, edx
                                             ; mov eax, r9d ; cdq ; idiv r10d
-                                            ; mov r9d, edx ; mov edx, r8d);
+                                            ; mov r9d, edx ; mov edx, r8d
+                                            // A zero remainder of a negative dividend is -0.
+                                            ; test r9d, r9d ; jnz >rem_sign_ok
+                                            ; test eax, eax ; jz >rem_sign_ok
+                                            ; xor eax, r10d ; js =>dbl
+                                            ; rem_sign_ok:);
                                     }
                                 }
                                 _ => unreachable!(),
@@ -6230,7 +6310,9 @@ mod x64 {
         // Inc/Relational/AddSub keeps the SMI payload in R11.
         // The slot is stored back on every Inc, so it stays
         // authoritative for exits, slow paths, and the
-        // interpreter; only loads are saved.
+        // interpreter; only loads are saved. Nothing in the body may
+        // change R11, so comparisons that can call a helper are out,
+        // and the body does not use the stencils, some of which do.
         let mut loop_contract: Option<(usize, usize, i32, usize)> = None;
         if !collect_stats && tier.is_none() {
             'outer: for backedge in 0..instructions.len() {
@@ -6265,12 +6347,24 @@ mod x64 {
                                 | Route::AddSub
                                 | Route::Mul
                                 | Route::Relational
-                                | Route::Compare
-                                | Route::StrictCompare
-                                | Route::LogNot
                                 | Route::Branch
                                 | Route::Jump
                         )
+                    })
+                {
+                    continue;
+                }
+                // R11 is loaded at the head, so nothing else may enter the
+                // loop: no OSR entry (the head of an inner loop is one) and
+                // no jump from outside.
+                if osr_entries
+                    .iter()
+                    .any(|pc| *pc > head_pc && *pc <= jump_pc)
+                    || instructions.iter().enumerate().any(|(index, (instr, pc, _))| {
+                        !(head..=backedge).contains(&index)
+                            && get_jump_offset(function, *instr)
+                                .and_then(|delta| pc.checked_add_signed(delta))
+                                .is_some_and(|target| target > head_pc && target <= jump_pc)
                     })
                 {
                     continue;
@@ -6727,6 +6821,7 @@ mod x64 {
                 }
                 _ => None,
             };
+            let codegen = if contract_slot.is_some() { Codegen::A } else { codegen };
             if let Some((head, _, slot, _)) = loop_contract
                 && index == head
             {
@@ -6824,6 +6919,14 @@ mod x64 {
                     *collected.get_or_insert_with(|| ops.new_dynamic_label())
                 };
             }
+            // Slots that every merge of the loop takes for doubles. A write has to
+            // store a double even if its operands are not known to be doubles.
+            let must_double = |slot: i32| {
+                double_delay
+                    && double_loop.as_ref().is_some_and(|(head, backedge, _, slots)| {
+                        (*head..=*backedge).contains(&index) && slots.contains(&slot)
+                    })
+            };
             // Delayed-canonicalization escape points: anything that
             // can run a helper/JS, store to the heap, compare for
             // equality, or leave the segment sees canonical slots.
@@ -6868,6 +6971,9 @@ mod x64 {
                 } else if matches!(route, Route::Branch | Route::TruthinessBranch)
                     && let Some(condition) = reg(0)
                     && noncanonical_global.contains(&condition)
+                    // The loop relies on its double slots staying doubles, which
+                    // these branches (on nullish and booleans) can read as is.
+                    && !(route == Route::Branch && must_double(condition))
                 {
                     // Truthiness of NaN/+-0 needs the canonical form.
                     emit_canonicalize_slots(&mut ops, &[condition]);
@@ -8637,7 +8743,23 @@ mod x64 {
                     if !dead_writes.contains(&index) {
                         let d = reg(0)?;
                         let s = reg(1)?;
-                        dynasm!(ops ; mov rax, QWORD [rcx+s] ; mov QWORD [rcx+d], rax);
+                        if must_double(d)
+                            && !must_double(s)
+                            && !const_double_known.contains_key(&s)
+                        {
+                            // Convert a SMI. Adding -0 changes no number.
+                            emit_double_binary(
+                                &mut ops,
+                                d,
+                                DoubleOperand::Unknown(s),
+                                DoubleOperand::ConstDouble((-0.0f64).to_bits() as i64),
+                                3,
+                                fallback,
+                                None,
+                            );
+                        } else {
+                            dynasm!(ops ; mov rax, QWORD [rcx+s] ; mov QWORD [rcx+d], rax);
+                        }
                     }
                 }
                 Route::Immediate => {
@@ -8723,7 +8845,8 @@ mod x64 {
                     };
                     if op == 0
                         && double_delay
-                        && (double_known.contains(&l)
+                        && (must_double(d)
+                            || double_known.contains(&l)
                             || (!immediate && double_known.contains(&reg(2)?)))
                     {
                         let lhs = if let Some(&bits) = const_double_known.get(&l) {
@@ -8780,6 +8903,11 @@ mod x64 {
                             ; rem_go:
                             ; mov r11d, edx ; mov eax, r9d ; cdq ; idiv r10d
                             ; mov r9d, edx ; mov edx, r11d
+                            // A zero remainder of a negative dividend is -0.
+                            ; test r9d, r9d ; jnz >rem_sign_ok
+                            ; test eax, eax ; jz >rem_sign_ok
+                            ; xor eax, r10d ; js =>slow
+                            ; rem_sign_ok:
                             ; mov rax, QWORD tag ; or rax, r9
                             ; mov QWORD [rcx+d], rax);
                         cold.push(ColdBlock::NumberHelper {
@@ -8945,7 +9073,7 @@ mod x64 {
                             OpCode::BitOr | OpCode::BitOrImm => dynasm!(ops ; or r9d, r10d),
                             OpCode::BitXor | OpCode::BitXorImm => dynasm!(ops ; xor r9d, r10d),
                             opcode => {
-                                dynasm!(ops ; mov r11, rcx ; mov ecx, r10d);
+                                dynasm!(ops ; mov r8, rcx ; mov ecx, r10d);
                                 match opcode {
                                     OpCode::ShiftLeft | OpCode::ShiftLeftImm => {
                                         dynasm!(ops ; shl r9d, cl)
@@ -8954,7 +9082,7 @@ mod x64 {
                                     | OpCode::ShiftRightArithmeticImm => dynasm!(ops ; sar r9d, cl),
                                     _ => dynasm!(ops ; shr r9d, cl),
                                 }
-                                dynasm!(ops ; mov rcx, r11);
+                                dynasm!(ops ; mov rcx, r8);
                                 if matches!(
                                     opcode,
                                     OpCode::ShiftRightLogical | OpCode::ShiftRightLogicalImm
@@ -9013,7 +9141,8 @@ mod x64 {
                     let l = reg(1)?;
                     let double_path = double_delay
                         && contract_slot != Some(d)
-                        && (double_known.contains(&l)
+                        && (must_double(d)
+                            || double_known.contains(&l)
                             || (matches!(instr.opcode(), OpCode::Add | OpCode::Sub)
                                 && double_known.contains(&reg(2)?)));
                     if double_path {
@@ -9155,7 +9284,8 @@ mod x64 {
                     let l = reg(1)?;
                     let double_path = double_delay
                         && contract_slot != Some(d)
-                        && (double_known.contains(&l)
+                        && (must_double(d)
+                            || double_known.contains(&l)
                             || (instr.opcode() == OpCode::Mul
                                 && double_known.contains(&reg(2)?)));
                     if double_path {
@@ -9221,10 +9351,10 @@ mod x64 {
                         }
                         // A zero product with opposite signs is negative zero in JS.
                         let nonzero = ops.new_dynamic_label();
-                        dynasm!(ops ; mov r11d, r9d ; xor r11d, r10d
+                        dynasm!(ops ; mov r8d, r9d ; xor r8d, r10d
                         ; imul r9d, r10d ; jo =>numeric_slow
                         ; test r9d, r9d ; jnz =>nonzero
-                        ; test r11d, r11d ; js =>numeric_slow
+                        ; test r8d, r8d ; js =>numeric_slow
                         ; =>nonzero ; mov rax, QWORD tag ; or rax, r9
                         ; mov QWORD [rcx+d], rax);
                     }
@@ -9302,7 +9432,7 @@ mod x64 {
                             |&(target_pc, jump_on_true)| {
                                 let target = match (loop_contract, contract_body_label) {
                                     (Some((_, _, _, head_pc)), Some(body_label))
-                                        if head_pc == target_pc =>
+                                        if head_pc == target_pc && contract_slot.is_some() =>
                                     {
                                         body_label
                                     }
@@ -9331,7 +9461,7 @@ mod x64 {
                         if let Some(&(target_pc, jump_on_true)) = fused_branch.get(&index) {
                             let target = match (loop_contract, contract_body_label) {
                                 (Some((_, _, _, head_pc)), Some(body_label))
-                                    if head_pc == target_pc =>
+                                    if head_pc == target_pc && contract_slot.is_some() =>
                                 {
                                     body_label
                                 }
@@ -9391,7 +9521,7 @@ mod x64 {
                     {
                         let target = match (loop_contract, contract_body_label) {
                             (Some((_, _, _, head_pc)), Some(body_label))
-                                if head_pc == target_pc =>
+                                if head_pc == target_pc && contract_slot.is_some() =>
                             {
                                 body_label
                             }
@@ -9418,6 +9548,11 @@ mod x64 {
                     // jumping to it (garuby opt-5 analogue). The
                     // branch instruction remains for other entries.
                     let mut threaded_branch = None;
+                    let loop_ranges = [
+                        loop_contract.map(|(head, backedge, _, _)| (head, backedge)),
+                        double_loop.as_ref().map(|(head, backedge, _, _)| (*head, *backedge)),
+                    ];
+                    let loop_ranges: Vec<_> = loop_ranges.into_iter().flatten().collect();
                     if !collect_stats {
                         for _ in 0..8 {
                             let Ok(idx) = instructions
@@ -9449,6 +9584,11 @@ mod x64 {
                                 && let Some(branch_target) =
                                     target_pc.checked_add_signed(delta)
                                 && labels.contains_key(&branch_target)
+                                // A loop head has setup that a jump from
+                                // outside must not skip.
+                                && !loop_ranges.iter().any(|&(head, backedge)| {
+                                    head == idx && !(head..=backedge).contains(&index)
+                                })
                             {
                                 threaded_branch =
                                     Some((idx, target_pc, branch_target));
@@ -9896,10 +10036,10 @@ mod x64 {
                                     imm_known.insert(dest, value);
                                 }
                             }
-                            if source_double {
+                            if source_double || must_double(dest) {
                                 double_known.insert(dest);
                             }
-                            if source_noncanonical {
+                            if source_noncanonical || must_double(dest) {
                                 noncanonical.insert(dest);
                             }
                             if let Some(bits) = source_const_double {
@@ -9949,7 +10089,7 @@ mod x64 {
                             }
                         }
                         Route::AddSub | Route::Mul | Route::Bitwise => {
-                            if (lhs_double || rhs_double)
+                            if (lhs_double || rhs_double || must_double(dest))
                                 && matches!(route, Route::AddSub | Route::Mul)
                             {
                                 double_known.insert(dest);
@@ -9978,7 +10118,7 @@ mod x64 {
                         }
                         Route::NumberBinary
                             if matches!(instr.opcode(), OpCode::Div | OpCode::DivImm)
-                                && (lhs_double || rhs_double) =>
+                                && (lhs_double || rhs_double || must_double(dest)) =>
                         {
                             double_known.insert(dest);
                             noncanonical.insert(dest);

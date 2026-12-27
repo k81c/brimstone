@@ -1475,3 +1475,32 @@ address. At f7358c5 17 of the 24 per-path files crash with a 4MB heap, none
 after the merge. Core 31/31, integration 158 passed, all 29 correctness micros
 match. Instruction counts against f7358c5: bench.js unchanged, realworld.js
 +0.51% (one run).
+
+## Wrong results in loops and inline plans (2026-12-27)
+Found while reviewing jit/integrated; all of them were older:
+- The induction variable of a loop lives in R11, but the multiply and shift
+  code (stencils included) and helper calls of comparisons changed R11. A loop
+  such as for (...) c = c << a hung, and c = c * 3 stopped early. The body no
+  longer uses the stencils, multiply and shift use R8, and loops with
+  ===, == or ! do not keep the variable in a register.
+  R11 is loaded at the loop head only, so loops with another way in (an inner
+  loop head, a fused branch of an outer loop with the same head) are kept out
+  or go through the head.
+- An inlined function that wrote its arguments wrote the caller's registers.
+  A later miss then ran the call again with the new values
+  (function f(a, b) { a = a + 1; return a * b; }). Written arguments now live
+  in spill slots.
+- A plan could miss after a side effect, at a branch, global load, call or
+  property read, and run the effect twice.
+- A slot that a loop takes for a double could be written as a SMI (NaN).
+- % and, in inline plans, * lost -0. % of operands with very different
+  exponents stopped after one fprem step (1e300 % 3 was 4.4e288).
+- Non-x86-64 targets did not compile (missing cfg attributes).
+Known and not changed: Array.prototype.sort treats a comparator result of
+undefined, or an object or string that converts to NaN, as greater instead of
+equal (is_nan is tested before to_number; shared with upstream).
+Tests: core 31/31, integration 157 passed with the same two snapshot failures
+as before. micro/plan_and_loop_correct.js is new. About 2,000 random programs
+match Node 22. Windows msvc and aarch64 type-checks pass (runtime unverified).
+Best-of-5 wall time in two runs: bench.js 1563 -> 1611 and 1559 -> 1582 ms
+(+1.5 to 3%), realworld.js 1414 -> 1390 and 1387 -> 1435 ms (noise).

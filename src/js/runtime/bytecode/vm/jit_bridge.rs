@@ -997,6 +997,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_string_add(
     unsafe { jit_string_add_inner(vm, dest, lhs, rhs, false) }
 }
 
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 /// Add whose result feeds the next Add (template-literal
 /// chains): prefer a rope node over a short flat copy. The
 /// flat copy is allocation + memcpy garbage that the next
@@ -1014,6 +1015,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_string_add_chain(
     unsafe { jit_string_add_inner(vm, dest, lhs, rhs, true) }
 }
 
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 unsafe fn jit_string_add_inner(
     vm: *mut VM,
     dest: i32,
