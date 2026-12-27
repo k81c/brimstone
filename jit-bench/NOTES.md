@@ -3507,3 +3507,52 @@ typescript 1.13/1.26 -> 1.31/1.29, terser 1.49/1.45 -> 1.49/1.45,
 source-map 1.31/1.41 -> 1.48/1.39, prepack 0.81/0.81 ->
 0.82/0.85, buble 0.94/0.95 -> 1.02/0.94, jshint 1.35 ->
 1.50/1.38/1.38 plus 5x small-cache (LIMIT=64) soak clean.
+
+## Perf unported candidates ported (2026-12-27)
+
+From jit/perf d9541940, into local jit/integrated (no push):
+- 1b57d05a dead-write lookahead cap: cherry-picked clean.
+- d6bf804d survey docs: taken, then refreshed to the perf-tip
+  version with an import note; ic_group_collision micro runs
+  22-26ms --jit vs 88-111ms interp.
+- 987c2ced OSR burst defer + iterator layouts: adapted. The
+  burst factor (4x after 8 short OSR bodies) folds into
+  osr_admission_threshold instead of perf's flat osr_threshold;
+  iterator offsets are compile-time asserted. New test
+  short_osr_burst_defers_new_bodies_and_recovers passes.
+- 75909023: semantic bits only. -0 Map/Set key canonicalization
+  was missing here and reproduced (Set iteration exposed -0);
+  fixed in jit_map_set_op with perf's regression test. Decoded
+  call operands are reused for record_inline_site; plan driver
+  roots move Vec -> stack array. File-split code motion not
+  taken (integrated layout diverged; builtin dispatch already
+  gated by BuiltinFastPath; single-probe Map/Set entry already
+  supersedes spare-capacity insert).
+- 9f53a6e2 disk cache: adapted into the inline module. Append
+  handle reuse, torn tail disables appends, bounded container
+  read, no cache preparation when disabled/plan/call-site, and
+  a constant/jump-aware key. The key part fixes a real bug:
+  bodies differing only in a double constant (1.25 vs 2.25)
+  shared a key and the second process reused the first
+  constant. cache_compare.py --verify passes; compile_many
+  reuse 33.77ms vs disabled 44.92ms, shortloop ~noise.
+- 2b8b1efb SmiEq predicates: manual port. Integrated fact
+  system kept (bool_locs), purity gate plus CallArg exclusion,
+  known-double emission miss. predicate_cost vs base:
+  numeric 48 -> 13ms, coercing 83 -> 77, restored 40 -> 53
+  (plan dropped after coercion miss streak, by design),
+  nullable 46 -> 44.
+- 8e6950f8 (pop opcode guard) and ef9d319a (native RegExp every
+  match): already present via earlier ports; ef9 cherry-pick
+  would endanger the slice offset/len fix d9f3ae02. Skipped.
+
+Verification: release JIT integration 149 passed / 3 failed
+(same pre-existing timing-sensitive stats tests), core jit
+unit 28/28, Windows msvc type-check pass (link/runtime
+unverified), 43 *_correct.js micros pass --jit. Internal
+interleaved vs base d20d4f4c: bench jit TOTAL 283/284 ->
+282/281, realworld jit 1112/1113 -> 1118/1102 (noise).
+Workloads single-run: jshint 1.50 -> 1.47, typescript
+1.28/1.33/1.31 -> 0.97/1.28/1.22 (drift; compiles 632 -> 630),
+source-map 1.27 -> 1.47, terser 1.44 -> 1.48. jshint
+small-cache (LIMIT=64) soak 5x clean 1.32-1.42 runs/s.
