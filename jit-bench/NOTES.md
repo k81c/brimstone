@@ -3496,3 +3496,14 @@ the native compile threshold). Fixed by threading offset/len
 through try_native_regexp into regexp_native::try_run, which
 slices the units before lexing; captures stay slice-relative.
 Regression case appended to micro/regexp_native_correct.js.
+Post-merge verification (77665c85 + d9f3ae02): release JIT
+integration 146 passed / 3 failed (same pre-existing
+timing-sensitive stats tests), core unit 40/40, Windows msvc
+type-check pass (link/runtime unverified), all *_correct.js
+micros pass under --jit. Internal: bench jit TOTAL 283,
+realworld jit 1131 (3.86x), checksums ok. Web Tooling single
+workloads interleaved pre-merge -> merged (2 rounds):
+typescript 1.13/1.26 -> 1.31/1.29, terser 1.49/1.45 -> 1.49/1.45,
+source-map 1.31/1.41 -> 1.48/1.39, prepack 0.81/0.81 ->
+0.82/0.85, buble 0.94/0.95 -> 1.02/0.94, jshint 1.35 ->
+1.50/1.38/1.38 plus 5x small-cache (LIMIT=64) soak clean.
