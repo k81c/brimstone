@@ -617,40 +617,38 @@ impl GarbageCollector {
 
             for cell_opt in finalization_registry.cells().iter_mut_gc_unsafe() {
                 if let Some(cell) = cell_opt {
-                    // A cell whose target was cleared to empty in a prior GC is already awaiting
-                    // its cleanup job; leave it untouched.
-                    if !cell.target.is_pointer() {
-                        continue;
-                    }
+                    if cell.target.is_pointer() {
+                        // Live targets and their unregister tokens were already updated to point to
+                        // their new locations when ephemerons were processed.
+                        if let WeakResolution::Live(_) = self.resolve_weak(cell.target.as_pointer())
+                        {
+                            continue;
+                        }
 
-                    // Target was garbage collected. Per spec, only clear the target to empty and
-                    // keep the cell in [[Cells]]. The cleanup job removes the cell and invokes the
-                    // callback later, which gives user code a chance to unregister the token in
-                    // between.
-                    if let WeakResolution::Dead = self.resolve_weak(cell.target.as_pointer()) {
+                        // Target was garbage collected. Per spec, only clear the target to empty
+                        // and keep the cell in [[Cells]]. The cleanup job removes the cell and
+                        // invokes the callback later, which gives user code a chance to unregister
+                        // the token in between.
                         cell.target = Value::undefined();
                         found_dead_target = true;
-
-                        // The ephemeron pass does not visit the unregister token of a cell with a
-                        // dead target, so resolve it explicitly here. Otherwise a dangling token
-                        // would break SameValue in FinalizationRegistry.prototype.unregister.
-                        if let Some(unregister_token) = cell.unregister_token {
-                            if unregister_token.is_pointer() {
-                                match self.resolve_weak(unregister_token.as_pointer()) {
-                                    WeakResolution::Live(new_location) => {
-                                        cell.unregister_token =
-                                            Some(Value::heap_item(new_location));
-                                    }
-                                    WeakResolution::Dead => {
-                                        cell.unregister_token = None;
-                                    }
-                                }
-                            }
-                        }
                     }
 
-                    // Note that live targets were already updated to point to their new locations
-                    // when ephemerons were processed.
+                    // The ephemeron pass does not visit the unregister token of a cell without a
+                    // live target, so resolve it explicitly here. This is needed in every GC until
+                    // the cleanup job has run, not only in the GC that cleared the target.
+                    // Otherwise a dangling token would break SameValue in
+                    // FinalizationRegistry.prototype.unregister.
+                    if let Some(unregister_token) = cell.unregister_token {
+                        if unregister_token.is_pointer() {
+                            cell.unregister_token =
+                                match self.resolve_weak(unregister_token.as_pointer()) {
+                                    WeakResolution::Live(new_location) => {
+                                        Some(Value::heap_item(new_location))
+                                    }
+                                    WeakResolution::Dead => None,
+                                };
+                        }
+                    }
                 }
             }
 
