@@ -889,10 +889,8 @@ impl Context {
             entry.visit_roots(visitor);
         }
 
-        for slot in &mut self.single_char_strings {
-            if let Some(string) = slot {
-                visitor.visit_pointer(string);
-            }
+        for string in self.single_char_strings.iter_mut().flatten() {
+            visitor.visit_pointer(string);
         }
     }
 

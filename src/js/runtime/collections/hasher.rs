@@ -73,11 +73,10 @@ impl Hasher for SeededHasher {
     fn write(&mut self, bytes: &[u8]) {
         // Length first so trailing zero bytes cannot alias a shorter input.
         self.accumulate(bytes.len() as u64);
-        let mut chunks = bytes.chunks_exact(8);
-        for chunk in &mut chunks {
-            self.accumulate(u64::from_le_bytes(chunk.try_into().unwrap()));
+        let (chunks, remainder) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            self.accumulate(u64::from_le_bytes(*chunk));
         }
-        let remainder = chunks.remainder();
         if !remainder.is_empty() {
             let mut tail = [0u8; 8];
             tail[..remainder.len()].copy_from_slice(remainder);

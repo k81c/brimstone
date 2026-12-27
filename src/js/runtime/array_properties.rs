@@ -734,10 +734,6 @@ impl DenseArrayProperties {
         true
     }
 
-    /// Copy `count` elements starting at `start_index` to the range starting at `dest_index`. The
-    /// ranges may overlap. Raw slots are copied, which is exact because
-    /// source and destination share this array's elements kind.
-    #[inline]
     /// Raw slots in `[0, len)`. Slots use the `Value` encoding in
     /// every kind (see `ElementsKind`), so kernels can scan them
     /// directly: a SMI payload is the low 32 bits, a double is
@@ -776,6 +772,9 @@ impl DenseArrayProperties {
         self.raw_slots_mut()[start_index as usize..end_index as usize].fill(bits);
     }
 
+    /// Copy `count` elements starting at `start_index` to the range starting at `dest_index`. The
+    /// ranges may overlap. Raw slots are copied, which is exact because
+    /// source and destination share this array's elements kind.
     pub fn copy_within(&mut self, start_index: u32, dest_index: u32, count: u32) {
         debug_assert!(start_index + count <= self.len());
         debug_assert!(dest_index + count <= self.len());

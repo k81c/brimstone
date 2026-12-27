@@ -413,14 +413,6 @@ pub(super) fn chain_enabled() -> bool {
     })
 }
 
-#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-fn trial_tick() -> u64 {
-    // Ratio-only timing for profitability windows; the raw TSC
-    // is a few cycles and needs no frequency calibration. Called
-    // only at window boundaries, never per segment.
-    unsafe { core::arch::x86_64::_rdtsc() }
-}
-
 /// Measured-profitability admission per entry site (survey item
 /// 16), layered on the short-exit cooldown. A site periodically
 /// runs a sampled trial: `TRIAL_WINDOW` admitted segments are
@@ -1217,7 +1209,7 @@ mod x64 {
             const MAP_SHARED: i32 = 1;
             let capacity = min_capacity.max(1 << 20).next_multiple_of(4096);
             unsafe {
-                let fd = libc_memfd_create(b"brimstone-jit\0".as_ptr(), 0);
+                let fd = libc_memfd_create(c"brimstone-jit".as_ptr().cast(), 0);
                 if fd < 0 || libc_ftruncate(fd, capacity as i64) != 0 {
                     if fd >= 0 {
                         libc_close(fd);
@@ -1511,9 +1503,9 @@ mod x64 {
     fn epoch_template(site: &EpochSite, variant: EpochVariant, miss: u32) -> Vec<u8> {
         let shape_epoch_off = crate::runtime::shape::SHAPE_VALIDITY_EPOCH_OFFSET as u8;
         let mut buf: Vec<u8> = Vec::with_capacity(site.len as usize);
-        let mut bytes = |buf: &mut Vec<u8>, b: &[u8]| buf.extend_from_slice(b);
-        let mut imm32 = |buf: &mut Vec<u8>, v: i32| buf.extend_from_slice(&v.to_le_bytes());
-        let mut imm64 = |buf: &mut Vec<u8>, v: u64| buf.extend_from_slice(&v.to_le_bytes());
+        let bytes = |buf: &mut Vec<u8>, b: &[u8]| buf.extend_from_slice(b);
+        let imm32 = |buf: &mut Vec<u8>, v: i32| buf.extend_from_slice(&v.to_le_bytes());
+        let imm64 = |buf: &mut Vec<u8>, v: u64| buf.extend_from_slice(&v.to_le_bytes());
         // Conditional jump (0F 8x rel32) to an absolute code offset.
         macro_rules! jcc {
             ($buf:expr, $cc:expr, $target:expr) => {{
@@ -4702,7 +4694,6 @@ mod x64 {
         let mut arg_prop_names: Vec<u64> = Vec::new();
         let mut uses_scope = false;
         let mut has_scope_store = false;
-        let mut uses_this = false;
         let mut partial = false;
         let mut seen_side_effect = false;
         let mut seen_conditional = false;
@@ -5425,11 +5416,12 @@ mod x64 {
                                     ) || !compiled_regs.contains_key(&object_signed)) =>
                             {
                                 let mut found = None;
-                                for j in index + 1..usize::min(index + 9, raw.len()) {
+                                for (j, (next, _)) in
+                                    raw.iter().enumerate().take(index + 9).skip(index + 1)
+                                {
                                     if jump_target_indices.contains(&j) {
                                         break;
                                     }
-                                    let (next, _) = &raw[j];
                                     if next.opcode() == OpCode::CallWithReceiver {
                                         let call_argc = next.get_raw_operand_unsigned(4);
                                         let argc_ok = match name_op {
@@ -5775,9 +5767,7 @@ mod x64 {
                     });
                 }
                 OpCode::CallWithReceiver => {
-                    let Some(pending) = pending_builtin.take() else {
-                        return None;
-                    };
+                    let pending = pending_builtin.take()?;
                     if pending.call_index != index
                         || instr.get_raw_operand_signed(1) != pending.method_signed
                         || instr.get_raw_operand_signed(2) != pending.receiver_signed
@@ -6288,33 +6278,30 @@ mod x64 {
         {
             return None;
         }
-        let uses_this = uses_this
-            || instrs.iter().any(|instr| match instr {
-                InlineInstr::GetThis { .. } | InlineInstr::SetThis { .. } => true,
-                InlineInstr::Mov { src, .. } => *src == InlineLoc::This,
-                InlineInstr::Bin { l, r, .. }
-                | InlineInstr::Rel { l, r, .. }
-                | InlineInstr::StrictEq { l, r, .. }
-                | InlineInstr::SmiEq { l, r, .. } => *l == InlineLoc::This || *r == InlineLoc::This,
-                InlineInstr::BinImm { l, .. } => *l == InlineLoc::This,
-                InlineInstr::Neg { src, .. }
-                | InlineInstr::BitNot { src, .. }
-                | InlineInstr::LogNot { src, .. } => *src == InlineLoc::This,
-                InlineInstr::GetComputed { object, key, .. } => {
-                    *object == InlineLoc::This || *key == InlineLoc::This
-                }
-                InlineInstr::JumpCond { src, .. } | InlineInstr::CheckTdz { src } => {
-                    *src == InlineLoc::This
-                }
-                InlineInstr::Ret { src } => *src == InlineLoc::This,
-                InlineInstr::StoreScope { src, .. } => *src == InlineLoc::This,
-                InlineInstr::BuiltinCall { receiver, arg0, arg1, .. } => {
-                    *receiver == InlineLoc::This
-                        || *arg0 == InlineLoc::This
-                        || *arg1 == InlineLoc::This
-                }
-                _ => false,
-            });
+        let uses_this = instrs.iter().any(|instr| match instr {
+            InlineInstr::GetThis { .. } | InlineInstr::SetThis { .. } => true,
+            InlineInstr::Mov { src, .. } => *src == InlineLoc::This,
+            InlineInstr::Bin { l, r, .. }
+            | InlineInstr::Rel { l, r, .. }
+            | InlineInstr::StrictEq { l, r, .. }
+            | InlineInstr::SmiEq { l, r, .. } => *l == InlineLoc::This || *r == InlineLoc::This,
+            InlineInstr::BinImm { l, .. } => *l == InlineLoc::This,
+            InlineInstr::Neg { src, .. }
+            | InlineInstr::BitNot { src, .. }
+            | InlineInstr::LogNot { src, .. } => *src == InlineLoc::This,
+            InlineInstr::GetComputed { object, key, .. } => {
+                *object == InlineLoc::This || *key == InlineLoc::This
+            }
+            InlineInstr::JumpCond { src, .. } | InlineInstr::CheckTdz { src } => {
+                *src == InlineLoc::This
+            }
+            InlineInstr::Ret { src } => *src == InlineLoc::This,
+            InlineInstr::StoreScope { src, .. } => *src == InlineLoc::This,
+            InlineInstr::BuiltinCall { receiver, arg0, arg1, .. } => {
+                *receiver == InlineLoc::This || *arg0 == InlineLoc::This || *arg1 == InlineLoc::This
+            }
+            _ => false,
+        });
         Some(InlinePlan {
             via: PlanVia::Direct,
             function: closure.function_ptr().as_ptr().addr(),
@@ -6480,7 +6467,7 @@ mod x64 {
         let smi_tag = (Value::raw_smi(0).as_raw_bits() >> 48) as i32;
         let bool_tag = Value::bool(false).as_raw_bits() as i64;
         let empty_tag = (Value::empty().as_raw_bits() >> 48) as i32;
-        let spill = ((plan.num_spill * 8 + 15) / 16 * 16) as i32;
+        let spill = ((plan.num_spill * 8).div_ceil(16) * 16) as i32;
         let miss = ops.new_dynamic_label();
         let labels: Vec<_> = plan
             .instrs
@@ -7908,7 +7895,7 @@ mod x64 {
                     let call_start = ops.new_dynamic_label();
                     let refill = ops.new_dynamic_label();
                     let empty_bits = Value::empty().as_raw_bits() as i64;
-                    let buf_size = ((frame_hi - frame_lo + 40 + 15) / 16 * 16) as i32;
+                    let buf_size = (frame_hi - frame_lo + 40 + 15) / 16 * 16;
                     // Canonicalize delayed-double args before they
                     // escape into the inner frame (scratch rax/r8;
                     // callee is parked in the receiver spill slot,
@@ -8052,7 +8039,7 @@ mod x64 {
                         continue;
                     };
                     let continuation = ops.new_dynamic_label();
-                    let sub_spill = ((sub.num_spill * 8 + 15) / 16 * 16) as i32;
+                    let sub_spill = ((sub.num_spill * 8).div_ceil(16) * 16) as i32;
                     // Canonicalize delayed-double arguments
                     // before they escape into the inner frame.
                     macro_rules! canonicalize_reg {
@@ -8152,7 +8139,7 @@ mod x64 {
     /// Bytes an inline plan reserves below its entry RSP. Stack addresses
     /// passed to `emit_inline_plan` are relative to the RSP after that.
     fn plan_spill_size(plan: &InlinePlan) -> i32 {
-        ((plan.num_spill * 8 + 15) / 16 * 16) as i32
+        ((plan.num_spill * 8).div_ceil(16) * 16) as i32
     }
 
     /// Emit the plan of a call site. A miss falls through to the ordinary
@@ -8513,7 +8500,7 @@ mod x64 {
         // (prepare) then plan dest, 104 saved frame,
         // 112 saved budget, 120 result_index (filter).
         let plan = &fusion.callback;
-        let spill = ((plan.num_spill * 8 + 15) / 16 * 16) as i32;
+        let spill = ((plan.num_spill * 8).div_ceil(16) * 16) as i32;
         let miss = ops.new_dynamic_label();
         let loop_head = ops.new_dynamic_label();
         let handle = ops.new_dynamic_label();
@@ -9471,11 +9458,9 @@ mod x64 {
         let seeds: Vec<(usize, usize, bool)> = instructions
             .iter()
             .filter_map(|(instr, pc, _)| match instr.opcode() {
-                OpCode::GetNamedProperty => {
-                    Some((*pc, instr.get_raw_operand_unsigned(3) as usize, false))
-                }
+                OpCode::GetNamedProperty => Some((*pc, instr.get_raw_operand_unsigned(3), false)),
                 OpCode::SetNamedProperty | OpCode::DefineNamedProperty => {
-                    Some((*pc, instr.get_raw_operand_unsigned(3) as usize, true))
+                    Some((*pc, instr.get_raw_operand_unsigned(3), true))
                 }
                 _ => None,
             })
@@ -9577,7 +9562,7 @@ mod x64 {
                     | OpCode::JumpToBooleanTrue
                     | OpCode::JumpToBooleanFalse
             )
-        }) && (0..instructions.len()).any(|i| ordinary_call(i));
+        }) && (0..instructions.len()).any(&ordinary_call);
         // Short Linkable bodies (a call or return within the first
         // eight instructions) are function entries too: a chain
         // call enters them without a segment boundary, so the
@@ -12877,7 +12862,7 @@ mod x64 {
                             ; je =>labels[&successor_pc] ; ja =>collected);
                     }
                     if instr.opcode() == OpCode::CallWithReceiver
-                        && matches!(instr.get_raw_operand_unsigned(4), 0 | 1 | 2)
+                        && matches!(instr.get_raw_operand_unsigned(4), 0..=2)
                         && tier.is_none()
                         && !collect_stats
                         && id < 0xff_ffff
@@ -13032,7 +13017,7 @@ mod x64 {
                         ; cmp QWORD [r9+24], BYTE 1 ; je >math_ceil
                         ; cmp QWORD [r9+24], BYTE 2 ; je >math_trunc
                         ; cmp QWORD [r9+24], BYTE 3 ; jne =>slow
-                        ; mov rax, QWORD 0x7fffffffffffffff as i64 ; movq xmm1, rax
+                        ; mov rax, QWORD 0x7fffffffffffffff_i64 ; movq xmm1, rax
                         ; andpd xmm0, xmm1 ; jmp >math_store
                         ; math_floor: ; roundsd xmm0, xmm0, BYTE 1 ; jmp >math_store
                         ; math_ceil: ; roundsd xmm0, xmm0, BYTE 2 ; jmp >math_store
@@ -13356,7 +13341,7 @@ mod x64 {
                     // constant, resolved at compile time.
                     let push_scope_slots = match instr.opcode() {
                         OpCode::PushLexicalScope | OpCode::PushFunctionScope => {
-                            let index = instr.get_raw_operand_unsigned(0) as usize;
+                            let index = instr.get_raw_operand_unsigned(0);
                             function.constant_table_ptr().and_then(|table| {
                                 let value = table.get_constant(index);
                                 value

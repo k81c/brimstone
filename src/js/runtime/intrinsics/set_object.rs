@@ -86,13 +86,10 @@ impl Handle<SetObject> {
                 entry.insert(());
                 Ok(false)
             }
-            IndexMapEntry::Vacant(entry) => {
-                drop(entry);
-                Ok(self
-                    .set_data_field()
-                    .maybe_grow_for_insertion(cx)?
-                    .insert_without_growing(item_handle.get()))
-            }
+            IndexMapEntry::Vacant(_) => Ok(self
+                .set_data_field()
+                .maybe_grow_for_insertion(cx)?
+                .insert_without_growing(item_handle.get())),
         }
     }
 }

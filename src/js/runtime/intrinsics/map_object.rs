@@ -82,10 +82,8 @@ impl Handle<MapObject> {
                 entry.insert(*value);
                 Ok(false)
             }
-            IndexMapEntry::Vacant(entry) => {
-                // Release the entry borrow; key and value are rooted by
-                // their handles across the grow.
-                drop(entry);
+            IndexMapEntry::Vacant(_) => {
+                // Key and value are rooted by their handles across the grow.
                 Ok(self
                     .map_data_field()
                     .maybe_grow_for_insertion(cx)?
@@ -114,8 +112,7 @@ impl Handle<MapObject> {
                 entry.insert(*value);
                 Ok(*value)
             }
-            IndexMapEntry::Vacant(entry) => {
-                drop(entry);
+            IndexMapEntry::Vacant(_) => {
                 self.map_data_field()
                     .maybe_grow_for_insertion(cx)?
                     .insert_without_growing(key_handle.get(), *value);

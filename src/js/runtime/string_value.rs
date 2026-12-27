@@ -687,7 +687,7 @@ impl Handle<StringValue> {
                 };
                 for (dest, &latin1_byte) in dest.iter_mut().zip(source.as_one_byte_slice()) {
                     let set_lowercase = if latin1_byte < 0x80 {
-                        latin1_byte >= b'A' && latin1_byte <= b'Z'
+                        latin1_byte.is_ascii_uppercase()
                     } else {
                         // Latin1 lowercase, excluding multiplication sign 0xD7.
                         (b'\xC0'..=b'\xDE').contains(&latin1_byte) && latin1_byte != b'\xD7'
@@ -728,7 +728,7 @@ impl Handle<StringValue> {
                         )
                     };
                     for (dest, &ascii_byte) in dest.iter_mut().zip(source.as_one_byte_slice()) {
-                        *dest = if (b'a'..=b'z').contains(&ascii_byte) {
+                        *dest = if ascii_byte.is_ascii_lowercase() {
                             ascii_byte ^ 0x20
                         } else {
                             ascii_byte
@@ -1276,15 +1276,14 @@ fn compute_hash_code_slice(
 
     match (one_byte, two_byte) {
         (Some(bytes), None) => {
-            let mut chunks = bytes.chunks_exact(4);
-            for chunk in &mut chunks {
+            let (chunks, remainder) = bytes.as_chunks::<4>();
+            for chunk in chunks {
                 let packed = chunk[0] as u64
                     | (chunk[1] as u64) << 16
                     | (chunk[2] as u64) << 32
                     | (chunk[3] as u64) << 48;
                 hash = mum_mix(hash ^ MIX_1, packed ^ MIX_2);
             }
-            let remainder = chunks.remainder();
             if !remainder.is_empty() {
                 let mut packed = 0u64;
                 for (i, &byte) in remainder.iter().enumerate() {
@@ -1294,15 +1293,14 @@ fn compute_hash_code_slice(
             }
         }
         (None, Some(units)) => {
-            let mut chunks = units.chunks_exact(4);
-            for chunk in &mut chunks {
+            let (chunks, remainder) = units.as_chunks::<4>();
+            for chunk in chunks {
                 let packed = chunk[0] as u64
                     | (chunk[1] as u64) << 16
                     | (chunk[2] as u64) << 32
                     | (chunk[3] as u64) << 48;
                 hash = mum_mix(hash ^ MIX_1, packed ^ MIX_2);
             }
-            let remainder = chunks.remainder();
             if !remainder.is_empty() {
                 let mut packed = 0u64;
                 for (i, &unit) in remainder.iter().enumerate() {
@@ -2266,18 +2264,6 @@ impl UnsafeCodePointIterator {
     fn from_two_byte_slice(string: HeapPtr<FlatString>, start: u32, end: u32) -> Self {
         let code_unit_iter = UnsafeCodeUnitIterator::from_two_byte_slice(string, start, end);
         Self::new(CodePointIterator::new(code_unit_iter.iter))
-    }
-
-    fn ptr(&self) -> *const u8 {
-        self.iter.ptr()
-    }
-
-    fn ptr_back(&self) -> *const u8 {
-        self.iter.ptr_back()
-    }
-
-    fn width(&self) -> StringWidth {
-        self.iter.width()
     }
 }
 

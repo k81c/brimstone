@@ -27,10 +27,9 @@ use crate::runtime::{
         instruction::{
             AssertWordBoundaryInstruction, BackreferenceInstruction, BranchInstruction,
             ClearCaptureInstruction, CodePointLiteralInstruction, CodePointSetInstruction,
-            GreedyLoopInstruction, Instruction, InstructionIterator, JumpInstruction,
-            LookaroundInstruction, LoopInstruction, MarkCapturePointInstruction,
-            OneByteStringLiteralInstruction, OpCode, ProgressInstruction, SetProgressInstruction,
-            TwoByteStringLiteralInstruction,
+            GreedyLoopInstruction, Instruction, JumpInstruction, LookaroundInstruction,
+            LoopInstruction, MarkCapturePointInstruction, OneByteStringLiteralInstruction, OpCode,
+            ProgressInstruction, SetProgressInstruction, TwoByteStringLiteralInstruction,
         },
     },
 };
@@ -1092,12 +1091,12 @@ impl Compiler<'_> {
         while offset < bytes.len() {
             let rest = &bytes[offset..];
             let at = offset as i32;
-            offset += match rest {
-                &[a, b, c, d, ..] => {
+            offset += match *rest {
+                [a, b, c, d, ..] => {
                     dynasm!(self.ops ; cmp DWORD [r9+at], i32::from_le_bytes([a, b, c, d]));
                     4
                 }
-                &[a, b, ..] => {
+                [a, b, ..] => {
                     dynasm!(self.ops ; cmp WORD [r9+at], i16::from_le_bytes([a, b]));
                     2
                 }

@@ -155,7 +155,8 @@ fn typed_emitters() -> String {
             e.branch("js", "shr_slow");
         }
         e.store();
-        out.push_str(&format!("fn c_{name}({args}, dest: i32, left: i32, right: i32, smi_tag: i32, tag: i64, fallback: {label}, shr_slow: {label}) {{ {} }}\n", e.finish()));
+        let shr_slow = if logical { "shr_slow" } else { "_shr_slow" };
+        out.push_str(&format!("fn c_{name}({args}, dest: i32, left: i32, right: i32, smi_tag: i32, tag: i64, fallback: {label}, {shr_slow}: {label}) {{ {} }}\n", e.finish()));
     }
     for (name, immediate) in [("mul_reg", false), ("mul_imm", true)] {
         let mut e = Emitter::default();

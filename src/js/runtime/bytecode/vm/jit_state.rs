@@ -191,6 +191,7 @@ pub(super) fn alloc_slot(code_id: u64, pc: usize) -> usize {
 /// new.target). It is zero for plain call entries.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 #[repr(C)]
+#[derive(Default)]
 pub(super) struct CallEntry {
     pub(super) key: u64,
     pub(super) function: usize,
@@ -204,26 +205,6 @@ pub(super) struct CallEntry {
     pub(super) proto_bits: u64,
     pub(super) ctor_shape: usize,
     pub(super) construct_meta: u64,
-}
-
-#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-impl Default for CallEntry {
-    fn default() -> Self {
-        Self {
-            key: 0,
-            function: 0,
-            target: 0,
-            receiver_bits: 0,
-            epoch: 0,
-            bytecode_base: 0,
-            meta: 0,
-            code: None,
-            receiver_shape: 0,
-            proto_bits: 0,
-            ctor_shape: 0,
-            construct_meta: 0,
-        }
-    }
 }
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -372,17 +353,11 @@ pub(super) struct PlanBuiltinCacheEntry {
 /// for equal content is exact. Weak raw pointer: repaired on
 /// moving GC, cleared when the string died.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct ShortStringEntry {
     pub(super) flat: Option<HeapPtr<crate::runtime::string_value::FlatString>>,
     pub(super) len: u8,
     pub(super) bytes: [u8; 16],
-}
-#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-impl Default for ShortStringEntry {
-    fn default() -> Self {
-        Self { flat: None, len: 0, bytes: [0; 16] }
-    }
 }
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) const SHORT_STRING_SLOTS: usize = 4096;
@@ -633,8 +608,7 @@ impl JitState {
             function_threshold: std::env::var("BRIMSTONE_JIT_FUNCTION_THRESHOLD")
                 .ok()
                 .and_then(|value| value.parse().ok())
-                .unwrap_or(u32::MAX)
-                .min(u32::MAX),
+                .unwrap_or(u32::MAX),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             compile_credit: 48,
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]

@@ -333,7 +333,7 @@ impl Dispatch {
         {
             if self.last_branch.3 > 0 {
                 self.last_branch.3 -= 1;
-                if self.last_branch.3 % 32 == 0 {
+                if self.last_branch.3.is_multiple_of(32) {
                     vm.jit.admission_record(
                         base,
                         offset as u32,

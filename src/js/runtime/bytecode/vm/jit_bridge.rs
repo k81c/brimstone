@@ -60,7 +60,6 @@ impl JitHelperHandleScope {
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 impl Drop for JitHelperHandleScope {
     fn drop(&mut self) {
-        use crate::runtime::gc::Escapable;
         let scope = self.scope.take().expect("scope present until drop");
         if !self.result.is_null()
             && let Some(error) = unsafe { &mut *self.result }.error.take()
@@ -230,7 +229,6 @@ pub(in crate::runtime::bytecode) fn heap_current_offset() -> i32 {
 }
 
 /// Byte offset of the string-unit cache array from the VM pointer.
-#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(in crate::runtime::bytecode) fn helper_remaining_offset() -> i32 {
     std::mem::offset_of!(JitHelperResult, helper_remaining) as i32
@@ -652,8 +650,6 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_get_named_property
     unsafe { *(fp.offset(dest as isize) as *mut Value) = value };
     1
 }
-
-#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 
 /// Megamorphic own-property store, mirroring the read helper: derive
 /// the own writable data-property location from the receiver shape,
@@ -1249,9 +1245,9 @@ unsafe fn jit_string_add_inner(
         return 0;
     };
     let right_handle = right_string.to_handle(cx).as_string();
-    let result = if left_handle.len() == 0 {
+    let result = if left_handle.is_empty() {
         *right_handle.as_value()
-    } else if right_handle.len() == 0 {
+    } else if right_handle.is_empty() {
         *left_handle.as_value()
     } else if !prefer_rope
         && let Some(flat) =
@@ -1693,8 +1689,7 @@ fn strkey_lookup(
     }
     // The name address is dereferenced only in the epoch it was
     // filled or repaired into (weak-table repair on GC).
-    let name =
-        unsafe { HeapPtr::from_ptr(entry.name as *mut crate::runtime::string_value::FlatString) };
+    let name = HeapPtr::from_ptr(entry.name as *mut crate::runtime::string_value::FlatString);
     if name.len() != flat.len() {
         return None;
     }
@@ -4126,7 +4121,7 @@ fn record_inline_target(
     // the same caller eviction. A fifth distinct callee marks
     // the site megamorphic and recording stops.
     let mut just_matured = false;
-    let mut entry_index = usize::MAX;
+    let entry_index;
     {
         if !vm.jit.inline_sites.contains_key(&key) {
             if vm.jit.inline_sites.len() >= 1024 {
@@ -4471,7 +4466,7 @@ fn fusion_site_operands(vm: &VM, offset: u32) -> Option<(isize, isize, isize, us
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 fn fusion_read_reg(vm: &VM, signed: isize) -> Value {
     let fp = vm.fp().cast::<u8>();
-    unsafe { *(fp.offset((signed * 8) as isize) as *const Value) }
+    unsafe { *(fp.offset(signed * 8) as *const Value) }
 }
 
 /// Check that the String.prototype methods named by a
@@ -5448,7 +5443,7 @@ fn fusion_resume(
         // have moved the frame).
         let fp = vm.fp().cast::<u8>();
         unsafe {
-            *(fp.offset((dest_reg * 8) as isize) as *mut Value) = *final_value;
+            *(fp.offset(dest_reg * 8) as *mut Value) = *final_value;
         }
         Ok(after_pc)
     })();
@@ -5813,6 +5808,9 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_sort(
         let mut comparisons: u64 = 0;
         vm.jit.effectful_depth += 1;
         let outcome = (|| -> EvalResult<()> {
+            type Compare<'a> = dyn FnMut(&mut VM, Context, Handle<Value>, Handle<Value>) -> EvalResult<Ordering>
+                + 'a;
+
             // Recursive merge sort with the builtin's split
             // (len/2) and merge order, one scratch buffer.
             fn merge_sort(
@@ -5820,12 +5818,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_sort(
                 cx: Context,
                 values: &mut [Handle<Value>],
                 scratch: &mut [Handle<Value>],
-                compare: &mut dyn FnMut(
-                    &mut VM,
-                    Context,
-                    Handle<Value>,
-                    Handle<Value>,
-                ) -> EvalResult<Ordering>,
+                compare: &mut Compare,
             ) -> EvalResult<()> {
                 let len = values.len();
                 if len <= 1 {
@@ -5878,7 +5871,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_sort(
                     return Ok(Ordering::Less);
                 }
                 comparisons += 1;
-                if comparisons % 4096 == 0 {
+                if comparisons.is_multiple_of(4096) {
                     vm.instructions_since_safepoint += 4096 * 8;
                     if vm.control.requires_poll() {
                         let steps = vm.instructions_since_safepoint;
@@ -6017,7 +6010,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_sort(
         outcome?;
         let fp = vm.fp().cast::<u8>();
         unsafe {
-            *(fp.offset((dest_reg * 8) as isize) as *mut Value) = *receiver;
+            *(fp.offset(dest_reg * 8) as *mut Value) = *receiver;
         }
         Ok(after_pc)
     })();
@@ -6160,7 +6153,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_map_set_for
                              key: Handle<Value>|
              -> EvalResult<()> {
                 entries += 1;
-                if entries % 4096 == 0 {
+                if entries.is_multiple_of(4096) {
                     vm.instructions_since_safepoint += 4096 * 8;
                     if vm.control.requires_poll() {
                         let steps = vm.instructions_since_safepoint;
@@ -6274,7 +6267,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_map_set_for
         outcome?;
         let fp = vm.fp().cast::<u8>();
         unsafe {
-            *(fp.offset((dest_reg * 8) as isize) as *mut Value) = Value::undefined();
+            *(fp.offset(dest_reg * 8) as *mut Value) = Value::undefined();
         }
         Ok(after_pc)
     })();
@@ -7482,10 +7475,7 @@ fn jit_literal_find<T: Copy + PartialEq>(text: &[T], pat: &[T], from: usize) -> 
     let mut i = from;
     while i <= last {
         // Skip to the next candidate first unit.
-        match text[i..=last].iter().position(|&unit| unit == pat[0]) {
-            Some(offset) => i += offset,
-            None => return None,
-        }
+        i += text[i..=last].iter().position(|&unit| unit == pat[0])?;
         if &text[i..i + pat.len()] == pat {
             return Some(i);
         }
@@ -7502,13 +7492,9 @@ fn jit_literal_find_ascii_ci(text: &[u8], pat_lower: &[u8], from: usize) -> Opti
     let last = text.len() - pat_lower.len();
     let mut i = from;
     while i <= last {
-        match text[i..=last]
+        i += text[i..=last]
             .iter()
-            .position(|&byte| byte.to_ascii_lowercase() == pat_lower[0])
-        {
-            Some(offset) => i += offset,
-            None => return None,
-        }
+            .position(|&byte| byte.to_ascii_lowercase() == pat_lower[0])?;
         if text[i..i + pat_lower.len()]
             .iter()
             .zip(pat_lower)
@@ -7880,8 +7866,7 @@ fn jit_string_literal_execute(
             }
         };
         let mut from = start;
-        loop {
-            let Some(found) = find(from) else { break };
+        while let Some(found) = find(from) {
             if anchored && found != from {
                 break;
             }
@@ -8283,10 +8268,7 @@ fn jit_regexp_op_inner(
         0 => {
             let mut ranges: Vec<(u32, u32)> = Vec::new();
             let mut pos = 0u32;
-            loop {
-                let Some(match_) = exec_at(pos)? else {
-                    break;
-                };
+            while let Some(match_) = exec_at(pos)? {
                 let capture = match_.full_capture();
                 ranges.push((capture.start, capture.end));
                 pos = if capture.is_empty() {
@@ -8330,10 +8312,7 @@ fn jit_regexp_op_inner(
             let mut matches: Vec<(u32, u32)> = Vec::new();
             if is_global {
                 let mut pos = 0u32;
-                loop {
-                    let Some(match_) = exec_at(pos)? else {
-                        break;
-                    };
+                while let Some(match_) = exec_at(pos)? {
                     let capture = match_.full_capture();
                     matches.push((capture.start, capture.end));
                     pos = if capture.is_empty() {
@@ -8951,7 +8930,7 @@ fn jit_number_op(
             } else {
                 return None;
             };
-            let mut i = jit_skip_ascii_whitespace(&units, 0);
+            let mut i = jit_skip_ascii_whitespace(units, 0);
             let mut is_negative = false;
             if i < units.len() && (units[i] == b'-' || units[i] == b'+') {
                 is_negative = units[i] == b'-';

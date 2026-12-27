@@ -867,12 +867,11 @@ impl CodeCache {
             }
         }
         for last in &mut self.last_entries {
-            match last {
-                Some(entry) => match remap.get(&entry.base) {
+            if let Some(entry) = last {
+                match remap.get(&entry.base) {
                     Some(&new_base) => entry.base = new_base,
                     None => *last = None,
-                },
-                None => {}
+                }
             }
         }
         if let Some(hints) = &mut self.link_hints {
