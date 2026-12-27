@@ -1504,3 +1504,14 @@ as before. micro/plan_and_loop_correct.js is new. About 2,000 random programs
 match Node 22. Windows msvc and aarch64 type-checks pass (runtime unverified).
 Best-of-5 wall time in two runs: bench.js 1563 -> 1611 and 1559 -> 1582 ms
 (+1.5 to 3%), realworld.js 1414 -> 1390 and 1387 -> 1435 ms (noise).
+
+## Failing tests (2026-12-27)
+The "same failures as before" in the notes above were partly an artifact of
+running `cargo test -p brimstone_core -p brimstone_tests`: that leaves out the
+default features annex_b and alloc_error, so the two snapshot tests fail and
+the allocation failure tests are not compiled. Run `cargo test` for the whole
+workspace, as CI does. It passes now in debug and release builds.
+- jit_set_named_property_alloc_exit_... had failed since the eight-way store
+  IC (bc9aa77): the megamorphic helper handled the store that should promote
+  the interpreter cache. The test now adds a property instead.
+Tests: core 36/36, integration 160/160.

@@ -353,7 +353,9 @@ fn jit_set_named_property_alloc_exit_propagates_after_store_without_running_js_h
             markers.testContinuation = 1;
         }
         const first = { first: 1, testPromotionOom: 0 };
-        const second = { second: 1, testPromotionOom: 0 };
+        // The megamorphic store helper only writes existing properties. Adding one
+        // takes the generic store, which promotes the cache.
+        const second = { second: 1 };
         try {
             write(first, second);
         } catch {
