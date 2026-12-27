@@ -1497,6 +1497,11 @@ impl ArrayPrototype {
         let object = to_object(cx, this_value)?;
         let length = length_of_array_like(cx, object)?;
 
+        // Nothing to sort, so elements are neither read nor written
+        if length <= 1 {
+            return Ok(object.as_value());
+        }
+
         // Fast path: default (string) sort of a numeric dense array.
         // Precompute each element's string once and stable-sort by
         // it, instead of reconverting on every comparison. Holes
