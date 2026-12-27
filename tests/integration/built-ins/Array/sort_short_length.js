@@ -47,6 +47,16 @@ try {
 
 // The comparator is still validated, and before the length is read
 assert.throws(TypeError, () => [].sort(null), "invalid comparator");
+var throwingLength = {
+  get length() {
+    throw new Test262Error("length must not be read");
+  },
+};
+assert.throws(
+  TypeError,
+  () => Array.prototype.sort.call(throwingLength, null),
+  "invalid comparator, before the length"
+);
 
 // Objects are still converted
 assert.sameValue(typeof Array.prototype.sort.call(1), "object", "primitive");
