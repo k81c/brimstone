@@ -515,7 +515,7 @@ fn float_to_radix_string(value: f64, radix: u32) -> String {
         mm *= b;
         let d = &r / &s; // 0 <= d < radix
         let rem = &r % &s;
-        let low = &rem < &mm || (inclusive && rem == mm);
+        let low = rem < mm || (inclusive && rem == mm);
         let high = {
             let upper = &rem + &mp;
             upper > s || (inclusive && upper == s)
