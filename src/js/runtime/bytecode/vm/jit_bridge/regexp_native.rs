@@ -337,7 +337,9 @@ fn run_native(
         Outcome::Match => {
             let captures = &programs.registers[..num_captures];
             let capture_groups = captures
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|bounds| {
                     (bounds[0] != u32::MAX && bounds[1] != u32::MAX)
                         .then(|| Capture { start: bounds[0], end: bounds[1] })

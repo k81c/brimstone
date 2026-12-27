@@ -439,8 +439,6 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_get_named_property
     1
 }
 
-#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-
 /// Megamorphic own-property store, mirroring the read helper: derive
 /// the own writable data-property location from the receiver shape,
 /// fill the eight-way store inline cache, and perform the store.
@@ -1020,9 +1018,9 @@ unsafe fn jit_string_add_inner(
         return 0;
     };
     let right_handle = right_string.to_handle(cx).as_string();
-    let result = if left_handle.len() == 0 {
+    let result = if left_handle.is_empty() {
         *right_handle.as_value()
-    } else if right_handle.len() == 0 {
+    } else if right_handle.is_empty() {
         *left_handle.as_value()
     } else if !prefer_rope
         && let Some(flat) =
@@ -3609,7 +3607,7 @@ fn fusion_site_operands(vm: &VM, offset: u32) -> Option<(isize, isize, isize, us
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 fn fusion_read_reg(vm: &VM, signed: isize) -> Value {
     let fp = vm.fp().cast::<u8>();
-    unsafe { *(fp.offset((signed * 8) as isize) as *const Value) }
+    unsafe { *(fp.offset(signed * 8) as *const Value) }
 }
 
 /// Check that the String.prototype methods named by a
@@ -4540,7 +4538,7 @@ fn fusion_resume(
         // have moved the frame).
         let fp = vm.fp().cast::<u8>();
         unsafe {
-            *(fp.offset((dest_reg * 8) as isize) as *mut Value) = *final_value;
+            *(fp.offset(dest_reg * 8) as *mut Value) = *final_value;
         }
         Ok(after_pc)
     })();
@@ -4901,6 +4899,9 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_sort(
         let mut comparisons: u64 = 0;
         vm.jit.effectful_depth += 1;
         let outcome = (|| -> EvalResult<()> {
+            type Compare<'a> = dyn FnMut(&mut VM, Context, Handle<Value>, Handle<Value>) -> EvalResult<Ordering>
+                + 'a;
+
             // Recursive merge sort with the builtin's split
             // (len/2) and merge order, one scratch buffer.
             fn merge_sort(
@@ -4908,12 +4909,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_sort(
                 cx: Context,
                 values: &mut [Handle<Value>],
                 scratch: &mut [Handle<Value>],
-                compare: &mut dyn FnMut(
-                    &mut VM,
-                    Context,
-                    Handle<Value>,
-                    Handle<Value>,
-                ) -> EvalResult<Ordering>,
+                compare: &mut Compare,
             ) -> EvalResult<()> {
                 let len = values.len();
                 if len <= 1 {
@@ -4966,7 +4962,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_sort(
                     return Ok(Ordering::Less);
                 }
                 comparisons += 1;
-                if comparisons % 4096 == 0 {
+                if comparisons.is_multiple_of(4096) {
                     vm.instructions_since_safepoint += 4096 * 8;
                     if vm.control.requires_poll() {
                         let steps = vm.instructions_since_safepoint;
@@ -5102,7 +5098,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_sort(
         outcome?;
         let fp = vm.fp().cast::<u8>();
         unsafe {
-            *(fp.offset((dest_reg * 8) as isize) as *mut Value) = *receiver;
+            *(fp.offset(dest_reg * 8) as *mut Value) = *receiver;
         }
         Ok(after_pc)
     })();
@@ -5244,7 +5240,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_map_set_for
                              key: Handle<Value>|
              -> EvalResult<()> {
                 entries += 1;
-                if entries % 4096 == 0 {
+                if entries.is_multiple_of(4096) {
                     vm.instructions_since_safepoint += 4096 * 8;
                     if vm.control.requires_poll() {
                         let steps = vm.instructions_since_safepoint;
@@ -5358,7 +5354,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_fusion_map_set_for
         outcome?;
         let fp = vm.fp().cast::<u8>();
         unsafe {
-            *(fp.offset((dest_reg * 8) as isize) as *mut Value) = Value::undefined();
+            *(fp.offset(dest_reg * 8) as *mut Value) = Value::undefined();
         }
         Ok(after_pc)
     })();
@@ -6222,16 +6218,12 @@ impl VM {
                 }
             };
             if after_cooldown {
-                if let Some(entry) =
-                    self.jit
-                        .code
-                        .enter_site_after_cooldown(base, offset, is_function)
-                {
-                    self.jit.backoff_stats.retries += u64::from(entry.1);
-                    entry
-                } else {
-                    return None;
-                }
+                let entry = self
+                    .jit
+                    .code
+                    .enter_site_after_cooldown(base, offset, is_function)?;
+                self.jit.backoff_stats.retries += u64::from(entry.1);
+                entry
             } else if let Some(entry) = self.jit.code.enter_site(base, offset, is_function, true) {
                 let entry = match entry {
                     Ok(entry) => entry,

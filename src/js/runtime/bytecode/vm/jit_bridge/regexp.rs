@@ -23,10 +23,7 @@ pub(super) fn jit_literal_find<T: Copy + PartialEq>(
     let mut i = from;
     while i <= last {
         // Skip to the next candidate first unit.
-        match text[i..=last].iter().position(|&unit| unit == pat[0]) {
-            Some(offset) => i += offset,
-            None => return None,
-        }
+        i += text[i..=last].iter().position(|&unit| unit == pat[0])?;
         if &text[i..i + pat.len()] == pat {
             return Some(i);
         }
@@ -42,13 +39,9 @@ fn jit_literal_find_ascii_ci(text: &[u8], pat_lower: &[u8], from: usize) -> Opti
     let last = text.len() - pat_lower.len();
     let mut i = from;
     while i <= last {
-        match text[i..=last]
+        i += text[i..=last]
             .iter()
-            .position(|&byte| byte.to_ascii_lowercase() == pat_lower[0])
-        {
-            Some(offset) => i += offset,
-            None => return None,
-        }
+            .position(|&byte| byte.to_ascii_lowercase() == pat_lower[0])?;
         if text[i..i + pat_lower.len()]
             .iter()
             .zip(pat_lower)
@@ -413,8 +406,7 @@ fn jit_string_literal_execute(
             }
         };
         let mut from = start;
-        loop {
-            let Some(found) = find(from) else { break };
+        while let Some(found) = find(from) {
             if anchored && found != from {
                 break;
             }
@@ -798,10 +790,7 @@ fn jit_regexp_op_inner(
         0 => {
             let mut ranges: Vec<(u32, u32)> = Vec::new();
             let mut pos = 0u32;
-            loop {
-                let Some(match_) = exec_at(pos)? else {
-                    break;
-                };
+            while let Some(match_) = exec_at(pos)? {
                 let capture = match_.full_capture();
                 ranges.push((capture.start, capture.end));
                 pos = if capture.is_empty() {
@@ -842,10 +831,7 @@ fn jit_regexp_op_inner(
             let mut matches: Vec<(u32, u32)> = Vec::new();
             if is_global {
                 let mut pos = 0u32;
-                loop {
-                    let Some(match_) = exec_at(pos)? else {
-                        break;
-                    };
+                while let Some(match_) = exec_at(pos)? {
                     let capture = match_.full_capture();
                     matches.push((capture.start, capture.end));
                     pos = if capture.is_empty() {

@@ -2953,11 +2953,12 @@ mod x64 {
                                     ) || !compiled_regs.contains_key(&object_signed)) =>
                             {
                                 let mut found = None;
-                                for j in index + 1..usize::min(index + 9, raw.len()) {
+                                for (j, (next, _)) in
+                                    raw.iter().enumerate().take(index + 9).skip(index + 1)
+                                {
                                     if jump_target_indices.contains(&j) {
                                         break;
                                     }
-                                    let (next, _) = &raw[j];
                                     if next.opcode() == OpCode::CallWithReceiver {
                                         let call_argc = next.get_raw_operand_unsigned(4);
                                         let argc_ok = match name_op {
@@ -3302,9 +3303,7 @@ mod x64 {
                     });
                 }
                 OpCode::CallWithReceiver => {
-                    let Some(pending) = pending_builtin.take() else {
-                        return None;
-                    };
+                    let pending = pending_builtin.take()?;
                     if pending.call_index != index
                         || instr.get_raw_operand_signed(1) != pending.method_signed
                         || instr.get_raw_operand_signed(2) != pending.receiver_signed
@@ -3631,7 +3630,7 @@ mod x64 {
         let smi_tag = (Value::raw_smi(0).as_raw_bits() >> 48) as i32;
         let bool_tag = Value::bool(false).as_raw_bits() as i64;
         let empty_tag = (Value::empty().as_raw_bits() >> 48) as i32;
-        let spill = ((plan.num_spill * 8 + 15) / 16 * 16) as i32;
+        let spill = ((plan.num_spill * 8).div_ceil(16) * 16) as i32;
         let miss = ops.new_dynamic_label();
         let labels: Vec<_> = plan
             .instrs
@@ -4829,7 +4828,7 @@ mod x64 {
                     let call_start = ops.new_dynamic_label();
                     let refill = ops.new_dynamic_label();
                     let empty_bits = Value::empty().as_raw_bits() as i64;
-                    let buf_size = ((frame_hi - frame_lo + 40 + 15) / 16 * 16) as i32;
+                    let buf_size = (frame_hi - frame_lo + 40 + 15) / 16 * 16;
                     // Canonicalize delayed-double args before they
                     // escape into the inner frame (scratch rax/r8;
                     // callee is parked in the receiver spill slot,
@@ -4984,7 +4983,7 @@ mod x64 {
     /// Bytes an inline plan reserves below its entry RSP. Stack addresses
     /// passed to `emit_inline_plan` are relative to the RSP after that.
     fn plan_spill_size(plan: &InlinePlan) -> i32 {
-        ((plan.num_spill * 8 + 15) / 16 * 16) as i32
+        ((plan.num_spill * 8).div_ceil(16) * 16) as i32
     }
 
     /// Emit the plan of a call site. A miss falls through to the ordinary
@@ -5339,7 +5338,7 @@ mod x64 {
         // (prepare) then plan dest, 104 saved frame,
         // 112 saved budget, 120 result_index (filter).
         let plan = &fusion.callback;
-        let spill = ((plan.num_spill * 8 + 15) / 16 * 16) as i32;
+        let spill = ((plan.num_spill * 8).div_ceil(16) * 16) as i32;
         let miss = ops.new_dynamic_label();
         let loop_head = ops.new_dynamic_label();
         let handle = ops.new_dynamic_label();
@@ -5894,7 +5893,7 @@ mod x64 {
                     | OpCode::JumpToBooleanTrue
                     | OpCode::JumpToBooleanFalse
             )
-        }) && (0..instructions.len()).any(|i| ordinary_call(i));
+        }) && (0..instructions.len()).any(&ordinary_call);
         let function_entry = tier.is_none()
             && instructions.first().is_some_and(|(_, pc, _)| *pc == 0)
             && match prefix(0) {
@@ -5913,11 +5912,9 @@ mod x64 {
         let seeds: Vec<(usize, usize, bool)> = instructions
             .iter()
             .filter_map(|(instr, pc, _)| match instr.opcode() {
-                OpCode::GetNamedProperty => {
-                    Some((*pc, instr.get_raw_operand_unsigned(3) as usize, false))
-                }
+                OpCode::GetNamedProperty => Some((*pc, instr.get_raw_operand_unsigned(3), false)),
                 OpCode::SetNamedProperty | OpCode::DefineNamedProperty => {
-                    Some((*pc, instr.get_raw_operand_unsigned(3) as usize, true))
+                    Some((*pc, instr.get_raw_operand_unsigned(3), true))
                 }
                 _ => None,
             })
@@ -8142,7 +8139,7 @@ mod x64 {
                             ; cmp QWORD [r9+24], BYTE 1 ; je >math_ceil
                             ; cmp QWORD [r9+24], BYTE 2 ; je >math_trunc
                             ; cmp QWORD [r9+24], BYTE 3 ; jne =>slow
-                            ; mov rax, QWORD 0x7fffffffffffffff as i64 ; movq xmm1, rax
+                            ; mov rax, QWORD 0x7fffffffffffffff_i64 ; movq xmm1, rax
                             ; andpd xmm0, xmm1 ; jmp >math_store
                             ; math_floor: ; roundsd xmm0, xmm0, BYTE 1 ; jmp >math_store
                             ; math_ceil: ; roundsd xmm0, xmm0, BYTE 2 ; jmp >math_store

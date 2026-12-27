@@ -181,7 +181,7 @@ impl ArenaChunk {
         const MAP_SHARED: i32 = 1;
         let capacity = min_capacity.max(1 << 20).next_multiple_of(4096);
         unsafe {
-            let fd = libc_memfd_create(b"brimstone-jit\0".as_ptr(), 0);
+            let fd = libc_memfd_create(c"brimstone-jit".as_ptr().cast(), 0);
             if fd < 0 || libc_ftruncate(fd, capacity as i64) != 0 {
                 if fd >= 0 {
                     libc_close(fd);

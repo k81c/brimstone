@@ -227,17 +227,11 @@ pub(super) struct PlanBuiltinCacheEntry {
 /// string identity is unobservable, so returning the cached object
 /// for equal content is exact. Weak raw pointer: cleared on GC.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct ShortStringEntry {
     pub(super) flat: Option<HeapPtr<crate::runtime::string_value::FlatString>>,
     pub(super) len: u8,
     pub(super) bytes: [u8; 16],
-}
-#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-impl Default for ShortStringEntry {
-    fn default() -> Self {
-        Self { flat: None, len: 0, bytes: [0; 16] }
-    }
 }
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) const SHORT_STRING_SLOTS: usize = 1024;
