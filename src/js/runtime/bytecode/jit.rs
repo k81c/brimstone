@@ -584,7 +584,8 @@ impl Backoff {
                 // Debug-build native code timing is not
                 // representative of release segment cost, so
                 // trials never demote (or lift) there; the
-                // window still runs and re-trials.
+                // window still runs and re-trials. The same goes for
+                // a zero model, see jit_profitability_trials.
                 super::p1::record_trial_verdict(
                     if work_per_entry < 2
                         || native_per_bytecode > model.saturating_mul(5) / 4
@@ -602,7 +603,7 @@ impl Backoff {
                     work_per_entry,
                     self.trial_short,
                 );
-                if cfg!(all(debug_assertions, not(test))) {
+                if cfg!(all(debug_assertions, not(test))) || interp_ticks_per_instr == 0 {
                     self.phase = TrialPhase::Normal;
                     self.entries_since_trial = 0;
                     self.trial_repeated = false;

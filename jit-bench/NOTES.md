@@ -3593,3 +3593,26 @@ before. micro/plan_and_loop_correct.js and micro/builtin_bypass_correct.js are
 new. About 2,000 random programs match Node 22. Windows msvc and aarch64
 type-checks pass (runtime unverified). Best-of-5 wall time against the merged
 state: bench.js 1063 -> 1066 ms, realworld.js 1000 -> 974 ms (noise).
+
+## Failing tests (2026-12-27)
+The "same failures as before" in the notes above were partly an artifact of
+running `cargo test -p brimstone_core -p brimstone_tests`: that leaves out the
+default features annex_b and alloc_error, so the two snapshot tests fail and
+the allocation failure tests are not compiled. Run `cargo test` for the whole
+workspace, as CI does. It passes now in debug and release builds.
+- jit_set_named_property_alloc_exit_... had failed since the eight-way store
+  IC (bc9aa77): the megamorphic helper handled the store that should promote
+  the interpreter cache. The test now adds a property instead.
+- Three JIT tests count native entries, but the profitability trials can stop
+  native code depending on the machine. They turn the trials off with
+  jit_profitability_trials(false), an option without a command line flag.
+- The bytecode snapshots were recorded again for obj["name"], which compiles to
+  named access since b96da80.
+- The interpreter's exec bypass has no frame, so errors lacked the line
+  "at exec (<native>)". It now runs the call again with a frame if a value was
+  thrown, and is only used if lastIndex is a SMI (no user code runs twice).
+- A JIT helper that creates an error and drops it can see a PC of another
+  function. The stack trace subtracted it (a panic in debug builds that aborts
+  in native code) and now uses offset 0.
+- Adding the lengths of two strings overflowed in debug builds.
+Tests: core 45/45, integration 179/179.

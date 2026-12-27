@@ -3003,11 +3003,14 @@ impl VM {
             // receiver/arguments: no frame push, no receiver
             // coercion, no Arguments materialization. A miss
             // (None) falls through to the generic runtime call
-            // with full semantics. Only RegExp exec can throw or run
-            // user code, through lastIndex.
-            if let Some(result) =
-                self.try_fast_builtin_call(closure_ptr, function_id, receiver, &args)?
-            {
+            // with full semantics.
+            if let Some(result) = self.try_fast_builtin_call(
+                closure_ptr,
+                function_id,
+                receiver,
+                &args,
+                return_value_address,
+            )? {
                 // Write through the return value address captured
                 // before the call: `instr` points into movable
                 // bytecode, and the fast builtin may allocate and
@@ -3131,6 +3134,7 @@ impl VM {
         function_id: RuntimeFunctionId,
         receiver: Option<Value>,
         args: &GenericCallArgs<W>,
+        return_value_address: *mut Value,
     ) -> EvalResult<Option<Value>> {
         let GenericCallArgs::Stack { argv, argc } = *args else {
             return Ok(None);
@@ -3202,6 +3206,10 @@ impl VM {
                 }
             }
             id if id == RuntimeFunction::RegExpPrototype_exec.to_id() => {
+                use crate::runtime::{
+                    eval_result::EvalError, intrinsics::regexp_object::RegExpObject,
+                };
+
                 // RegExp.prototype.exec on a real RegExp with a
                 // string argument: run the builtin exec directly
                 // (lastIndex semantics live in regexp_builtin_exec).
@@ -3222,21 +3230,40 @@ impl VM {
                 }
                 let cx = self.cx();
                 handle_scope!(cx, {
-                    let Some(regexp_object) =
-                        receiver
-                            .to_handle(cx)
-                            .as_opt::<crate::runtime::intrinsics::regexp_object::RegExpObject>()
+                    let Some(regexp_object) = receiver.to_handle(cx).as_opt::<RegExpObject>()
                     else {
                         return Ok(None);
                     };
+                    // Reading any other lastIndex can run user code, which
+                    // must not run again after an error.
+                    if !RegExpObject::maybe_fast_last_index(cx, regexp_object.into())?.is_smi() {
+                        return Ok(None);
+                    }
+                    let callee = callee.to_handle();
                     let string_value = arg0.as_string().to_handle();
                     let result = crate::runtime::intrinsics::regexp_prototype::regexp_builtin_exec(
                         cx,
                         regexp_object,
                         string_value,
-                    )?
-                    .to_value(cx, string_value)?;
-                    Ok(Some(*result))
+                    )
+                    .and_then(|result| result.to_value(cx, string_value));
+                    match result {
+                        Ok(result) => Ok(Some(*result)),
+                        // Call exec with its own frame to throw an error with
+                        // the right stack trace. The registers are roots, so
+                        // the arguments are still valid.
+                        Err(EvalError::Value(_)) => {
+                            self.execute_generic_call_rust_runtime(
+                                *callee,
+                                function_id,
+                                Some(*regexp_object.as_object().as_value()),
+                                *args,
+                                return_value_address,
+                            )?;
+                            Ok(Some(unsafe { *return_value_address }))
+                        }
+                        Err(error) => Err(error),
+                    }
                 })
             }
             id if id == RuntimeFunction::StringPrototype_slice.to_id() => {
@@ -4716,7 +4743,7 @@ impl VM {
                     right
                 } else if right.is_empty() {
                     left
-                } else if left.len() + right.len() <= 4 {
+                } else if left.len().saturating_add(right.len()) <= 4 {
                     StringValue::concat_all(self.cx(), &[left, right])?
                 } else {
                     StringValue::concat(self.cx(), left, right)?

@@ -221,6 +221,9 @@ pub struct Options {
     pub jit_set_named_property_combined: bool,
     pub jit_polymorphic_own_store: bool,
     pub jit_adaptive_backoff: bool,
+    /// Whether timed trials can stop native code that is slower than the interpreter. Only turned
+    /// off by tests that check when native code runs, since the result depends on the machine.
+    pub jit_profitability_trials: bool,
     pub jit_gc_stress: bool,
     pub jit_direct_gc_stress: bool,
     pub jit_stats: bool,
@@ -318,6 +321,7 @@ impl OptionsBuilder {
             jit_set_named_property_combined: false,
             jit_polymorphic_own_store: false,
             jit_adaptive_backoff: false,
+            jit_profitability_trials: true,
             jit_gc_stress: false,
             jit_direct_gc_stress: false,
             jit_stats: false,
@@ -508,6 +512,10 @@ impl OptionsBuilder {
     }
     pub fn jit_adaptive_backoff(mut self, enabled: bool) -> Self {
         self.0.jit_adaptive_backoff = enabled;
+        self
+    }
+    pub fn jit_profitability_trials(mut self, enabled: bool) -> Self {
+        self.0.jit_profitability_trials = enabled;
         self
     }
     pub fn jit_gc_stress(mut self, enabled: bool) -> Self {

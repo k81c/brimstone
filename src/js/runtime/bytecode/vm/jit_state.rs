@@ -614,7 +614,8 @@ impl JitState {
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             native_work_since_credit: 0,
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-            interp_ticks_per_instr: 32,
+            // Zero means that trials are not judged, see Backoff::enter.
+            interp_ticks_per_instr: if options.jit_profitability_trials { 32 } else { 0 },
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             interp_tick_last: 0,
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -959,7 +960,9 @@ impl JitState {
         if self.interp_tick_last != 0 && instructions > 0 {
             let sample =
                 (now.wrapping_sub(self.interp_tick_last) / instructions).clamp(8, 40) as u32;
-            self.interp_ticks_per_instr = (self.interp_ticks_per_instr * 7 + sample) / 8;
+            if self.interp_ticks_per_instr != 0 {
+                self.interp_ticks_per_instr = (self.interp_ticks_per_instr * 7 + sample) / 8;
+            }
         }
         self.interp_tick_last = now;
     }

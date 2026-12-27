@@ -56,6 +56,7 @@ fn string_key_prototype_lookup_preserves_observable_behavior() {
         with_test_context(
             OptionsBuilder::new()
                 .jit(true)
+                .jit_profitability_trials(false)
                 .jit_stats(true)
                 .jit_read_tier(tier),
             |mut cx| {

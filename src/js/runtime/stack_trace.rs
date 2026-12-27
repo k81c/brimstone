@@ -75,7 +75,13 @@ fn gather_current_stack_frames(mut cx: Context, skip_current_frame: bool) -> Vec
         // Gather the function and bytecode offset if necessary
         let function = stack_frame.closure().function();
         let bytecode_offset = if function.source_map_ptr().is_some() {
-            pc as usize - function.bytecode().as_ptr() as usize
+            // The PC is stale if a helper of the JIT creates an error, which it then discards to
+            // let the interpreter throw it.
+            let bytecode = function.bytecode();
+            (pc as usize)
+                .checked_sub(bytecode.as_ptr() as usize)
+                .filter(|offset| *offset <= bytecode.len())
+                .unwrap_or(0)
         } else {
             0
         };

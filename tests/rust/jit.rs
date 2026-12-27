@@ -576,6 +576,7 @@ fn repeated_short_unsupported_exit_is_suppressed_and_retried() {
         with_test_context(
             OptionsBuilder::new()
                 .jit(true)
+                .jit_profitability_trials(false)
                 .jit_stats(profile)
                 .jit_read_tier(Some(JitReadTier::Own)),
             |mut cx| {
@@ -647,6 +648,7 @@ fn adaptive_backoff_recovers_after_same_entry_short_unsupported_exits() {
         with_test_context(
             OptionsBuilder::new()
                 .jit(true)
+                .jit_profitability_trials(false)
                 .jit_stats(true)
                 .jit_read_tier(Some(JitReadTier::Own))
                 .jit_adaptive_backoff(adaptive),
@@ -9101,6 +9103,41 @@ fn native_regexp_keeps_the_step_budget() {
                     }
                 }
                 if (errors < 10 || results < 10) throw Error(errors + " " + results);
+                "#,
+            );
+        },
+    );
+}
+
+#[test]
+fn regexp_errors_dropped_by_helpers_are_thrown_by_the_interpreter() {
+    // A helper that runs out of its step budget creates an error, drops it and
+    // lets the interpreter throw it. Linked calls leave the published PC in
+    // another function, which the stack trace of the dropped error must accept.
+    with_test_context(
+        OptionsBuilder::new()
+            .jit(true)
+            .jit_stats(false)
+            .max_regex_steps(3000),
+        |cx| {
+            eval_checked(
+                cx,
+                r#"
+                const operations = [(re, s) => re.exec(s), (re, s) => re.test(s), (re, s) => s.replace(re, "x"), (re, s) => s.search(re), (re, s) => s.match(re)];
+                function pad(a, b, c) { let x = a + b * c; x = x * 2 + a; return x - b; }
+                function call(operation, re, s) { try { return String(operation(re, s)); } catch (e) { return e.name + e.stack.includes("call"); } }
+                let errors = 0;
+                for (const source of ["^(a+)+$", "(a|b)*c"]) for (const operation of operations) for (const n of [3, 200]) {
+                    const re = new RegExp(source), s = "a".repeat(n) + "!", cold = call(operation, re, s);
+                    for (let i = 0; i < 150; i++) {
+                        pad(i, 1, 2);
+                        const hot = call(operation, re, s);
+                        if (hot !== cold) throw Error(source + " " + n + " " + cold + " " + hot);
+                    }
+                    if (cold === "RangeErrortrue") errors++;
+                    else if (n === 200) throw Error(cold);
+                }
+                if (errors !== 10) throw Error(String(errors));
                 "#,
             );
         },
