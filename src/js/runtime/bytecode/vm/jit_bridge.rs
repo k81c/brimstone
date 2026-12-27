@@ -7273,6 +7273,14 @@ fn jit_map_set_op(
     if !receiver.is_object() {
         return None;
     }
+    // Map.set and Set.add store +0 even when the caller passes -0
+    // (perf 75909023). Normalize before either insertion path so
+    // iteration exposes the same key.
+    let arg0 = if matches!(op, 3 | 6) && arg0.is_negative_zero() {
+        Value::number(0)
+    } else {
+        arg0
+    };
     // Fast path without handles. Handles created here would otherwise
     // accumulate in the caller's handle scope (one block per 512
     // handles, all scanned by every GC), which dominated this helper's
