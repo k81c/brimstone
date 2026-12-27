@@ -6,30 +6,39 @@ flags: [async]
 ---*/
 
 var called = [];
+var registries = [];
 
-var registry = new FinalizationRegistry((heldValue) => called.push(heldValue));
+// A token that was not updated can be right by chance after an odd number of collections, since
+// the heap has two semispaces. So check every number of collections.
+for (let numCollections = 1; numCollections <= 4; numCollections++) {
+  const registry = new FinalizationRegistry((heldValue) => called.push(heldValue));
+  registries.push(registry);
 
-var token = {};
-var symbolToken = Symbol("token");
+  const token = {};
+  const symbolToken = Symbol("token");
 
-(() => {
-  registry.register({}, "object token", token);
-  registry.register({}, "symbol token", symbolToken);
-  registry.register({}, "dead token", {});
-  registry.register({}, "no token");
-})();
+  (() => {
+    registry.register({}, "object token", token);
+    registry.register({}, "symbol token", symbolToken);
+    registry.register({}, "dead token", {});
+    registry.register({}, "no token");
+  })();
 
-// The first collection clears the targets. The tokens move in every collection.
-$262.gc();
-$262.gc();
-$262.gc();
+  // The first collection clears the targets. The tokens move in every collection.
+  for (let i = 0; i < numCollections; i++) {
+    $262.gc();
+  }
 
-assert.sameValue(registry.unregister({}), false, "unknown token");
-assert.sameValue(registry.unregister(token), true, "object token");
-assert.sameValue(registry.unregister(symbolToken), true, "symbol token");
-assert.sameValue(registry.unregister(token), false, "already unregistered");
+  const message = " after " + numCollections + " collections";
+  assert.sameValue(registry.unregister({}), false, "unknown token" + message);
+  assert.sameValue(registry.unregister(token), true, "object token" + message);
+  assert.sameValue(registry.unregister(symbolToken), true, "symbol token" + message);
+  assert.sameValue(registry.unregister(token), false, "already unregistered" + message);
+}
 
 // Only the cells that were not unregistered are cleaned up
 Promise.resolve().then(() => {
-  assert.sameValue(called.sort().join(), "dead token,no token");
+  assert.sameValue(called.filter((value) => value === "dead token").length, 4);
+  assert.sameValue(called.filter((value) => value === "no token").length, 4);
+  assert.sameValue(called.length, 8);
 }).then($DONE, $DONE);
