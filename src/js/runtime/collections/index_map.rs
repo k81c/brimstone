@@ -489,11 +489,10 @@ impl<K: Eq + Hash + Clone, V: Clone, H: BsBuildHasher> BsIndexMap<K, V, H> {
         // Each step copies out what it needs so no borrow of the map is held
         // across the return of an entry that borrows the map itself.
         loop {
-            let (is_match, next_entry_index) =
-                match self.get_entry_unchecked(current_entry_index) {
-                    EntrySlot::Deleted { chain } => (false, *chain),
-                    EntrySlot::Occupied(entry) => (entry.key == key, entry.chain),
-                };
+            let (is_match, next_entry_index) = match self.get_entry_unchecked(current_entry_index) {
+                EntrySlot::Deleted { chain } => (false, *chain),
+                EntrySlot::Occupied(entry) => (entry.key == key, entry.chain),
+            };
 
             if is_match {
                 self.cache_index(current_entry_index, hash_code);
@@ -632,21 +631,15 @@ impl<'a, K: Eq + Hash + Clone, V: Clone, H: BsBuildHasher> VacantEntry<'a, K, V,
         // Link the new entry into its bucket chain.
         match self.tail_entry_index {
             None => map.set_index_unchecked(self.hash_index, next_empty_entry_index),
-            Some(tail_entry_index) => {
-                match map.get_entry_unchecked_mut(tail_entry_index) {
-                    EntrySlot::Deleted { chain } => *chain = next_empty_entry_index,
-                    EntrySlot::Occupied(entry) => entry.chain = next_empty_entry_index,
-                }
-            }
+            Some(tail_entry_index) => match map.get_entry_unchecked_mut(tail_entry_index) {
+                EntrySlot::Deleted { chain } => *chain = next_empty_entry_index,
+                EntrySlot::Occupied(entry) => entry.chain = next_empty_entry_index,
+            },
         }
 
         map.set_entry_unchecked(
             next_empty_entry_index,
-            EntrySlot::Occupied(OccupiedSlot {
-                key: self.key,
-                value,
-                chain: EMPTY_INDEX,
-            }),
+            EntrySlot::Occupied(OccupiedSlot { key: self.key, value, chain: EMPTY_INDEX }),
         );
         map.num_occupied += 1;
         map.cache_index(next_empty_entry_index, self.hash_code);

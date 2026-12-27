@@ -829,8 +829,8 @@ impl ArrayPrototype {
         let mut segments: Vec<Handle<StringValue>> = Vec::new();
         let mut total: u64 = 0;
         let push_segment = |segments: &mut Vec<Handle<StringValue>>,
-                                total: &mut u64,
-                                segment: Handle<StringValue>|
+                            total: &mut u64,
+                            segment: Handle<StringValue>|
          -> EvalResult<()> {
             *total = total.saturating_add(u64::from(segment.len()));
             if *total > u64::from(crate::common::constants::MAX_STRING_LENGTH) {
@@ -2182,11 +2182,7 @@ fn dense_search(
     same_value_zero: bool,
     reverse: bool,
 ) -> Option<Option<u64>> {
-    if !search.is_number()
-        && !search.is_bool()
-        && !search.is_null()
-        && !search.is_undefined()
-    {
+    if !search.is_number() && !search.is_bool() && !search.is_null() && !search.is_undefined() {
         return None;
     }
 

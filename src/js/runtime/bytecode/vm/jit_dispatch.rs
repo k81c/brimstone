@@ -5,13 +5,12 @@ use super::{
     jit_bridge::{JitDispatchOutcome, JitEntryOrigin},
 };
 use crate::runtime::{
-    EvalResult,
+    EvalResult, HeapPtr,
     bytecode::{
         function::{BytecodeFunction, FunctionFeedback},
         jit::JitExitKind,
     },
     gc::{GcType, Heap},
-    HeapPtr,
 };
 
 /// Record function entries in the feedback vector and return
@@ -21,11 +20,7 @@ use crate::runtime::{
 /// Signature fields (argc, argument representation classes,
 /// receiver shape) update on sampled entries.
 #[inline(always)]
-fn record_feedback(
-    vm: &VM,
-    function: HeapPtr<BytecodeFunction>,
-    amount: u32,
-) -> FunctionFeedback {
+fn record_feedback(vm: &VM, function: HeapPtr<BytecodeFunction>, amount: u32) -> FunctionFeedback {
     let feedback = function.feedback();
     let calls = feedback.calls();
     let sample = amount > 1 || calls < 4 || calls & 15 == 15;
@@ -174,11 +169,7 @@ impl Dispatch {
                                 .native_entry_hits_pending
                                 .set(vm.jit.native_entry_hits_pending.get() + 1);
                         }
-                        Some(Candidate::Enter(
-                            JitEntryOrigin::Function,
-                            false,
-                            Some((true, false)),
-                        ))
+                        Some(Candidate::Enter(JitEntryOrigin::Function, false, Some((true, false))))
                     } else {
                         if target != 0 {
                             let mut stale = function;
@@ -199,11 +190,7 @@ impl Dispatch {
                             && suppressed.2 == vm.jit.admission_epoch
                             && suppressed.1 > 0
                         {
-                            suppressed_slot.set((
-                                suppressed.0,
-                                suppressed.1 - 1,
-                                suppressed.2,
-                            ));
+                            suppressed_slot.set((suppressed.0, suppressed.1 - 1, suppressed.2));
                             vm.jit
                                 .suppressed_pending
                                 .set(vm.jit.suppressed_pending.get() + 1);
@@ -277,7 +264,16 @@ impl Dispatch {
         } else {
             None
         };
-        Self { candidate, allow_calls, enabled: vm.cx().options.jit, last_callee: [(0, 0, 0, 0); 8], last_branch: (0, 0, 0, 0), last_closure: (0, 0, 0, 0), branch_samples: 0, call_samples: 0 }
+        Self {
+            candidate,
+            allow_calls,
+            enabled: vm.cx().options.jit,
+            last_callee: [(0, 0, 0, 0); 8],
+            last_branch: (0, 0, 0, 0),
+            last_closure: (0, 0, 0, 0),
+            branch_samples: 0,
+            call_samples: 0,
+        }
     }
 
     #[inline(always)]
@@ -352,21 +348,16 @@ impl Dispatch {
             }
             // Local countdown expired; sync the mirror and retry entry.
             self.last_branch = (0, 0, 0, 0);
-            vm.jit.admission_record(
-                base,
-                offset as u32,
-                super::jit_state::ADMISSION_READY,
-                0,
-            );
-            self.candidate = Some(Candidate::Enter(
-                JitEntryOrigin::Osr,
-                false,
-                Some((true, true)),
-            ));
+            vm.jit
+                .admission_record(base, offset as u32, super::jit_state::ADMISSION_READY, 0);
+            self.candidate = Some(Candidate::Enter(JitEntryOrigin::Osr, false, Some((true, true))));
             return;
         }
         let threshold = vm.jit.osr_admission_threshold(from.addr() - to.addr());
-        self.candidate = match vm.jit.admission_check(base, offset as u32, threshold, false) {
+        self.candidate = match vm
+            .jit
+            .admission_check(base, offset as u32, threshold, false)
+        {
             Admission::Proceed(ready) => {
                 Some(Candidate::Enter(JitEntryOrigin::Osr, false, Some((ready, false))))
             }
@@ -453,12 +444,8 @@ impl Dispatch {
                     }
                     // Local countdown expired; sync the mirror and retry.
                     let base = closure.function_ptr().bytecode().as_ptr() as usize;
-                    vm.jit.admission_record(
-                        base,
-                        u32::MAX,
-                        super::jit_state::ADMISSION_READY,
-                        0,
-                    );
+                    vm.jit
+                        .admission_record(base, u32::MAX, super::jit_state::ADMISSION_READY, 0);
                     self.last_callee[slot].1 = 1;
                     self.candidate = Some(Candidate::Enter(
                         JitEntryOrigin::Function,
@@ -508,17 +495,11 @@ impl Dispatch {
                 if ready {
                     self.cache_callee(closure.as_ptr().addr(), 1, vm.jit.admission_epoch, 0);
                 }
-                Some(Candidate::Enter(
-                    JitEntryOrigin::Function,
-                    hot_link,
-                    Some((ready, false)),
-                ))
+                Some(Candidate::Enter(JitEntryOrigin::Function, hot_link, Some((ready, false))))
             }
-            Admission::ProceedAfterCooldown => Some(Candidate::Enter(
-                JitEntryOrigin::Function,
-                hot_link,
-                Some((true, true)),
-            )),
+            Admission::ProceedAfterCooldown => {
+                Some(Candidate::Enter(JitEntryOrigin::Function, hot_link, Some((true, true))))
+            }
             Admission::SuppressCounting => None,
             Admission::Suppress => {
                 if !vm.jit.auto_link {
@@ -560,16 +541,10 @@ impl Dispatch {
             .admission_check(base, (offset as u32) | (1 << 31), 0, false)
         {
             Admission::SuppressCooldown(_) => Some(Candidate::SuppressedReturnCooldown),
-            Admission::ProceedAfterCooldown => Some(Candidate::Enter(
-                JitEntryOrigin::VmReturn,
-                false,
-                Some((true, true)),
-            )),
-            _ => Some(Candidate::Enter(
-                JitEntryOrigin::VmReturn,
-                false,
-                Some((true, false)),
-            )),
+            Admission::ProceedAfterCooldown => {
+                Some(Candidate::Enter(JitEntryOrigin::VmReturn, false, Some((true, true))))
+            }
+            _ => Some(Candidate::Enter(JitEntryOrigin::VmReturn, false, Some((true, false)))),
         };
     }
 

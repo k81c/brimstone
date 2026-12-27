@@ -179,13 +179,11 @@ mod tests {
         // a good hash has max chain in single digits; a hash whose low
         // bits are structured (e.g. plain multiply) piles up badly.
         for seed in [0, 1, 0xdead_beef_cafe_f00d] {
-            let (max_chain, occupied) =
-                bucket_stats((0..4096u64).map(|i| hash_u64(seed, i)), 8192);
+            let (max_chain, occupied) = bucket_stats((0..4096u64).map(|i| hash_u64(seed, i)), 8192);
             assert!(max_chain <= 8, "u64 seed {seed:#x}: max chain {max_chain}");
             assert!(occupied > 3000, "u64 seed {seed:#x}: occupied {occupied}");
 
-            let (max_chain, occupied) =
-                bucket_stats((0..4096u32).map(|i| hash_u32(seed, i)), 8192);
+            let (max_chain, occupied) = bucket_stats((0..4096u32).map(|i| hash_u32(seed, i)), 8192);
             assert!(max_chain <= 8, "u32 seed {seed:#x}: max chain {max_chain}");
             assert!(occupied > 3000, "u32 seed {seed:#x}: occupied {occupied}");
         }
@@ -197,12 +195,10 @@ mod tests {
         // keys that are multiples of the table capacity (fatal to hashes
         // whose low bits copy the input's low bits).
         let seed = 0x0123_4567_89ab_cdef;
-        let (max_chain, _) =
-            bucket_stats((0..4096u64).map(|i| hash_u64(seed, i << 32)), 8192);
+        let (max_chain, _) = bucket_stats((0..4096u64).map(|i| hash_u64(seed, i << 32)), 8192);
         assert!(max_chain <= 8, "high-bit keys: max chain {max_chain}");
 
-        let (max_chain, _) =
-            bucket_stats((0..4096u64).map(|i| hash_u64(seed, i * 8192)), 8192);
+        let (max_chain, _) = bucket_stats((0..4096u64).map(|i| hash_u64(seed, i * 8192)), 8192);
         assert!(max_chain <= 8, "capacity-strided keys: max chain {max_chain}");
 
         let (max_chain, _) = bucket_stats(

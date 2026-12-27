@@ -671,10 +671,12 @@ impl StringPrototype {
         };
 
         // Replace the matched substring with the replacement string
-        let preceding_string = target_string
-            .substring(cx, 0, matched_position)?;
-        let following_string = target_string
-            .substring(cx, matched_position + search_string.len(), target_string.len())?;
+        let preceding_string = target_string.substring(cx, 0, matched_position)?;
+        let following_string = target_string.substring(
+            cx,
+            matched_position + search_string.len(),
+            target_string.len(),
+        )?;
 
         let result_string =
             StringValue::concat_all(cx, &[preceding_string, replacement_string, following_string])?;
@@ -742,8 +744,8 @@ impl StringPrototype {
 
         for matched_position in matched_positions {
             // Add the unchanged substring between the last match and this match
-            let preserved_substring = target_string
-                .substring(cx, end_of_last_match, matched_position)?;
+            let preserved_substring =
+                target_string.substring(cx, end_of_last_match, matched_position)?;
             string_parts.push(preserved_substring);
 
             // Calculate the replacement string and add it
@@ -786,8 +788,8 @@ impl StringPrototype {
 
         // Add the unchanged substring after the last match
         if end_of_last_match < target_string.len() {
-            let preserved_substring = target_string
-                .substring(cx, end_of_last_match, target_string.len())?;
+            let preserved_substring =
+                target_string.substring(cx, end_of_last_match, target_string.len())?;
             string_parts.push(preserved_substring);
         }
 
@@ -1590,8 +1592,7 @@ impl SubstitutionTemplateParser {
                     }
 
                     // Must be a named capture group, so extract name
-                    let name = template
-                        .substring_string(cx, self.pos + 2, name_end_pos)?;
+                    let name = template.substring_string(cx, self.pos + 2, name_end_pos)?;
 
                     self.flush_range_and_skip(name_end_pos - self.pos + 1);
                     self.parts.push(SubstitutionPart::NamedCapture(name));
@@ -1633,8 +1634,7 @@ impl SubstitutionTemplate {
                     string_parts.push(matched_string);
                 }
                 SubstitutionPart::BeforeMatch => {
-                    let substring = target_string
-                        .substring(cx, 0, matched_position)?;
+                    let substring = target_string.substring(cx, 0, matched_position)?;
                     string_parts.push(substring);
                 }
                 SubstitutionPart::AfterMatch => {
@@ -1642,8 +1642,8 @@ impl SubstitutionTemplate {
                     let after_match_pos =
                         u32::min(matched_position + matched_string.len(), target_string_length);
 
-                    let substring = target_string
-                        .substring(cx, after_match_pos, target_string_length)?;
+                    let substring =
+                        target_string.substring(cx, after_match_pos, target_string_length)?;
                     string_parts.push(substring);
                 }
                 SubstitutionPart::IndexedCapture(index, start, end) => {

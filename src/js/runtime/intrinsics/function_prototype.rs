@@ -198,17 +198,12 @@ impl FunctionPrototype {
         } else {
             cx.names.empty_string().as_string()
         };
-        let bound_name = StringValue::concat_all(
-            cx,
-            &[cx.names.bound_prefix().as_string(), target_name],
-        )?;
+        let bound_name =
+            StringValue::concat_all(cx, &[cx.names.bound_prefix().as_string(), target_name])?;
         bound_func.set_named_property(
             cx,
             cx.names.name(),
-            Property::data(
-                bound_name.as_value(),
-                PropertyFlags::empty().configurable(),
-            ),
+            Property::data(bound_name.as_value(), PropertyFlags::empty().configurable()),
         )?;
 
         Ok(bound_func.as_value())

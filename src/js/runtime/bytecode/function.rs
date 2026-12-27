@@ -7,8 +7,8 @@ use crate::{
     extend_object, must_a,
     parser::loc::Pos,
     runtime::{
-        Context, EvalResult, Handle, HeapItemKind, HeapPtr, PropertyDescriptor, PropertyKey,
-        Realm, Value,
+        Context, EvalResult, Handle, HeapItemKind, HeapPtr, PropertyDescriptor, PropertyKey, Realm,
+        Value,
         abstract_operations::define_property_or_throw,
         alloc_error::AllocResult,
         bytecode::{
@@ -27,18 +27,18 @@ use crate::{
             generator_prototype::GeneratorPrototype, rust_runtime::RuntimeFunctionId,
         },
         object_value::{ObjectValue, VirtualObject},
-        rust_vtables::extract_virtual_object_vtable,
         ordinary_object::{
-            ObjectBuilder, OrdinaryObject, init_object_fields, ordinary_create_data_property, ordinary_define_own_property,
-            ordinary_delete, ordinary_get, ordinary_get_own_property, ordinary_has_property,
-            ordinary_own_property_keys, ordinary_set,
+            ObjectBuilder, OrdinaryObject, init_object_fields, ordinary_create_data_property,
+            ordinary_define_own_property, ordinary_delete, ordinary_get, ordinary_get_own_property,
+            ordinary_has_property, ordinary_own_property_keys, ordinary_set,
         },
         property::{Property, PropertyFlags},
+        rust_vtables::extract_virtual_object_vtable,
         scope::Scope,
         shape::{Shape, TransitionResult},
-        transitions::PropertyLocation,
         source_file::SourceFile,
         string_value::StringValue,
+        transitions::PropertyLocation,
     },
 };
 
@@ -125,13 +125,7 @@ impl ClosureObject {
         scope: Handle<Scope>,
         realm: Handle<Realm>,
     ) -> AllocResult<Handle<ClosureObject>> {
-        Self::new_with_common_shape(
-            cx,
-            function,
-            scope,
-            CommonShape::AsyncGeneratorClosure,
-            realm,
-        )
+        Self::new_with_common_shape(cx, function, scope, CommonShape::AsyncGeneratorClosure, realm)
     }
 
     pub fn new_with_proto(
@@ -398,8 +392,7 @@ impl Handle<ClosureObject> {
                 // Common case: one allocation sized for the lazy properties
                 // plus room for a couple of user properties.
                 let capacity = num_external.max(4);
-                let mut array =
-                    crate::runtime::collections::vec::ValueVec::new(cx, capacity)?;
+                let mut array = crate::runtime::collections::vec::ValueVec::new(cx, capacity)?;
                 array.set_len(num_external);
                 for slot in array.as_mut_slice() {
                     *slot = Value::undefined();
@@ -535,8 +528,7 @@ impl VirtualObject for Handle<ClosureObject> {
             return Ok(Some(Property::data(value, def.attributes)));
         }
         let mut closure = *self;
-        if closure.has_lazy_properties()
-            && closure.shape_ptr().lookup_own_property(*key).is_some()
+        if closure.has_lazy_properties() && closure.shape_ptr().lookup_own_property(*key).is_some()
         {
             closure.materialize_lazy_properties(cx)?;
         }
@@ -824,10 +816,7 @@ impl BytecodeFunction {
     /// (low 16 bits of code epoch + 1), or (0, 0) when none is cached.
     #[inline]
     pub fn native_entry(&self) -> (usize, u64) {
-        (
-            (self.native_entry & 0xffff_ffff_ffff) as usize,
-            self.native_entry >> 48,
-        )
+        ((self.native_entry & 0xffff_ffff_ffff) as usize, self.native_entry >> 48)
     }
 
     #[inline]

@@ -1032,10 +1032,7 @@ impl Handle<Shape> {
     /// after the caller has stored the lazy property values. Property
     /// definitions, prototype, and extensibility are unchanged, so this is
     /// unobservable except that caches may now key on the new shape.
-    pub fn materialize_lazy_properties(
-        &mut self,
-        cx: Context,
-    ) -> AllocResult<TransitionResult> {
+    pub fn materialize_lazy_properties(&mut self, cx: Context) -> AllocResult<TransitionResult> {
         debug_assert!(self.has_lazy_properties());
 
         // Prototype object shapes are mutated in place

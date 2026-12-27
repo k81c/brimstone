@@ -243,8 +243,7 @@ impl RegExpPrototype {
                 // Collect the matched string
                 ExecResult::Match(_, match_) => {
                     let match_bounds = match_.full_capture();
-                    string_value
-                        .substring(cx, match_bounds.start, match_bounds.end)?
+                    string_value.substring(cx, match_bounds.start, match_bounds.end)?
                 }
                 ExecResult::Object(exec_result) => {
                     let zero_key = PropertyKey::array_index_handle(cx, 0)?;
@@ -417,8 +416,8 @@ impl RegExpPrototype {
 
             // Add unchanged part between matches, then replacement for match
             if matched_position >= next_source_position {
-                let unchanged_part = target_string
-                    .substring(cx, next_source_position, matched_position)?;
+                let unchanged_part =
+                    target_string.substring(cx, next_source_position, matched_position)?;
 
                 string_parts.push(unchanged_part);
                 string_parts.push(replacement_string);
@@ -429,8 +428,8 @@ impl RegExpPrototype {
 
         // Add remaining portion of string
         if next_source_position < target_string.len() {
-            let remaining_string = target_string
-                .substring(cx, next_source_position, target_string.len())?;
+            let remaining_string =
+                target_string.substring(cx, next_source_position, target_string.len())?;
             string_parts.push(remaining_string);
         }
 
@@ -919,8 +918,7 @@ fn replacement_for_raw_match(
     let full_capture = match_.full_capture();
 
     // Extract the matched string
-    let matched_string = target_string
-        .substring(cx, full_capture.start, full_capture.end)?;
+    let matched_string = target_string.substring(cx, full_capture.start, full_capture.end)?;
 
     // Extract the position of the matched string
     let matched_position = full_capture.start;
@@ -967,10 +965,7 @@ fn replacement_for_raw_match(
                     Some(capture)
                         if substitution_template.references_capture(i + 1, captures.len()) =>
                     {
-                        Some(
-                            target_string
-                                .substring(cx, capture.start, capture.end)?,
-                        )
+                        Some(target_string.substring(cx, capture.start, capture.end)?)
                     }
                     _ => None,
                 };

@@ -346,7 +346,9 @@ impl Handle<StringValue> {
 
     fn maybe_flatten_small_concat(&self) -> AllocResult<()> {
         if self.len() <= SMALL_STRING_FLATTEN_LIMIT
-            && self.as_concat_opt().is_some_and(|concat| concat.right.is_some())
+            && self
+                .as_concat_opt()
+                .is_some_and(|concat| concat.right.is_some())
         {
             self.flatten()?;
         }
@@ -379,12 +381,7 @@ impl Handle<StringValue> {
     /// range of code units in the string. This function does not bounds check, so caller must make
     /// sure that 0 <= start <= end < string length.
     #[inline]
-    pub fn substring(
-        &self,
-        cx: Context,
-        start: u32,
-        end: u32,
-    ) -> AllocResult<Handle<StringValue>> {
+    pub fn substring(&self, cx: Context, start: u32, end: u32) -> AllocResult<Handle<StringValue>> {
         if start == end {
             return Ok(cx.names.empty_string().as_string());
         }
@@ -613,17 +610,14 @@ impl Handle<StringValue> {
 
     pub fn repeat(&self, cx: Context, n: u32) -> EvalResult<Handle<FlatString>> {
         let flat_string = self.flatten_to_handle()?;
-        let result_len = check_string_length(
-            cx,
-            (flat_string.len() as u64).saturating_mul(n as u64),
-        )?;
+        let result_len =
+            check_string_length(cx, (flat_string.len() as u64).saturating_mul(n as u64))?;
         // Segmented builder: allocate once and fill in place,
         // doubling the filled prefix so large repeats are
         // O(log n) memcpys. The source is behind a handle, so the
         // result allocation may move it safely; nothing allocates
         // while filling.
-        let result =
-            FlatString::new_uninit(cx, result_len, flat_string.width())?.to_handle();
+        let result = FlatString::new_uninit(cx, result_len, flat_string.width())?.to_handle();
         if result_len > 0 {
             match flat_string.width() {
                 StringWidth::OneByte => {
@@ -670,13 +664,8 @@ impl Handle<StringValue> {
     ) -> AllocResult<bool> {
         // Piecewise compare through the concat/sliced accessor:
         // neither side is flattened.
-        Ok(compare_string_pieces(
-            **self,
-            start_index,
-            *search,
-            0,
-            Some(search.len()),
-        ) == Ordering::Equal)
+        Ok(compare_string_pieces(**self, start_index, *search, 0, Some(search.len()))
+            == Ordering::Equal)
     }
 
     pub fn to_lower_case(self, cx: Context) -> EvalResult<Handle<FlatString>> {
@@ -688,8 +677,8 @@ impl Handle<StringValue> {
                 // convert in place (bitwise), no temporary buffer.
                 // The source handle roots it across the allocation.
                 let source = self.flatten_to_handle()?;
-                let result = FlatString::new_uninit(cx, source.len(), StringWidth::OneByte)?
-                    .to_handle();
+                let result =
+                    FlatString::new_uninit(cx, source.len(), StringWidth::OneByte)?.to_handle();
                 let dest = unsafe {
                     std::slice::from_raw_parts_mut(
                         result.one_byte_data().cast_mut(),
@@ -731,8 +720,7 @@ impl Handle<StringValue> {
                 if flat_string.is_one_byte_ascii() {
                     let source = self.flatten_to_handle()?;
                     let result =
-                        FlatString::new_uninit(cx, source.len(), StringWidth::OneByte)?
-                            .to_handle();
+                        FlatString::new_uninit(cx, source.len(), StringWidth::OneByte)?.to_handle();
                     let dest = unsafe {
                         std::slice::from_raw_parts_mut(
                             result.one_byte_data().cast_mut(),
@@ -936,7 +924,8 @@ struct FlatStringNoInteriorMutability {
 }
 
 impl FlatString {
-    pub(crate) const DATA_OFFSET: usize = std::mem::offset_of!(FlatStringNoInteriorMutability, data);
+    pub(crate) const DATA_OFFSET: usize =
+        std::mem::offset_of!(FlatStringNoInteriorMutability, data);
 
     fn new_one_byte(cx: Context, one_byte_slice: &[u8]) -> EvalResult<HeapPtr<FlatString>> {
         let len = check_string_length(cx, one_byte_slice.len() as u64)?;
@@ -1230,7 +1219,6 @@ impl FlatString {
             StringWidth::TwoByte => self.two_byte_code_unit_at(index),
         }
     }
-
 }
 
 /// Deterministic string hash code, cached on the flat string.
@@ -1841,9 +1829,7 @@ pub(crate) fn copy_string_pieces_into(
                 };
                 match flat.width() {
                     StringWidth::OneByte => {
-                        for (dest, &byte) in
-                            dest.iter_mut().zip(flat.as_one_byte_slice())
-                        {
+                        for (dest, &byte) in dest.iter_mut().zip(flat.as_one_byte_slice()) {
                             *dest = u16::from(byte);
                         }
                     }
@@ -1879,8 +1865,9 @@ pub(crate) fn copy_string_pieces_into(
                 };
                 match flat.width() {
                     StringWidth::OneByte => {
-                        for (dest, &byte) in
-                            dest.iter_mut().zip(&flat.as_one_byte_slice()[start..start + piece_len])
+                        for (dest, &byte) in dest
+                            .iter_mut()
+                            .zip(&flat.as_one_byte_slice()[start..start + piece_len])
                         {
                             *dest = u16::from(byte);
                         }
@@ -2007,10 +1994,7 @@ pub(crate) fn string_code_unit_at(string: HeapPtr<StringValue>, mut index: u32) 
 
 /// Content equality for any representation, without flattening
 /// or allocating on the GC heap.
-pub(crate) fn string_values_equal(
-    left: HeapPtr<StringValue>,
-    right: HeapPtr<StringValue>,
-) -> bool {
+pub(crate) fn string_values_equal(left: HeapPtr<StringValue>, right: HeapPtr<StringValue>) -> bool {
     if left.len() != right.len() {
         return false;
     }
@@ -2087,9 +2071,7 @@ pub(crate) fn compare_string_pieces(
         {
             return Ordering::Equal;
         }
-        let (Some((lflat, lstart, _)), Some((rflat, rstart, _))) =
-            (left.piece, right.piece)
-        else {
+        let (Some((lflat, lstart, _)), Some((rflat, rstart, _))) = (left.piece, right.piece) else {
             return match (left.piece, right.piece) {
                 (None, None) => Ordering::Equal,
                 (None, Some(_)) => Ordering::Less,

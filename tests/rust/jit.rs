@@ -1,15 +1,15 @@
 use std::{rc::Rc, sync::Mutex};
 
-#[path = "jit/execution_control.rs"]
-mod execution_control;
-#[path = "jit/direct_link.rs"]
-mod direct_link;
-#[path = "jit/string_keys.rs"]
-mod string_keys;
 #[path = "jit/chain_call.rs"]
 mod chain_call;
+#[path = "jit/direct_link.rs"]
+mod direct_link;
+#[path = "jit/execution_control.rs"]
+mod execution_control;
 #[path = "jit/inline_plan_ops.rs"]
 mod inline_plan_ops;
+#[path = "jit/string_keys.rs"]
+mod string_keys;
 
 use brimstone_core::{
     common::{
@@ -948,10 +948,7 @@ fn cached_only_function_warmup_requires_an_osr_body() {
         assert!(after_gc.gc_bodies_survived > shared.gc_bodies_survived, "{after_gc:?}");
         eval_checked(cx, "if (cachedOnly(1) !== 997) throw Error('OSR after GC');");
         let recompiled = cx.vm().jit_stats();
-        assert!(
-            recompiled.native_entries > after_gc.native_entries,
-            "{recompiled:?}"
-        );
+        assert!(recompiled.native_entries > after_gc.native_entries, "{recompiled:?}");
         assert_eq!(recompiled.compilations, shared.compilations, "{recompiled:?}");
     });
 }
@@ -1283,7 +1280,10 @@ fn callback_fusion_budget_refill_large_array() {
     });
     // GC stress: refill safepoints collect and resume in Rust.
     with_test_context(
-        OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(true),
+        OptionsBuilder::new()
+            .jit(true)
+            .jit_stats(false)
+            .jit_gc_stress(true),
         |mut cx| {
             eval_checked(cx, script);
         },
@@ -1343,7 +1343,10 @@ fn map_set_builtin_inline_cache() {
     "#;
     run(script, false, false);
     with_test_context(
-        OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(true),
+        OptionsBuilder::new()
+            .jit(true)
+            .jit_stats(false)
+            .jit_gc_stress(true),
         |mut cx| {
             eval_checked(cx, script);
         },
@@ -1401,13 +1404,15 @@ fn map_set_string_key_fast_path() {
     "#;
     run(script, false, false);
     with_test_context(
-        OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(true),
+        OptionsBuilder::new()
+            .jit(true)
+            .jit_stats(false)
+            .jit_gc_stress(true),
         |mut cx| {
             eval_checked(cx, script);
         },
     );
 }
-
 
 #[test]
 fn callback_fusion_string_method_and_arg_length() {
@@ -1468,7 +1473,10 @@ fn callback_fusion_string_method_and_arg_length() {
         eval_checked(cx, script);
     });
     with_test_context(
-        OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(true),
+        OptionsBuilder::new()
+            .jit(true)
+            .jit_stats(false)
+            .jit_gc_stress(true),
         |mut cx| {
             eval_checked(cx, script);
         },
@@ -1558,7 +1566,10 @@ fn helper_handle_scope_no_accumulation() {
         eval_checked(cx, script);
     });
     with_test_context(
-        OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(true),
+        OptionsBuilder::new()
+            .jit(true)
+            .jit_stats(false)
+            .jit_gc_stress(true),
         |mut cx| {
             eval_checked(cx, script);
         },
@@ -1688,7 +1699,10 @@ fn callback_fusion_sort_comparator_stub() {
         eval_checked(cx, script);
     });
     with_test_context(
-        OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(true),
+        OptionsBuilder::new()
+            .jit(true)
+            .jit_stats(false)
+            .jit_gc_stress(true),
         |mut cx| {
             eval_checked(cx, script);
         },
@@ -2204,10 +2218,7 @@ fn gc_surviving_identity_keeps_plans_admission_and_bodies() {
             // Only plan-bearing callers recompile (once per GC at
             // most); planless bodies and admission survive, so
             // this stays far below the old clear-everything count.
-            assert!(
-                after.compilations <= warm.compilations + 5 * 4,
-                "{warm:?} -> {after:?}"
-            );
+            assert!(after.compilations <= warm.compilations + 5 * 4, "{warm:?} -> {after:?}");
             assert_eq!(after.cache_invalidations, 0, "{after:?}");
         },
     );
@@ -2597,10 +2608,7 @@ fn managed_heap_grow_preserves_live_values_and_jit_reentry() {
         assert!(after > before, "managed heap did not grow: {before} -> {after}");
         if jit {
             assert!(warm.native_instructions > 0, "no native warmup: {warm:?}");
-            assert!(
-                grown.gc_repairs > warm.gc_repairs,
-                "no cache repair during grow: {grown:?}"
-            );
+            assert!(grown.gc_repairs > warm.gc_repairs, "no cache repair during grow: {grown:?}");
             assert!(
                 final_stats.compilations == grown.compilations
                     && final_stats.native_instructions > grown.native_instructions,
@@ -2730,10 +2738,7 @@ fn native_named_stores_keep_inline_and_external_values_across_gc() {
                             after_jit.direct_gc_calls > before_jit.direct_gc_calls,
                             "{after_jit:?}"
                         );
-                        assert!(
-                            after_jit.gc_repairs > before_jit.gc_repairs,
-                            "{after_jit:?}"
-                        );
+                        assert!(after_jit.gc_repairs > before_jit.gc_repairs, "{after_jit:?}");
                     }
                 } else {
                     assert_eq!(hits, 0);
@@ -4593,7 +4598,9 @@ fn numeric_expansion_opcodes_match_interpreter_and_jit() {
             // ToNumber still guards (for the BigInt operand).
             for opcode in ["ShiftRightLogical", "ShiftRightLogicalImm"] {
                 assert!(
-                    !exits.iter().any(|row| row.opcode == opcode && row.reason == 1),
+                    !exits
+                        .iter()
+                        .any(|row| row.opcode == opcode && row.reason == 1),
                     "{opcode} guarded instead of storing its double result"
                 );
             }
@@ -6511,7 +6518,10 @@ fn literal_string_regexp_replace_search_test() {
     "##;
     run(script, false, false);
     with_test_context(
-        OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(true),
+        OptionsBuilder::new()
+            .jit(true)
+            .jit_stats(false)
+            .jit_gc_stress(true),
         |mut cx| {
             eval_checked(cx, script);
         },
@@ -6618,7 +6628,10 @@ fn split_join_builtin_inline_cache() {
     "##;
     run(script, false, false);
     with_test_context(
-        OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(true),
+        OptionsBuilder::new()
+            .jit(true)
+            .jit_stats(false)
+            .jit_gc_stress(true),
         |mut cx| {
             eval_checked(cx, script);
         },
@@ -6753,7 +6766,10 @@ fn inline_plan_builtin_call_wrapper() {
     "##;
     run(script, false, false);
     with_test_context(
-        OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(true),
+        OptionsBuilder::new()
+            .jit(true)
+            .jit_stats(false)
+            .jit_gc_stress(true),
         |mut cx| {
             eval_checked(cx, script);
         },
@@ -6863,7 +6879,10 @@ fn inline_plan_multi_this_prop_deferred_store() {
     "##;
     run(script, false, false);
     with_test_context(
-        OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(true),
+        OptionsBuilder::new()
+            .jit(true)
+            .jit_stats(false)
+            .jit_gc_stress(true),
         |mut cx| {
             eval_checked(cx, script);
         },
@@ -6952,7 +6971,10 @@ fn regexp_general_match_exec_replace() {
     "##;
     run(script, false, false);
     with_test_context(
-        OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(true),
+        OptionsBuilder::new()
+            .jit(true)
+            .jit_stats(false)
+            .jit_gc_stress(true),
         |mut cx| {
             eval_checked(cx, script);
         },
@@ -7027,7 +7049,10 @@ fn regexp_match_result_allocation() {
     "##;
     run(script, false, false);
     with_test_context(
-        OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(true),
+        OptionsBuilder::new()
+            .jit(true)
+            .jit_stats(false)
+            .jit_gc_stress(true),
         |mut cx| {
             eval_checked(cx, script);
         },
@@ -7095,7 +7120,10 @@ fn number_format_parse_builtin_cache() {
     "##;
     run(script, false, false);
     with_test_context(
-        OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(true),
+        OptionsBuilder::new()
+            .jit(true)
+            .jit_stats(false)
+            .jit_gc_stress(true),
         |mut cx| {
             eval_checked(cx, script);
         },
@@ -7211,7 +7239,10 @@ fn template_literal_string_add_fast_path() {
     "##;
     run(script, false, false);
     with_test_context(
-        OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(true),
+        OptionsBuilder::new()
+            .jit(true)
+            .jit_stats(false)
+            .jit_gc_stress(true),
         |mut cx| {
             eval_checked(cx, script);
         },
@@ -7309,7 +7340,10 @@ fn array_pop_inline_cache_and_plan() {
     "##;
     run(script, false, false);
     with_test_context(
-        OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(true),
+        OptionsBuilder::new()
+            .jit(true)
+            .jit_stats(false)
+            .jit_gc_stress(true),
         |mut cx| {
             eval_checked(cx, script);
         },
@@ -7466,14 +7500,14 @@ for(let k=0;k<100;k++){
 
     "##;
     run(script, false, false);
+    with_test_context(OptionsBuilder::new().jit(true).jit_stats(false), |mut cx| {
+        eval_checked(cx, script);
+    });
     with_test_context(
-        OptionsBuilder::new().jit(true).jit_stats(false),
-        |mut cx| {
-            eval_checked(cx, script);
-        },
-    );
-    with_test_context(
-        OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(true),
+        OptionsBuilder::new()
+            .jit(true)
+            .jit_stats(false)
+            .jit_gc_stress(true),
         |mut cx| {
             eval_checked(cx, script);
         },
@@ -7557,14 +7591,14 @@ for(let k=0;k<50;k++){
 if(out<=0)throw Error("out");
 "##;
     run(script, false, false);
+    with_test_context(OptionsBuilder::new().jit(true).jit_stats(false), |mut cx| {
+        eval_checked(cx, script);
+    });
     with_test_context(
-        OptionsBuilder::new().jit(true).jit_stats(false),
-        |mut cx| {
-            eval_checked(cx, script);
-        },
-    );
-    with_test_context(
-        OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(true),
+        OptionsBuilder::new()
+            .jit(true)
+            .jit_stats(false)
+            .jit_gc_stress(true),
         |mut cx| {
             eval_checked(cx, script);
         },
@@ -7651,14 +7685,14 @@ eq(hot(()=>{const base={a:1,b:2,c:3,d:4,e:5};
   return first+second+tail.length+tail[0];}),18,"kernel shape");
     "##;
     run(script, false, false);
+    with_test_context(OptionsBuilder::new().jit(true).jit_stats(false), |mut cx| {
+        eval_checked(cx, script);
+    });
     with_test_context(
-        OptionsBuilder::new().jit(true).jit_stats(false),
-        |mut cx| {
-            eval_checked(cx, script);
-        },
-    );
-    with_test_context(
-        OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(true),
+        OptionsBuilder::new()
+            .jit(true)
+            .jit_stats(false)
+            .jit_gc_stress(true),
         |mut cx| {
             eval_checked(cx, script);
         },
@@ -7785,7 +7819,10 @@ fn raw_value_across_allocation_regression() {
     "##;
     run(script, false, false);
     with_test_context(
-        OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(true),
+        OptionsBuilder::new()
+            .jit(true)
+            .jit_stats(false)
+            .jit_gc_stress(true),
         |mut cx| {
             eval_checked(cx, script);
         },
@@ -7851,7 +7888,10 @@ fn recursive_inline_plan() {
     "##;
     run(script, false, false);
     with_test_context(
-        OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(true),
+        OptionsBuilder::new()
+            .jit(true)
+            .jit_stats(false)
+            .jit_gc_stress(true),
         |mut cx| {
             eval_checked(cx, script);
         },
@@ -7971,7 +8011,10 @@ fn inline_plan_expansion() {
     "##;
     run(script, false, false);
     with_test_context(
-        OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(true),
+        OptionsBuilder::new()
+            .jit(true)
+            .jit_stats(false)
+            .jit_gc_stress(true),
         |mut cx| {
             eval_checked(cx, script);
         },
@@ -8002,10 +8045,7 @@ fn named_store_function_compiles_non_stats() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "store-compile subprocess failed: {stdout}\n{stderr}");
         assert!(stdout.contains("1 passed"), "child test did not run: {stdout}\n{stderr}");
-        assert!(
-            stderr.contains("jit-code"),
-            "store function did not compile: {stderr}"
-        );
+        assert!(stderr.contains("jit-code"), "store function did not compile: {stderr}");
         return;
     }
 
@@ -8064,7 +8104,10 @@ fn planless_inline_site_last_cache() {
     "##;
     run(script, false, false);
     with_test_context(
-        OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(true),
+        OptionsBuilder::new()
+            .jit(true)
+            .jit_stats(false)
+            .jit_gc_stress(true),
         |mut cx| {
             eval_checked(cx, script);
         },
@@ -8158,7 +8201,10 @@ fn epoch_read_preludes_mutation_and_override() {
         eval_checked(cx, script);
     });
     with_test_context(
-        OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(true),
+        OptionsBuilder::new()
+            .jit(true)
+            .jit_stats(false)
+            .jit_gc_stress(true),
         |mut cx| {
             eval_checked(cx, script);
         },
@@ -8253,7 +8299,10 @@ fn inline_bump_allocation_shapes_and_gc() {
         eval_checked(cx, script);
     });
     with_test_context(
-        OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(true),
+        OptionsBuilder::new()
+            .jit(true)
+            .jit_stats(false)
+            .jit_gc_stress(true),
         |mut cx| {
             eval_checked(cx, script);
         },
@@ -8400,7 +8449,10 @@ fn elements_kind_lattice() {
     run(script, false, false);
     run(script, true, false);
     with_test_context(
-        OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(true),
+        OptionsBuilder::new()
+            .jit(true)
+            .jit_stats(false)
+            .jit_gc_stress(true),
         |mut cx| {
             eval_checked(cx, script);
         },
@@ -8777,10 +8829,7 @@ fn evicted_bodies_do_not_thrash_recompile() {
     let stats = run(&script, true, false);
     assert!(stats.cache_evictions > 0, "no eviction happened: {stats:?}");
     assert!(stats.native_entries > 0, "optimized path never ran: {stats:?}");
-    assert!(
-        stats.compilations <= 96,
-        "evicted bodies recompiled thrashily: {stats:?}"
-    );
+    assert!(stats.compilations <= 96, "evicted bodies recompiled thrashily: {stats:?}");
 }
 
 #[test]
@@ -8985,10 +9034,7 @@ fn segments_exit_after_a_helper_collects_stats() {
 
 #[test]
 fn stale_shape_guard_does_not_match_another_shape() {
-    run_with_small_heap(
-        false,
-        include_str!("../../jit-bench/micro/gc_swapped_shapes_correct.js"),
-    );
+    run_with_small_heap(false, include_str!("../../jit-bench/micro/gc_swapped_shapes_correct.js"));
 }
 
 #[test]
@@ -9023,10 +9069,7 @@ fn native_regexp_matches_the_interpreter() {
                 .jit_gc_stress(gc_stress)
                 .max_regex_steps(max_steps),
             |cx| {
-                eval_checked(
-                    cx,
-                    include_str!("../../jit-bench/micro/regexp_native_correct.js"),
-                );
+                eval_checked(cx, include_str!("../../jit-bench/micro/regexp_native_correct.js"));
             },
         );
     }
@@ -9037,7 +9080,10 @@ fn native_regexp_keeps_the_step_budget() {
     // Every length around the point where the budget runs out behaves the same
     // before and after compilation.
     with_test_context(
-        OptionsBuilder::new().jit(true).jit_stats(false).max_regex_steps(3000),
+        OptionsBuilder::new()
+            .jit(true)
+            .jit_stats(false)
+            .max_regex_steps(3000),
         |cx| {
             eval_checked(
                 cx,
@@ -9074,10 +9120,13 @@ fn short_osr_burst_defers_new_bodies_and_recovers() {
         assert!((1..48).contains(&burst), "compiled {burst} short bodies");
 
         // A long first slice pays for itself and restores normal admission.
-        eval_checked(cx, r#"
+        eval_checked(
+            cx,
+            r#"
             if (new Function("let s=0;for(let i=0;i<10000;i++)s+=i;return s;")() !== 49995000)
                 throw Error("long loop");
-        "#);
+        "#,
+        );
         let after_long = cx.vm().jit_stats().compilations;
         assert!(after_long > burst);
         eval_checked(cx, once);
@@ -9125,7 +9174,10 @@ fn set_add_growth_tombstones_and_map_zero_keys() {
     run(script, false, false);
     for stress in [false, true] {
         with_test_context(
-            OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(stress),
+            OptionsBuilder::new()
+                .jit(true)
+                .jit_stats(false)
+                .jit_gc_stress(stress),
             |cx| eval_checked(cx, script),
         );
     }
@@ -9138,7 +9190,10 @@ fn short_receiver_predicate_preserves_coercions_and_short_circuiting() {
     // Stats disable speculative inlining, so use the production path here.
     for stress in [false, true] {
         with_test_context(
-            OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(stress),
+            OptionsBuilder::new()
+                .jit(true)
+                .jit_stats(false)
+                .jit_gc_stress(stress),
             |cx| eval_checked(cx, script),
         );
     }
@@ -9164,7 +9219,10 @@ fn short_receiver_predicate_preserves_coercions_and_short_circuiting() {
     run(extra, false, false);
     for stress in [false, true] {
         with_test_context(
-            OptionsBuilder::new().jit(true).jit_stats(false).jit_gc_stress(stress),
+            OptionsBuilder::new()
+                .jit(true)
+                .jit_stats(false)
+                .jit_gc_stress(stress),
             |cx| eval_checked(cx, extra),
         );
     }
@@ -9182,10 +9240,7 @@ fn builtin_bypasses_preserve_semantics() {
                 .jit_gc_stress(gc_stress)
                 .expose_test_262(true),
             |cx| {
-                eval_checked(
-                    cx,
-                    include_str!("../../jit-bench/micro/builtin_bypass_correct.js"),
-                );
+                eval_checked(cx, include_str!("../../jit-bench/micro/builtin_bypass_correct.js"));
             },
         );
     }
@@ -9202,10 +9257,7 @@ fn inline_plans_and_loops_keep_values_and_effects() {
                 .jit_stats(false)
                 .jit_gc_stress(gc_stress),
             |cx| {
-                eval_checked(
-                    cx,
-                    include_str!("../../jit-bench/micro/plan_and_loop_correct.js"),
-                );
+                eval_checked(cx, include_str!("../../jit-bench/micro/plan_and_loop_correct.js"));
             },
         );
     }

@@ -1875,9 +1875,9 @@ impl<'a> BytecodeFunctionGenerator<'a> {
         property: &ast::Expression<'a>,
     ) -> EmitResult<Option<GenConstantIndex>> {
         match property {
-            ast::Expression::String(string) => Ok(Some(
-                self.add_wtf8_string_property_key_constant(string.value)?,
-            )),
+            ast::Expression::String(string) => {
+                Ok(Some(self.add_wtf8_string_property_key_constant(string.value)?))
+            }
             _ => Ok(None),
         }
     }
@@ -4347,9 +4347,7 @@ impl<'a> BytecodeFunctionGenerator<'a> {
                     ast::ArrayElement::Expression(ast::Expression::Boolean(boolean)) => {
                         Some(self.cx.bool(boolean.value))
                     }
-                    ast::ArrayElement::Expression(ast::Expression::Null(_)) => {
-                        Some(self.cx.null())
-                    }
+                    ast::ArrayElement::Expression(ast::Expression::Null(_)) => Some(self.cx.null()),
                     _ => None,
                 };
                 match value {
@@ -4378,14 +4376,10 @@ impl<'a> BytecodeFunctionGenerator<'a> {
                         *value,
                     )?;
                 }
-                let template_index = self
-                    .constant_table_builder
-                    .add_heap_item(template.cast())?;
+                let template_index = self.constant_table_builder.add_heap_item(template.cast())?;
                 let dest = self.allocate_destination(dest)?;
-                self.writer.new_array_from_template_instruction(
-                    dest,
-                    ConstantIndex::new(template_index),
-                );
+                self.writer
+                    .new_array_from_template_instruction(dest, ConstantIndex::new(template_index));
                 return Ok(dest);
             }
         }
@@ -4862,9 +4856,7 @@ impl<'a> BytecodeFunctionGenerator<'a> {
     ) -> EmitResult<GenRegister> {
         let operator_pos = expr.operator_pos;
 
-        if expr.is_computed
-            && self.computed_string_key_constant(&expr.property)?.is_none()
-        {
+        if expr.is_computed && self.computed_string_key_constant(&expr.property)?.is_none() {
             let key = self.gen_expression(&expr.property)?;
 
             self.register_allocator.release(key);
@@ -4894,8 +4886,7 @@ impl<'a> BytecodeFunctionGenerator<'a> {
             // Named access, or computed access with a string
             // literal key (no key evaluation side effects).
             let name_constant_index = if expr.is_computed {
-                self.computed_string_key_constant(&expr.property)?
-                    .unwrap()
+                self.computed_string_key_constant(&expr.property)?.unwrap()
             } else {
                 let name = expr.property.to_id();
                 self.add_wtf8_string_property_key_constant(name.name)?
@@ -5199,9 +5190,7 @@ impl<'a> BytecodeFunctionGenerator<'a> {
                     if member.is_computed {
                         match self.computed_string_key_constant(&member.property)? {
                             Some(name_constant_index) => Property::Named(name_constant_index),
-                            None => {
-                                Property::Computed(self.gen_expression(&member.property)?)
-                            }
+                            None => Property::Computed(self.gen_expression(&member.property)?),
                         }
                     } else if member.is_private {
                         Property::Private(self.gen_load_private_symbol(member.property.to_id())?)
@@ -5538,7 +5527,9 @@ impl<'a> BytecodeFunctionGenerator<'a> {
 
                 // Load the property to the temporary register
                 if member.is_computed
-                    && self.computed_string_key_constant(&member.property)?.is_none()
+                    && self
+                        .computed_string_key_constant(&member.property)?
+                        .is_none()
                 {
                     let key = self.gen_expression(&member.property)?;
                     self.writer
@@ -6326,9 +6317,7 @@ impl<'a> BytecodeFunctionGenerator<'a> {
     ) -> EmitResult<GenRegister> {
         let operand_pos = expr.operator_pos;
 
-        if expr.is_computed
-            && self.computed_string_key_constant(&expr.property)?.is_none()
-        {
+        if expr.is_computed && self.computed_string_key_constant(&expr.property)?.is_none() {
             let key = self.gen_expression(&expr.property)?;
 
             self.register_allocator.release(key);
@@ -6350,8 +6339,7 @@ impl<'a> BytecodeFunctionGenerator<'a> {
         } else {
             // Named access or computed string literal key
             let name_constant_index = if expr.is_computed {
-                self.computed_string_key_constant(&expr.property)?
-                    .unwrap()
+                self.computed_string_key_constant(&expr.property)?.unwrap()
             } else {
                 let name = expr.property.to_id();
                 self.add_wtf8_string_property_key_constant(name.name)?
@@ -6885,7 +6873,9 @@ impl<'a> BytecodeFunctionGenerator<'a> {
         let operator_pos = member.operator_pos;
 
         if member.is_computed
-            && self.computed_string_key_constant(&member.property)?.is_none()
+            && self
+                .computed_string_key_constant(&member.property)?
+                .is_none()
         {
             let property = self.gen_expression(&member.property)?;
             Ok(Reference::new(ReferenceKind::ComputedProperty {

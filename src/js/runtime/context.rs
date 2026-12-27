@@ -163,11 +163,7 @@ pub struct ContextCell {
     /// and cleared before heap serialization. CompiledRegExp
     /// carries no realm state and is already shared verbatim when
     /// constructing from an existing RegExp.
-    pub regexp_compile_cache: Vec<(
-        HeapPtr<StringValue>,
-        RegExpFlags,
-        HeapPtr<CompiledRegExp>,
-    )>,
+    pub regexp_compile_cache: Vec<(HeapPtr<StringValue>, RegExpFlags, HeapPtr<CompiledRegExp>)>,
 
     /// Shape-keyed for-in enumeration cache: named enumerable keys per
     /// prototype level for a receiver shape, validated by B3 validity
@@ -808,10 +804,7 @@ impl Context {
         Ok(*string.as_value())
     }
 
-    pub fn single_char_string(
-        &mut self,
-        code_unit: u16,
-    ) -> AllocResult<Handle<StringValue>> {
+    pub fn single_char_string(&mut self, code_unit: u16) -> AllocResult<Handle<StringValue>> {
         Ok(self.single_char_value(code_unit)?.as_string().to_handle())
     }
 

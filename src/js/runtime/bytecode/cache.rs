@@ -257,8 +257,7 @@ impl GetNamedPropertyCache {
             Self::ClosureLazy { shape, index, is_name } if shape.ptr_eq(&receiver_shape) => {
                 let closure = receiver.as_object().cast::<ClosureObject>();
                 let array = closure.as_object().named_properties_array();
-                if array.len() > index as usize
-                    && !array.as_slice()[index as usize].is_undefined()
+                if array.len() > index as usize && !array.as_slice()[index as usize].is_undefined()
                 {
                     GetNamedPropertyCacheResult::Data(array.as_slice()[index as usize])
                 } else if is_name {
@@ -317,14 +316,10 @@ impl GetNamedPropertyCache {
             let is_name = *key == *cx.names.name();
             let closure = receiver.cast::<ClosureObject>();
             let array = receiver.named_properties_array();
-            let filled = array.len() > index as usize
-                && !array.as_slice()[index as usize].is_undefined();
+            let filled =
+                array.len() > index as usize && !array.as_slice()[index as usize].is_undefined();
             if !is_name || filled || closure.function_ptr().name_ptr().is_some() {
-                return Ok(Some(Self::ClosureLazy {
-                    shape: receiver.shape_ptr(),
-                    index,
-                    is_name,
-                }));
+                return Ok(Some(Self::ClosureLazy { shape: receiver.shape_ptr(), index, is_name }));
             }
             return Ok(None);
         }

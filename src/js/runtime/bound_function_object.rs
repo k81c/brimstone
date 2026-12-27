@@ -176,8 +176,7 @@ impl BoundFunctionObject {
         // call -- forward the caller's arguments directly
         // instead of gathering them into a fresh Vec.
         if bound_arguments.is_none() && cx.current_new_target().is_none() {
-            let args: Vec<Handle<Value>> =
-                arguments.iter().map(|arg| arg.to_handle(cx)).collect();
+            let args: Vec<Handle<Value>> = arguments.iter().map(|arg| arg.to_handle(cx)).collect();
             return call_object(cx, bound_target_function, bound_this, &args);
         }
 
@@ -196,8 +195,7 @@ impl BoundFunctionObject {
                 }
             } else {
                 let mut index_key = PropertyKey::uninit().to_handle(cx);
-                let num_bound_arguments =
-                    length_of_array_like(cx, bound_arguments.into())?;
+                let num_bound_arguments = length_of_array_like(cx, bound_arguments.into())?;
                 for i in 0..num_bound_arguments {
                     index_key.replace(PropertyKey::from_u64(cx, i)?);
                     let arg = get(cx, bound_arguments.into(), index_key)?;

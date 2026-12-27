@@ -219,10 +219,8 @@ pub struct GlobalProperty {
 }
 
 /// Layout offsets for JIT generated code.
-pub(crate) const GLOBAL_PROPERTY_VALUE_OFFSET: usize =
-    std::mem::offset_of!(GlobalProperty, value);
-pub(crate) const GLOBAL_PROPERTY_FLAGS_OFFSET: usize =
-    std::mem::offset_of!(GlobalProperty, flags);
+pub(crate) const GLOBAL_PROPERTY_VALUE_OFFSET: usize = std::mem::offset_of!(GlobalProperty, value);
+pub(crate) const GLOBAL_PROPERTY_FLAGS_OFFSET: usize = std::mem::offset_of!(GlobalProperty, flags);
 pub(crate) const GLOBAL_PROPERTY_VALID_OFFSET: usize =
     std::mem::offset_of!(GlobalProperty, is_valid);
 pub(crate) const GLOBAL_PROPERTY_EPOCH_OFFSET: usize =

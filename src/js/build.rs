@@ -70,10 +70,18 @@ impl Emitter {
     // fallback for non-SMI. RAX is the tag-check scratch.
     fn load(&mut self, offset: &'static str, right: bool) {
         // mov r9/r10, [rcx+offset]
-        self.bytes(if right { &[0x4c, 0x8b, 0x91] } else { &[0x4c, 0x8b, 0x89] });
+        self.bytes(if right {
+            &[0x4c, 0x8b, 0x91]
+        } else {
+            &[0x4c, 0x8b, 0x89]
+        });
         self.i32(offset);
         // mov rax, r9/r10 ; shr rax, 48 ; cmp eax, smi_tag
-        self.bytes(if right { &[0x4c, 0x89, 0xd0] } else { &[0x4c, 0x89, 0xc8] });
+        self.bytes(if right {
+            &[0x4c, 0x89, 0xd0]
+        } else {
+            &[0x4c, 0x89, 0xc8]
+        });
         self.bytes(&[0x48, 0xc1, 0xe8, 48, 0x3d]);
         self.i32("smi_tag");
         self.branch("jne", "fallback");

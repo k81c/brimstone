@@ -1,7 +1,8 @@
-use super::*;
 use brimstone_core::runtime::{
     ExecutionControl, TerminationReason, error::BsError, eval_result::EvalError,
 };
+
+use super::*;
 
 #[test]
 fn private_host_budget_stops_at_the_same_iteration_as_the_interpreter() {

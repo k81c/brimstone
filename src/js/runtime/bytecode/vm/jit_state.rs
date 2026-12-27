@@ -1,5 +1,4 @@
 use super::OpCode;
-
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 use super::{Handle, HeapPtr, VM, Value};
 
@@ -47,8 +46,7 @@ impl AdmissionSlot {
         self.packed = (self.packed & !(0xff << 32)) | (u64::from(state) << 32);
     }
     fn set_count(&mut self, count: u32) {
-        self.packed =
-            (self.packed & ((1 << 40) - 1)) | (u64::from(count.min(0xff_ffff)) << 40);
+        self.packed = (self.packed & ((1 << 40) - 1)) | (u64::from(count.min(0xff_ffff)) << 40);
     }
 }
 
@@ -382,7 +380,9 @@ pub(super) struct ShortStringEntry {
 }
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 impl Default for ShortStringEntry {
-    fn default() -> Self { Self { flat: None, len: 0, bytes: [0; 16] } }
+    fn default() -> Self {
+        Self { flat: None, len: 0, bytes: [0; 16] }
+    }
 }
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) const SHORT_STRING_SLOTS: usize = 4096;
@@ -830,7 +830,6 @@ impl JitState {
         verdict
     }
 
-
     /// Work-weighted function admission (items 13+16). A compile
     /// costs tens of microseconds regardless of body size, while
     /// the saving per call scales with the work the body does, so
@@ -883,9 +882,7 @@ impl JitState {
         let mut work = if large_program { 16_384u32 } else { 1_024u32 };
         if feedback.signature_stable() {
             work /= 2;
-        } else if feedback.argc_varying()
-            || !feedback.args_numeric()
-            || feedback.receiver_varying()
+        } else if feedback.argc_varying() || !feedback.args_numeric() || feedback.receiver_varying()
         {
             work *= 2;
         }
@@ -986,10 +983,9 @@ impl JitState {
     pub(super) fn sample_interp_cost(&mut self, instructions: u64) {
         let now = unsafe { core::arch::x86_64::_rdtsc() };
         if self.interp_tick_last != 0 && instructions > 0 {
-            let sample = (now.wrapping_sub(self.interp_tick_last) / instructions)
-                .clamp(8, 40) as u32;
-            self.interp_ticks_per_instr =
-                (self.interp_ticks_per_instr * 7 + sample) / 8;
+            let sample =
+                (now.wrapping_sub(self.interp_tick_last) / instructions).clamp(8, 40) as u32;
+            self.interp_ticks_per_instr = (self.interp_ticks_per_instr * 7 + sample) / 8;
         }
         self.interp_tick_last = now;
     }
@@ -1187,8 +1183,8 @@ impl JitState {
         }
         for entry in self.short_strings.iter_mut() {
             if let Some(flat) = entry.flat {
-                entry.flat = resolve(flat.as_ptr().addr())
-                    .map(|addr| HeapPtr::from_ptr(addr as *mut _));
+                entry.flat =
+                    resolve(flat.as_ptr().addr()).map(|addr| HeapPtr::from_ptr(addr as *mut _));
                 if entry.flat.is_none() {
                     *entry = ShortStringEntry::default();
                 }
@@ -1197,8 +1193,8 @@ impl JitState {
         for table in [&mut self.string_units, &mut self.smi_strings] {
             for slot in table.iter_mut() {
                 if let Some(flat) = *slot {
-                    *slot = resolve(flat.as_ptr().addr())
-                        .map(|addr| HeapPtr::from_ptr(addr as *mut _));
+                    *slot =
+                        resolve(flat.as_ptr().addr()).map(|addr| HeapPtr::from_ptr(addr as *mut _));
                 }
             }
         }
@@ -1234,8 +1230,8 @@ impl JitState {
                 let base = resolve_base(base)?;
                 site.callback = resolve(site.callback)?;
                 if let Some(plan) = &mut site.plan {
-                    let repaired = std::rc::Rc::get_mut(plan)
-                        .is_some_and(|plan| plan.repair_for_gc(resolve));
+                    let repaired =
+                        std::rc::Rc::get_mut(plan).is_some_and(|plan| plan.repair_for_gc(resolve));
                     if repaired {
                         self.stats.gc_plans_repaired += 1;
                     } else {
@@ -1246,11 +1242,9 @@ impl JitState {
                 Some(((base, pc), site))
             })
             .collect();
-        self.last_planless_inline_site = self.last_planless_inline_site.and_then(
-            |(base, pc, closure)| {
-                Some((resolve_base(base)?, pc, resolve(closure)?))
-            },
-        );
+        self.last_planless_inline_site = self
+            .last_planless_inline_site
+            .and_then(|(base, pc, closure)| Some((resolve_base(base)?, pc, resolve(closure)?)));
 
         self.link_call_cache = None;
         self.link_return_cache = None;
@@ -1305,7 +1299,9 @@ impl JitState {
         self.code.clear(&mut self.stats);
         self.hot.clear();
         self.function_hot.clear();
-        for slot in self.admission.iter() { slot.set(AdmissionSlot::default()); }
+        for slot in self.admission.iter() {
+            slot.set(AdmissionSlot::default());
+        }
         self.ic_table.fill(IcEntry::default());
         self.alloc_table.fill(AllocEntry::default());
         self.clear_call_table();
@@ -1320,7 +1316,8 @@ impl JitState {
         self.fusion_sites.clear();
         self.typed_array_loops.clear();
         self.strkey_table.fill(StrKeyEntry::default());
-        self.plan_builtin_cache.fill(PlanBuiltinCacheEntry::default());
+        self.plan_builtin_cache
+            .fill(PlanBuiltinCacheEntry::default());
         self.short_strings.fill(ShortStringEntry::default());
         self.plan_invalidated.clear();
         self.code_epoch = self.code_epoch.wrapping_add(1);

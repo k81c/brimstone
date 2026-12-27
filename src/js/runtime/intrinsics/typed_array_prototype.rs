@@ -1479,8 +1479,7 @@ impl TypedArrayPrototype {
             && let Some(raw_len) = typed_array_raw_sort_len(typed_array)
         {
             let mut dest = sorted_array.as_typed_array();
-            if dest.kind() == typed_array.kind()
-                && typed_array_raw_sort_len(dest) == Some(raw_len)
+            if dest.kind() == typed_array.kind() && typed_array_raw_sort_len(dest) == Some(raw_len)
             {
                 let byte_len = raw_len * typed_array.element_size();
                 let src_ptr = typed_array.data().as_ptr();
@@ -1988,9 +1987,7 @@ fn sort_typed_array_raw(mut typed_array: DynTypedArray, len: usize) {
         TypedArrayKind::Int32 => sort_int_raw::<u32>(data, 0x8000_0000),
         TypedArrayKind::Float32 => sort_float_raw::<u32>(data, float_key_u32),
         TypedArrayKind::BigUInt64 => sort_int_raw::<u64>(data, 0),
-        TypedArrayKind::BigInt64 => {
-            sort_int_raw::<u64>(data, 0x8000_0000_0000_0000)
-        }
+        TypedArrayKind::BigInt64 => sort_int_raw::<u64>(data, 0x8000_0000_0000_0000),
         TypedArrayKind::Float64 => sort_float_raw::<u64>(data, float_key_u64),
     }
 }
@@ -2111,9 +2108,7 @@ fn float_key_u32(bits: u32) -> u32 {
 }
 
 fn float_key_u64(bits: u64) -> u64 {
-    if bits & 0x7ff0_0000_0000_0000 == 0x7ff0_0000_0000_0000
-        && bits & 0x000f_ffff_ffff_ffff != 0
-    {
+    if bits & 0x7ff0_0000_0000_0000 == 0x7ff0_0000_0000_0000 && bits & 0x000f_ffff_ffff_ffff != 0 {
         return u64::MAX;
     }
     if bits & 0x8000_0000_0000_0000 != 0 {

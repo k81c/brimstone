@@ -554,9 +554,7 @@ impl Backoff {
         self.demote_delay = if self.demote_delay == 0 {
             Self::DEMOTE_FIRST
         } else {
-            self.demote_delay
-                .saturating_mul(4)
-                .min(Self::DEMOTE_MAX)
+            self.demote_delay.saturating_mul(4).min(Self::DEMOTE_MAX)
         };
         self.cooldown = self.demote_delay;
         self.probe = true;
@@ -582,11 +580,9 @@ impl Backoff {
                 }
                 // Trial window complete: price the sampled
                 // segments against the interpreter model.
-                let native_per_bytecode =
-                    self.trial_native_ticks / self.trial_completed.max(1);
+                let native_per_bytecode = self.trial_native_ticks / self.trial_completed.max(1);
                 let model = u64::from(interp_ticks_per_instr.max(1));
-                let work_per_entry =
-                    self.trial_completed / u64::from(Self::TRIAL_WINDOW);
+                let work_per_entry = self.trial_completed / u64::from(Self::TRIAL_WINDOW);
                 if std::env::var_os("BRIMSTONE_JIT_TRIAL_DEBUG").is_some() {
                     eprintln!(
                         "trial native/bc={} model={} work={} short={}",
@@ -601,13 +597,10 @@ impl Backoff {
                     if work_per_entry < 2
                         || native_per_bytecode > model.saturating_mul(5) / 4
                         || (self.trial_short
-                            && native_per_bytecode.saturating_mul(10)
-                                >= model.saturating_mul(9))
+                            && native_per_bytecode.saturating_mul(10) >= model.saturating_mul(9))
                     {
                         "demoted"
-                    } else if native_per_bytecode.saturating_mul(10)
-                        < model.saturating_mul(9)
-                    {
+                    } else if native_per_bytecode.saturating_mul(10) < model.saturating_mul(9) {
                         "promoted"
                     } else {
                         "neutral"
@@ -625,17 +618,14 @@ impl Backoff {
                 } else if work_per_entry < 2
                     || native_per_bytecode > model.saturating_mul(5) / 4
                     || (self.trial_short
-                        && native_per_bytecode.saturating_mul(10)
-                            >= model.saturating_mul(9))
+                        && native_per_bytecode.saturating_mul(10) >= model.saturating_mul(9))
                 {
                     // Clear loss, a segment that does almost no
                     // work, or a short segment without a clear
                     // win: demote to exponential re-trial.
                     self.demote();
                     (false, false)
-                } else if native_per_bytecode.saturating_mul(10)
-                    < model.saturating_mul(9)
-                {
+                } else if native_per_bytecode.saturating_mul(10) < model.saturating_mul(9) {
                     // Clear win: keep, or lift short suppression.
                     self.lift();
                     (true, std::mem::take(&mut self.probe))
@@ -857,9 +847,8 @@ mod x64 {
 
     use super::super::vm::jit_bridge::object_op::{PRIVATE_WAYS, PrivateOp};
     mod regexp;
-    pub use regexp::{
-        BAIL, MATCH, RegExpCode, RegExpContext, RegExpEntry, compile_regexp,
-    };
+    pub use regexp::{BAIL, MATCH, RegExpCode, RegExpContext, RegExpEntry, compile_regexp};
+
     use super::super::{
         function::BytecodeFunction,
         instruction::{Instruction, InstructionIterator, OpCode, get_jump_offset},
@@ -1000,16 +989,14 @@ mod x64 {
         }
 
         pub fn record_trial_sample(&self, ticks: u64, completed: u32) {
-            self.backoff.borrow_mut().record_trial_sample(ticks, completed);
+            self.backoff
+                .borrow_mut()
+                .record_trial_sample(ticks, completed);
         }
 
         pub fn trial_stats(&self) -> (u64, u64, u64) {
             let backoff = self.backoff.borrow();
-            (
-                backoff.trial_windows,
-                backoff.trial_demotions,
-                backoff.trial_lifts,
-            )
+            (backoff.trial_windows, backoff.trial_demotions, backoff.trial_lifts)
         }
 
         /// Err carries the cooldown attempts remaining after this one, so
@@ -1023,7 +1010,10 @@ mod x64 {
         /// counted the suppressed attempts, so clear the site countdown.
         /// Err when the profitability trial demotes the site at this
         /// point: the caller mirrors the new, longer cooldown.
-        pub fn enter_after_cooldown(&self, interp_ticks_per_instr: u32) -> Result<(bool, u64), u32> {
+        pub fn enter_after_cooldown(
+            &self,
+            interp_ticks_per_instr: u32,
+        ) -> Result<(bool, u64), u32> {
             let mut backoff = self.backoff.borrow_mut();
             backoff.cooldown = 0;
             let (enter, retry) = backoff.enter(interp_ticks_per_instr);
@@ -1070,7 +1060,6 @@ mod x64 {
         }
     }
 
-
     /// Executable code storage. Code lives in a dual-mapped arena:
     /// the same pages are mapped twice, once RW (only ever written
     /// through by this module) and once RX (the address generated
@@ -1106,9 +1095,7 @@ mod x64 {
             match self {
                 CodeBuffer::Owned(buffer) => buffer.as_ptr(),
                 #[cfg(any(target_os = "linux", target_os = "windows"))]
-                CodeBuffer::Arena { chunk, offset, .. } => {
-                    unsafe { chunk.rx.add(*offset) }
-                }
+                CodeBuffer::Arena { chunk, offset, .. } => unsafe { chunk.rx.add(*offset) },
             }
         }
 
@@ -1195,7 +1182,6 @@ mod x64 {
         fn libc_close(fd: i32) -> i32;
     }
 
-
     #[cfg(target_os = "windows")]
     unsafe extern "system" {
         #[link_name = "CreateFileMappingW"]
@@ -1229,9 +1215,7 @@ mod x64 {
             const PROT_WRITE: i32 = 2;
             const PROT_EXEC: i32 = 4;
             const MAP_SHARED: i32 = 1;
-            let capacity = min_capacity
-                .max(1 << 20)
-                .next_multiple_of(4096);
+            let capacity = min_capacity.max(1 << 20).next_multiple_of(4096);
             unsafe {
                 let fd = libc_memfd_create(b"brimstone-jit\0".as_ptr(), 0);
                 if fd < 0 || libc_ftruncate(fd, capacity as i64) != 0 {
@@ -1277,7 +1261,6 @@ mod x64 {
             }
         }
 
-
         #[cfg(target_os = "windows")]
         fn new(min_capacity: usize) -> Option<std::rc::Rc<Self>> {
             // Section object with two views of the same pages: RW for
@@ -1305,13 +1288,8 @@ mod x64 {
                 if section == 0 {
                     return None;
                 }
-                let rw = win32_map_view_of_file(
-                    section,
-                    FILE_MAP_READ | FILE_MAP_WRITE,
-                    0,
-                    0,
-                    capacity,
-                );
+                let rw =
+                    win32_map_view_of_file(section, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, capacity);
                 let rx = win32_map_view_of_file(
                     section,
                     FILE_MAP_READ | FILE_MAP_EXECUTE,
@@ -1355,11 +1333,7 @@ mod x64 {
                     if size > aligned {
                         free.push((offset + aligned, size - aligned));
                     }
-                    return Some(CodeBuffer::Arena {
-                        chunk: self.clone(),
-                        offset,
-                        len,
-                    });
+                    return Some(CodeBuffer::Arena { chunk: self.clone(), offset, len });
                 }
             }
             let offset = self.bump.get();
@@ -1367,11 +1341,7 @@ mod x64 {
                 return None;
             }
             self.bump.set(offset + aligned);
-            Some(CodeBuffer::Arena {
-                chunk: self.clone(),
-                offset,
-                len,
-            })
+            Some(CodeBuffer::Arena { chunk: self.clone(), offset, len })
         }
     }
 
@@ -1539,8 +1509,7 @@ mod x64 {
     /// final jump targets the site's done label. Frame is RCX,
     /// receiver slot `site.obj`, destination slot `site.dest`.
     fn epoch_template(site: &EpochSite, variant: EpochVariant, miss: u32) -> Vec<u8> {
-        let shape_epoch_off =
-            crate::runtime::shape::SHAPE_VALIDITY_EPOCH_OFFSET as u8;
+        let shape_epoch_off = crate::runtime::shape::SHAPE_VALIDITY_EPOCH_OFFSET as u8;
         let mut buf: Vec<u8> = Vec::with_capacity(site.len as usize);
         let mut bytes = |buf: &mut Vec<u8>, b: &[u8]| buf.extend_from_slice(b);
         let mut imm32 = |buf: &mut Vec<u8>, v: i32| buf.extend_from_slice(&v.to_le_bytes());
@@ -1633,10 +1602,8 @@ mod x64 {
                 jmp_done!(&mut buf);
             }
             EpochVariant::Global { property, epoch } => {
-                let epoch_off =
-                    crate::runtime::global_object::GLOBAL_PROPERTY_EPOCH_OFFSET as u8;
-                let value_off =
-                    crate::runtime::global_object::GLOBAL_PROPERTY_VALUE_OFFSET as u8;
+                let epoch_off = crate::runtime::global_object::GLOBAL_PROPERTY_EPOCH_OFFSET as u8;
+                let value_off = crate::runtime::global_object::GLOBAL_PROPERTY_VALUE_OFFSET as u8;
                 bytes(&mut buf, &[0x48, 0xb8]);
                 imm64(&mut buf, property as u64); // mov rax, property
                 bytes(&mut buf, &[0x48, 0x85, 0xc0]); // test rax, rax
@@ -1717,8 +1684,10 @@ mod x64 {
         /// sites encode the property index above the call pc, and
         /// one name may be read at several plan instructions).
         pub fn patch_guard_key(&self, key: usize, shape: usize, disp: i32) {
-            for &(_, shape_off, disp_off, _, _, _) in
-                self.patch_sites.iter().filter(|&&(site_pc, ..)| site_pc == key)
+            for &(_, shape_off, disp_off, _, _, _) in self
+                .patch_sites
+                .iter()
+                .filter(|&&(site_pc, ..)| site_pc == key)
             {
                 self.patch_guard_offsets(shape_off, disp_off, shape, disp);
             }
@@ -1810,17 +1779,17 @@ mod x64 {
                                 site.region + rel_off
                             };
                             let rel = site.ic_entry as i32 - (at as i32 + 4);
-                            base.add(at as usize)
-                                .cast::<i32>()
-                                .write_unaligned(rel);
+                            base.add(at as usize).cast::<i32>().write_unaligned(rel);
                         }
                     }
                     site.flipped.set(true);
                 }
                 return;
             }
-            let Some(&(_, _, _, jne1, jne2, ic_entry)) =
-                self.patch_sites.iter().find(|&&(site_pc, ..)| site_pc == pc)
+            let Some(&(_, _, _, jne1, jne2, ic_entry)) = self
+                .patch_sites
+                .iter()
+                .find(|&&(site_pc, ..)| site_pc == pc)
             else {
                 return;
             };
@@ -1830,9 +1799,7 @@ mod x64 {
                     let base = chunk.rw.add(*offset);
                     for jne in [jne1, jne2] {
                         let rel = ic_entry as i32 - (jne as i32 + 4);
-                        base.add(jne as usize)
-                            .cast::<i32>()
-                            .write_unaligned(rel);
+                        base.add(jne as usize).cast::<i32>().write_unaligned(rel);
                     }
                 }
             }
@@ -1854,10 +1821,7 @@ mod x64 {
                         continue;
                     }
                     unsafe {
-                        let slot = chunk
-                            .rw
-                            .add(*offset + shape_off as usize)
-                            .cast::<u64>();
+                        let slot = chunk.rw.add(*offset + shape_off as usize).cast::<u64>();
                         let current = slot.read_unaligned() as usize;
                         if current != 0 {
                             slot.write_unaligned(resolve(current).unwrap_or(0) as u64);
@@ -2013,9 +1977,8 @@ mod x64 {
                     .ok()?
             };
             let site = &self.entries[index];
-            (site.offset < self.buffer.len()).then(|| {
-                (index, site, self.buffer.ptr(dynasmrt::AssemblyOffset(site.offset)))
-            })
+            (site.offset < self.buffer.len())
+                .then(|| (index, site, self.buffer.ptr(dynasmrt::AssemblyOffset(site.offset))))
         }
 
         pub fn site_at(&self, index: usize) -> &EntrySite {
@@ -2086,18 +2049,18 @@ mod x64 {
                 .backoff
                 .borrow_mut()
                 .exit(
-                pc,
-                reason,
-                completed,
-                adaptive,
-                retry,
-                generation,
-                // A straight-line function activation completing this few
-                // bytecodes cannot pay for native entry/exit; loop (OSR)
-                // segments keep the tighter limit because the same entry
-                // can run many iterations before exiting.
-                if is_function { 16 } else { 8 },
-            );
+                    pc,
+                    reason,
+                    completed,
+                    adaptive,
+                    retry,
+                    generation,
+                    // A straight-line function activation completing this few
+                    // bytecodes cannot pay for native entry/exit; loop (OSR)
+                    // segments keep the tighter limit because the same entry
+                    // can run many iterations before exiting.
+                    if is_function { 16 } else { 8 },
+                );
         }
         /// The active segment must own this code before invocation and until
         /// exit or tail transfer. The result's resume_target is an internal
@@ -2190,8 +2153,9 @@ mod x64 {
         pc: usize,
         allowed_call_pc: Option<usize>,
     ) -> Route {
-        use crate::common::options::JitReadTier::*;
         use OpCode::*;
+
+        use crate::common::options::JitReadTier::*;
         let opcode = instr.opcode();
         match opcode {
             GetNamedProperty => Route::SlotAccess,
@@ -2536,8 +2500,9 @@ mod x64 {
         ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>,
         miss: dynasmrt::DynamicLabel,
     ) {
-        use crate::runtime::HeapItemKind;
         use jit_bridge::typed_array as layout;
+
+        use crate::runtime::HeapItemKind;
         let first = HeapItemKind::Int8ArrayObject as i32;
         let last = HeapItemKind::Float64ArrayObject as i32 - first;
         let buffer = layout::BUFFER_OFFSET as i32;
@@ -2739,10 +2704,7 @@ mod x64 {
     /// which is stored canonical immediately because a raw NaN
     /// encoding's tag collides with SMI/bool tags. -0 keeps its sign
     /// in the double encoding, as Value::number requires.
-    fn emit_store_double_delayed(
-        ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>,
-        dest: i32,
-    ) {
+    fn emit_store_double_delayed(ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>, dest: i32) {
         emit_store_double_delayed_xmm(ops, dest, 0);
     }
 
@@ -2823,11 +2785,7 @@ mod x64 {
         rhs: DoubleOperand,
         op: i32,
         fallback: dynasmrt::DynamicLabel,
-        fused: Option<(
-            dynasmrt::DynamicLabel,
-            dynasmrt::DynamicLabel,
-            bool,
-        )>,
+        fused: Option<(dynasmrt::DynamicLabel, dynasmrt::DynamicLabel, bool)>,
         // Loop-cache XMM register for the destination slot, updated
         // from XMM0 after the delayed store (arithmetic ops only).
         dest_xmm: Option<u8>,
@@ -2913,8 +2871,11 @@ mod x64 {
             dynasm!(ops ; movzx r9d, r9b ; mov rax, QWORD false_bits
                 ; lea rax, [rax+r9] ; mov QWORD [rcx+dest], rax);
             if let Some((target, next, jump_on_true)) = fused {
-                let (taken, other) =
-                    if jump_on_true { (target, next) } else { (next, target) };
+                let (taken, other) = if jump_on_true {
+                    (target, next)
+                } else {
+                    (next, target)
+                };
                 match op {
                     6 => dynasm!(ops ; jb =>taken),
                     7 => dynasm!(ops ; jbe =>taken),
@@ -3070,10 +3031,7 @@ mod x64 {
 
     /// Move a cache register's full 64 bits into R9 (pointer
     /// cache identity compare).
-    fn emit_cache_mov_r9(
-        ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>,
-        reg: CacheReg,
-    ) {
+    fn emit_cache_mov_r9(ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>, reg: CacheReg) {
         macro_rules! mov_op {
             ($r:ident) => {
                 dynasm!(ops ; mov r9, $r)
@@ -3109,10 +3067,7 @@ mod x64 {
     }
 
     /// Test a SMI payload cache register against zero.
-    fn emit_cache_test(
-        ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>,
-        reg: CacheReg,
-    ) {
+    fn emit_cache_test(ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>, reg: CacheReg) {
         macro_rules! test_op {
             ($r32:ident) => {
                 dynasm!(ops ; test $r32, $r32)
@@ -3402,9 +3357,7 @@ mod x64 {
                 }
                 if std::env::var_os("BRIMSTONE_JIT_CACHE").is_some_and(|v| v != "0") {
                     let home = std::env::var_os("HOME")?;
-                    return Some(
-                        std::path::PathBuf::from(home).join(".cache/brimstone-jit"),
-                    );
+                    return Some(std::path::PathBuf::from(home).join(".cache/brimstone-jit"));
                 }
                 None
             })
@@ -3427,8 +3380,7 @@ mod x64 {
             instructions: &[(&dyn super::Instruction, usize, super::Route)],
             flags: &[u64],
         ) -> Option<u64> {
-            static EXE: std::sync::OnceLock<Option<(u64, u128)>> =
-                std::sync::OnceLock::new();
+            static EXE: std::sync::OnceLock<Option<(u64, u128)>> = std::sync::OnceLock::new();
             let (size, modified) = (*EXE.get_or_init(|| {
                 let meta = std::fs::metadata(std::env::current_exe().ok()?).ok()?;
                 let mtime = meta
@@ -3565,15 +3517,10 @@ mod x64 {
                         if &bytes[pos..pos + 8] != b"BSJIT001" {
                             break;
                         }
-                        let key = u64::from_le_bytes(
-                            bytes[pos + 8..pos + 16].try_into().ok()?,
-                        );
-                        let payload_len = u64::from_le_bytes(
-                            bytes[pos + 16..pos + 24].try_into().ok()?,
-                        ) as usize;
-                        if payload_len > 1 << 20
-                            || pos + 32 + payload_len > bytes.len()
-                        {
+                        let key = u64::from_le_bytes(bytes[pos + 8..pos + 16].try_into().ok()?);
+                        let payload_len =
+                            u64::from_le_bytes(bytes[pos + 16..pos + 24].try_into().ok()?) as usize;
+                        if payload_len > 1 << 20 || pos + 32 + payload_len > bytes.len() {
                             break;
                         }
                         index.insert(key, (pos, 32 + payload_len));
@@ -3768,9 +3715,7 @@ mod x64 {
             payload.u32(u32::from(cached.entry_is_function));
             payload.u32(u32::from(cached.accepts_links));
             payload.u32(cached.patch_sites.len() as u32);
-            for &(site_pc, shape_off, disp_off, jne1, jne2, ic_entry) in
-                &cached.patch_sites
-            {
+            for &(site_pc, shape_off, disp_off, jne1, jne2, ic_entry) in &cached.patch_sites {
                 payload.u64(site_pc as u64);
                 payload.u32(shape_off);
                 payload.u32(disp_off);
@@ -3798,7 +3743,9 @@ mod x64 {
             out.u64(hash_parts(&[&payload.0]));
             out.0.extend_from_slice(&payload.0);
             let Some(container) = container() else { return };
-            let Ok(mut container) = container.lock() else { return };
+            let Ok(mut container) = container.lock() else {
+                return;
+            };
             if !container.writable
                 || container.index.contains_key(&key)
                 || container.bytes.len() + out.0.len() > MAX_BYTES
@@ -3873,33 +3820,86 @@ mod x64 {
 
     #[derive(Clone, Copy, Debug)]
     pub enum InlineInstr {
-        Mov { dest: InlineLoc, src: InlineLoc },
-        Bin { op: InlineBinOp, dest: InlineLoc, l: InlineLoc, r: InlineLoc },
-        BinImm { op: InlineBinOp, dest: InlineLoc, l: InlineLoc, imm: i32 },
-        Rel { op: InlineRelOp, dest: InlineLoc, l: InlineLoc, r: InlineLoc },
-        StrictEq { dest: InlineLoc, l: InlineLoc, r: InlineLoc, negate: bool },
+        Mov {
+            dest: InlineLoc,
+            src: InlineLoc,
+        },
+        Bin {
+            op: InlineBinOp,
+            dest: InlineLoc,
+            l: InlineLoc,
+            r: InlineLoc,
+        },
+        BinImm {
+            op: InlineBinOp,
+            dest: InlineLoc,
+            l: InlineLoc,
+            imm: i32,
+        },
+        Rel {
+            op: InlineRelOp,
+            dest: InlineLoc,
+            l: InlineLoc,
+            r: InlineLoc,
+        },
+        StrictEq {
+            dest: InlineLoc,
+            l: InlineLoc,
+            r: InlineLoc,
+            negate: bool,
+        },
         /// Loose equality specialized for small integers only
         /// (perf 2b8b1efb): non-SMI operands miss before any
         /// side effect, re-executing the whole call generically
         /// so coercions stay correct.
-        SmiEq { dest: InlineLoc, l: InlineLoc, r: InlineLoc, negate: bool },
-        IncDec { loc: InlineLoc, delta: i32 },
-        Neg { dest: InlineLoc, src: InlineLoc },
-        BitNot { dest: InlineLoc, src: InlineLoc },
+        SmiEq {
+            dest: InlineLoc,
+            l: InlineLoc,
+            r: InlineLoc,
+            negate: bool,
+        },
+        IncDec {
+            loc: InlineLoc,
+            delta: i32,
+        },
+        Neg {
+            dest: InlineLoc,
+            src: InlineLoc,
+        },
+        BitNot {
+            dest: InlineLoc,
+            src: InlineLoc,
+        },
         /// Logical not: primitive truthiness decided inline
         /// (same classification as JumpCond); pointers miss.
-        LogNot { dest: InlineLoc, src: InlineLoc },
+        LogNot {
+            dest: InlineLoc,
+            src: InlineLoc,
+        },
         /// Computed read `object[key]`: dense-array element
         /// with SMI key inline; every other shape (string
         /// index, getter, hole, coercion) misses before any
         /// side effect, re-executing the whole call.
-        GetComputed { dest: InlineLoc, object: InlineLoc, key: InlineLoc },
-        Jump { target: usize },
-        JumpCond { src: InlineLoc, target: usize, if_true: bool },
+        GetComputed {
+            dest: InlineLoc,
+            object: InlineLoc,
+            key: InlineLoc,
+        },
+        Jump {
+            target: usize,
+        },
+        JumpCond {
+            src: InlineLoc,
+            target: usize,
+            if_true: bool,
+        },
         /// Own data property read on `this` (`prop` indexes
         /// InlinePlan::this_prop_names); the entry shape guard
         /// plus a patched displacement per property.
-        GetThis { dest: InlineLoc, prop: u32 },
+        GetThis {
+            dest: InlineLoc,
+            prop: u32,
+        },
         /// Own data property store on `this`. In straight-line
         /// plans the store is deferred: the value is snapshotted
         /// into a spill slot and written to the heap only at
@@ -3907,14 +3907,25 @@ mod x64 {
         /// builtin validation) re-executes the whole call with
         /// the heap untouched. Reads of a deferred property are
         /// rewritten to the snapshot by analysis.
-        SetThis { src: InlineLoc, prop: u32, deferred: bool },
+        SetThis {
+            src: InlineLoc,
+            prop: u32,
+            deferred: bool,
+        },
         /// Own data property read on an argument object, guarded
         /// by a patched shape/disp pair per distinct property
         /// name (`prop` indexes InlinePlan::arg_prop_names).
-        GetArgProp { dest: InlineLoc, arg: u32, prop: u32 },
+        GetArgProp {
+            dest: InlineLoc,
+            arg: u32,
+            prop: u32,
+        },
         /// `arg.length` for string / dense-array arguments
         /// (filter predicate shape); anything else misses.
-        GetArgLength { dest: InlineLoc, arg: u32 },
+        GetArgLength {
+            dest: InlineLoc,
+            arg: u32,
+        },
         /// `arg.toUpperCase()`-family no-arg string method,
         /// fused from GetNamedProperty + CallWithReceiver.
         /// Only valid in callback fusion plans: prepare
@@ -3924,7 +3935,11 @@ mod x64 {
         /// change mid-loop. Receiver must be a string
         /// primitive; anything else misses (callback not yet
         /// observably run, resume re-executes it generically).
-        StringMethod { dest: InlineLoc, arg: u32, op: u32 },
+        StringMethod {
+            dest: InlineLoc,
+            arg: u32,
+            op: u32,
+        },
         /// `receiver.method(args)` where the method name matches
         /// a known builtin (join/split/replace/Map/Set/push/
         /// charCodeAt/test family; op is PLAN_BUILTIN_*). The
@@ -3946,14 +3961,26 @@ mod x64 {
             arg0: InlineLoc,
             arg1: InlineLoc,
         },
-        LoadScope { dest: InlineLoc, index: u32, depth: u32 },
+        LoadScope {
+            dest: InlineLoc,
+            index: u32,
+            depth: u32,
+        },
         /// Scope load of a private name. Misses if the closure belongs to
         /// another evaluation of the class than the analyzed one, whose name
         /// has these value bits.
-        LoadPrivateName { dest: InlineLoc, index: u32, depth: u32, bits: u64 },
+        LoadPrivateName {
+            dest: InlineLoc,
+            index: u32,
+            depth: u32,
+            bits: u64,
+        },
         /// Global property load through the callee function's
         /// own cache (helper-validated; miss re-executes).
-        LoadGlobal { dest: InlineLoc, cache_index: u32 },
+        LoadGlobal {
+            dest: InlineLoc,
+            cache_index: u32,
+        },
         /// Self-recursive call: the callee value (loaded from
         /// scope/global/Func) is identity-guarded against the
         /// plan function and the plan body re-enters natively
@@ -3973,7 +4000,11 @@ mod x64 {
             /// target plan's function either way.
             target: u32,
         },
-        StoreScope { src: InlineLoc, index: u32, depth: u32 },
+        StoreScope {
+            src: InlineLoc,
+            index: u32,
+            depth: u32,
+        },
         /// Call of a callback argument (`callee_arg` indexes the
         /// plan's own arguments) with the callback body inlined
         /// as InlinePlan::call_arg: the return-continuation
@@ -3991,8 +4022,12 @@ mod x64 {
             arg1: InlineLoc,
             argc: u32,
         },
-        CheckTdz { src: InlineLoc },
-        Ret { src: InlineLoc },
+        CheckTdz {
+            src: InlineLoc,
+        },
+        Ret {
+            src: InlineLoc,
+        },
         Bail,
     }
 
@@ -4063,9 +4098,9 @@ mod x64 {
     pub struct InlinePlan {
         pub via: PlanVia,
         /// BytecodeFunction address guard: distinct closures of the
-    /// same function (e.g. recreated per outer call) all inline;
-    /// scope is loaded from the actual closure at runtime.
-    pub function: usize,
+        /// same function (e.g. recreated per outer call) all inline;
+        /// scope is loaded from the actual closure at runtime.
+        pub function: usize,
         pub instrs: Vec<InlineInstr>,
         pub num_spill: u32,
         /// Distinct property-name constant bits accessed on
@@ -4193,10 +4228,7 @@ mod x64 {
             matches!(self, Self::Sort | Self::MapForEach | Self::SetForEach)
         }
         pub fn truthiness_result(self) -> bool {
-            matches!(
-                self,
-                Self::Filter | Self::Some | Self::Every | Self::Find | Self::FindIndex
-            )
+            matches!(self, Self::Filter | Self::Some | Self::Every | Self::Find | Self::FindIndex)
         }
     }
 
@@ -4216,10 +4248,7 @@ mod x64 {
     /// Repair one raw value-bits word across a moving GC: pointer
     /// values follow their target, everything else is unchanged.
     /// `None` when the target was collected.
-    pub fn repair_value_bits(
-        bits: u64,
-        resolve: &dyn Fn(usize) -> Option<usize>,
-    ) -> Option<u64> {
+    pub fn repair_value_bits(bits: u64, resolve: &dyn Fn(usize) -> Option<usize>) -> Option<u64> {
         let value = Value::from_raw_bits(bits);
         if value.is_pointer() {
             resolve(value.as_pointer().as_ptr().addr()).map(|addr| addr as u64)
@@ -4260,10 +4289,7 @@ mod x64 {
                 };
                 *name = bits;
             }
-            fn loc(
-                loc: &mut InlineLoc,
-                resolve: &dyn Fn(usize) -> Option<usize>,
-            ) -> bool {
+            fn loc(loc: &mut InlineLoc, resolve: &dyn Fn(usize) -> Option<usize>) -> bool {
                 if let InlineLoc::Const(bits) = loc {
                     match repair_value_bits(*bits as u64, resolve) {
                         Some(repaired) => *bits = repaired as i64,
@@ -4274,30 +4300,22 @@ mod x64 {
             }
             for instr in &mut self.instrs {
                 let ok = match instr {
-                    InlineInstr::Mov { dest, src } => {
-                        loc(dest, resolve) && loc(src, resolve)
-                    }
+                    InlineInstr::Mov { dest, src } => loc(dest, resolve) && loc(src, resolve),
                     InlineInstr::Bin { dest, l, r, .. }
                     | InlineInstr::Rel { dest, l, r, .. }
                     | InlineInstr::StrictEq { dest, l, r, .. }
                     | InlineInstr::SmiEq { dest, l, r, .. } => {
                         loc(dest, resolve) && loc(l, resolve) && loc(r, resolve)
                     }
-                    InlineInstr::BinImm { dest, l, .. } => {
-                        loc(dest, resolve) && loc(l, resolve)
-                    }
+                    InlineInstr::BinImm { dest, l, .. } => loc(dest, resolve) && loc(l, resolve),
                     InlineInstr::IncDec { loc: l, .. }
                     | InlineInstr::CheckTdz { src: l }
                     | InlineInstr::Ret { src: l } => loc(l, resolve),
                     InlineInstr::Neg { dest, src }
                     | InlineInstr::BitNot { dest, src }
-                    | InlineInstr::LogNot { dest, src } => {
-                        loc(dest, resolve) && loc(src, resolve)
-                    }
+                    | InlineInstr::LogNot { dest, src } => loc(dest, resolve) && loc(src, resolve),
                     InlineInstr::GetComputed { dest, object, key } => {
-                        loc(dest, resolve)
-                            && loc(object, resolve)
-                            && loc(key, resolve)
+                        loc(dest, resolve) && loc(object, resolve) && loc(key, resolve)
                     }
                     InlineInstr::JumpCond { src, .. } => loc(src, resolve),
                     InlineInstr::GetThis { dest, .. }
@@ -4313,36 +4331,23 @@ mod x64 {
                         }
                         loc(dest, resolve)
                     }
-                    InlineInstr::SetThis { src, .. }
-                    | InlineInstr::StoreScope { src, .. } => loc(src, resolve),
-                    InlineInstr::BuiltinCall {
-                        dest,
-                        receiver,
-                        arg0,
-                        arg1,
-                        ..
-                    } => {
+                    InlineInstr::SetThis { src, .. } | InlineInstr::StoreScope { src, .. } => {
+                        loc(src, resolve)
+                    }
+                    InlineInstr::BuiltinCall { dest, receiver, arg0, arg1, .. } => {
                         loc(dest, resolve)
                             && loc(receiver, resolve)
                             && loc(arg0, resolve)
                             && loc(arg1, resolve)
                     }
-                    InlineInstr::RecursiveCall {
-                        dest,
-                        callee,
-                        arg0,
-                        arg1,
-                        ..
-                    } => {
+                    InlineInstr::RecursiveCall { dest, callee, arg0, arg1, .. } => {
                         loc(dest, resolve)
                             && loc(callee, resolve)
                             && loc(arg0, resolve)
                             && loc(arg1, resolve)
                     }
                     InlineInstr::CallArg { dest, arg0, arg1, .. } => {
-                        loc(dest, resolve)
-                            && loc(arg0, resolve)
-                            && loc(arg1, resolve)
+                        loc(dest, resolve) && loc(arg0, resolve) && loc(arg1, resolve)
                     }
                     InlineInstr::Jump { .. } | InlineInstr::Bail => true,
                 };
@@ -4358,8 +4363,8 @@ mod x64 {
                 }
             }
             if let Some(sub) = &mut self.call_arg {
-                let repaired = std::rc::Rc::get_mut(sub)
-                    .is_some_and(|sub| sub.repair_for_gc(resolve));
+                let repaired =
+                    std::rc::Rc::get_mut(sub).is_some_and(|sub| sub.repair_for_gc(resolve));
                 if !repaired {
                     return false;
                 }
@@ -4585,8 +4590,11 @@ mod x64 {
         if raw.is_empty() || raw.len() > if has_backward_jump { 64 } else { 40 } {
             return None;
         }
-        let pc_to_index: HashMap<usize, usize> =
-            raw.iter().enumerate().map(|(i, (_, pc))| (*pc, i)).collect();
+        let pc_to_index: HashMap<usize, usize> = raw
+            .iter()
+            .enumerate()
+            .map(|(i, (_, pc))| (*pc, i))
+            .collect();
         let num_locals = function.num_registers();
         // Argument indices written by the body: reads and
         // writes of those go to spill shadow slots (see
@@ -4595,8 +4603,7 @@ mod x64 {
         // (num_locals+8..+16), receiver (num_locals+16),
         // deferred snapshots (num_locals+17..+21), recursive
         // VM/result/depth (num_locals+21..+24).
-        let written_args: std::cell::RefCell<std::collections::HashSet<u32>> =
-            Default::default();
+        let written_args: std::cell::RefCell<std::collections::HashSet<u32>> = Default::default();
         // Pre-scan written arguments so that every read of an
         // argument the body writes anywhere goes through its
         // shadow slot, including reads scanned before the first
@@ -4808,8 +4815,7 @@ mod x64 {
                 }
                 OpCode::StrictEqual | OpCode::StrictNotEqual => {
                     (operand_proven(&number_locs, 1) && operand_proven(&number_locs, 2))
-                        || instr.get_raw_operand_signed(1)
-                            == instr.get_raw_operand_signed(2)
+                        || instr.get_raw_operand_signed(1) == instr.get_raw_operand_signed(2)
                 }
                 OpCode::AddImm
                 | OpCode::SubImm
@@ -4821,14 +4827,14 @@ mod x64 {
                 OpCode::BitAnd | OpCode::BitOr | OpCode::BitXor => {
                     operand_proven(&smi_locs, 1) && operand_proven(&smi_locs, 2)
                 }
-                OpCode::BitAndImm | OpCode::BitOrImm | OpCode::BitXorImm
+                OpCode::BitAndImm
+                | OpCode::BitOrImm
+                | OpCode::BitXorImm
                 | OpCode::BitNot
                 | OpCode::ShiftLeftImm
                 | OpCode::ShiftRightArithmeticImm
                 | OpCode::ShiftRightLogicalImm => operand_proven(&smi_locs, 1),
-                OpCode::ShiftLeft
-                | OpCode::ShiftRightArithmetic
-                | OpCode::ShiftRightLogical => {
+                OpCode::ShiftLeft | OpCode::ShiftRightArithmetic | OpCode::ShiftRightLogical => {
                     operand_proven(&smi_locs, 1) && operand_proven(&smi_locs, 2)
                 }
                 OpCode::LooseEqual | OpCode::LooseNotEqual => {
@@ -4933,12 +4939,9 @@ mod x64 {
             // (nothing in the plan can change the receiver
             // shape; builtin helpers run no JS), so it is
             // exempt from the GetNamedProperty ban.
-            let this_access = matches!(
-                op,
-                OpCode::GetNamedProperty | OpCode::SetNamedProperty
-            ) && instr.get_raw_operand_signed(
-                if op == OpCode::GetNamedProperty { 1 } else { 0 },
-            ) == 8;
+            let this_access = matches!(op, OpCode::GetNamedProperty | OpCode::SetNamedProperty)
+                && instr.get_raw_operand_signed(if op == OpCode::GetNamedProperty { 1 } else { 0 })
+                    == 8;
             if seen_nonidempotent
                 && !proven_miss_free
                 && (miss_capable
@@ -4990,10 +4993,8 @@ mod x64 {
                     number_locs.remove(&dest);
                     smi_locs.remove(&dest);
                 }
-                instrs.push(InlineInstr::Mov {
-                    dest: InlineLoc::Spill(0),
-                    src: InlineLoc::Spill(0),
-                });
+                instrs
+                    .push(InlineInstr::Mov { dest: InlineLoc::Spill(0), src: InlineLoc::Spill(0) });
                 continue;
             }
             // Callee provenance: only scope/global/Func loads
@@ -5008,13 +5009,11 @@ mod x64 {
                     // candidate only when it matches the
                     // function name (mutual recursion through
                     // globals stays partial).
-                    let name_bits = function
-                        .constant_table_ptr()
-                        .map(|table| {
-                            table
-                                .get_constant(instr.get_raw_operand_unsigned(1))
-                                .as_raw_bits()
-                        });
+                    let name_bits = function.constant_table_ptr().map(|table| {
+                        table
+                            .get_constant(instr.get_raw_operand_unsigned(1))
+                            .as_raw_bits()
+                    });
                     callee_regs.insert(instr.get_raw_operand_signed(0), name_bits);
                 }
                 OpCode::Mov => {
@@ -5028,11 +5027,17 @@ mod x64 {
                         callee_regs.remove(&dest_signed);
                     }
                 }
-                OpCode::CheckTdz | OpCode::Jump | OpCode::JumpTrue
-                | OpCode::JumpFalse | OpCode::JumpToBooleanTrue
-                | OpCode::JumpToBooleanFalse | OpCode::Ret
-                | OpCode::SetNamedProperty | OpCode::StoreToScope
-                | OpCode::Call | OpCode::CallWithReceiver => {}
+                OpCode::CheckTdz
+                | OpCode::Jump
+                | OpCode::JumpTrue
+                | OpCode::JumpFalse
+                | OpCode::JumpToBooleanTrue
+                | OpCode::JumpToBooleanFalse
+                | OpCode::Ret
+                | OpCode::SetNamedProperty
+                | OpCode::StoreToScope
+                | OpCode::Call
+                | OpCode::CallWithReceiver => {}
                 _ => {
                     if instr.num_operands() > 0 {
                         callee_regs.remove(&instr.get_raw_operand_signed(0));
@@ -5040,19 +5045,16 @@ mod x64 {
                 }
             }
             match op {
-                OpCode::Mov => instrs.push(InlineInstr::Mov {
-                    dest: reg(0, true)?,
-                    src: reg(1, false)?,
-                }),
+                OpCode::Mov => {
+                    instrs.push(InlineInstr::Mov { dest: reg(0, true)?, src: reg(1, false)? })
+                }
                 OpCode::LoadImmediate => instrs.push(InlineInstr::Mov {
                     dest: reg(0, true)?,
                     src: InlineLoc::Const(
-                        Value::raw_smi(instr.get_raw_operand_signed(1) as i32).as_raw_bits()
-                            as i64,
+                        Value::raw_smi(instr.get_raw_operand_signed(1) as i32).as_raw_bits() as i64,
                     ),
                 }),
-                OpCode::LoadUndefined | OpCode::LoadNull | OpCode::LoadTrue
-                | OpCode::LoadFalse => {
+                OpCode::LoadUndefined | OpCode::LoadNull | OpCode::LoadTrue | OpCode::LoadFalse => {
                     let value = match op {
                         OpCode::LoadUndefined => Value::undefined(),
                         OpCode::LoadNull => Value::null(),
@@ -5084,8 +5086,14 @@ mod x64 {
                         src: InlineLoc::Const(value.as_raw_bits() as i64),
                     });
                 }
-                OpCode::Add | OpCode::Sub | OpCode::Mul | OpCode::Div | OpCode::Rem
-                | OpCode::BitAnd | OpCode::BitOr | OpCode::BitXor
+                OpCode::Add
+                | OpCode::Sub
+                | OpCode::Mul
+                | OpCode::Div
+                | OpCode::Rem
+                | OpCode::BitAnd
+                | OpCode::BitOr
+                | OpCode::BitXor
                 | OpCode::ShiftLeft
                 | OpCode::ShiftRightArithmetic
                 | OpCode::ShiftRightLogical => {
@@ -5109,8 +5117,13 @@ mod x64 {
                         r: reg(2, false)?,
                     });
                 }
-                OpCode::AddImm | OpCode::SubImm | OpCode::MulImm | OpCode::DivImm
-                | OpCode::RemImm | OpCode::BitAndImm | OpCode::BitOrImm
+                OpCode::AddImm
+                | OpCode::SubImm
+                | OpCode::MulImm
+                | OpCode::DivImm
+                | OpCode::RemImm
+                | OpCode::BitAndImm
+                | OpCode::BitOrImm
                 | OpCode::BitXorImm
                 | OpCode::ShiftLeftImm
                 | OpCode::ShiftRightArithmeticImm
@@ -5135,7 +5148,9 @@ mod x64 {
                         imm: instr.get_raw_operand_signed(2) as i32,
                     });
                 }
-                OpCode::LessThan | OpCode::LessThanOrEqual | OpCode::GreaterThan
+                OpCode::LessThan
+                | OpCode::LessThanOrEqual
+                | OpCode::GreaterThan
                 | OpCode::GreaterThanOrEqual => {
                     let rel = match op {
                         OpCode::LessThan => InlineRelOp::Lt,
@@ -5183,18 +5198,15 @@ mod x64 {
                     loc: reg(0, true)?,
                     delta: if op == OpCode::Inc { 1 } else { -1 },
                 }),
-                OpCode::Neg => instrs.push(InlineInstr::Neg {
-                    dest: reg(0, true)?,
-                    src: reg(1, false)?,
-                }),
-                OpCode::BitNot => instrs.push(InlineInstr::BitNot {
-                    dest: reg(0, true)?,
-                    src: reg(1, false)?,
-                }),
-                OpCode::LogNot => instrs.push(InlineInstr::LogNot {
-                    dest: reg(0, true)?,
-                    src: reg(1, false)?,
-                }),
+                OpCode::Neg => {
+                    instrs.push(InlineInstr::Neg { dest: reg(0, true)?, src: reg(1, false)? })
+                }
+                OpCode::BitNot => {
+                    instrs.push(InlineInstr::BitNot { dest: reg(0, true)?, src: reg(1, false)? })
+                }
+                OpCode::LogNot => {
+                    instrs.push(InlineInstr::LogNot { dest: reg(0, true)?, src: reg(1, false)? })
+                }
                 OpCode::GetProperty => instrs.push(InlineInstr::GetComputed {
                     dest: reg(0, true)?,
                     object: reg(1, false)?,
@@ -5224,10 +5236,7 @@ mod x64 {
                         instrs.push(InlineInstr::JumpCond {
                             src,
                             target,
-                            if_true: matches!(
-                                op,
-                                OpCode::JumpTrue | OpCode::JumpToBooleanTrue
-                            ),
+                            if_true: matches!(op, OpCode::JumpTrue | OpCode::JumpToBooleanTrue),
                         });
                     }
                 }
@@ -5314,185 +5323,158 @@ mod x64 {
                     // write the method/receiver registers nor read
                     // the method register, with no jump target in
                     // between. The call arm emits the BuiltinCall.
-                    let builtin_candidate: Option<(u32, usize)> =
-                        if op == OpCode::GetNamedProperty && pending_builtin.is_none() {
-                            let name_op = name
-                                .as_string()
-                                .as_flat_if_available()
-                                .and_then(|flat| {
-                                    [
-                                        ("join", PLAN_BUILTIN_JOIN),
-                                        ("split", PLAN_BUILTIN_SPLIT),
-                                        ("replace", PLAN_BUILTIN_REPLACE),
-                                        ("replaceAll", PLAN_BUILTIN_REPLACE_ALL),
-                                        ("search", PLAN_BUILTIN_SEARCH),
-                                        ("test", PLAN_BUILTIN_TEST),
-                                        ("get", PLAN_BUILTIN_MAP_GET),
-                                        ("has", PLAN_BUILTIN_HAS),
-                                        ("delete", PLAN_BUILTIN_DELETE),
-                                        ("set", PLAN_BUILTIN_MAP_SET),
-                                        ("add", PLAN_BUILTIN_SET_ADD),
-                                        // push only for this-derived
-                                        // receivers in deferred-store
-                                        // plans (checked below): the
-                                        // fresh-array wrapper shape
-                                        // measured as a regression,
-                                        // and a push miss after an
-                                        // immediate this-store would
-                                        // re-execute the store.
-                                        ("push", PLAN_BUILTIN_PUSH),
-                                        ("pop", PLAN_BUILTIN_POP),
-                                        ("charCodeAt", PLAN_BUILTIN_CHAR_CODE_AT),
-                                        ("charAt", PLAN_BUILTIN_CHAR_AT),
-                                        ("match", PLAN_BUILTIN_MATCH),
-                                        ("exec", PLAN_BUILTIN_EXEC),
-                                        ("toFixed", PLAN_BUILTIN_TO_FIXED),
-                                        ("toString", PLAN_BUILTIN_TO_STRING),
-                                    ]
-                                    .into_iter()
-                                    .find(|(method, _)| flat.eq_str(method))
-                                    .map(|(_, name_op)| name_op)
-                                });
-                            let receiver_ok = (object_signed < 0
-                                && (-1 - object_signed) < num_locals as isize)
-                                || (object_signed >= 9
-                                    && (object_signed - 9) < argc as isize)
-                                || (object_signed == 8 && with_receiver);
-                            let method_signed = instr.get_raw_operand_signed(0);
-                            // Push provenance: receiver is `this` or
-                            // a loc last written by GetThis / a
-                            // deferred snapshot move (the
-                            // this.history.push shape).
-                            let push_ok = defer_this_stores
-                                && (object_signed == 8
-                                    || loc(object_signed, false).is_some_and(
-                                        |receiver_loc| {
-                                            let mut target = receiver_loc;
-                                            for _ in 0..4 {
-                                                let writer =
-                                                    instrs.iter().rev().find(|instr| {
-                                                        match instr {
-                                                            InlineInstr::Mov { dest, .. }
-                                                            | InlineInstr::Bin { dest, .. }
-                                                            | InlineInstr::BinImm { dest, .. }
-                                                            | InlineInstr::Rel { dest, .. }
-                                                            | InlineInstr::StrictEq { dest, .. }
-                                                            | InlineInstr::SmiEq { dest, .. }
-                                                            | InlineInstr::Neg { dest, .. }
-                                                            | InlineInstr::BitNot { dest, .. }
-                                                            | InlineInstr::GetThis { dest, .. }
-                                                            | InlineInstr::GetArgProp { dest, .. }
-                                                            | InlineInstr::GetArgLength { dest, .. }
-                                                            | InlineInstr::StringMethod { dest, .. }
-                                                            | InlineInstr::BuiltinCall { dest, .. }
-                                                            | InlineInstr::LoadPrivateName { dest, .. }
-                                                            | InlineInstr::LoadScope { dest, .. } => {
-                                                                *dest == target
-                                                            }
-                                                            InlineInstr::IncDec { loc, .. } => {
-                                                                *loc == target
-                                                            }
-                                                            _ => false,
-                                                        }
-                                                    });
-                                                match writer {
-                                                    Some(InlineInstr::GetThis { .. }) => {
-                                                        return true;
-                                                    }
-                                                    Some(InlineInstr::Mov { src, .. }) => {
-                                                        if let InlineLoc::Spill(slot) = src
-                                                            && *slot >= num_locals + 17
-                                                            && *slot < num_locals + 21
-                                                        {
-                                                            return true;
-                                                        }
-                                                        target = *src;
-                                                    }
-                                                    _ => return false,
+                    let builtin_candidate: Option<(u32, usize)> = if op == OpCode::GetNamedProperty
+                        && pending_builtin.is_none()
+                    {
+                        let name_op = name.as_string().as_flat_if_available().and_then(|flat| {
+                            [
+                                ("join", PLAN_BUILTIN_JOIN),
+                                ("split", PLAN_BUILTIN_SPLIT),
+                                ("replace", PLAN_BUILTIN_REPLACE),
+                                ("replaceAll", PLAN_BUILTIN_REPLACE_ALL),
+                                ("search", PLAN_BUILTIN_SEARCH),
+                                ("test", PLAN_BUILTIN_TEST),
+                                ("get", PLAN_BUILTIN_MAP_GET),
+                                ("has", PLAN_BUILTIN_HAS),
+                                ("delete", PLAN_BUILTIN_DELETE),
+                                ("set", PLAN_BUILTIN_MAP_SET),
+                                ("add", PLAN_BUILTIN_SET_ADD),
+                                // push only for this-derived
+                                // receivers in deferred-store
+                                // plans (checked below): the
+                                // fresh-array wrapper shape
+                                // measured as a regression,
+                                // and a push miss after an
+                                // immediate this-store would
+                                // re-execute the store.
+                                ("push", PLAN_BUILTIN_PUSH),
+                                ("pop", PLAN_BUILTIN_POP),
+                                ("charCodeAt", PLAN_BUILTIN_CHAR_CODE_AT),
+                                ("charAt", PLAN_BUILTIN_CHAR_AT),
+                                ("match", PLAN_BUILTIN_MATCH),
+                                ("exec", PLAN_BUILTIN_EXEC),
+                                ("toFixed", PLAN_BUILTIN_TO_FIXED),
+                                ("toString", PLAN_BUILTIN_TO_STRING),
+                            ]
+                            .into_iter()
+                            .find(|(method, _)| flat.eq_str(method))
+                            .map(|(_, name_op)| name_op)
+                        });
+                        let receiver_ok = (object_signed < 0
+                            && (-1 - object_signed) < num_locals as isize)
+                            || (object_signed >= 9 && (object_signed - 9) < argc as isize)
+                            || (object_signed == 8 && with_receiver);
+                        let method_signed = instr.get_raw_operand_signed(0);
+                        // Push provenance: receiver is `this` or
+                        // a loc last written by GetThis / a
+                        // deferred snapshot move (the
+                        // this.history.push shape).
+                        let push_ok = defer_this_stores
+                            && (object_signed == 8
+                                || loc(object_signed, false).is_some_and(|receiver_loc| {
+                                    let mut target = receiver_loc;
+                                    for _ in 0..4 {
+                                        let writer =
+                                            instrs.iter().rev().find(|instr| match instr {
+                                                InlineInstr::Mov { dest, .. }
+                                                | InlineInstr::Bin { dest, .. }
+                                                | InlineInstr::BinImm { dest, .. }
+                                                | InlineInstr::Rel { dest, .. }
+                                                | InlineInstr::StrictEq { dest, .. }
+                                                | InlineInstr::SmiEq { dest, .. }
+                                                | InlineInstr::Neg { dest, .. }
+                                                | InlineInstr::BitNot { dest, .. }
+                                                | InlineInstr::GetThis { dest, .. }
+                                                | InlineInstr::GetArgProp { dest, .. }
+                                                | InlineInstr::GetArgLength { dest, .. }
+                                                | InlineInstr::StringMethod { dest, .. }
+                                                | InlineInstr::BuiltinCall { dest, .. }
+                                                | InlineInstr::LoadPrivateName { dest, .. }
+                                                | InlineInstr::LoadScope { dest, .. } => {
+                                                    *dest == target
                                                 }
+                                                InlineInstr::IncDec { loc, .. } => *loc == target,
+                                                _ => false,
+                                            });
+                                        match writer {
+                                            Some(InlineInstr::GetThis { .. }) => {
+                                                return true;
                                             }
-                                            false
-                                        },
-                                    ));
-                            match name_op {
-                                Some(name_op)
-                                    if receiver_ok
-                                        && method_signed != object_signed
-                                        && (name_op != PLAN_BUILTIN_PUSH || push_ok)
-                                        && (matches!(
-                                            name_op,
-                                            PLAN_BUILTIN_TEST | PLAN_BUILTIN_EXEC
-                                        ) || !compiled_regs
-                                            .contains_key(&object_signed)) =>
-                                {
-                                    let mut found = None;
-                                    for j in index + 1
-                                        ..usize::min(index + 9, raw.len())
-                                    {
-                                        if jump_target_indices.contains(&j) {
-                                            break;
+                                            Some(InlineInstr::Mov { src, .. }) => {
+                                                if let InlineLoc::Spill(slot) = src
+                                                    && *slot >= num_locals + 17
+                                                    && *slot < num_locals + 21
+                                                {
+                                                    return true;
+                                                }
+                                                target = *src;
+                                            }
+                                            _ => return false,
                                         }
-                                        let (next, _) = &raw[j];
-                                        if next.opcode()
-                                            == OpCode::CallWithReceiver
+                                    }
+                                    false
+                                }));
+                        match name_op {
+                            Some(name_op)
+                                if receiver_ok
+                                    && method_signed != object_signed
+                                    && (name_op != PLAN_BUILTIN_PUSH || push_ok)
+                                    && (matches!(
+                                        name_op,
+                                        PLAN_BUILTIN_TEST | PLAN_BUILTIN_EXEC
+                                    ) || !compiled_regs.contains_key(&object_signed)) =>
+                            {
+                                let mut found = None;
+                                for j in index + 1..usize::min(index + 9, raw.len()) {
+                                    if jump_target_indices.contains(&j) {
+                                        break;
+                                    }
+                                    let (next, _) = &raw[j];
+                                    if next.opcode() == OpCode::CallWithReceiver {
+                                        let call_argc = next.get_raw_operand_unsigned(4);
+                                        let argc_ok = match name_op {
+                                            PLAN_BUILTIN_JOIN
+                                            | PLAN_BUILTIN_CHAR_AT
+                                            | PLAN_BUILTIN_TO_FIXED
+                                            | PLAN_BUILTIN_TO_STRING => call_argc <= 1,
+                                            PLAN_BUILTIN_SPLIT => call_argc <= 2,
+                                            PLAN_BUILTIN_REPLACE
+                                            | PLAN_BUILTIN_REPLACE_ALL
+                                            | PLAN_BUILTIN_MAP_SET => call_argc == 2,
+                                            PLAN_BUILTIN_POP => call_argc == 0,
+                                            _ => call_argc == 1,
+                                        };
+                                        if argc_ok
+                                            && next.get_raw_operand_signed(1) == method_signed
+                                            && next.get_raw_operand_signed(2) == object_signed
                                         {
-                                            let call_argc =
-                                                next.get_raw_operand_unsigned(4);
-                                            let argc_ok = match name_op {
-                                                PLAN_BUILTIN_JOIN
-                                                | PLAN_BUILTIN_CHAR_AT
-                                                | PLAN_BUILTIN_TO_FIXED
-                                                | PLAN_BUILTIN_TO_STRING => {
-                                                    call_argc <= 1
-                                                }
-                                                PLAN_BUILTIN_SPLIT => {
-                                                    call_argc <= 2
-                                                }
-                                                PLAN_BUILTIN_REPLACE
-                                                | PLAN_BUILTIN_REPLACE_ALL
-                                                | PLAN_BUILTIN_MAP_SET => {
-                                                    call_argc == 2
-                                                }
-                                                PLAN_BUILTIN_POP => {
-                                                    call_argc == 0
-                                                }
-                                                _ => call_argc == 1,
-                                            };
-                                            if argc_ok
-                                                && next.get_raw_operand_signed(1)
-                                                    == method_signed
-                                                && next.get_raw_operand_signed(2)
-                                                    == object_signed
-                                            {
-                                                found = Some((name_op, j));
-                                            }
-                                            break;
+                                            found = Some((name_op, j));
                                         }
-                                        // Argument setup only: no side
-                                        // effects, no method/receiver
-                                        // writes, no method reads.
-                                        // This-prop access is allowed
-                                        // (push argument shape:
-                                        // this.history.push(this.value));
-                                        // a deferred this-store in the
-                                        // setup is snapshot-only, and
-                                        // an immediate one is rejected
-                                        // later by the side-effect rule
-                                        // if the call can miss.
-                                        let this_setup = matches!(
-                                            next.opcode(),
-                                            OpCode::GetNamedProperty
-                                                | OpCode::SetNamedProperty
-                                        ) && next.get_raw_operand_signed(
-                                            if next.opcode()
-                                                == OpCode::GetNamedProperty
-                                            {
-                                                1
-                                            } else {
-                                                0
-                                            },
-                                        ) == 8;
-                                        let allowed = this_setup || matches!(
+                                        break;
+                                    }
+                                    // Argument setup only: no side
+                                    // effects, no method/receiver
+                                    // writes, no method reads.
+                                    // This-prop access is allowed
+                                    // (push argument shape:
+                                    // this.history.push(this.value));
+                                    // a deferred this-store in the
+                                    // setup is snapshot-only, and
+                                    // an immediate one is rejected
+                                    // later by the side-effect rule
+                                    // if the call can miss.
+                                    let this_setup = matches!(
+                                        next.opcode(),
+                                        OpCode::GetNamedProperty | OpCode::SetNamedProperty
+                                    ) && next.get_raw_operand_signed(
+                                        if next.opcode() == OpCode::GetNamedProperty {
+                                            1
+                                        } else {
+                                            0
+                                        },
+                                    ) == 8;
+                                    let allowed = this_setup
+                                        || matches!(
                                             next.opcode(),
                                             OpCode::Mov
                                                 | OpCode::LoadImmediate
@@ -5525,70 +5507,62 @@ mod x64 {
                                                 | OpCode::Neg
                                                 | OpCode::BitNot
                                         );
-                                        if !allowed {
-                                            break;
-                                        }
-                                        if next.opcode() != OpCode::CheckTdz {
-                                            let dest_signed =
-                                                next.get_raw_operand_signed(0);
-                                            if dest_signed == method_signed
-                                                || dest_signed == object_signed
-                                            {
-                                                break;
-                                            }
-                                        }
-                                        let reads_method = match next.opcode() {
-                                            OpCode::Mov
-                                            | OpCode::AddImm
-                                            | OpCode::SubImm
-                                            | OpCode::MulImm
-                                            | OpCode::DivImm
-                                            | OpCode::RemImm
-                                            | OpCode::BitAndImm
-                                            | OpCode::BitOrImm
-                                            | OpCode::BitXorImm
-                                            | OpCode::Neg
-                                            | OpCode::BitNot
-                                            | OpCode::CheckTdz => {
-                                                next.get_raw_operand_signed(1)
-                                                    == method_signed
-                                                    || (next.opcode()
-                                                        == OpCode::CheckTdz
-                                                        && next
-                                                            .get_raw_operand_signed(0)
-                                                            == method_signed)
-                                            }
-                                            OpCode::Add
-                                            | OpCode::Sub
-                                            | OpCode::Mul
-                                            | OpCode::Div
-                                            | OpCode::Rem
-                                            | OpCode::BitAnd
-                                            | OpCode::BitOr
-                                            | OpCode::BitXor => {
-                                                next.get_raw_operand_signed(1)
-                                                    == method_signed
-                                                    || next
-                                                        .get_raw_operand_signed(2)
-                                                        == method_signed
-                                            }
-                                            OpCode::SetNamedProperty => {
-                                                next.get_raw_operand_signed(2)
-                                                    == method_signed
-                                            }
-                                            _ => false,
-                                        };
-                                        if reads_method {
+                                    if !allowed {
+                                        break;
+                                    }
+                                    if next.opcode() != OpCode::CheckTdz {
+                                        let dest_signed = next.get_raw_operand_signed(0);
+                                        if dest_signed == method_signed
+                                            || dest_signed == object_signed
+                                        {
                                             break;
                                         }
                                     }
-                                    found
+                                    let reads_method = match next.opcode() {
+                                        OpCode::Mov
+                                        | OpCode::AddImm
+                                        | OpCode::SubImm
+                                        | OpCode::MulImm
+                                        | OpCode::DivImm
+                                        | OpCode::RemImm
+                                        | OpCode::BitAndImm
+                                        | OpCode::BitOrImm
+                                        | OpCode::BitXorImm
+                                        | OpCode::Neg
+                                        | OpCode::BitNot
+                                        | OpCode::CheckTdz => {
+                                            next.get_raw_operand_signed(1) == method_signed
+                                                || (next.opcode() == OpCode::CheckTdz
+                                                    && next.get_raw_operand_signed(0)
+                                                        == method_signed)
+                                        }
+                                        OpCode::Add
+                                        | OpCode::Sub
+                                        | OpCode::Mul
+                                        | OpCode::Div
+                                        | OpCode::Rem
+                                        | OpCode::BitAnd
+                                        | OpCode::BitOr
+                                        | OpCode::BitXor => {
+                                            next.get_raw_operand_signed(1) == method_signed
+                                                || next.get_raw_operand_signed(2) == method_signed
+                                        }
+                                        OpCode::SetNamedProperty => {
+                                            next.get_raw_operand_signed(2) == method_signed
+                                        }
+                                        _ => false,
+                                    };
+                                    if reads_method {
+                                        break;
+                                    }
                                 }
-                                _ => None,
+                                found
                             }
-                        } else {
-                            None
-                        };
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
                     if let Some((name_op, call_index)) = builtin_candidate {
                         pending_builtin = Some(PendingBuiltin {
                             call_index,
@@ -5621,10 +5595,7 @@ mod x64 {
                                     src: InlineLoc::Spill(num_locals + 17 + prop),
                                 });
                             } else {
-                                instrs.push(InlineInstr::GetThis {
-                                    dest: reg(0, true)?,
-                                    prop,
-                                });
+                                instrs.push(InlineInstr::GetThis { dest: reg(0, true)?, prop });
                             }
                         } else {
                             this_prop_set_mask |= 1 << prop;
@@ -5651,49 +5622,38 @@ mod x64 {
                         if arg as usize >= argc {
                             return None;
                         }
-                        instrs.push(InlineInstr::GetArgLength {
-                            dest: reg(0, true)?,
-                            arg,
-                        });
+                        instrs.push(InlineInstr::GetArgLength { dest: reg(0, true)?, arg });
                     } else if op == OpCode::GetNamedProperty
                         && object_signed >= 9
                         && !seen_side_effect
                         && raw.get(index + 1).is_some_and(|(next, _)| {
                             next.opcode() == OpCode::CallWithReceiver
-                                && next.get_raw_operand_signed(1)
-                                    == instr.get_raw_operand_signed(0)
+                                && next.get_raw_operand_signed(1) == instr.get_raw_operand_signed(0)
                                 && next.get_raw_operand_signed(2) == object_signed
                                 && next.get_raw_operand_unsigned(4) == 0
                         })
                         && string_methods == 0
                         && !jump_target_indices.contains(&(index + 1))
-                        && name.as_string().as_flat_if_available().and_then(|flat| {
-                            [
-                                "toUpperCase",
-                                "toLowerCase",
-                                "trim",
-                                "trimStart",
-                                "trimEnd",
-                            ]
-                            .iter()
-                            .position(|method| flat.eq_str(method))
-                        }).is_some()
+                        && name
+                            .as_string()
+                            .as_flat_if_available()
+                            .and_then(|flat| {
+                                ["toUpperCase", "toLowerCase", "trim", "trimStart", "trimEnd"]
+                                    .iter()
+                                    .position(|method| flat.eq_str(method))
+                            })
+                            .is_some()
                     {
                         let arg = (object_signed - 9) as u32;
                         if arg as usize >= argc {
                             return None;
                         }
                         let flat = name.as_string().as_flat_if_available().unwrap();
-                        let method_op = [
-                            "toUpperCase",
-                            "toLowerCase",
-                            "trim",
-                            "trimStart",
-                            "trimEnd",
-                        ]
-                        .iter()
-                        .position(|method| flat.eq_str(method))
-                        .unwrap() as u32;
+                        let method_op =
+                            ["toUpperCase", "toLowerCase", "trim", "trimStart", "trimEnd"]
+                                .iter()
+                                .position(|method| flat.eq_str(method))
+                                .unwrap() as u32;
                         string_methods |= 1 << method_op;
                         consumed.insert(index + 1);
                         let (next, _) = &raw[index + 1];
@@ -5723,11 +5683,7 @@ mod x64 {
                                 (arg_prop_names.len() - 1) as u32
                             }
                         };
-                        instrs.push(InlineInstr::GetArgProp {
-                            dest: reg(0, true)?,
-                            arg,
-                            prop,
-                        });
+                        instrs.push(InlineInstr::GetArgProp { dest: reg(0, true)?, arg, prop });
                     } else {
                         return None;
                     }
@@ -5807,15 +5763,12 @@ mod x64 {
                     // Const operand at the call, never exposed as
                     // a JS value in the plan.
                     let table = function.constant_table_ptr()?;
-                    let value =
-                        table.get_constant(instr.get_raw_operand_unsigned(1));
+                    let value = table.get_constant(instr.get_raw_operand_unsigned(1));
                     if !value.is_pointer() {
                         return None;
                     }
-                    compiled_regs.insert(
-                        instr.get_raw_operand_signed(0),
-                        value.as_raw_bits() as i64,
-                    );
+                    compiled_regs
+                        .insert(instr.get_raw_operand_signed(0), value.as_raw_bits() as i64);
                     instrs.push(InlineInstr::Mov {
                         dest: InlineLoc::Spill(0),
                         src: InlineLoc::Spill(0),
@@ -5827,8 +5780,7 @@ mod x64 {
                     };
                     if pending.call_index != index
                         || instr.get_raw_operand_signed(1) != pending.method_signed
-                        || instr.get_raw_operand_signed(2)
-                            != pending.receiver_signed
+                        || instr.get_raw_operand_signed(2) != pending.receiver_signed
                     {
                         return None;
                     }
@@ -5836,9 +5788,7 @@ mod x64 {
                     let argv_signed = instr.get_raw_operand_signed(3);
                     let arg_loc = |i: usize| -> Option<InlineLoc> {
                         if i >= call_argc {
-                            return Some(InlineLoc::Const(
-                                Value::undefined().as_raw_bits() as i64,
-                            ));
+                            return Some(InlineLoc::Const(Value::undefined().as_raw_bits() as i64));
                         }
                         loc(argv_signed - i as isize, false)
                     };
@@ -5864,30 +5814,25 @@ mod x64 {
                         && let Some(&compiled) = compiled_regs.get(&arg0_signed)
                     {
                         builtin_op = match builtin_op {
-                            PLAN_BUILTIN_REPLACE => {
-                                PLAN_BUILTIN_REPLACE_COMPILED
-                            }
-                            PLAN_BUILTIN_REPLACE_ALL => {
-                                PLAN_BUILTIN_REPLACE_ALL_COMPILED
-                            }
+                            PLAN_BUILTIN_REPLACE => PLAN_BUILTIN_REPLACE_COMPILED,
+                            PLAN_BUILTIN_REPLACE_ALL => PLAN_BUILTIN_REPLACE_ALL_COMPILED,
                             PLAN_BUILTIN_SEARCH => PLAN_BUILTIN_SEARCH_COMPILED,
                             PLAN_BUILTIN_MATCH => PLAN_BUILTIN_MATCH_COMPILED,
                             _ => return None,
                         };
                         arg0 = InlineLoc::Const(compiled);
                     }
-                    let receiver = if let Some(&compiled) =
-                        compiled_regs.get(&pending.receiver_signed)
-                    {
-                        builtin_op = match builtin_op {
-                            PLAN_BUILTIN_TEST => PLAN_BUILTIN_TEST_COMPILED,
-                            PLAN_BUILTIN_EXEC => PLAN_BUILTIN_EXEC_COMPILED,
-                            _ => return None,
+                    let receiver =
+                        if let Some(&compiled) = compiled_regs.get(&pending.receiver_signed) {
+                            builtin_op = match builtin_op {
+                                PLAN_BUILTIN_TEST => PLAN_BUILTIN_TEST_COMPILED,
+                                PLAN_BUILTIN_EXEC => PLAN_BUILTIN_EXEC_COMPILED,
+                                _ => return None,
+                            };
+                            InlineLoc::Const(compiled)
+                        } else {
+                            receiver
                         };
-                        InlineLoc::Const(compiled)
-                    } else {
-                        receiver
-                    };
                     has_builtin_call = true;
                     match builtin_op {
                         PLAN_BUILTIN_DELETE | PLAN_BUILTIN_PUSH | PLAN_BUILTIN_POP => {
@@ -5909,12 +5854,8 @@ mod x64 {
                     });
                 }
                 OpCode::LoadGlobal | OpCode::LoadGlobalOrUnresolved => {
-                    let cache_index =
-                        u32::try_from(instr.get_raw_operand_unsigned(2)).ok()?;
-                    instrs.push(InlineInstr::LoadGlobal {
-                        dest: reg(0, true)?,
-                        cache_index,
-                    });
+                    let cache_index = u32::try_from(instr.get_raw_operand_unsigned(2)).ok()?;
+                    instrs.push(InlineInstr::LoadGlobal { dest: reg(0, true)?, cache_index });
                 }
                 OpCode::Call => {
                     // Self-recursive call candidate: plain call,
@@ -5946,15 +5887,14 @@ mod x64 {
                         let arg_loc = |i: usize| -> Option<InlineLoc> {
                             if i >= call_argc {
                                 return Some(InlineLoc::Const(
-                                    Value::undefined().as_raw_bits() as i64,
+                                    Value::undefined().as_raw_bits() as i64
                                 ));
                             }
                             loc(argv_signed - i as isize, false)
                         };
                         let dest = reg(0, true);
                         let (arg0, arg1) = (arg_loc(0), arg_loc(1));
-                        let (Some(dest), Some(arg0), Some(arg1)) = (dest, arg0, arg1)
-                        else {
+                        let (Some(dest), Some(arg0), Some(arg1)) = (dest, arg0, arg1) else {
                             return None;
                         };
                         if !matches!(dest, InlineLoc::Spill(_) | InlineLoc::Arg(_)) {
@@ -5963,8 +5903,7 @@ mod x64 {
                         bool_locs.remove(&dest);
                         number_locs.remove(&dest);
                         smi_locs.remove(&dest);
-                        seen_call_arg =
-                            Some(((callee_signed - 9) as u32, call_argc as u32));
+                        seen_call_arg = Some(((callee_signed - 9) as u32, call_argc as u32));
                         seen_side_effect = true;
                         instrs.push(InlineInstr::CallArg {
                             dest,
@@ -5982,10 +5921,7 @@ mod x64 {
                     // or a scope load in mutual analysis -- the
                     // emission identity guard decides).
                     let name_eq = |bits: u64, other_bits: u64| -> bool {
-                        let (a, b) = (
-                            Value::from_raw_bits(bits),
-                            Value::from_raw_bits(other_bits),
-                        );
+                        let (a, b) = (Value::from_raw_bits(bits), Value::from_raw_bits(other_bits));
                         a.is_string()
                             && b.is_string()
                             && a.as_string()
@@ -6001,9 +5937,7 @@ mod x64 {
                         Some(0)
                     } else {
                         match callee_regs.get(&callee_signed) {
-                            Some(None) => {
-                                Some(if mutual_name_bits.is_some() { 1 } else { 0 })
-                            }
+                            Some(None) => Some(if mutual_name_bits.is_some() { 1 } else { 0 }),
                             Some(Some(bits)) => {
                                 let own = function.name_ptr().is_some_and(|fname| {
                                     name_eq(*bits, fname.as_ptr().addr() as u64)
@@ -6041,9 +5975,7 @@ mod x64 {
                     let argv_signed = instr.get_raw_operand_signed(2);
                     let arg_loc = |i: usize| -> Option<InlineLoc> {
                         if i >= call_argc {
-                            return Some(InlineLoc::Const(
-                                Value::undefined().as_raw_bits() as i64,
-                            ));
+                            return Some(InlineLoc::Const(Value::undefined().as_raw_bits() as i64));
                         }
                         loc(argv_signed - i as isize, false)
                     };
@@ -6210,9 +6142,7 @@ mod x64 {
                         OpCode::LogNot => {
                             bool_locs.insert(dest);
                         }
-                        OpCode::BitAnd
-                        | OpCode::BitOr
-                        | OpCode::BitXor => {
+                        OpCode::BitAnd | OpCode::BitOr | OpCode::BitXor => {
                             for n in [1, 2] {
                                 if let Some(operand) = reg(n, false)
                                     && operand != dest
@@ -6263,8 +6193,7 @@ mod x64 {
                         }
                         OpCode::LoadConstant => {
                             if let Some(table) = function.constant_table_ptr() {
-                                let value =
-                                    table.get_constant(instr.get_raw_operand_unsigned(1));
+                                let value = table.get_constant(instr.get_raw_operand_unsigned(1));
                                 if value.is_number() {
                                     number_locs.insert(dest);
                                     if value.is_smi() {
@@ -6275,10 +6204,7 @@ mod x64 {
                         }
                         OpCode::GetNamedProperty => {
                             // arg.length result is a SMI.
-                            if matches!(
-                                instrs.last(),
-                                Some(InlineInstr::GetArgLength { .. })
-                            ) {
+                            if matches!(instrs.last(), Some(InlineInstr::GetArgLength { .. })) {
                                 smi_locs.insert(dest);
                                 number_locs.insert(dest);
                             }
@@ -6344,10 +6270,7 @@ mod x64 {
         // continuation must be miss-free after the call, which
         // the side-effect rules already enforce).
         if seen_call_arg.is_some()
-            && (partial
-                || seen_recursive
-                || seen_loop
-                || !this_prop_names.is_empty())
+            && (partial || seen_recursive || seen_loop || !this_prop_names.is_empty())
         {
             return None;
         }
@@ -6372,9 +6295,7 @@ mod x64 {
                 InlineInstr::Bin { l, r, .. }
                 | InlineInstr::Rel { l, r, .. }
                 | InlineInstr::StrictEq { l, r, .. }
-                | InlineInstr::SmiEq { l, r, .. } => {
-                    *l == InlineLoc::This || *r == InlineLoc::This
-                }
+                | InlineInstr::SmiEq { l, r, .. } => *l == InlineLoc::This || *r == InlineLoc::This,
                 InlineInstr::BinImm { l, .. } => *l == InlineLoc::This,
                 InlineInstr::Neg { src, .. }
                 | InlineInstr::BitNot { src, .. }
@@ -6488,7 +6409,9 @@ mod x64 {
             entry_self,
             entry_other,
             plan.mutual.as_ref().map(|partner| partner.function),
-            plan.mutual.as_ref().map_or(0, |partner| partner.instrs.len()),
+            plan.mutual
+                .as_ref()
+                .map_or(0, |partner| partner.instrs.len()),
             patch_sites,
             pinned,
             state_off,
@@ -6559,7 +6482,11 @@ mod x64 {
         let empty_tag = (Value::empty().as_raw_bits() >> 48) as i32;
         let spill = ((plan.num_spill * 8 + 15) / 16 * 16) as i32;
         let miss = ops.new_dynamic_label();
-        let labels: Vec<_> = plan.instrs.iter().map(|_| ops.new_dynamic_label()).collect();
+        let labels: Vec<_> = plan
+            .instrs
+            .iter()
+            .map(|_| ops.new_dynamic_label())
+            .collect();
         // Recursive plans re-enter this emission natively. The
         // outermost entry pushes a zero marker (plus padding,
         // keeping helper-call alignment); a recursive call
@@ -6573,11 +6500,7 @@ mod x64 {
         let recursive = plan.has_recursive_call;
         let (frame_lo, frame_hi) = if recursive {
             match (dest_off, argv_off, function_off) {
-                (
-                    InlineAddr::Frame(dest),
-                    InlineAddr::Frame(argv),
-                    InlineAddr::Frame(function),
-                ) => {
+                (InlineAddr::Frame(dest), InlineAddr::Frame(argv), InlineAddr::Frame(function)) => {
                     let lo = function.min(argv - 8).min(dest);
                     let hi = (function + 8).max(argv + 8).max(dest + 8);
                     (lo, hi)
@@ -6630,10 +6553,8 @@ mod x64 {
             if plan.arg_shadow_mask & (1 << index) == 0 {
                 continue;
             }
-            let shadow = ((plan.num_locals
-                + if index < plan.argc { 8 } else { 0 }
-                + index)
-                * 8) as i32;
+            let shadow =
+                ((plan.num_locals + if index < plan.argc { 8 } else { 0 } + index) * 8) as i32;
             if index < plan.argc {
                 match argv_off {
                     InlineAddr::Frame(base) => {
@@ -6677,8 +6598,7 @@ mod x64 {
         }
         // Receiver spill slot / deferred snapshot slots (see
         // analyze_inline spill layout).
-        let receiver_slot =
-            ((plan.num_spill - if recursive { 8 } else { 5 }) * 8) as i32;
+        let receiver_slot = ((plan.num_spill - if recursive { 8 } else { 5 }) * 8) as i32;
         if !plan.this_prop_names.is_empty() {
             // One entry shape guard covers every this-prop
             // access: nothing in a plan can change the receiver
@@ -6994,9 +6914,7 @@ mod x64 {
                             (l == dest && known_double.contains(&l))
                                 || (r == dest && known_double.contains(&r))
                         }
-                        InlineInstr::BinImm { l, .. } => {
-                            l == dest && known_double.contains(&l)
-                        }
+                        InlineInstr::BinImm { l, .. } => l == dest && known_double.contains(&l),
                         _ => false,
                     };
                     if !operand_known {
@@ -7024,11 +6942,21 @@ mod x64 {
                 InlineInstr::Bin { op, dest, l, r } => {
                     let l_known = known_double.contains(&l);
                     let r_known = known_double.contains(&r);
-                    if matches!(op, InlineBinOp::Add | InlineBinOp::Sub | InlineBinOp::Mul | InlineBinOp::Rem)
-                        && (l_known || r_known)
+                    if matches!(
+                        op,
+                        InlineBinOp::Add | InlineBinOp::Sub | InlineBinOp::Mul | InlineBinOp::Rem
+                    ) && (l_known || r_known)
                     {
-                        if l_known { load_known_double!(l, xmm0); } else { load_num_loc!(l, xmm0); }
-                        if r_known { load_known_double!(r, xmm1); } else { load_num_loc!(r, xmm1); }
+                        if l_known {
+                            load_known_double!(l, xmm0);
+                        } else {
+                            load_num_loc!(l, xmm0);
+                        }
+                        if r_known {
+                            load_known_double!(r, xmm1);
+                        } else {
+                            load_num_loc!(r, xmm1);
+                        }
                         match op {
                             InlineBinOp::Add => dynasm!(ops ; addsd xmm0, xmm1),
                             InlineBinOp::Sub => dynasm!(ops ; subsd xmm0, xmm1),
@@ -7038,88 +6966,95 @@ mod x64 {
                         }
                         store_delayed!(dest);
                         known_double.insert(dest);
-                    } else { match op {
-                        InlineBinOp::And | InlineBinOp::Or | InlineBinOp::Xor => {
-                            load_smi_loc!(l, r9);
-                            load_smi_loc!(r, r10);
-                            match op {
-                                InlineBinOp::And => dynasm!(ops ; and r9d, r10d),
-                                InlineBinOp::Or => dynasm!(ops ; or r9d, r10d),
-                                _ => dynasm!(ops ; xor r9d, r10d),
+                    } else {
+                        match op {
+                            InlineBinOp::And | InlineBinOp::Or | InlineBinOp::Xor => {
+                                load_smi_loc!(l, r9);
+                                load_smi_loc!(r, r10);
+                                match op {
+                                    InlineBinOp::And => dynasm!(ops ; and r9d, r10d),
+                                    InlineBinOp::Or => dynasm!(ops ; or r9d, r10d),
+                                    _ => dynasm!(ops ; xor r9d, r10d),
+                                }
+                                store_smi_result!(dest);
                             }
-                            store_smi_result!(dest);
-                        }
-                        InlineBinOp::Shl | InlineBinOp::Sar | InlineBinOp::Shr => {
-                            // SMI operands only (miss otherwise);
-                            // count masked to 5 bits by hardware.
-                            // RCX holds the frame: save/restore
-                            // around the CL shift. Delayed-double
-                            // bits can alias the SMI tag, so a
-                            // known-double operand misses outright.
-                            if known_double.contains(&l)
-                                || known_double.contains(&r)
-                            {
-                                dynasm!(ops ; jmp =>miss);
-                            }
-                            load_smi_loc!(l, r9);
-                            load_smi_loc!(r, r10);
-                            dynasm!(ops ; push rcx ; mov ecx, r10d);
-                            match op {
-                                InlineBinOp::Shl => dynasm!(ops ; shl r9d, cl),
-                                InlineBinOp::Sar => dynasm!(ops ; sar r9d, cl),
-                                _ => dynasm!(ops ; shr r9d, cl),
-                            }
-                            dynasm!(ops ; pop rcx);
-                            if op == InlineBinOp::Shr {
-                                // Result is u32: canonicalize via
-                                // double when it exceeds i32.
-                                let done = ops.new_dynamic_label();
-                                dynasm!(ops ; test r9d, r9d ; jns =>done
+                            InlineBinOp::Shl | InlineBinOp::Sar | InlineBinOp::Shr => {
+                                // SMI operands only (miss otherwise);
+                                // count masked to 5 bits by hardware.
+                                // RCX holds the frame: save/restore
+                                // around the CL shift. Delayed-double
+                                // bits can alias the SMI tag, so a
+                                // known-double operand misses outright.
+                                if known_double.contains(&l) || known_double.contains(&r) {
+                                    dynasm!(ops ; jmp =>miss);
+                                }
+                                load_smi_loc!(l, r9);
+                                load_smi_loc!(r, r10);
+                                dynasm!(ops ; push rcx ; mov ecx, r10d);
+                                match op {
+                                    InlineBinOp::Shl => dynasm!(ops ; shl r9d, cl),
+                                    InlineBinOp::Sar => dynasm!(ops ; sar r9d, cl),
+                                    _ => dynasm!(ops ; shr r9d, cl),
+                                }
+                                dynasm!(ops ; pop rcx);
+                                if op == InlineBinOp::Shr {
+                                    // Result is u32: canonicalize via
+                                    // double when it exceeds i32.
+                                    let done = ops.new_dynamic_label();
+                                    dynasm!(ops ; test r9d, r9d ; jns =>done
                                     ; mov r9d, r9d ; cvtsi2sd xmm0, r9);
-                                store_canonical!(dest);
-                                dynasm!(ops ; jmp >shr_done ; =>done);
-                                store_smi_result!(dest);
-                                dynasm!(ops ; shr_done:);
-                            } else {
-                                store_smi_result!(dest);
+                                    store_canonical!(dest);
+                                    dynasm!(ops ; jmp >shr_done ; =>done);
+                                    store_smi_result!(dest);
+                                    dynasm!(ops ; shr_done:);
+                                } else {
+                                    store_smi_result!(dest);
+                                }
                             }
-                        }
-                        InlineBinOp::Div => {
-                            if l_known { load_known_double!(l, xmm0); } else { load_num_loc!(l, xmm0); }
-                            if r_known { load_known_double!(r, xmm1); } else { load_num_loc!(r, xmm1); }
-                            dynasm!(ops ; divsd xmm0, xmm1);
-                            store_delayed!(dest);
-                            known_double.insert(dest);
-                        }
-                        _ => {
-                            // SMI fast path; overflow / non-SMI falls
-                            // into the double path, which re-reads the
-                            // operands (dest not yet stored).
-                            let dbl = ops.new_dynamic_label();
-                            let done = ops.new_dynamic_label();
-                            load_loc!(l, r9);
-                            dynasm!(ops ; mov rax, r9 ; shr rax, BYTE 48
-                                ; cmp eax, smi_tag ; jne =>dbl);
-                            load_loc!(r, r10);
-                            dynasm!(ops ; mov rax, r10 ; shr rax, BYTE 48
-                                ; cmp eax, smi_tag ; jne =>dbl);
-                            match op {
-                                InlineBinOp::Add => {
-                                    dynasm!(ops ; add r9d, r10d ; jo =>dbl)
+                            InlineBinOp::Div => {
+                                if l_known {
+                                    load_known_double!(l, xmm0);
+                                } else {
+                                    load_num_loc!(l, xmm0);
                                 }
-                                InlineBinOp::Sub => {
-                                    dynasm!(ops ; sub r9d, r10d ; jo =>dbl)
+                                if r_known {
+                                    load_known_double!(r, xmm1);
+                                } else {
+                                    load_num_loc!(r, xmm1);
                                 }
-                                InlineBinOp::Mul => {
-                                    // A zero product with a negative factor is -0.
-                                    dynasm!(ops
+                                dynasm!(ops ; divsd xmm0, xmm1);
+                                store_delayed!(dest);
+                                known_double.insert(dest);
+                            }
+                            _ => {
+                                // SMI fast path; overflow / non-SMI falls
+                                // into the double path, which re-reads the
+                                // operands (dest not yet stored).
+                                let dbl = ops.new_dynamic_label();
+                                let done = ops.new_dynamic_label();
+                                load_loc!(l, r9);
+                                dynasm!(ops ; mov rax, r9 ; shr rax, BYTE 48
+                                ; cmp eax, smi_tag ; jne =>dbl);
+                                load_loc!(r, r10);
+                                dynasm!(ops ; mov rax, r10 ; shr rax, BYTE 48
+                                ; cmp eax, smi_tag ; jne =>dbl);
+                                match op {
+                                    InlineBinOp::Add => {
+                                        dynasm!(ops ; add r9d, r10d ; jo =>dbl)
+                                    }
+                                    InlineBinOp::Sub => {
+                                        dynasm!(ops ; sub r9d, r10d ; jo =>dbl)
+                                    }
+                                    InlineBinOp::Mul => {
+                                        // A zero product with a negative factor is -0.
+                                        dynasm!(ops
                                         ; mov eax, r9d ; imul r9d, r10d ; jo =>dbl
                                         ; test r9d, r9d ; jnz >mul_sign_ok
                                         ; or eax, r10d ; js =>dbl
                                         ; mul_sign_ok:)
-                                }
-                                InlineBinOp::Rem => {
-                                    dynasm!(ops ; test r10d, r10d ; jz =>dbl
+                                    }
+                                    InlineBinOp::Rem => {
+                                        dynasm!(ops ; test r10d, r10d ; jz =>dbl
                                         ; cmp r10d, -1 ; jne >rem_ok
                                         ; cmp r9d, -2147483648 ; je =>dbl
                                         ; rem_ok:
@@ -7131,30 +7066,33 @@ mod x64 {
                                         ; test eax, eax ; jz >rem_sign_ok
                                         ; xor eax, r10d ; js =>dbl
                                         ; rem_sign_ok:);
+                                    }
+                                    _ => unreachable!(),
                                 }
-                                _ => unreachable!(),
+                                store_smi_result!(dest);
+                                dynasm!(ops ; jmp =>done ; =>dbl);
+                                load_num_loc!(l, xmm0);
+                                load_num_loc!(r, xmm1);
+                                match op {
+                                    InlineBinOp::Add => dynasm!(ops ; addsd xmm0, xmm1),
+                                    InlineBinOp::Sub => dynasm!(ops ; subsd xmm0, xmm1),
+                                    InlineBinOp::Mul => dynasm!(ops ; mulsd xmm0, xmm1),
+                                    InlineBinOp::Rem => rem_xmm!(),
+                                    _ => unreachable!(),
+                                }
+                                store_canonical!(dest);
+                                dynasm!(ops ; =>done);
+                                known_double.remove(&dest);
                             }
-                            store_smi_result!(dest);
-                            dynasm!(ops ; jmp =>done ; =>dbl);
-                            load_num_loc!(l, xmm0);
-                            load_num_loc!(r, xmm1);
-                            match op {
-                                InlineBinOp::Add => dynasm!(ops ; addsd xmm0, xmm1),
-                                InlineBinOp::Sub => dynasm!(ops ; subsd xmm0, xmm1),
-                                InlineBinOp::Mul => dynasm!(ops ; mulsd xmm0, xmm1),
-                                InlineBinOp::Rem => rem_xmm!(),
-                                _ => unreachable!(),
-                            }
-                            store_canonical!(dest);
-                            dynasm!(ops ; =>done);
-                            known_double.remove(&dest);
                         }
-                    } }
+                    }
                 }
                 InlineInstr::BinImm { op, dest, l, imm } => {
                     let l_known = known_double.contains(&l);
-                    if matches!(op, InlineBinOp::Add | InlineBinOp::Sub | InlineBinOp::Mul | InlineBinOp::Rem)
-                        && l_known
+                    if matches!(
+                        op,
+                        InlineBinOp::Add | InlineBinOp::Sub | InlineBinOp::Mul | InlineBinOp::Rem
+                    ) && l_known
                     {
                         load_known_double!(l, xmm0);
                         dynasm!(ops ; mov r10d, imm ; movsxd r10, r10d
@@ -7168,71 +7106,76 @@ mod x64 {
                         }
                         store_delayed!(dest);
                         known_double.insert(dest);
-                    } else { match op {
-                        InlineBinOp::And | InlineBinOp::Or | InlineBinOp::Xor => {
-                            load_smi_loc!(l, r9);
-                            match op {
-                                InlineBinOp::And => dynasm!(ops ; and r9d, imm),
-                                InlineBinOp::Or => dynasm!(ops ; or r9d, imm),
-                                _ => dynasm!(ops ; xor r9d, imm),
+                    } else {
+                        match op {
+                            InlineBinOp::And | InlineBinOp::Or | InlineBinOp::Xor => {
+                                load_smi_loc!(l, r9);
+                                match op {
+                                    InlineBinOp::And => dynasm!(ops ; and r9d, imm),
+                                    InlineBinOp::Or => dynasm!(ops ; or r9d, imm),
+                                    _ => dynasm!(ops ; xor r9d, imm),
+                                }
+                                store_smi_result!(dest);
                             }
-                            store_smi_result!(dest);
-                        }
-                        InlineBinOp::Shl | InlineBinOp::Sar | InlineBinOp::Shr => {
-                            if known_double.contains(&l) {
-                                dynasm!(ops ; jmp =>miss);
-                            }
-                            load_smi_loc!(l, r9);
-                            let count = (imm & 31) as i8;
-                            match op {
-                                InlineBinOp::Shl => dynasm!(ops ; shl r9d, count),
-                                InlineBinOp::Sar => dynasm!(ops ; sar r9d, count),
-                                _ => dynasm!(ops ; shr r9d, count),
-                            }
-                            if op == InlineBinOp::Shr {
-                                let done = ops.new_dynamic_label();
-                                dynasm!(ops ; test r9d, r9d ; jns =>done
+                            InlineBinOp::Shl | InlineBinOp::Sar | InlineBinOp::Shr => {
+                                if known_double.contains(&l) {
+                                    dynasm!(ops ; jmp =>miss);
+                                }
+                                load_smi_loc!(l, r9);
+                                let count = (imm & 31) as i8;
+                                match op {
+                                    InlineBinOp::Shl => dynasm!(ops ; shl r9d, count),
+                                    InlineBinOp::Sar => dynasm!(ops ; sar r9d, count),
+                                    _ => dynasm!(ops ; shr r9d, count),
+                                }
+                                if op == InlineBinOp::Shr {
+                                    let done = ops.new_dynamic_label();
+                                    dynasm!(ops ; test r9d, r9d ; jns =>done
                                     ; mov r9d, r9d ; cvtsi2sd xmm0, r9);
-                                store_canonical!(dest);
-                                dynasm!(ops ; jmp >shr_done ; =>done);
-                                store_smi_result!(dest);
-                                dynasm!(ops ; shr_done:);
-                            } else {
-                                store_smi_result!(dest);
+                                    store_canonical!(dest);
+                                    dynasm!(ops ; jmp >shr_done ; =>done);
+                                    store_smi_result!(dest);
+                                    dynasm!(ops ; shr_done:);
+                                } else {
+                                    store_smi_result!(dest);
+                                }
                             }
-                        }
-                        InlineBinOp::Div => {
-                            if l_known { load_known_double!(l, xmm0); } else { load_num_loc!(l, xmm0); }
-                            dynasm!(ops ; mov r10d, imm ; movsxd r10, r10d
+                            InlineBinOp::Div => {
+                                if l_known {
+                                    load_known_double!(l, xmm0);
+                                } else {
+                                    load_num_loc!(l, xmm0);
+                                }
+                                dynasm!(ops ; mov r10d, imm ; movsxd r10, r10d
                                 ; cvtsi2sd xmm1, r10 ; divsd xmm0, xmm1);
-                            store_delayed!(dest);
-                            known_double.insert(dest);
-                        }
-                        _ => {
-                            let dbl = ops.new_dynamic_label();
-                            let done = ops.new_dynamic_label();
-                            load_loc!(l, r9);
-                            dynasm!(ops ; mov rax, r9 ; shr rax, BYTE 48
+                                store_delayed!(dest);
+                                known_double.insert(dest);
+                            }
+                            _ => {
+                                let dbl = ops.new_dynamic_label();
+                                let done = ops.new_dynamic_label();
+                                load_loc!(l, r9);
+                                dynasm!(ops ; mov rax, r9 ; shr rax, BYTE 48
                                 ; cmp eax, smi_tag ; jne =>dbl);
-                            match op {
-                                InlineBinOp::Add => {
-                                    dynasm!(ops ; add r9d, imm ; jo =>dbl)
-                                }
-                                InlineBinOp::Sub => {
-                                    dynasm!(ops ; sub r9d, imm ; jo =>dbl)
-                                }
-                                InlineBinOp::Mul => {
-                                    dynasm!(ops
+                                match op {
+                                    InlineBinOp::Add => {
+                                        dynasm!(ops ; add r9d, imm ; jo =>dbl)
+                                    }
+                                    InlineBinOp::Sub => {
+                                        dynasm!(ops ; sub r9d, imm ; jo =>dbl)
+                                    }
+                                    InlineBinOp::Mul => {
+                                        dynasm!(ops
                                         ; mov eax, r9d ; imul r9d, r9d, imm ; jo =>dbl
                                         ; test r9d, r9d ; jnz >mul_sign_ok
                                         ; or eax, imm ; js =>dbl
                                         ; mul_sign_ok:)
-                                }
-                                InlineBinOp::Rem => {
-                                    if imm == 0 {
-                                        dynasm!(ops ; jmp =>dbl);
-                                    } else {
-                                        dynasm!(ops ; mov r10d, imm
+                                    }
+                                    InlineBinOp::Rem => {
+                                        if imm == 0 {
+                                            dynasm!(ops ; jmp =>dbl);
+                                        } else {
+                                            dynasm!(ops ; mov r10d, imm
                                             ; cmp r10d, -1 ; jne >rem_ok
                                             ; cmp r9d, -2147483648 ; je =>dbl
                                             ; rem_ok:
@@ -7244,27 +7187,28 @@ mod x64 {
                                             ; test eax, eax ; jz >rem_sign_ok
                                             ; xor eax, r10d ; js =>dbl
                                             ; rem_sign_ok:);
+                                        }
                                     }
+                                    _ => unreachable!(),
                                 }
-                                _ => unreachable!(),
-                            }
-                            store_smi_result!(dest);
-                            dynasm!(ops ; jmp =>done ; =>dbl);
-                            load_num_loc!(l, xmm0);
-                            dynasm!(ops ; mov r10d, imm ; movsxd r10, r10d
+                                store_smi_result!(dest);
+                                dynasm!(ops ; jmp =>done ; =>dbl);
+                                load_num_loc!(l, xmm0);
+                                dynasm!(ops ; mov r10d, imm ; movsxd r10, r10d
                                 ; cvtsi2sd xmm1, r10);
-                            match op {
-                                InlineBinOp::Add => dynasm!(ops ; addsd xmm0, xmm1),
-                                InlineBinOp::Sub => dynasm!(ops ; subsd xmm0, xmm1),
-                                InlineBinOp::Mul => dynasm!(ops ; mulsd xmm0, xmm1),
-                                InlineBinOp::Rem => rem_xmm!(),
-                                _ => unreachable!(),
+                                match op {
+                                    InlineBinOp::Add => dynasm!(ops ; addsd xmm0, xmm1),
+                                    InlineBinOp::Sub => dynasm!(ops ; subsd xmm0, xmm1),
+                                    InlineBinOp::Mul => dynasm!(ops ; mulsd xmm0, xmm1),
+                                    InlineBinOp::Rem => rem_xmm!(),
+                                    _ => unreachable!(),
+                                }
+                                store_canonical!(dest);
+                                dynasm!(ops ; =>done);
+                                known_double.remove(&dest);
                             }
-                            store_canonical!(dest);
-                            dynasm!(ops ; =>done);
-                            known_double.remove(&dest);
                         }
-                    } }
+                    }
                 }
                 InlineInstr::Rel { op, dest, l, r } => {
                     let dbl = ops.new_dynamic_label();
@@ -7287,8 +7231,16 @@ mod x64 {
                         ; mov r10, QWORD bool_tag ; or rax, r10);
                     store_loc!(dest, rax);
                     dynasm!(ops ; jmp =>done ; =>dbl);
-                    if known_double.contains(&l) { load_known_double!(l, xmm0); } else { load_num_loc!(l, xmm0); }
-                    if known_double.contains(&r) { load_known_double!(r, xmm1); } else { load_num_loc!(r, xmm1); }
+                    if known_double.contains(&l) {
+                        load_known_double!(l, xmm0);
+                    } else {
+                        load_num_loc!(l, xmm0);
+                    }
+                    if known_double.contains(&r) {
+                        load_known_double!(r, xmm1);
+                    } else {
+                        load_num_loc!(r, xmm1);
+                    }
                     dynasm!(ops ; ucomisd xmm0, xmm1 ; jp =>false_store);
                     match op {
                         InlineRelOp::Lt => dynasm!(ops ; setb al),
@@ -7324,8 +7276,16 @@ mod x64 {
                         ; mov eax, BYTE 1 ; jmp =>store
                         ; eq_false: ; xor eax, eax ; jmp =>store
                         ; =>numeric);
-                    if known_double.contains(&l) { load_known_double!(l, xmm0); } else { load_num_loc!(l, xmm0); }
-                    if known_double.contains(&r) { load_known_double!(r, xmm1); } else { load_num_loc!(r, xmm1); }
+                    if known_double.contains(&l) {
+                        load_known_double!(l, xmm0);
+                    } else {
+                        load_num_loc!(l, xmm0);
+                    }
+                    if known_double.contains(&r) {
+                        load_known_double!(r, xmm1);
+                    } else {
+                        load_num_loc!(r, xmm1);
+                    }
                     dynasm!(ops ; ucomisd xmm0, xmm1 ; jp >eq_false2
                         ; sete al ; movzx eax, al ; jmp =>store
                         ; eq_false2: ; xor eax, eax
@@ -7445,14 +7405,10 @@ mod x64 {
                     // Operands loaded before dest store, so
                     // dest may alias object/key. R11/RCX/EDX
                     // preserved.
-                    let array_kind =
-                        crate::runtime::HeapItemKind::ArrayObject as i8;
-                    let dense_kind =
-                        crate::runtime::HeapItemKind::DenseArrayProperties as i8;
+                    let array_kind = crate::runtime::HeapItemKind::ArrayObject as i8;
+                    let dense_kind = crate::runtime::HeapItemKind::DenseArrayProperties as i8;
                     let empty_bits = Value::empty().as_raw_bits() as i64;
-                    if known_double.contains(&object)
-                        || known_double.contains(&key)
-                    {
+                    if known_double.contains(&object) || known_double.contains(&key) {
                         // Delayed-double bits can alias the SMI
                         // tag (key) -- miss to re-execute.
                         dynasm!(ops ; jmp =>miss);
@@ -7594,8 +7550,7 @@ mod x64 {
                     let len_off = crate::runtime::string_value::STRING_LEN_OFFSET as i32;
                     let string_kind = crate::runtime::HeapItemKind::StringValue as i8;
                     let array_kind = crate::runtime::HeapItemKind::ArrayObject as i8;
-                    let dense_kind =
-                        crate::runtime::HeapItemKind::DenseArrayProperties as i8;
+                    let dense_kind = crate::runtime::HeapItemKind::DenseArrayProperties as i8;
                     let array_path = ops.new_dynamic_label();
                     let done = ops.new_dynamic_label();
                     load_arg!(arg, rax);
@@ -7656,10 +7611,8 @@ mod x64 {
                         dynasm!(ops ; jmp =>miss);
                         continue;
                     }
-                    let helper =
-                        jit_bridge::jit_plan_builtin_call as *const () as i64;
-                    let state_slot =
-                        state_off.map(|off| off + spill + 80).unwrap_or(0);
+                    let helper = jit_bridge::jit_plan_builtin_call as *const () as i64;
+                    let state_slot = state_off.map(|off| off + spill + 80).unwrap_or(0);
                     // Operands in R10/R9/RAX before the helper
                     // frame; EDX still holds the segment budget.
                     load_loc!(receiver, r10);
@@ -7764,7 +7717,8 @@ mod x64 {
                         if !deferred_props.contains(&prop) {
                             deferred_props.push(prop);
                         }
-                        let snapshot = ((plan.num_spill - if recursive { 7 } else { 4 } + prop) * 8) as i32;
+                        let snapshot =
+                            ((plan.num_spill - if recursive { 7 } else { 4 } + prop) * 8) as i32;
                         dynasm!(ops ; mov QWORD [rsp+snapshot], rax);
                     } else {
                         dynasm!(ops
@@ -7783,8 +7737,8 @@ mod x64 {
                 }
                 InlineInstr::LoadScope { dest, index, depth } => {
                     let parent_off = crate::runtime::scope::SCOPE_PARENT_OFFSET as i32;
-                    let slot_off = crate::runtime::scope::SCOPE_SLOTS_DATA_OFFSET as i32
-                        + (index * 8) as i32;
+                    let slot_off =
+                        crate::runtime::scope::SCOPE_SLOTS_DATA_OFFSET as i32 + (index * 8) as i32;
                     dynasm!(ops ; mov rax, r11);
                     for _ in 0..depth {
                         dynasm!(ops ; mov rax, QWORD [rax+parent_off]);
@@ -7794,8 +7748,8 @@ mod x64 {
                 }
                 InlineInstr::LoadPrivateName { dest, index, depth, bits } => {
                     let parent_off = crate::runtime::scope::SCOPE_PARENT_OFFSET as i32;
-                    let slot_off = crate::runtime::scope::SCOPE_SLOTS_DATA_OFFSET as i32
-                        + (index * 8) as i32;
+                    let slot_off =
+                        crate::runtime::scope::SCOPE_SLOTS_DATA_OFFSET as i32 + (index * 8) as i32;
                     dynasm!(ops ; mov rax, r11);
                     for _ in 0..depth {
                         dynasm!(ops ; mov rax, QWORD [rax+parent_off]);
@@ -7807,8 +7761,8 @@ mod x64 {
                 }
                 InlineInstr::StoreScope { src, index, depth } => {
                     let parent_off = crate::runtime::scope::SCOPE_PARENT_OFFSET as i32;
-                    let slot_off = crate::runtime::scope::SCOPE_SLOTS_DATA_OFFSET as i32
-                        + (index * 8) as i32;
+                    let slot_off =
+                        crate::runtime::scope::SCOPE_SLOTS_DATA_OFFSET as i32 + (index * 8) as i32;
                     load_loc!(src, rax);
                     if known_double.contains(&src) {
                         // Escape: canonicalize delayed double in rax.
@@ -7850,7 +7804,8 @@ mod x64 {
                     // the plan can change the shape, so these
                     // stores cannot miss.
                     for &prop in &deferred_props.clone() {
-                        let snapshot = ((plan.num_spill - if recursive { 7 } else { 4 } + prop) * 8) as i32;
+                        let snapshot =
+                            ((plan.num_spill - if recursive { 7 } else { 4 } + prop) * 8) as i32;
                         dynasm!(ops
                             ; mov r10, QWORD [rsp+receiver_slot]
                             ; mov rax, QWORD [rsp+snapshot]
@@ -7949,11 +7904,7 @@ mod x64 {
                     } else {
                         function
                     };
-                    let target_entry = if target == 1 {
-                        entry_other
-                    } else {
-                        entry_self
-                    };
+                    let target_entry = if target == 1 { entry_other } else { entry_self };
                     let call_start = ops.new_dynamic_label();
                     let refill = ops.new_dynamic_label();
                     let empty_bits = Value::empty().as_raw_bits() as i64;
@@ -8057,10 +8008,8 @@ mod x64 {
                         ; add rsp, buf_size
                         ; jmp =>miss
                         ; =>refill);
-                    let refill_helper =
-                        jit_bridge::jit_recursive_refill as *const () as i64;
-                    let helper_remaining =
-                        jit_bridge::helper_remaining_offset();
+                    let refill_helper = jit_bridge::jit_recursive_refill as *const () as i64;
+                    let helper_remaining = jit_bridge::helper_remaining_offset();
                     dynasm!(ops
                         ; sub rsp, 64
                         ; mov QWORD [rsp+32], rcx
@@ -8238,8 +8187,18 @@ mod x64 {
         let frame = InlineAddr::Frame;
         match (plan.via, receiver) {
             (PlanVia::Call(_), Some(target)) => emit_inline_plan(
-                ops, plan, pc, patch_key, frame(dest), frame(target), Some(frame(argv)),
-                frame(argv - 8), successor, patch_sites, true, None,
+                ops,
+                plan,
+                pc,
+                patch_key,
+                frame(dest),
+                frame(target),
+                Some(frame(argv)),
+                frame(argv - 8),
+                successor,
+                patch_sites,
+                true,
+                None,
             ),
             (PlanVia::Apply { len, .. }, Some(target)) => {
                 // Copy the elements to the stack, where the plan reads them
@@ -8268,17 +8227,36 @@ mod x64 {
                         ; mov QWORD [rsp+index*8], rax);
                 }
                 emit_inline_plan(
-                    ops, plan, pc, patch_key, frame(dest), frame(target), Some(frame(argv)),
-                    InlineAddr::Stack(plan_spill_size(plan)), copied, patch_sites,
-                    true, None,
+                    ops,
+                    plan,
+                    pc,
+                    patch_key,
+                    frame(dest),
+                    frame(target),
+                    Some(frame(argv)),
+                    InlineAddr::Stack(plan_spill_size(plan)),
+                    copied,
+                    patch_sites,
+                    true,
+                    None,
                 );
                 dynasm!(ops
                     ; =>release ; add rsp, size ; jmp =>after
                     ; =>copied ; add rsp, size ; jmp =>successor);
             }
             _ => emit_inline_plan(
-                ops, plan, pc, patch_key, frame(dest), frame(function), receiver.map(frame),
-                frame(argv), successor, patch_sites, true, None,
+                ops,
+                plan,
+                pc,
+                patch_key,
+                frame(dest),
+                frame(function),
+                receiver.map(frame),
+                frame(argv),
+                successor,
+                patch_sites,
+                true,
+                None,
             ),
         }
         dynasm!(ops ; =>after);
@@ -8599,11 +8577,15 @@ mod x64 {
             FusionMethod::Filter => jit_bridge::jit_fusion_prepare_filter as *const () as i64,
             FusionMethod::ForEach => jit_bridge::jit_fusion_prepare_for_each as *const () as i64,
             FusionMethod::Reduce => jit_bridge::jit_fusion_prepare_reduce as *const () as i64,
-            FusionMethod::ReduceRight => jit_bridge::jit_fusion_prepare_reduce_right as *const () as i64,
+            FusionMethod::ReduceRight => {
+                jit_bridge::jit_fusion_prepare_reduce_right as *const () as i64
+            }
             FusionMethod::Some => jit_bridge::jit_fusion_prepare_some as *const () as i64,
             FusionMethod::Every => jit_bridge::jit_fusion_prepare_every as *const () as i64,
             FusionMethod::Find => jit_bridge::jit_fusion_prepare_find as *const () as i64,
-            FusionMethod::FindIndex => jit_bridge::jit_fusion_prepare_find_index as *const () as i64,
+            FusionMethod::FindIndex => {
+                jit_bridge::jit_fusion_prepare_find_index as *const () as i64
+            }
             FusionMethod::Sort => jit_bridge::jit_fusion_sort as *const () as i64,
             FusionMethod::MapForEach | FusionMethod::SetForEach => {
                 jit_bridge::jit_fusion_map_set_for_each as *const () as i64
@@ -8780,7 +8762,10 @@ mod x64 {
                     ; =>falsy
                     ; jmp =>next);
             }
-            FusionMethod::ForEach | FusionMethod::Sort | FusionMethod::MapForEach | FusionMethod::SetForEach => {
+            FusionMethod::ForEach
+            | FusionMethod::Sort
+            | FusionMethod::MapForEach
+            | FusionMethod::SetForEach => {
                 dynasm!(ops ; jmp =>next);
             }
             FusionMethod::Reduce | FusionMethod::ReduceRight => {
@@ -8828,10 +8813,17 @@ mod x64 {
         // Exhaustion result in RAX, then finish.
         dynasm!(ops ; =>done);
         match method {
-            FusionMethod::Map | FusionMethod::Filter | FusionMethod::Reduce | FusionMethod::ReduceRight => {
+            FusionMethod::Map
+            | FusionMethod::Filter
+            | FusionMethod::Reduce
+            | FusionMethod::ReduceRight => {
                 dynasm!(ops ; mov rax, QWORD [rsp+32]);
             }
-            FusionMethod::ForEach | FusionMethod::Find | FusionMethod::Sort | FusionMethod::MapForEach | FusionMethod::SetForEach => {
+            FusionMethod::ForEach
+            | FusionMethod::Find
+            | FusionMethod::Sort
+            | FusionMethod::MapForEach
+            | FusionMethod::SetForEach => {
                 dynasm!(ops ; mov rax, QWORD undefined_bits);
             }
             FusionMethod::Some => {
@@ -8859,7 +8851,9 @@ mod x64 {
             FusionMethod::Filter => jit_bridge::jit_fusion_resume_filter as *const () as i64,
             FusionMethod::ForEach => jit_bridge::jit_fusion_resume_for_each as *const () as i64,
             FusionMethod::Reduce => jit_bridge::jit_fusion_resume_reduce as *const () as i64,
-            FusionMethod::ReduceRight => jit_bridge::jit_fusion_resume_reduce_right as *const () as i64,
+            FusionMethod::ReduceRight => {
+                jit_bridge::jit_fusion_resume_reduce_right as *const () as i64
+            }
             FusionMethod::Some => jit_bridge::jit_fusion_resume_some as *const () as i64,
             FusionMethod::Every => jit_bridge::jit_fusion_resume_every as *const () as i64,
             FusionMethod::Find => jit_bridge::jit_fusion_resume_find as *const () as i64,
@@ -9017,8 +9011,7 @@ mod x64 {
         let closure_scope_off = CLOSURE_SCOPE_OFFSET as i32;
         let const_off = FUNCTION_CONSTANT_TABLE_OFFSET as i32;
         let caches_off = FUNCTION_CACHES_OFFSET as i32;
-        let return_pc_disp =
-            (BytecodeFunction::BYTECODE_DATA_OFFSET + successor_pc) as i32;
+        let return_pc_disp = (BytecodeFunction::BYTECODE_DATA_OFFSET + successor_pc) as i32;
         let undefined_bits = Value::undefined().as_raw_bits() as i64;
         let null_bits = Value::null().as_raw_bits() as i64;
         let way1 = ops.new_dynamic_label();
@@ -9049,8 +9042,7 @@ mod x64 {
         // Receiver into R11. A construct receiver is allocated
         // after the stack check below; here only its guards run.
         if let Some(new_target_off) = construct_new_target_off {
-            let named_field =
-                crate::runtime::object_value::OBJECT_NAMED_PROPERTIES_OFFSET as i32;
+            let named_field = crate::runtime::object_value::OBJECT_NAMED_PROPERTIES_OFFSET as i32;
             let cx_off = jit_bridge::cx_offset();
             let gc_epoch_off = jit_bridge::gc_epoch_offset();
             let alloc_epoch_off = jit_bridge::alloc_epoch_offset();
@@ -9076,14 +9068,14 @@ mod x64 {
                 ; cmp QWORD [r12+alloc_epoch_off], rax ; jne =>miss);
         } else {
             match receiver_off {
-            None => {
-                dynasm!(ops ; mov r11, QWORD [r9+24]);
-            }
-            Some(receiver_off) => {
-                let receiver_ok = ops.new_dynamic_label();
-                let receiver_global = ops.new_dynamic_label();
-                let receiver_nullish = ops.new_dynamic_label();
-                dynasm!(ops
+                None => {
+                    dynasm!(ops ; mov r11, QWORD [r9+24]);
+                }
+                Some(receiver_off) => {
+                    let receiver_ok = ops.new_dynamic_label();
+                    let receiver_global = ops.new_dynamic_label();
+                    let receiver_nullish = ops.new_dynamic_label();
+                    dynasm!(ops
                     ; mov r11, QWORD [rcx+receiver_off]
                     ; mov rax, QWORD [r9+48]
                     ; shr rax, BYTE 58
@@ -9102,7 +9094,7 @@ mod x64 {
                     ; =>receiver_global
                     ; mov r11, QWORD [r9+24]
                     ; =>receiver_ok);
-            }
+                }
             }
         }
         // Frame size and stack-overflow check. R10 = new frame
@@ -9137,14 +9129,10 @@ mod x64 {
             let limit_off = jit_bridge::alloc_limit_offset();
             let named_off = jit_bridge::alloc_default_named_offset();
             let array_off = jit_bridge::alloc_default_array_offset();
-            let named_field =
-                crate::runtime::object_value::OBJECT_NAMED_PROPERTIES_OFFSET as i32;
-            let array_field =
-                crate::runtime::object_value::OBJECT_ARRAY_PROPERTIES_OFFSET as i32;
-            let hash_field =
-                crate::runtime::object_value::OBJECT_HASH_CODE_OFFSET as i32;
-            let inline_base =
-                crate::runtime::object_value::OBJECT_INLINE_PROPERTIES_OFFSET as i32;
+            let named_field = crate::runtime::object_value::OBJECT_NAMED_PROPERTIES_OFFSET as i32;
+            let array_field = crate::runtime::object_value::OBJECT_ARRAY_PROPERTIES_OFFSET as i32;
+            let hash_field = crate::runtime::object_value::OBJECT_HASH_CODE_OFFSET as i32;
+            let inline_base = crate::runtime::object_value::OBJECT_INLINE_PROPERTIES_OFFSET as i32;
             let slots_done = ops.new_dynamic_label();
             let slots_loop = ops.new_dynamic_label();
             dynasm!(ops
@@ -9558,8 +9546,7 @@ mod x64 {
                                 instructions
                                     .binary_search_by_key(&target, |(_, p, _)| *p)
                                     .is_ok()
-                            })
-                        {
+                            }) {
                             Prefix::Linkable
                         } else {
                             Prefix::Reject
@@ -9618,48 +9605,48 @@ mod x64 {
         // A function-entry body can be entered by a chain call,
         // which relies on the pinned registers (RBX/R12/R13) and
         // the chained-return sequence; it is never a leaf body.
-        let nonleaf =
-            direct_gc || has_helper || collect_stats || direct_link || function_entry;
+        let nonleaf = direct_gc || has_helper || collect_stats || direct_link || function_entry;
         // Persistent cache: helper identity is the position in this
         // list, constructed identically on store and load.
         // Helper identities are indices into this list on both
         // store and load; build it only on cache paths.
-        let helper_identities = || -> [i64; 31] { [
-            read_helper as *const () as i64,
-            index_helper as *const () as i64,
-            scope_helper as *const () as i64,
-            store_scope_helper as *const () as i64,
-            numeric_helper as *const () as i64,
-            constant_helper as *const () as i64,
-            global_helper as *const () as i64,
-            compare_helper as *const () as i64,
-            strict_compare_helper as *const () as i64,
-            gc_helper as *const () as i64,
-            property_helper as *const () as i64,
-            effectful_helper as *const () as i64,
-            combined_helper as *const () as i64,
-            call_helper as *const () as i64,
-            jit_bridge::jit_get_named_property_mega as *const () as i64,
-            jit_bridge::jit_set_named_property_mega as *const () as i64,
-            jit_log_not as *const () as i64,
-            jit_truthiness as *const () as i64,
-            jit_number_binary as *const () as i64,
-            jit_bridge::jit_direct_link as *const () as i64,
-            jit_bridge::jit_effectful_bytecode as *const () as i64,
-            jit_bridge::jit_set_element as *const () as i64,
-            jit_bridge::jit_map_set_call as *const () as i64,
-            jit_bridge::jit_string_literal_call as *const () as i64,
-            jit_bridge::jit_split_join_call as *const () as i64,
-            jit_bridge::jit_regexp_call as *const () as i64,
-            jit_bridge::jit_number_call as *const () as i64,
-            jit_bridge::jit_to_string_fast as *const () as i64,
-            jit_bridge::jit_string_add as *const () as i64,
-            jit_bridge::jit_string_add_chain as *const () as i64,
-            jit_bridge::jit_alloc_bytecode as *const () as i64,
-        ] };
+        let helper_identities = || -> [i64; 31] {
+            [
+                read_helper as *const () as i64,
+                index_helper as *const () as i64,
+                scope_helper as *const () as i64,
+                store_scope_helper as *const () as i64,
+                numeric_helper as *const () as i64,
+                constant_helper as *const () as i64,
+                global_helper as *const () as i64,
+                compare_helper as *const () as i64,
+                strict_compare_helper as *const () as i64,
+                gc_helper as *const () as i64,
+                property_helper as *const () as i64,
+                effectful_helper as *const () as i64,
+                combined_helper as *const () as i64,
+                call_helper as *const () as i64,
+                jit_bridge::jit_get_named_property_mega as *const () as i64,
+                jit_bridge::jit_set_named_property_mega as *const () as i64,
+                jit_log_not as *const () as i64,
+                jit_truthiness as *const () as i64,
+                jit_number_binary as *const () as i64,
+                jit_bridge::jit_direct_link as *const () as i64,
+                jit_bridge::jit_effectful_bytecode as *const () as i64,
+                jit_bridge::jit_set_element as *const () as i64,
+                jit_bridge::jit_map_set_call as *const () as i64,
+                jit_bridge::jit_string_literal_call as *const () as i64,
+                jit_bridge::jit_split_join_call as *const () as i64,
+                jit_bridge::jit_regexp_call as *const () as i64,
+                jit_bridge::jit_number_call as *const () as i64,
+                jit_bridge::jit_to_string_fast as *const () as i64,
+                jit_bridge::jit_string_add as *const () as i64,
+                jit_bridge::jit_string_add_chain as *const () as i64,
+                jit_bridge::jit_alloc_bytecode as *const () as i64,
+            ]
+        };
         let regcache_enabled = {
-            static ENABLED: std::sync::OnceLock<bool> =
-                std::sync::OnceLock::new();
+            static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             *ENABLED.get_or_init(|| {
                 std::env::var("BRIMSTONE_JIT_REGCACHE")
                     .map(|value| value != "0")
@@ -9713,7 +9700,11 @@ mod x64 {
             if relocatable {
                 return publish_with_frame(
                     cached.code,
-                    if nonleaf { Prologue::Pinned } else { Prologue::Leaf },
+                    if nonleaf {
+                        Prologue::Pinned
+                    } else {
+                        Prologue::Leaf
+                    },
                     id,
                     entry,
                 )
@@ -9810,8 +9801,17 @@ mod x64 {
         // is entered with RCX/EDX in contract state, exactly as the inline
         // stubs were, and exits through the one shared exit sequence.
         enum ColdBlock {
-            Packed { label: dynasmrt::DynamicLabel, kind: u64, pc: usize, refund: i32 },
-            Budget { label: dynasmrt::DynamicLabel, pc: usize, refund: i32 },
+            Packed {
+                label: dynasmrt::DynamicLabel,
+                kind: u64,
+                pc: usize,
+                refund: i32,
+            },
+            Budget {
+                label: dynasmrt::DynamicLabel,
+                pc: usize,
+                refund: i32,
+            },
             Numeric {
                 label: dynasmrt::DynamicLabel,
                 fallback: dynasmrt::DynamicLabel,
@@ -9979,10 +9979,7 @@ mod x64 {
                 let run_len = (end - index) as i32;
                 if run_len > 1 {
                     for (pos, slot) in budget_plan[index..end].iter_mut().enumerate() {
-                        *slot = (
-                            if pos == 0 { run_len } else { 0 },
-                            run_len - 1 - pos as i32,
-                        );
+                        *slot = (if pos == 0 { run_len } else { 0 }, run_len - 1 - pos as i32);
                     }
                 }
                 index = end;
@@ -9995,8 +9992,7 @@ mod x64 {
         // remains as the entry for the numeric slow path. The
         // branch's budget charge moves to the relational (refund
         // adjusted) so accounting stays exact on the fast path.
-        let mut fused_branch: std::collections::HashMap<usize, (usize, bool)> =
-            Default::default();
+        let mut fused_branch: std::collections::HashMap<usize, (usize, bool)> = Default::default();
         if !collect_stats {
             for index in 0..instructions.len().saturating_sub(2) {
                 let (instr, _, route) = instructions[index];
@@ -10019,10 +10015,7 @@ mod x64 {
                 if !labels.contains_key(&target_pc) {
                     continue;
                 }
-                fused_branch.insert(
-                    index,
-                    (target_pc, branch.opcode() == OpCode::JumpTrue),
-                );
+                fused_branch.insert(index, (target_pc, branch.opcode() == OpCode::JumpTrue));
                 budget_plan[index].0 += 1;
                 budget_plan[index].1 += 1;
                 budget_plan[index + 1].0 = 0;
@@ -10071,8 +10064,8 @@ mod x64 {
                     {
                         break;
                     }
-                    let reads_dest = (1..next.num_operands())
-                        .any(|op| next.get_raw_operand_signed(op) == dest);
+                    let reads_dest =
+                        (1..next.num_operands()).any(|op| next.get_raw_operand_signed(op) == dest);
                     if reads_dest {
                         break;
                     }
@@ -10124,29 +10117,24 @@ mod x64 {
         };
         let is_double_constant = |instr: &dyn Instruction| -> bool {
             instr.opcode() == OpCode::LoadConstant
-                && function
-                    .constant_table_ptr()
-                    .is_some_and(|table| {
-                        table
-                            .get_constant(instr.get_raw_operand_unsigned(1))
-                            .is_double()
-                    })
+                && function.constant_table_ptr().is_some_and(|table| {
+                    table
+                        .get_constant(instr.get_raw_operand_unsigned(1))
+                        .is_double()
+                })
         };
         let is_smi_constant = |instr: &dyn Instruction| -> bool {
             instr.opcode() == OpCode::LoadConstant
-                && function
-                    .constant_table_ptr()
-                    .is_some_and(|table| {
-                        table
-                            .get_constant(instr.get_raw_operand_unsigned(1))
-                            .is_smi()
-                    })
+                && function.constant_table_ptr().is_some_and(|table| {
+                    table
+                        .get_constant(instr.get_raw_operand_unsigned(1))
+                        .is_smi()
+                })
         };
         let is_length_name = |instr: &dyn Instruction| -> bool {
             instr.opcode() == OpCode::GetNamedProperty
                 && function.constant_table_ptr().is_some_and(|table| {
-                    let name =
-                        table.get_constant(instr.get_raw_operand_unsigned(2));
+                    let name = table.get_constant(instr.get_raw_operand_unsigned(2));
                     name.is_string()
                         && name
                             .as_string()
@@ -10248,9 +10236,7 @@ mod x64 {
                 if head_pc >= jump_pc {
                     continue;
                 }
-                let Ok(head) =
-                    instructions.binary_search_by_key(&head_pc, |(_, p, _)| *p)
-                else {
+                let Ok(head) = instructions.binary_search_by_key(&head_pc, |(_, p, _)| *p) else {
                     continue;
                 };
                 let body = &instructions[head..=backedge];
@@ -10261,9 +10247,7 @@ mod x64 {
                 // OSR entries, and jumps from outside may only
                 // reach the head guard.
                 if (head + 1..=backedge).contains(&entry_index)
-                    || osr_entries
-                        .iter()
-                        .any(|pc| *pc > head_pc && *pc <= jump_pc)
+                    || osr_entries.iter().any(|pc| *pc > head_pc && *pc <= jump_pc)
                 {
                     continue;
                 }
@@ -10303,10 +10287,7 @@ mod x64 {
                         | Route::CheckEmpty => true,
                         Route::NumberBinary => matches!(
                             instr.opcode(),
-                            OpCode::Div
-                                | OpCode::DivImm
-                                | OpCode::Rem
-                                | OpCode::RemImm
+                            OpCode::Div | OpCode::DivImm | OpCode::Rem | OpCode::RemImm
                         ),
                         Route::SlotAccess => match instr.opcode() {
                             OpCode::LoadConstant => true,
@@ -10338,9 +10319,7 @@ mod x64 {
                 // object slot; a lone site keeps the generic path
                 // and disqualifies the loop (its inline helper
                 // resume would bypass the reload stub).
-                let dense_object = if length_sites.is_empty()
-                    && elem_sites.is_empty()
-                {
+                let dense_object = if length_sites.is_empty() && elem_sites.is_empty() {
                     None
                 } else if dense_loops
                     && !length_sites.is_empty()
@@ -10372,12 +10351,9 @@ mod x64 {
                 };
                 // Slots produced by integer-domain operations, for
                 // SMI-vs-double preference evidence.
-                let mut integer_produced: std::collections::HashSet<i32> =
-                    Default::default();
-                let mut imm_slots: std::collections::HashSet<i32> =
-                    Default::default();
-                let mut const_double_slots: std::collections::HashSet<i32> =
-                    Default::default();
+                let mut integer_produced: std::collections::HashSet<i32> = Default::default();
+                let mut imm_slots: std::collections::HashSet<i32> = Default::default();
+                let mut const_double_slots: std::collections::HashSet<i32> = Default::default();
                 for (instr, _, route) in body {
                     let Some(dest) = slot_of(*instr, 0) else {
                         continue;
@@ -10387,10 +10363,7 @@ mod x64 {
                             integer_produced.insert(dest);
                         }
                         Route::NumberBinary
-                            if matches!(
-                                instr.opcode(),
-                                OpCode::Rem | OpCode::RemImm
-                            ) =>
+                            if matches!(instr.opcode(), OpCode::Rem | OpCode::RemImm) =>
                         {
                             integer_produced.insert(dest);
                         }
@@ -10415,19 +10388,13 @@ mod x64 {
                 // not an immediate slot.
                 for (instr, _, route) in body {
                     if *route != Route::Immediate
-                        && !matches!(
-                            route,
-                            Route::Branch
-                                | Route::Jump
-                                | Route::CheckEmpty
-                        )
+                        && !matches!(route, Route::Branch | Route::Jump | Route::CheckEmpty)
                         && let Some(dest) = slot_of(*instr, 0)
                     {
                         imm_slots.remove(&dest);
                     }
                 }
-                let mut infos: std::collections::HashMap<i32, SlotInfo> =
-                    Default::default();
+                let mut infos: std::collections::HashMap<i32, SlotInfo> = Default::default();
                 for (instr, _, route) in body {
                     // (slot, is_numeric, is_object) reads.
                     let mut reads: Vec<(i32, bool, bool)> = Vec::new();
@@ -10438,31 +10405,20 @@ mod x64 {
                     };
                     match route {
                         Route::Mov => push_read(1, false, false),
-                        Route::BitNot | Route::LogNot | Route::IncDec => {
-                            push_read(0, true, false)
-                        }
-                        Route::AddSub
-                        | Route::Mul
-                        | Route::Bitwise
-                        | Route::NumberBinary => {
+                        Route::BitNot | Route::LogNot | Route::IncDec => push_read(0, true, false),
+                        Route::AddSub | Route::Mul | Route::Bitwise | Route::NumberBinary => {
                             push_read(1, true, false);
                             if !imm_form(*instr) {
                                 push_read(2, true, false);
                             }
                         }
-                        Route::Relational
-                        | Route::Compare
-                        | Route::StrictCompare => {
+                        Route::Relational | Route::Compare | Route::StrictCompare => {
                             push_read(1, true, false);
                             push_read(2, true, false);
                         }
-                        Route::Branch | Route::CheckEmpty => {
-                            push_read(0, false, false)
-                        }
+                        Route::Branch | Route::CheckEmpty => push_read(0, false, false),
                         Route::SlotAccess => match instr.opcode() {
-                            OpCode::GetNamedProperty => {
-                                push_read(1, false, true)
-                            }
+                            OpCode::GetNamedProperty => push_read(1, false, true),
                             OpCode::GetProperty => {
                                 push_read(1, false, true);
                                 push_read(2, true, false);
@@ -10472,9 +10428,7 @@ mod x64 {
                         _ => {}
                     }
                     let dest = match route {
-                        Route::Branch
-                        | Route::Jump
-                        | Route::CheckEmpty => None,
+                        Route::Branch | Route::Jump | Route::CheckEmpty => None,
                         _ => slot_of(*instr, 0),
                     };
                     for (slot, numeric, object) in &reads {
@@ -10490,16 +10444,9 @@ mod x64 {
                         if *object {
                             info.object_reads += 1;
                         }
-                        if matches!(
-                            route,
-                            Route::Bitwise
-                                | Route::StrictCompare
-                                | Route::Compare
-                        ) || (*route == Route::NumberBinary
-                            && matches!(
-                                instr.opcode(),
-                                OpCode::Rem | OpCode::RemImm
-                            ))
+                        if matches!(route, Route::Bitwise | Route::StrictCompare | Route::Compare)
+                            || (*route == Route::NumberBinary
+                                && matches!(instr.opcode(), OpCode::Rem | OpCode::RemImm))
                         {
                             info.integer_evidence = true;
                         }
@@ -10534,9 +10481,7 @@ mod x64 {
                                     info.has_numeric_write = true;
                                     info.smi_bad = true;
                                 }
-                                OpCode::RemImm
-                                    if instr.get_raw_operand_signed(2) != 0 =>
-                                {
+                                OpCode::RemImm if instr.get_raw_operand_signed(2) != 0 => {
                                     info.double_bad = true;
                                     info.integer_evidence = true;
                                 }
@@ -10550,8 +10495,7 @@ mod x64 {
                                 info.integer_evidence = true;
                                 if matches!(
                                     instr.opcode(),
-                                    OpCode::ShiftRightLogical
-                                        | OpCode::ShiftRightLogicalImm
+                                    OpCode::ShiftRightLogical | OpCode::ShiftRightLogicalImm
                                 ) {
                                     info.smi_bad = true;
                                 }
@@ -10572,14 +10516,10 @@ mod x64 {
                                 }
                             }
                             Route::SlotAccess => match instr.opcode() {
-                                OpCode::LoadConstant
-                                    if is_double_constant(*instr) =>
-                                {
+                                OpCode::LoadConstant if is_double_constant(*instr) => {
                                     info.smi_bad = true;
                                 }
-                                OpCode::LoadConstant
-                                    if is_smi_constant(*instr) =>
-                                {
+                                OpCode::LoadConstant if is_smi_constant(*instr) => {
                                     info.double_bad = true;
                                 }
                                 OpCode::GetNamedProperty => {
@@ -10612,11 +10552,10 @@ mod x64 {
                     .iter()
                     .map(|(slot, info)| (*slot, !info.smi_bad))
                     .collect();
-                let mut double_ok: std::collections::HashMap<i32, bool> =
-                    infos
-                        .iter()
-                        .map(|(slot, info)| (*slot, !info.double_bad))
-                        .collect();
+                let mut double_ok: std::collections::HashMap<i32, bool> = infos
+                    .iter()
+                    .map(|(slot, info)| (*slot, !info.double_bad))
+                    .collect();
                 loop {
                     let mut changed = false;
                     for (slot, info) in &infos {
@@ -10631,10 +10570,7 @@ mod x64 {
                         }
                         if double_ok[slot]
                             && !info.mov_sources.iter().all(|source| {
-                                double_ok
-                                    .get(source)
-                                    .copied()
-                                    .unwrap_or(false)
+                                double_ok.get(source).copied().unwrap_or(false)
                                     || const_double_slots.contains(source)
                             })
                         {
@@ -10669,18 +10605,15 @@ mod x64 {
                 // restore candidates after helper routes.
                 let candidate_set: std::collections::HashSet<i32> =
                     double_candidates.iter().copied().collect();
-                let mut sim: Vec<std::collections::HashSet<i32>> =
-                    Vec::with_capacity(body.len());
+                let mut sim: Vec<std::collections::HashSet<i32>> = Vec::with_capacity(body.len());
                 let mut sim_known = candidate_set.clone();
                 // Slots holding a number (double path taken by the
                 // producer; the slot may hold a canonical SMI after
                 // a cold resume, so consumers classify) and slots
                 // holding a known double constant, mirroring the
                 // emission number_known / const_double_known facts.
-                let mut sim_number: std::collections::HashSet<i32> =
-                    Default::default();
-                let mut sim_const: std::collections::HashSet<i32> =
-                    Default::default();
+                let mut sim_number: std::collections::HashSet<i32> = Default::default();
+                let mut sim_const: std::collections::HashSet<i32> = Default::default();
                 for (instr, pc, route) in body.iter() {
                     if jump_targets.contains(pc) {
                         sim_known = candidate_set.clone();
@@ -10695,27 +10628,18 @@ mod x64 {
                     sim.push(snapshot.clone());
                     let dest = slot_of(*instr, 0);
                     if route.uses_helper()
-                        && !matches!(
-                            instr.opcode(),
-                            OpCode::LoadConstant | OpCode::LoadFromScope
-                        )
+                        && !matches!(instr.opcode(), OpCode::LoadConstant | OpCode::LoadFromScope)
                     {
                         // AddSub/Mul/Div with a known-number operand
                         // take the double path; their dest is a
                         // known number for the next instruction.
-                        let numeric_double = matches!(
-                            route,
-                            Route::AddSub | Route::Mul
-                        ) || (*route == Route::NumberBinary
-                            && matches!(
-                                instr.opcode(),
-                                OpCode::Div | OpCode::DivImm
-                            ));
+                        let numeric_double = matches!(route, Route::AddSub | Route::Mul)
+                            || (*route == Route::NumberBinary
+                                && matches!(instr.opcode(), OpCode::Div | OpCode::DivImm));
                         let operand_known = [1, 2].iter().any(|&op| {
                             !(op == 2 && imm_form(*instr))
-                                && slot_of(*instr, op).is_some_and(
-                                    |operand| snapshot.contains(&operand),
-                                )
+                                && slot_of(*instr, op)
+                                    .is_some_and(|operand| snapshot.contains(&operand))
                         });
                         sim_known = candidate_set.clone();
                         sim_number.clear();
@@ -10729,20 +10653,16 @@ mod x64 {
                     } else if let Some(dest) = dest {
                         let produces = is_double_constant(*instr)
                             || (*route == Route::Mov
-                                && slot_of(*instr, 1).is_some_and(|source| {
-                                    sim_known.contains(&source)
-                                }))
-                            || (matches!(route, Route::IncDec)
-                                && sim_known.contains(&dest));
+                                && slot_of(*instr, 1)
+                                    .is_some_and(|source| sim_known.contains(&source)))
+                            || (matches!(route, Route::IncDec) && sim_known.contains(&dest));
                         if produces {
                             sim_known.insert(dest);
                         } else {
                             sim_known.remove(&dest);
                         }
                         let number_produces = *route == Route::Mov
-                            && slot_of(*instr, 1).is_some_and(|source| {
-                                snapshot.contains(&source)
-                            });
+                            && slot_of(*instr, 1).is_some_and(|source| snapshot.contains(&source));
                         if number_produces {
                             sim_number.insert(dest);
                         } else {
@@ -10765,25 +10685,17 @@ mod x64 {
                             return true;
                         }
                         match route {
-                            Route::AddSub | Route::Mul => {
-                                [1, 2].iter().any(|&op| {
-                                    !(op == 2 && imm_form(*instr))
-                                        && slot_of(*instr, op).is_some_and(
-                                            |operand| {
-                                                sim[offset].contains(&operand)
-                                            },
-                                        )
-                                })
-                            }
+                            Route::AddSub | Route::Mul => [1, 2].iter().any(|&op| {
+                                !(op == 2 && imm_form(*instr))
+                                    && slot_of(*instr, op)
+                                        .is_some_and(|operand| sim[offset].contains(&operand))
+                            }),
                             Route::NumberBinary => {
-                                slot_of(*instr, 1).is_some_and(|operand| {
-                                    sim[offset].contains(&operand)
-                                }) || (!imm_form(*instr)
-                                    && slot_of(*instr, 2).is_some_and(
-                                        |operand| {
-                                            sim[offset].contains(&operand)
-                                        },
-                                    ))
+                                slot_of(*instr, 1)
+                                    .is_some_and(|operand| sim[offset].contains(&operand))
+                                    || (!imm_form(*instr)
+                                        && slot_of(*instr, 2)
+                                            .is_some_and(|operand| sim[offset].contains(&operand)))
                             }
                             _ => true,
                         }
@@ -10810,47 +10722,34 @@ mod x64 {
                 let mut smi_candidates: Vec<i32> = infos
                     .iter()
                     .filter(|(slot, info)| {
-                        (carried(info)
-                            || (info.writes == 0 && info.numeric_reads > 0))
+                        (carried(info) || (info.writes == 0 && info.numeric_reads > 0))
                             && info.reads > 0
                             && info.object_reads == 0
                             && smi_ok[slot]
                             && Some(**slot) != dense_object
-                            && (!double_set.contains(slot)
-                                || info.integer_evidence)
-                            && body.iter().enumerate().all(
-                                |(offset, (instr, _, route))| {
-                                    slot_of(*instr, 0) != Some(**slot)
-                                        || !matches!(
-                                            route,
-                                            Route::AddSub | Route::Mul
-                                        )
-                                        || [1, 2].iter().all(|&op| {
-                                            (op == 2 && imm_form(*instr))
-                                                || slot_of(*instr, op)
-                                                    .is_none_or(|operand| {
-                                                        operand == **slot
-                                                            || !sim[offset]
-                                                            .contains(&operand)
-                                                    })
-                                        })
-                                },
-                            )
+                            && (!double_set.contains(slot) || info.integer_evidence)
+                            && body.iter().enumerate().all(|(offset, (instr, _, route))| {
+                                slot_of(*instr, 0) != Some(**slot)
+                                    || !matches!(route, Route::AddSub | Route::Mul)
+                                    || [1, 2].iter().all(|&op| {
+                                        (op == 2 && imm_form(*instr))
+                                            || slot_of(*instr, op).is_none_or(|operand| {
+                                                operand == **slot || !sim[offset].contains(&operand)
+                                            })
+                                    })
+                            })
                     })
                     .map(|(slot, _)| *slot)
                     .collect();
                 // SMI-preferred slots leave the double set.
-                double_candidates
-                    .retain(|slot| !smi_candidates.contains(slot));
+                double_candidates.retain(|slot| !smi_candidates.contains(slot));
                 let score = |slot: &i32| {
                     let info = &infos[slot];
                     info.reads * 2 + info.writes
                 };
-                smi_candidates
-                    .sort_by_key(|slot| (std::cmp::Reverse(score(slot)), *slot));
+                smi_candidates.sort_by_key(|slot| (std::cmp::Reverse(score(slot)), *slot));
                 let mut double_sorted = double_candidates.clone();
-                double_sorted
-                    .sort_by_key(|slot| (std::cmp::Reverse(score(slot)), *slot));
+                double_sorted.sort_by_key(|slot| (std::cmp::Reverse(score(slot)), *slot));
                 let mut pointer_candidates: Vec<i32> = infos
                     .iter()
                     .filter(|(slot, info)| {
@@ -10859,20 +10758,13 @@ mod x64 {
                             && !smi_candidates.contains(slot)
                             && Some(**slot) != dense_object
                             && body.iter().any(|(instr, _, route)| {
-                                matches!(
-                                    route,
-                                    Route::StrictCompare
-                                        | Route::Compare
-                                        | Route::Mov
-                                ) && [1, 2].iter().any(|&op| {
-                                    slot_of(*instr, op) == Some(**slot)
-                                })
+                                matches!(route, Route::StrictCompare | Route::Compare | Route::Mov)
+                                    && [1, 2].iter().any(|&op| slot_of(*instr, op) == Some(**slot))
                             })
                     })
                     .map(|(slot, _)| *slot)
                     .collect();
-                pointer_candidates
-                    .sort_by_key(|slot| (std::cmp::Reverse(score(slot)), *slot));
+                pointer_candidates.sort_by_key(|slot| (std::cmp::Reverse(score(slot)), *slot));
                 // Register assignment: dense hoist first (its sites
                 // cannot fall back to generic emission inside the
                 // body), then SMI, then pointer; doubles take
@@ -10888,14 +10780,8 @@ mod x64 {
                     object,
                     elem: pool.remove(0),
                     len: pool.remove(0),
-                    length_sites: length_sites
-                        .iter()
-                        .map(|(index, _)| *index)
-                        .collect(),
-                    elem_sites: elem_sites
-                        .iter()
-                        .map(|(index, _)| *index)
-                        .collect(),
+                    length_sites: length_sites.iter().map(|(index, _)| *index).collect(),
+                    elem_sites: elem_sites.iter().map(|(index, _)| *index).collect(),
                 });
                 let mut smi: Vec<(i32, CacheReg)> = Vec::new();
                 for slot in &smi_candidates {
@@ -10918,19 +10804,12 @@ mod x64 {
                     .map(|(index, slot)| (*slot, 3 + index as u8))
                     .collect();
                 let benefit: u32 = smi.iter().map(|(slot, _)| score(slot)).sum::<u32>()
-                    + pointer
-                        .iter()
-                        .map(|(slot, _)| score(slot))
-                        .sum::<u32>()
+                    + pointer.iter().map(|(slot, _)| score(slot)).sum::<u32>()
                     + double.iter().map(|(slot, _)| score(slot)).sum::<u32>()
                     + dense.as_ref().map_or(0, |dense| {
-                        (dense.length_sites.len() + dense.elem_sites.len())
-                            as u32
-                            * 4
+                        (dense.length_sites.len() + dense.elem_sites.len()) as u32 * 4
                     });
-                if benefit < 3
-                    || (smi.is_empty() && double.is_empty() && dense.is_none())
-                {
+                if benefit < 3 || (smi.is_empty() && double.is_empty() && dense.is_none()) {
                     continue;
                 }
                 loop_cache = Some(LoopCache {
@@ -10955,8 +10834,7 @@ mod x64 {
         // stale; keep those writes.
         if let Some(cache) = &loop_cache {
             dead_writes.retain(|index| {
-                slot_of(instructions[*index].0, 0)
-                    .is_none_or(|slot| !cache.is_cached(slot))
+                slot_of(instructions[*index].0, 0).is_none_or(|slot| !cache.is_cached(slot))
             });
         }
         // Fused compare-branch backedges skip the loop head, so
@@ -10979,12 +10857,7 @@ mod x64 {
         let mut double_loop: Option<(usize, usize, usize, Vec<i32>)> =
             loop_cache.as_ref().and_then(|cache| {
                 (!cache.double_candidates.is_empty()).then(|| {
-                    (
-                        cache.head,
-                        cache.backedge,
-                        cache.head_pc,
-                        cache.double_candidates.clone(),
-                    )
+                    (cache.head, cache.backedge, cache.head_pc, cache.double_candidates.clone())
                 })
             });
         if double_delay && loop_cache.is_none() {
@@ -11001,9 +10874,7 @@ mod x64 {
                 if head_pc >= jump_pc {
                     continue;
                 }
-                let Ok(head) =
-                    instructions.binary_search_by_key(&head_pc, |(_, p, _)| *p)
-                else {
+                let Ok(head) = instructions.binary_search_by_key(&head_pc, |(_, p, _)| *p) else {
                     continue;
                 };
                 let body = &instructions[head..=backedge];
@@ -11034,10 +10905,7 @@ mod x64 {
                 // No entry into the body except the head guard:
                 // no OSR inside, no jump into the body from
                 // outside, no second edge to the head.
-                if osr_entries
-                    .iter()
-                    .any(|pc| *pc > head_pc && *pc <= jump_pc)
-                {
+                if osr_entries.iter().any(|pc| *pc > head_pc && *pc <= jump_pc) {
                     continue;
                 }
                 for (index, (instr, pc, _)) in instructions.iter().enumerate() {
@@ -11061,10 +10929,8 @@ mod x64 {
                 // the body, written only by numeric ops (or a Mov
                 // from a numeric/double-constant slot, or a double
                 // constant load), read by a numeric/relational op.
-                let mut numeric_dests: std::collections::HashSet<i32> =
-                    Default::default();
-                let mut const_dests: std::collections::HashSet<i32> =
-                    Default::default();
+                let mut numeric_dests: std::collections::HashSet<i32> = Default::default();
+                let mut const_dests: std::collections::HashSet<i32> = Default::default();
                 for (instr, _, route) in body {
                     if matches!(route, Route::AddSub | Route::Mul)
                         || (matches!(route, Route::NumberBinary)
@@ -11092,35 +10958,27 @@ mod x64 {
                         let is_write = dest == Some(slot)
                             && !matches!(
                                 route,
-                                Route::Branch
-                                    | Route::Jump
-                                    | Route::Relational
-                                    | Route::CheckEmpty
+                                Route::Branch | Route::Jump | Route::Relational | Route::CheckEmpty
                             );
                         if !seen {
                             // First occurrence decides carried vs temp.
                             let read_ops: &[usize] = match route {
-                                Route::AddSub | Route::Mul | Route::Relational
+                                Route::AddSub
+                                | Route::Mul
+                                | Route::Relational
                                 | Route::NumberBinary => &[1, 2],
                                 Route::Mov => &[1],
                                 _ => &[],
                             };
-                            if read_ops
-                                .iter()
-                                .any(|&op| slot_of(*instr, op) == Some(slot))
-                            {
+                            if read_ops.iter().any(|&op| slot_of(*instr, op) == Some(slot)) {
                                 first_is_read = true;
                                 seen = true;
                             } else if is_write {
                                 seen = true;
                             }
                         }
-                        if matches!(
-                            route,
-                            Route::AddSub | Route::Mul | Route::Relational
-                        ) && [1, 2]
-                            .iter()
-                            .any(|&op| slot_of(*instr, op) == Some(slot))
+                        if matches!(route, Route::AddSub | Route::Mul | Route::Relational)
+                            && [1, 2].iter().any(|&op| slot_of(*instr, op) == Some(slot))
                         {
                             numeric_read = true;
                         }
@@ -11128,10 +10986,7 @@ mod x64 {
                             match route {
                                 Route::AddSub | Route::Mul => numeric_write = true,
                                 Route::NumberBinary
-                                    if matches!(
-                                        instr.opcode(),
-                                        OpCode::Div | OpCode::DivImm
-                                    ) =>
+                                    if matches!(instr.opcode(), OpCode::Div | OpCode::DivImm) =>
                                 {
                                     numeric_write = true;
                                 }
@@ -11183,15 +11038,12 @@ mod x64 {
                                 .is_some_and(|source| may_double.contains(&source)))
                         || (matches!(route, Route::AddSub | Route::Mul)
                             && [1, 2].iter().any(|&op| {
-                                slot_of(*instr, op)
-                                    .is_some_and(|s| may_double.contains(&s))
+                                slot_of(*instr, op).is_some_and(|s| may_double.contains(&s))
                             }))
                         || (matches!(route, Route::NumberBinary)
                             && matches!(instr.opcode(), OpCode::Div | OpCode::DivImm)
-                            && slot_of(*instr, 1)
-                                .is_some_and(|s| may_double.contains(&s)))
-                        || (matches!(route, Route::IncDec)
-                            && may_double.contains(&dest));
+                            && slot_of(*instr, 1).is_some_and(|s| may_double.contains(&s)))
+                        || (matches!(route, Route::IncDec) && may_double.contains(&dest));
                     if produces && may_double.insert(dest) {
                         changed = true;
                     }
@@ -11209,16 +11061,14 @@ mod x64 {
                     continue;
                 };
                 let delayed = (matches!(route, Route::AddSub | Route::Mul)
-                    && [1, 2].iter().any(|&op| {
-                        slot_of(*instr, op).is_some_and(|s| may_double.contains(&s))
-                    }))
+                    && [1, 2]
+                        .iter()
+                        .any(|&op| slot_of(*instr, op).is_some_and(|s| may_double.contains(&s))))
                     || (matches!(route, Route::NumberBinary)
                         && matches!(instr.opcode(), OpCode::Div | OpCode::DivImm)
-                        && slot_of(*instr, 1)
-                            .is_some_and(|s| may_double.contains(&s)))
+                        && slot_of(*instr, 1).is_some_and(|s| may_double.contains(&s)))
                     || (matches!(route, Route::Mov)
-                        && slot_of(*instr, 1)
-                            .is_some_and(|s| may_double.contains(&s)))
+                        && slot_of(*instr, 1).is_some_and(|s| may_double.contains(&s)))
                     || (matches!(route, Route::IncDec) && may_double.contains(&dest));
                 if delayed {
                     set.insert(dest);
@@ -11237,23 +11087,22 @@ mod x64 {
         // its slot is only known to hold a number. (The XMM registers and the
         // checks at the loop head and after a cold resume are not affected.)
         let cache_canonicalizes = loop_cache.as_ref().is_some_and(|cache| {
-            instructions[cache.head..=cache.backedge].iter().any(|(instr, _, route)| {
-                matches!(
-                    route,
-                    Route::Compare | Route::StrictCompare | Route::LogNot | Route::Numeric
-                ) || matches!(instr.opcode(), OpCode::Rem | OpCode::RemImm | OpCode::Exp)
-            })
+            instructions[cache.head..=cache.backedge]
+                .iter()
+                .any(|(instr, _, route)| {
+                    matches!(
+                        route,
+                        Route::Compare | Route::StrictCompare | Route::LogNot | Route::Numeric
+                    ) || matches!(instr.opcode(), OpCode::Rem | OpCode::RemImm | OpCode::Exp)
+                })
         });
         let mut cache_body_label: Option<dynasmrt::DynamicLabel> = None;
         let mut double_body_label: Option<dynasmrt::DynamicLabel> = None;
         // Cold-resume reload stubs for the loop register cache:
         // (stub label, successor label, successor pc). Emitted
         // after the cold blocks.
-        let mut reload_stubs: Vec<(
-            dynasmrt::DynamicLabel,
-            dynasmrt::DynamicLabel,
-            usize,
-        )> = Vec::new();
+        let mut reload_stubs: Vec<(dynasmrt::DynamicLabel, dynasmrt::DynamicLabel, usize)> =
+            Vec::new();
         // Block-local operand facts for the register cache:
         // slots holding a known literal (null/bool/undefined/
         // empty bits), the dense length destination (value in the
@@ -11261,8 +11110,7 @@ mod x64 {
         // (bits in R8, immediate consumer only). All discarded at
         // merges; length/elem also die on helper routes and
         // canonicalization escapes, which clobber R8/R9.
-        let mut literal_known: std::collections::HashMap<i32, i64> =
-            Default::default();
+        let mut literal_known: std::collections::HashMap<i32, i64> = Default::default();
         let mut length_fact: Option<(i32, CacheReg)> = None;
         let mut elem_fact: Option<(i32, usize)> = None;
         #[derive(Clone, Copy, PartialEq)]
@@ -11314,8 +11162,7 @@ mod x64 {
         let mut number_known: std::collections::HashSet<i32> = Default::default();
         // Slots holding a known double constant (bits), so numeric
         // consumers load the constant into XMM directly.
-        let mut const_double_known: std::collections::HashMap<i32, i64> =
-            Default::default();
+        let mut const_double_known: std::collections::HashMap<i32, i64> = Default::default();
         let mut noncanonical: std::collections::HashSet<i32> = Default::default();
         for (index, &(instr, pc, route)) in instructions.iter().enumerate() {
             let label = labels[&pc];
@@ -11327,10 +11174,7 @@ mod x64 {
             // register, and the manual paths are the ones wired
             // to consume cache registers.
             let codegen = if in_cache { Codegen::A } else { codegen };
-            if index == 0
-                || jump_targets.contains(&pc)
-                || osr_entries.binary_search(&pc).is_ok()
-            {
+            if index == 0 || jump_targets.contains(&pc) || osr_entries.binary_search(&pc).is_ok() {
                 // Inside a cache loop the SMI slots stay SMI at
                 // every merge (entry guard + SMI-only writes +
                 // reload revalidation after cold helpers).
@@ -11429,13 +11273,7 @@ mod x64 {
                     emit_cache_load_pointer(&mut ops, reg, slot, fallback);
                 }
                 if let Some(dense) = &cache.dense {
-                    emit_dense_hoist_guard(
-                        &mut ops,
-                        dense.object,
-                        dense.elem,
-                        dense.len,
-                        fallback,
-                    );
+                    emit_dense_hoist_guard(&mut ops, dense.object, dense.elem, dense.len, fallback);
                 }
                 for &(slot, xmm) in &cache.double {
                     emit_load_double_cache(&mut ops, slot, xmm);
@@ -11517,9 +11355,10 @@ mod x64 {
                 && !double_loop
                     .as_ref()
                     .is_some_and(|(head, backedge, _, _)| (*head..=*backedge).contains(&index))
-                && instructions.get(index + 1).is_some_and(|(instr, pc, route)| {
-                    can_resume_at(*instr, *pc, *route)
-                }) {
+                && instructions
+                    .get(index + 1)
+                    .is_some_and(|(instr, pc, route)| can_resume_at(*instr, *pc, *route))
+            {
                 Some(ops.new_dynamic_label())
             } else {
                 None
@@ -11539,9 +11378,11 @@ mod x64 {
             // for example because the register cache holds them as SMIs.
             let must_double = |slot: i32| {
                 double_delay
-                    && double_loop.as_ref().is_some_and(|(head, backedge, _, slots)| {
-                        (*head..=*backedge).contains(&index) && slots.contains(&slot)
-                    })
+                    && double_loop
+                        .as_ref()
+                        .is_some_and(|(head, backedge, _, slots)| {
+                            (*head..=*backedge).contains(&index) && slots.contains(&slot)
+                        })
             };
             // Delayed-canonicalization escape points: anything that
             // can run a helper/JS, store to the heap, compare for
@@ -11577,14 +11418,11 @@ mod x64 {
                         !hoist_site
                             && !matches!(
                                 instr.opcode(),
-                                OpCode::LoadConstant
-                                    | OpCode::LoadFromScope
+                                OpCode::LoadConstant | OpCode::LoadFromScope
                             )
                     }
                     Route::ScopeOp => instr.opcode() != OpCode::PopScope,
-                    Route::NumberBinary => {
-                        !matches!(instr.opcode(), OpCode::Div | OpCode::DivImm)
-                    }
+                    Route::NumberBinary => !matches!(instr.opcode(), OpCode::Div | OpCode::DivImm),
                     _ => false,
                 };
                 if escape {
@@ -11593,8 +11431,7 @@ mod x64 {
                     if has_backward_jump {
                         emit_canonicalize_slots(&mut ops, &noncanonical_global);
                     } else {
-                        let mut slots: Vec<i32> =
-                            noncanonical.iter().copied().collect();
+                        let mut slots: Vec<i32> = noncanonical.iter().copied().collect();
                         slots.sort_unstable();
                         emit_canonicalize_slots(&mut ops, &slots);
                     }
@@ -11619,14 +11456,11 @@ mod x64 {
             let (length_fact_now, elem_fact_now) = (length_fact, elem_fact);
             let operand_src = |slot: i32| -> OperandSrc {
                 if in_cache
-                    && let Some(reg) =
-                        loop_cache.as_ref().and_then(|cache| cache.smi_reg(slot))
+                    && let Some(reg) = loop_cache.as_ref().and_then(|cache| cache.smi_reg(slot))
                 {
                     OperandSrc::Cached(reg)
                 } else if elem_fact_now
-                    .is_some_and(|(dest, producer)| {
-                        dest == slot && producer + 1 == index
-                    })
+                    .is_some_and(|(dest, producer)| dest == slot && producer + 1 == index)
                 {
                     OperandSrc::Elem
                 } else if let Some((dest, reg)) = length_fact_now
@@ -11648,9 +11482,7 @@ mod x64 {
             };
             let double_xmm_of = |slot: i32| -> Option<u8> {
                 if in_cache {
-                    loop_cache
-                        .as_ref()
-                        .and_then(|cache| cache.double_xmm(slot))
+                    loop_cache.as_ref().and_then(|cache| cache.double_xmm(slot))
                 } else {
                     None
                 }
@@ -11745,8 +11577,7 @@ mod x64 {
                     instructions.get(index + 1).map(|(_, next_pc, _)| {
                         if in_cache {
                             let stub = ops.new_dynamic_label();
-                            reload_stubs
-                                .push((stub, labels[next_pc], *next_pc));
+                            reload_stubs.push((stub, labels[next_pc], *next_pc));
                             stub
                         } else {
                             labels[next_pc]
@@ -11799,50 +11630,49 @@ mod x64 {
                             let table_off = jit_bridge::ic_table_offset();
                             let key = ((id << 32) | pc as u64) as i64;
                             dynasm!(ops
-                                ; mov rax, QWORD [rcx+source]
-                                ; mov r8, rax ; shr r8, BYTE 48
-                                ; test r8d, r8d ; jz =>pointer
-                                ; cmp r8d, 0x8001 ; je >class_smi
-                                ; cmp r8d, 0x8003 ; je >class_bool
-                                ; cmp r8d, 0x8004 ; je >class_null
-                                ; cmp r8d, 0x8006 ; je >class_undefined
-                                ; mov r8d, 5 ; jmp =>class_done
-                                ; class_smi: ; mov r8d, 1 ; jmp =>class_done
-                                ; class_bool: ; mov r8d, 2 ; jmp =>class_done
-                                ; class_null: ; mov r8d, 3 ; jmp =>class_done
-                                ; class_undefined: ; mov r8d, 4 ; jmp =>class_done
-                                ; =>pointer ; mov r8, QWORD [rax]
-                                ; movzx r8d, BYTE [r8+16] ; add r8d, 16
-                                ; =>class_done
-                                ; mov r9, QWORD [r12+table_off]
-                                ; mov r10, QWORD key
-                                ; cmp QWORD [r9+entry_off], r10 ; jne =>slow
-                                ; test DWORD [r9+entry_off+32], 0x200000 ; jz =>slow
-                                ; cmp QWORD [r9+entry_off+8], r8 ; jne =>slow
-                                ; mov rax, QWORD [r9+entry_off+16]
-                                ; mov QWORD [rcx+dest], rax ; jmp =>done
-                                ; =>slow
-                                ; mov r14d, edx
-                                ; mov rcx, r12 ; mov edx, dest
-                                ; mov r8d, source ; mov r9, QWORD packed
-                                );
-                                call_helper!(helper);
-                                dynasm!(ops
+                            ; mov rax, QWORD [rcx+source]
+                            ; mov r8, rax ; shr r8, BYTE 48
+                            ; test r8d, r8d ; jz =>pointer
+                            ; cmp r8d, 0x8001 ; je >class_smi
+                            ; cmp r8d, 0x8003 ; je >class_bool
+                            ; cmp r8d, 0x8004 ; je >class_null
+                            ; cmp r8d, 0x8006 ; je >class_undefined
+                            ; mov r8d, 5 ; jmp =>class_done
+                            ; class_smi: ; mov r8d, 1 ; jmp =>class_done
+                            ; class_bool: ; mov r8d, 2 ; jmp =>class_done
+                            ; class_null: ; mov r8d, 3 ; jmp =>class_done
+                            ; class_undefined: ; mov r8d, 4 ; jmp =>class_done
+                            ; =>pointer ; mov r8, QWORD [rax]
+                            ; movzx r8d, BYTE [r8+16] ; add r8d, 16
+                            ; =>class_done
+                            ; mov r9, QWORD [r12+table_off]
+                            ; mov r10, QWORD key
+                            ; cmp QWORD [r9+entry_off], r10 ; jne =>slow
+                            ; test DWORD [r9+entry_off+32], 0x200000 ; jz =>slow
+                            ; cmp QWORD [r9+entry_off+8], r8 ; jne =>slow
+                            ; mov rax, QWORD [r9+entry_off+16]
+                            ; mov QWORD [rcx+dest], rax ; jmp =>done
+                            ; =>slow
+                            ; mov r14d, edx
+                            ; mov rcx, r12 ; mov edx, dest
+                            ; mov r8d, source ; mov r9, QWORD packed
+                            );
+                            call_helper!(helper);
+                            dynasm!(ops
                                 ; mov rcx, rbx ; mov edx, r14d
                                 ; test eax, eax ; jz =>fallback
                                 ; =>done);
                         } else {
                             dynasm!(ops ; mov r14d, edx
-                                ; mov rcx, r12 ; mov edx, dest
-                                ; mov r8d, source ; mov r9, QWORD packed
-                                );
-                                call_helper!(helper);
-                                dynasm!(ops
+                            ; mov rcx, r12 ; mov edx, dest
+                            ; mov r8d, source ; mov r9, QWORD packed
+                            );
+                            call_helper!(helper);
+                            dynasm!(ops
                                 ; mov rcx, rbx ; mov edx, r14d
                                 ; test eax, eax ; jz =>fallback);
                         }
-                    } else if instr.opcode() == OpCode::CheckIteratorResultObject
-                        && tier.is_none()
+                    } else if instr.opcode() == OpCode::CheckIteratorResultObject && tier.is_none()
                     {
                         // is_object: pointer tag and IS_OBJECT shape flag
                         // (Shape flags byte at +17, bit 0).
@@ -11853,55 +11683,55 @@ mod x64 {
                             ; mov r8, QWORD [rax]
                             ; test BYTE [r8+17], BYTE 1 ; jz =>fallback);
                     } else {
-                    let (a, b, c, helper) = match instr.opcode() {
-                        OpCode::LoadFromModule | OpCode::StoreToModule => (
-                            reg(0)?,
-                            u32::try_from(instr.get_raw_operand_unsigned(1)).ok()? as i32,
-                            u32::try_from(instr.get_raw_operand_unsigned(2)).ok()? as i32,
-                            if instr.opcode() == OpCode::LoadFromModule {
-                                jit_bridge::jit_load_module as *const () as i64
-                            } else {
-                                jit_bridge::jit_store_module as *const () as i64
-                            },
-                        ),
-                        OpCode::PopScope => {
-                            (0, 0, 0, jit_bridge::jit_pop_scope as *const () as i64)
-                        }
-                        OpCode::TypeOf => (
-                            reg(0)?,
-                            reg(1)?,
-                            // operation=0, code-id field zero (fill disabled)
-                            0,
-                            jit_bridge::jit_type_or_super as *const () as i64,
-                        ),
-                        OpCode::GetSuperConstructor => (
-                            reg(0)?,
-                            reg(1)?,
-                            // operation=1, code-id field zero (fill disabled)
-                            1,
-                            jit_bridge::jit_type_or_super as *const () as i64,
-                        ),
-                        OpCode::CheckIteratorResultObject => (
-                            reg(0)?,
-                            0,
-                            0,
-                            jit_bridge::jit_check_iterator_object as *const () as i64,
-                        ),
-                        _ => unreachable!(),
-                    };
-                    if codegen == Codegen::C {
-                        stencil_count += 1;
-                        relocations.push((ops.offset().0 as u32 + 25, helper));
-                        c_read(&mut ops, a, b, c, helper, fallback);
-                    } else {
-                        dynasm!(ops ; mov r14d, edx
+                        let (a, b, c, helper) = match instr.opcode() {
+                            OpCode::LoadFromModule | OpCode::StoreToModule => (
+                                reg(0)?,
+                                u32::try_from(instr.get_raw_operand_unsigned(1)).ok()? as i32,
+                                u32::try_from(instr.get_raw_operand_unsigned(2)).ok()? as i32,
+                                if instr.opcode() == OpCode::LoadFromModule {
+                                    jit_bridge::jit_load_module as *const () as i64
+                                } else {
+                                    jit_bridge::jit_store_module as *const () as i64
+                                },
+                            ),
+                            OpCode::PopScope => {
+                                (0, 0, 0, jit_bridge::jit_pop_scope as *const () as i64)
+                            }
+                            OpCode::TypeOf => (
+                                reg(0)?,
+                                reg(1)?,
+                                // operation=0, code-id field zero (fill disabled)
+                                0,
+                                jit_bridge::jit_type_or_super as *const () as i64,
+                            ),
+                            OpCode::GetSuperConstructor => (
+                                reg(0)?,
+                                reg(1)?,
+                                // operation=1, code-id field zero (fill disabled)
+                                1,
+                                jit_bridge::jit_type_or_super as *const () as i64,
+                            ),
+                            OpCode::CheckIteratorResultObject => (
+                                reg(0)?,
+                                0,
+                                0,
+                                jit_bridge::jit_check_iterator_object as *const () as i64,
+                            ),
+                            _ => unreachable!(),
+                        };
+                        if codegen == Codegen::C {
+                            stencil_count += 1;
+                            relocations.push((ops.offset().0 as u32 + 25, helper));
+                            c_read(&mut ops, a, b, c, helper, fallback);
+                        } else {
+                            dynasm!(ops ; mov r14d, edx
                             ; mov rcx, r12 ; mov edx, a ; mov r8d, b ; mov r9d, c
                             );
                             call_helper!(helper);
                             dynasm!(ops
                             ; mov rcx, rbx ; mov edx, r14d
                             ; test eax, eax ; jz =>fallback);
-                    }
+                        }
                     }
                 }
                 Route::SlotAccess => {
@@ -11933,18 +11763,8 @@ mod x64 {
                         if is_length {
                             emit_cache_store_tagged(&mut ops, dense.len, dest);
                             if let Some(reg) = smi_cache_reg(dest) {
-                                emit_cache_mov_scratch(
-                                    &mut ops,
-                                    dense.len,
-                                    false,
-                                    false,
-                                );
-                                emit_cache_mov_scratch(
-                                    &mut ops,
-                                    reg,
-                                    false,
-                                    true,
-                                );
+                                emit_cache_mov_scratch(&mut ops, dense.len, false, false);
+                                emit_cache_mov_scratch(&mut ops, reg, false, true);
                             }
                             length_fact = Some((dest, dense.len));
                         } else {
@@ -11952,18 +11772,11 @@ mod x64 {
                             load_src!(operand_src(key), false, fallback);
                             // Drop the tag that a slot load leaves.
                             dynasm!(ops ; mov r9d, r9d);
-                            emit_dense_hoist_elem(
-                                &mut ops,
-                                dense.elem,
-                                dense.len,
-                                dest,
-                                fallback,
-                            );
+                            emit_dense_hoist_elem(&mut ops, dense.elem, dense.len, dest, fallback);
                             elem_fact = Some((dest, index));
                         }
                     } else if instr.opcode() == OpCode::LoadConstant
-                        && (smi_cache_reg(dest).is_some()
-                            || double_xmm_of(dest).is_some())
+                        && (smi_cache_reg(dest).is_some() || double_xmm_of(dest).is_some())
                     {
                         // Cached constant load: slot copy as usual,
                         // cache register from the constant value.
@@ -11979,149 +11792,150 @@ mod x64 {
                             // SMI constant by classification: payload
                             // is the low 32 bits of the loaded value.
                             dynasm!(ops ; mov r9d, eax);
-                            emit_cache_mov_scratch(
-                                &mut ops,
-                                reg,
-                                false,
-                                true,
-                            );
+                            emit_cache_mov_scratch(&mut ops, reg, false, true);
                         }
                         if let Some(xmm) = double_xmm_of(dest) {
                             emit_load_double_cache(&mut ops, dest, xmm);
                         }
                     } else {
-                    let cse_source = if instr.opcode() == OpCode::GetNamedProperty
-                        && tier.is_none()
-                        && !collect_stats
-                    {
-                        reg(1).and_then(|object| {
-                            cse_reads
-                                .get(&(object, instr.get_raw_operand_unsigned(3)))
-                                .copied()
-                        })
-                    } else {
-                        None
-                    };
-                    if let Some(source) = cse_source {
-                        if source != dest {
-                            dynasm!(ops ; mov rax, QWORD [rcx+source]
-                                ; mov QWORD [rcx+dest], rax);
-                        }
-                    } else if instr.opcode() == OpCode::GetNamedProperty {
-                        let object = reg(1)?;
-                        if let Some((_, successor_pc, _)) = instructions.get(index + 1)
-                            && let Some(successor) = labels.get(successor_pc)
+                        let cse_source = if instr.opcode() == OpCode::GetNamedProperty
+                            && tier.is_none()
+                            && !collect_stats
                         {
-                            for (_, patch_key, plan) in getter_plans(pc) {
-                                emit_getter_plan(
-                                    &mut ops, plan, id, pc, *patch_key, dest, object, None,
-                                    *successor, &mut patch_sites,
-                                );
-                            }
-                        }
-                        let cache_index = instr.get_raw_operand_unsigned(3);
-                        let helper = read_helper as *const () as i64;
-                        let read_miss = ops.new_dynamic_label();
-                        // Packed helper argument: cache index | pc | code id.
-                        // The code id keys the inline cache; 0xffffff
-                        // disables filling when it cannot be represented.
-                        let ic_id = if id < 0xff_ffff && cache_index < (1 << 20) {
-                            id
+                            reg(1).and_then(|object| {
+                                cse_reads
+                                    .get(&(object, instr.get_raw_operand_unsigned(3)))
+                                    .copied()
+                            })
                         } else {
-                            0xff_ffff
+                            None
                         };
-                        let packed = (cache_index as u64)
-                            | ((pc as u64) << 20)
-                            | (ic_id << 40);
-                        let packed = packed as i64;
-                        if tier.is_none() && !collect_stats && ic_id != 0xff_ffff {
-                            // Inline-cache check: receiver must be a pointer
-                            // whose shape matches the entry for this site;
-                            // proto entries also validate the guard cell.
-                            // Object layout: shape at +0, named properties
-                            // at +8. Entry layout is IcEntry in jit_state.
-                            let slow = ops.new_dynamic_label();
-                            let done = ops.new_dynamic_label();
-                            let external = ops.new_dynamic_label();
-                            let length = ops.new_dynamic_label();
-                            let array_length = ops.new_dynamic_label();
-                            let own = ops.new_dynamic_label();
-                            let check = ops.new_dynamic_label();
-                            let second = ops.new_dynamic_label();
-                            // Eight-way cache: aligned slot group,
-                            // r11d counts the ways tried.
-                            let slot = (jit_bridge::ic_slot(id, pc) & !7) as i32;
-                            let entry_off = slot * 40;
-                            let table_off = jit_bridge::ic_table_offset();
-                            let key = ((id << 32) | pc as u64) as i64;
-                            let true_bits = Value::bool(true).as_raw_bits() as i64;
-                            let dense_kind =
-                                crate::runtime::HeapItemKind::DenseArrayProperties as i8;
-                            let done_restore = ops.new_dynamic_label();
-                            let read_miss_restore = ops.new_dynamic_label();
-                            let name_index = instr.get_raw_operand_unsigned(2) as i32;
-                            let data_off =
+                        if let Some(source) = cse_source {
+                            if source != dest {
+                                dynasm!(ops ; mov rax, QWORD [rcx+source]
+                                ; mov QWORD [rcx+dest], rax);
+                            }
+                        } else if instr.opcode() == OpCode::GetNamedProperty {
+                            let object = reg(1)?;
+                            if let Some((_, successor_pc, _)) = instructions.get(index + 1)
+                                && let Some(successor) = labels.get(successor_pc)
+                            {
+                                for (_, patch_key, plan) in getter_plans(pc) {
+                                    emit_getter_plan(
+                                        &mut ops,
+                                        plan,
+                                        id,
+                                        pc,
+                                        *patch_key,
+                                        dest,
+                                        object,
+                                        None,
+                                        *successor,
+                                        &mut patch_sites,
+                                    );
+                                }
+                            }
+                            let cache_index = instr.get_raw_operand_unsigned(3);
+                            let helper = read_helper as *const () as i64;
+                            let read_miss = ops.new_dynamic_label();
+                            // Packed helper argument: cache index | pc | code id.
+                            // The code id keys the inline cache; 0xffffff
+                            // disables filling when it cannot be represented.
+                            let ic_id = if id < 0xff_ffff && cache_index < (1 << 20) {
+                                id
+                            } else {
+                                0xff_ffff
+                            };
+                            let packed = (cache_index as u64) | ((pc as u64) << 20) | (ic_id << 40);
+                            let packed = packed as i64;
+                            if tier.is_none() && !collect_stats && ic_id != 0xff_ffff {
+                                // Inline-cache check: receiver must be a pointer
+                                // whose shape matches the entry for this site;
+                                // proto entries also validate the guard cell.
+                                // Object layout: shape at +0, named properties
+                                // at +8. Entry layout is IcEntry in jit_state.
+                                let slow = ops.new_dynamic_label();
+                                let done = ops.new_dynamic_label();
+                                let external = ops.new_dynamic_label();
+                                let length = ops.new_dynamic_label();
+                                let array_length = ops.new_dynamic_label();
+                                let own = ops.new_dynamic_label();
+                                let check = ops.new_dynamic_label();
+                                let second = ops.new_dynamic_label();
+                                // Eight-way cache: aligned slot group,
+                                // r11d counts the ways tried.
+                                let slot = (jit_bridge::ic_slot(id, pc) & !7) as i32;
+                                let entry_off = slot * 40;
+                                let table_off = jit_bridge::ic_table_offset();
+                                let key = ((id << 32) | pc as u64) as i64;
+                                let true_bits = Value::bool(true).as_raw_bits() as i64;
+                                let dense_kind =
+                                    crate::runtime::HeapItemKind::DenseArrayProperties as i8;
+                                let done_restore = ops.new_dynamic_label();
+                                let read_miss_restore = ops.new_dynamic_label();
+                                let name_index = instr.get_raw_operand_unsigned(2) as i32;
+                                let data_off =
                                 crate::runtime::bytecode::constant_table::CONSTANT_TABLE_DATA_OFFSET
                                     as i32;
-                            let mega_helper =
-                                jit_bridge::jit_get_named_property_mega as *const () as i64;
-                            let site = ((pc as u64) | (id << 20)) as i64;
-                            let slots =
-                                ((dest as u32 as u64) | ((object as u32 as u64) << 32)) as i64;
-                            // Epoch read prelude (repatching v2):
-                            // initially the own-inline guard form
-                            // with zeroed shape immediate (always
-                            // miss), in a region reserved at the
-                            // longest variant size and NOP-padded
-                            // after the done jump. On IC fill the
-                            // bridge rewrites the whole region to
-                            // the own/external/proto/primitive
-                            // form for the filled entry; proto and
-                            // primitive forms check the guard
-                            // shape's validity epoch word instead
-                            // of walking the IC and chasing the
-                            // boxed guard cell.
-                            let epoch_region = ops.offset().0 as u32;
-                            {
-                                let patched_miss = ops.new_dynamic_label();
-                                dynasm!(ops
+                                let mega_helper =
+                                    jit_bridge::jit_get_named_property_mega as *const () as i64;
+                                let site = ((pc as u64) | (id << 20)) as i64;
+                                let slots =
+                                    ((dest as u32 as u64) | ((object as u32 as u64) << 32)) as i64;
+                                // Epoch read prelude (repatching v2):
+                                // initially the own-inline guard form
+                                // with zeroed shape immediate (always
+                                // miss), in a region reserved at the
+                                // longest variant size and NOP-padded
+                                // after the done jump. On IC fill the
+                                // bridge rewrites the whole region to
+                                // the own/external/proto/primitive
+                                // form for the filled entry; proto and
+                                // primitive forms check the guard
+                                // shape's validity epoch word instead
+                                // of walking the IC and chasing the
+                                // boxed guard cell.
+                                let epoch_region = ops.offset().0 as u32;
+                                {
+                                    let patched_miss = ops.new_dynamic_label();
+                                    dynasm!(ops
                                     ; mov rax, QWORD [rcx+object]
                                     ; mov r8, rax ; shr r8, BYTE 48
                                     ; test r8d, r8d);
-                                let jne1 = ops.offset().0 as u32 + 2;
-                                dynasm!(ops
+                                    let jne1 = ops.offset().0 as u32 + 2;
+                                    dynasm!(ops
                                     ; jnz =>slow
                                     ; mov r8, QWORD [rax]
                                     ; mov r10, QWORD 0);
-                                dynasm!(ops ; cmp r8, r10);
-                                let jne2 = ops.offset().0 as u32 + 2;
-                                dynasm!(ops
+                                    dynasm!(ops ; cmp r8, r10);
+                                    let jne2 = ops.offset().0 as u32 + 2;
+                                    dynasm!(ops
                                     ; jne =>slow
                                     ; mov rax, QWORD [rax+256]
                                     ; mov QWORD [rcx+dest], rax ; jmp =>done);
-                                let emitted = ops.offset().0 as u32 - epoch_region;
-                                debug_assert!(emitted <= EPOCH_READ_REGION_LEN);
-                                ops.extend(std::iter::repeat_n(
-                                    0x90,
-                                    (EPOCH_READ_REGION_LEN - emitted) as usize,
-                                ));
-                                dynasm!(ops ; =>patched_miss);
-                                let ic_entry = ops.offset().0 as u32;
-                                epoch_sites.push(EpochSite {
-                                    pc,
-                                    region: epoch_region,
-                                    len: EPOCH_READ_REGION_LEN,
-                                    obj: object,
-                                    dest,
-                                    slow: 0,
-                                    done: 0,
-                                    ic_entry,
-                                    initial_jne: [jne1, jne2],
-                                    kind: std::cell::Cell::new(EPOCH_KIND_NONE),
-                                    flipped: std::cell::Cell::new(false),
-                                });
-                            }
-                            dynasm!(ops
+                                    let emitted = ops.offset().0 as u32 - epoch_region;
+                                    debug_assert!(emitted <= EPOCH_READ_REGION_LEN);
+                                    ops.extend(std::iter::repeat_n(
+                                        0x90,
+                                        (EPOCH_READ_REGION_LEN - emitted) as usize,
+                                    ));
+                                    dynasm!(ops ; =>patched_miss);
+                                    let ic_entry = ops.offset().0 as u32;
+                                    epoch_sites.push(EpochSite {
+                                        pc,
+                                        region: epoch_region,
+                                        len: EPOCH_READ_REGION_LEN,
+                                        obj: object,
+                                        dest,
+                                        slow: 0,
+                                        done: 0,
+                                        ic_entry,
+                                        initial_jne: [jne1, jne2],
+                                        kind: std::cell::Cell::new(EPOCH_KIND_NONE),
+                                        flipped: std::cell::Cell::new(false),
+                                    });
+                                }
+                                dynasm!(ops
                                 ; mov rax, QWORD [rcx+object]
                                 ; mov r8, rax ; shr r8, BYTE 48
                                 ; test r8d, r8d ; jnz =>slow
@@ -12174,24 +11988,24 @@ mod x64 {
                                 ; inc r11d ; cmp r11d, BYTE 8 ; jae =>slow
                                 ; add r9, BYTE 40 ; jmp =>check
                                 ; =>slow);
-                            if let Some(site) =
-                                epoch_sites.iter_mut().rev().find(|site| site.pc == pc)
-                            {
-                                site.slow = ops.offset().0 as u32;
-                            }
-                            // Primitive receiver method fetch
-                            // (v.toFixed, b.toString): scan the
-                            // same eight ways for a primitive
-                            // entry (location bit 31, bit 30 =
-                            // bool) whose prototype validity
-                            // guard still holds; the method
-                            // value bits are in the proto field.
-                            {
-                                let prim_check = ops.new_dynamic_label();
-                                let prim_second = ops.new_dynamic_label();
-                                let prim_helper = ops.new_dynamic_label();
-                                let prim_number = ops.new_dynamic_label();
-                                dynasm!(ops
+                                if let Some(site) =
+                                    epoch_sites.iter_mut().rev().find(|site| site.pc == pc)
+                                {
+                                    site.slow = ops.offset().0 as u32;
+                                }
+                                // Primitive receiver method fetch
+                                // (v.toFixed, b.toString): scan the
+                                // same eight ways for a primitive
+                                // entry (location bit 31, bit 30 =
+                                // bool) whose prototype validity
+                                // guard still holds; the method
+                                // value bits are in the proto field.
+                                {
+                                    let prim_check = ops.new_dynamic_label();
+                                    let prim_second = ops.new_dynamic_label();
+                                    let prim_helper = ops.new_dynamic_label();
+                                    let prim_number = ops.new_dynamic_label();
+                                    dynasm!(ops
                                     ; mov rax, QWORD [rcx+object]
                                     ; mov r8, rax ; shr r8, BYTE 48
                                     ; cmp r8d, 0x8003 ; je >prim_bool
@@ -12221,9 +12035,9 @@ mod x64 {
                                     ; inc r11d ; cmp r11d, BYTE 8 ; jae =>prim_helper
                                     ; add r9, BYTE 40 ; jmp =>prim_check
                                     ; =>prim_helper);
-                            }
-                            let collected = collected!();
-                            dynasm!(ops ; mov r14d, edx
+                                }
+                                let collected = collected!();
+                                dynasm!(ops ; mov r14d, edx
                                 ; mov rcx, r12 ; mov edx, dest ; mov r8d, object
                                 ; mov r9, QWORD packed
                                 );
@@ -12247,13 +12061,13 @@ mod x64 {
                                 ; mov rcx, rbx ; mov edx, r14d
                                 ; jmp =>read_miss
                                 ; =>done);
-                            if let Some(site) =
-                                epoch_sites.iter_mut().rev().find(|site| site.pc == pc)
-                            {
-                                site.done = ops.offset().0 as u32;
-                            }
-                        } else {
-                            dynasm!(ops ; mov r14d, edx
+                                if let Some(site) =
+                                    epoch_sites.iter_mut().rev().find(|site| site.pc == pc)
+                                {
+                                    site.done = ops.offset().0 as u32;
+                                }
+                            } else {
+                                dynasm!(ops ; mov r14d, edx
                                 ; mov rcx, r12 ; mov edx, dest ; mov r8d, object
                                 ; mov r9, QWORD packed
                                 );
@@ -12261,50 +12075,54 @@ mod x64 {
                                 dynasm!(ops
                                 ; mov rcx, rbx ; mov edx, r14d
                                 ; test eax, eax ; jz =>read_miss);
-                        }
-                        cold.push(ColdBlock::Packed { label: read_miss, kind: 4, pc, refund: 0 });
-                    } else if matches!(
-                        instr.opcode(),
-                        OpCode::LoadGlobal | OpCode::LoadGlobalOrUnresolved
-                    ) && tier.is_none()
-                    {
-                        let cache_index = instr.get_raw_operand_unsigned(2);
-                        let helper = global_helper as *const () as i64;
-                        let read_miss = ops.new_dynamic_label();
-                        let ic_id = if id < 0xff_ffff && cache_index < (1 << 20) {
-                            id
-                        } else {
-                            0xff_ffff
-                        };
-                        let packed = ((cache_index as u64)
-                            | ((pc as u64) << 20)
-                            | (ic_id << 40)) as i64;
-                        if !collect_stats && ic_id != 0xff_ffff {
-                            let slow = ops.new_dynamic_label();
-                            let done = ops.new_dynamic_label();
-                            let slot = jit_bridge::ic_slot(id, pc) as i32;
-                            let entry_off = slot * 40;
-                            let table_off = jit_bridge::ic_table_offset();
-                            let key = ((id << 32) | pc as u64) as i64;
-                            let value_off =
-                                crate::runtime::global_object::GLOBAL_PROPERTY_VALUE_OFFSET
-                                    as i32;
-                            let flags_off =
-                                crate::runtime::global_object::GLOBAL_PROPERTY_FLAGS_OFFSET
-                                    as i32;
-                            let valid_off =
-                                crate::runtime::global_object::GLOBAL_PROPERTY_VALID_OFFSET
-                                    as i32;
-                            // Global epoch prelude: imm64 starts
-                            // null (miss); on fill the bridge
-                            // rewrites the region to the epoch
-                            // form (property pointer + epoch word
-                            // compare, replacing the valid/accessor
-                            // byte tests below).
-                            let epoch_region = ops.offset().0 as u32;
-                            {
-                                let patched_miss = ops.new_dynamic_label();
-                                dynasm!(ops
+                            }
+                            cold.push(ColdBlock::Packed {
+                                label: read_miss,
+                                kind: 4,
+                                pc,
+                                refund: 0,
+                            });
+                        } else if matches!(
+                            instr.opcode(),
+                            OpCode::LoadGlobal | OpCode::LoadGlobalOrUnresolved
+                        ) && tier.is_none()
+                        {
+                            let cache_index = instr.get_raw_operand_unsigned(2);
+                            let helper = global_helper as *const () as i64;
+                            let read_miss = ops.new_dynamic_label();
+                            let ic_id = if id < 0xff_ffff && cache_index < (1 << 20) {
+                                id
+                            } else {
+                                0xff_ffff
+                            };
+                            let packed =
+                                ((cache_index as u64) | ((pc as u64) << 20) | (ic_id << 40)) as i64;
+                            if !collect_stats && ic_id != 0xff_ffff {
+                                let slow = ops.new_dynamic_label();
+                                let done = ops.new_dynamic_label();
+                                let slot = jit_bridge::ic_slot(id, pc) as i32;
+                                let entry_off = slot * 40;
+                                let table_off = jit_bridge::ic_table_offset();
+                                let key = ((id << 32) | pc as u64) as i64;
+                                let value_off =
+                                    crate::runtime::global_object::GLOBAL_PROPERTY_VALUE_OFFSET
+                                        as i32;
+                                let flags_off =
+                                    crate::runtime::global_object::GLOBAL_PROPERTY_FLAGS_OFFSET
+                                        as i32;
+                                let valid_off =
+                                    crate::runtime::global_object::GLOBAL_PROPERTY_VALID_OFFSET
+                                        as i32;
+                                // Global epoch prelude: imm64 starts
+                                // null (miss); on fill the bridge
+                                // rewrites the region to the epoch
+                                // form (property pointer + epoch word
+                                // compare, replacing the valid/accessor
+                                // byte tests below).
+                                let epoch_region = ops.offset().0 as u32;
+                                {
+                                    let patched_miss = ops.new_dynamic_label();
+                                    dynasm!(ops
                                     ; mov rax, QWORD 0
                                     ; test rax, rax
                                     ; jz =>slow
@@ -12315,22 +12133,22 @@ mod x64 {
                                     ; mov rax, QWORD [rax+value_off]
                                     ; mov QWORD [rcx+dest], rax ; jmp =>done
                                     ; =>patched_miss);
-                                let ic_entry = ops.offset().0 as u32;
-                                epoch_sites.push(EpochSite {
-                                    pc,
-                                    region: epoch_region,
-                                    len: ic_entry - epoch_region,
-                                    obj: 0,
-                                    dest,
-                                    slow: 0,
-                                    done: 0,
-                                    ic_entry,
-                                    initial_jne: [0, 0],
-                                    kind: std::cell::Cell::new(EPOCH_KIND_NONE),
-                                    flipped: std::cell::Cell::new(false),
-                                });
-                            }
-                            dynasm!(ops
+                                    let ic_entry = ops.offset().0 as u32;
+                                    epoch_sites.push(EpochSite {
+                                        pc,
+                                        region: epoch_region,
+                                        len: ic_entry - epoch_region,
+                                        obj: 0,
+                                        dest,
+                                        slow: 0,
+                                        done: 0,
+                                        ic_entry,
+                                        initial_jne: [0, 0],
+                                        kind: std::cell::Cell::new(EPOCH_KIND_NONE),
+                                        flipped: std::cell::Cell::new(false),
+                                    });
+                                }
+                                dynasm!(ops
                                 ; mov r9, QWORD [r12+table_off]
                                 ; mov r10, QWORD key
                                 ; cmp QWORD [r9+entry_off], r10 ; jne =>slow
@@ -12341,12 +12159,12 @@ mod x64 {
                                 ; mov rax, QWORD [rax+value_off]
                                 ; mov QWORD [rcx+dest], rax ; jmp =>done
                                 ; =>slow);
-                            if let Some(site) =
-                                epoch_sites.iter_mut().rev().find(|site| site.pc == pc)
-                            {
-                                site.slow = ops.offset().0 as u32;
-                            }
-                            dynasm!(ops
+                                if let Some(site) =
+                                    epoch_sites.iter_mut().rev().find(|site| site.pc == pc)
+                                {
+                                    site.slow = ops.offset().0 as u32;
+                                }
+                                dynasm!(ops
                                 ; mov r14d, edx
                                 ; mov rcx, r12 ; mov edx, dest
                                 ; mov r8, QWORD packed ; xor r9d, r9d
@@ -12356,13 +12174,13 @@ mod x64 {
                                 ; mov rcx, rbx ; mov edx, r14d
                                 ; test eax, eax ; jz =>read_miss
                                 ; =>done);
-                            if let Some(site) =
-                                epoch_sites.iter_mut().rev().find(|site| site.pc == pc)
-                            {
-                                site.done = ops.offset().0 as u32;
-                            }
-                        } else {
-                            dynasm!(ops ; mov r14d, edx
+                                if let Some(site) =
+                                    epoch_sites.iter_mut().rev().find(|site| site.pc == pc)
+                                {
+                                    site.done = ops.offset().0 as u32;
+                                }
+                            } else {
+                                dynasm!(ops ; mov r14d, edx
                                 ; mov rcx, r12 ; mov edx, dest
                                 ; mov r8, QWORD packed ; xor r9d, r9d
                                 );
@@ -12370,100 +12188,104 @@ mod x64 {
                                 dynasm!(ops
                                 ; mov rcx, rbx ; mov edx, r14d
                                 ; test eax, eax ; jz =>read_miss);
-                        }
-                        cold.push(ColdBlock::Packed { label: read_miss, kind: 4, pc, refund: 0 });
-                    } else if matches!(
-                        instr.opcode(),
-                        OpCode::LoadFromScope | OpCode::StoreToScope | OpCode::LoadConstant
-                    ) && tier.is_none()
-                    {
-                        // Inline scope/constant access. Frame layout:
-                        // scope at +24, constant table at +32. Scope slot
-                        // data and constant data offsets are exported by
-                        // their defining modules.
-                        match instr.opcode() {
-                            OpCode::LoadConstant => {
-                                let index = instr.get_raw_operand_unsigned(1) as i32;
-                                let data_off =
+                            }
+                            cold.push(ColdBlock::Packed {
+                                label: read_miss,
+                                kind: 4,
+                                pc,
+                                refund: 0,
+                            });
+                        } else if matches!(
+                            instr.opcode(),
+                            OpCode::LoadFromScope | OpCode::StoreToScope | OpCode::LoadConstant
+                        ) && tier.is_none()
+                        {
+                            // Inline scope/constant access. Frame layout:
+                            // scope at +24, constant table at +32. Scope slot
+                            // data and constant data offsets are exported by
+                            // their defining modules.
+                            match instr.opcode() {
+                                OpCode::LoadConstant => {
+                                    let index = instr.get_raw_operand_unsigned(1) as i32;
+                                    let data_off =
                                     crate::runtime::bytecode::constant_table::CONSTANT_TABLE_DATA_OFFSET
                                         as i32;
-                                dynasm!(ops ; mov rax, QWORD [rcx+32]
+                                    dynasm!(ops ; mov rax, QWORD [rcx+32]
                                     ; mov rax, QWORD [rax+index*8+data_off]
                                     ; mov QWORD [rcx+dest], rax);
-                            }
-                            OpCode::LoadFromScope => {
-                                let index = instr.get_raw_operand_unsigned(1) as i32;
-                                let depth = instr.get_raw_operand_unsigned(2);
-                                let parent_off =
-                                    crate::runtime::scope::SCOPE_PARENT_OFFSET as i32;
-                                let data_off =
-                                    crate::runtime::scope::SCOPE_SLOTS_DATA_OFFSET as i32;
-                                dynasm!(ops ; mov rax, QWORD [rcx+24]);
-                                for _ in 0..depth {
-                                    dynasm!(ops ; mov rax, QWORD [rax+parent_off]);
                                 }
-                                dynasm!(ops ; mov rax, QWORD [rax+index*8+data_off]
+                                OpCode::LoadFromScope => {
+                                    let index = instr.get_raw_operand_unsigned(1) as i32;
+                                    let depth = instr.get_raw_operand_unsigned(2);
+                                    let parent_off =
+                                        crate::runtime::scope::SCOPE_PARENT_OFFSET as i32;
+                                    let data_off =
+                                        crate::runtime::scope::SCOPE_SLOTS_DATA_OFFSET as i32;
+                                    dynasm!(ops ; mov rax, QWORD [rcx+24]);
+                                    for _ in 0..depth {
+                                        dynasm!(ops ; mov rax, QWORD [rax+parent_off]);
+                                    }
+                                    dynasm!(ops ; mov rax, QWORD [rax+index*8+data_off]
                                     ; mov QWORD [rcx+dest], rax);
-                            }
-                            _ => {
-                                // StoreToScope: dest operand is the source
-                                // register in this route's encoding.
-                                let index = instr.get_raw_operand_unsigned(1) as i32;
-                                let depth = instr.get_raw_operand_unsigned(2);
-                                let parent_off =
-                                    crate::runtime::scope::SCOPE_PARENT_OFFSET as i32;
-                                let data_off =
-                                    crate::runtime::scope::SCOPE_SLOTS_DATA_OFFSET as i32;
-                                dynasm!(ops ; mov rax, QWORD [rcx+24]);
-                                for _ in 0..depth {
-                                    dynasm!(ops ; mov rax, QWORD [rax+parent_off]);
                                 }
-                                dynasm!(ops ; mov r8, QWORD [rcx+dest]
+                                _ => {
+                                    // StoreToScope: dest operand is the source
+                                    // register in this route's encoding.
+                                    let index = instr.get_raw_operand_unsigned(1) as i32;
+                                    let depth = instr.get_raw_operand_unsigned(2);
+                                    let parent_off =
+                                        crate::runtime::scope::SCOPE_PARENT_OFFSET as i32;
+                                    let data_off =
+                                        crate::runtime::scope::SCOPE_SLOTS_DATA_OFFSET as i32;
+                                    dynasm!(ops ; mov rax, QWORD [rcx+24]);
+                                    for _ in 0..depth {
+                                        dynasm!(ops ; mov rax, QWORD [rax+parent_off]);
+                                    }
+                                    dynasm!(ops ; mov r8, QWORD [rcx+dest]
                                     ; mov QWORD [rax+index*8+data_off], r8);
+                                }
                             }
-                        }
-                    } else if instr.opcode() == OpCode::GetProperty
-                        && tier.is_none()
-                        && !collect_stats
-                    {
-                        // Inline dense array element read. Layouts:
-                        // ObjectValue shape@0, array_properties@16;
-                        // Shape kind@16 (repr(C), HeapItemKind u8);
-                        // DenseArrayProperties shape@0, len@8, data@24
-                        // (InlineArray len@16). Holes (empty) and every
-                        // other case take the helper.
-                        let object = reg(1)?;
-                        let key = reg(2)?;
-                        let helper = index_helper as *const () as i64;
-                        let read_miss = ops.new_dynamic_label();
-                        let slow = ops.new_dynamic_label();
-                        let done = ops.new_dynamic_label();
-                        let array_kind =
-                            crate::runtime::HeapItemKind::ArrayObject as i8;
-                        let dense_kind =
-                            crate::runtime::HeapItemKind::DenseArrayProperties as i8;
-                        let string_kind = crate::runtime::HeapItemKind::StringValue as i8;
-                        let empty_bits = Value::empty().as_raw_bits() as i64;
-                        let string_path = ops.new_dynamic_label();
-                        let two_byte = ops.new_dynamic_label();
-                        let sliced_path = ops.new_dynamic_label();
-                        let len_off = crate::runtime::string_value::STRING_LEN_OFFSET as i32;
-                        let kind_off = crate::runtime::string_value::STRING_KIND_OFFSET as i32;
-                        let data_off =
-                            crate::runtime::string_value::FLAT_STRING_DATA_OFFSET as i32;
-                        let one_byte = crate::runtime::string_value::STRING_KIND_ONE_BYTE as i8;
-                        let two_byte_kind =
-                            crate::runtime::string_value::STRING_KIND_TWO_BYTE as i8;
-                        let sliced_kind =
-                            crate::runtime::string_value::STRING_KIND_SLICED as i8;
-                        let slice_offset_off =
-                            crate::runtime::string_value::SLICED_OFFSET_OFFSET as i32;
-                        let slice_parent_off =
-                            crate::runtime::string_value::SLICED_PARENT_OFFSET as i32;
-                        let units_off = jit_bridge::string_units_offset();
-                        let not_array = ops.new_dynamic_label();
-                        let typed = *typed_get.get_or_insert_with(|| ops.new_dynamic_label());
-                        dynasm!(ops
+                        } else if instr.opcode() == OpCode::GetProperty
+                            && tier.is_none()
+                            && !collect_stats
+                        {
+                            // Inline dense array element read. Layouts:
+                            // ObjectValue shape@0, array_properties@16;
+                            // Shape kind@16 (repr(C), HeapItemKind u8);
+                            // DenseArrayProperties shape@0, len@8, data@24
+                            // (InlineArray len@16). Holes (empty) and every
+                            // other case take the helper.
+                            let object = reg(1)?;
+                            let key = reg(2)?;
+                            let helper = index_helper as *const () as i64;
+                            let read_miss = ops.new_dynamic_label();
+                            let slow = ops.new_dynamic_label();
+                            let done = ops.new_dynamic_label();
+                            let array_kind = crate::runtime::HeapItemKind::ArrayObject as i8;
+                            let dense_kind =
+                                crate::runtime::HeapItemKind::DenseArrayProperties as i8;
+                            let string_kind = crate::runtime::HeapItemKind::StringValue as i8;
+                            let empty_bits = Value::empty().as_raw_bits() as i64;
+                            let string_path = ops.new_dynamic_label();
+                            let two_byte = ops.new_dynamic_label();
+                            let sliced_path = ops.new_dynamic_label();
+                            let len_off = crate::runtime::string_value::STRING_LEN_OFFSET as i32;
+                            let kind_off = crate::runtime::string_value::STRING_KIND_OFFSET as i32;
+                            let data_off =
+                                crate::runtime::string_value::FLAT_STRING_DATA_OFFSET as i32;
+                            let one_byte = crate::runtime::string_value::STRING_KIND_ONE_BYTE as i8;
+                            let two_byte_kind =
+                                crate::runtime::string_value::STRING_KIND_TWO_BYTE as i8;
+                            let sliced_kind =
+                                crate::runtime::string_value::STRING_KIND_SLICED as i8;
+                            let slice_offset_off =
+                                crate::runtime::string_value::SLICED_OFFSET_OFFSET as i32;
+                            let slice_parent_off =
+                                crate::runtime::string_value::SLICED_PARENT_OFFSET as i32;
+                            let units_off = jit_bridge::string_units_offset();
+                            let not_array = ops.new_dynamic_label();
+                            let typed = *typed_get.get_or_insert_with(|| ops.new_dynamic_label());
+                            dynasm!(ops
                             ; mov rax, QWORD [rcx+object]
                             ; mov r8, rax ; shr r8, BYTE 48
                             ; test r8d, r8d ; jnz =>slow
@@ -12534,28 +12356,101 @@ mod x64 {
                             ; mov rcx, rbx ; mov edx, r14d
                             ; cmp eax, BYTE 1 ; jb =>read_miss ; ja =>collected
                             ; =>done);
-                        // Helper miss (getter, proto accessor, coercion,
-                        // ...): execute the single bytecode via the
-                        // effectful helper and resume, instead of
-                        // exiting the segment every iteration. Same
-                        // exclusions as numeric miss resume.
-                        if !in_cache
-                            && !double_loop.as_ref().is_some_and(|(head, backedge, _, _)| {
-                                (*head..=*backedge).contains(&index)
-                            })
-                            && instructions.get(index + 1).is_some_and(|(instr, pc, route)| {
-                                can_resume_at(*instr, *pc, *route)
-                            })
-                        {
-                            let successor_pc = instructions[index + 1].1;
-                            cold.push(ColdBlock::NumericMiss {
-                                label: read_miss,
-                                pc,
-                                refund,
-                                successor: labels[&successor_pc],
-                                after_pc: i32::try_from(successor_pc).ok()?,
-                            });
+                            // Helper miss (getter, proto accessor, coercion,
+                            // ...): execute the single bytecode via the
+                            // effectful helper and resume, instead of
+                            // exiting the segment every iteration. Same
+                            // exclusions as numeric miss resume.
+                            if !in_cache
+                                && !double_loop.as_ref().is_some_and(|(head, backedge, _, _)| {
+                                    (*head..=*backedge).contains(&index)
+                                })
+                                && instructions
+                                    .get(index + 1)
+                                    .is_some_and(|(instr, pc, route)| {
+                                        can_resume_at(*instr, *pc, *route)
+                                    })
+                            {
+                                let successor_pc = instructions[index + 1].1;
+                                cold.push(ColdBlock::NumericMiss {
+                                    label: read_miss,
+                                    pc,
+                                    refund,
+                                    successor: labels[&successor_pc],
+                                    after_pc: i32::try_from(successor_pc).ok()?,
+                                });
+                            } else {
+                                cold.push(ColdBlock::Packed {
+                                    label: read_miss,
+                                    kind: 4,
+                                    pc,
+                                    refund: 0,
+                                });
+                            }
                         } else {
+                            let (object, key, helper) = match instr.opcode() {
+                                OpCode::GetProperty => {
+                                    (reg(1)?, reg(2)?, index_helper as *const () as i64)
+                                }
+                                OpCode::LoadFromScope => (
+                                    u32::try_from(instr.get_raw_operand_unsigned(1)).ok()? as i32,
+                                    u32::try_from(instr.get_raw_operand_unsigned(2)).ok()? as i32,
+                                    scope_helper as *const () as i64,
+                                ),
+                                OpCode::StoreToScope => (
+                                    u32::try_from(instr.get_raw_operand_unsigned(1)).ok()? as i32,
+                                    u32::try_from(instr.get_raw_operand_unsigned(2)).ok()? as i32,
+                                    store_scope_helper as *const () as i64,
+                                ),
+                                OpCode::LoadConstant => (
+                                    u32::try_from(instr.get_raw_operand_unsigned(1)).ok()? as i32,
+                                    0,
+                                    constant_helper as *const () as i64,
+                                ),
+                                OpCode::LoadGlobal | OpCode::LoadGlobalOrUnresolved => (
+                                    u32::try_from(instr.get_raw_operand_unsigned(2)).ok()? as i32,
+                                    0,
+                                    global_helper as *const () as i64,
+                                ),
+                                _ => unreachable!(),
+                            };
+                            let read_miss = ops.new_dynamic_label();
+                            match codegen {
+                                Codegen::A => {
+                                    dynasm!(ops ; mov r14d, edx
+                                    ; mov rcx, r12 ; mov edx, dest ; mov r8d, object ; mov r9d, key
+                                    );
+                                    call_helper!(helper);
+                                    dynasm!(ops
+                                ; mov rcx, rbx ; mov edx, r14d ; test eax, eax)
+                                }
+                                Codegen::B => {
+                                    stencil_count += 1;
+                                    relocations.push((ops.offset().0 as u32 + 25, helper));
+                                    stencil(
+                                        &mut ops,
+                                        B_READ_CALL,
+                                        &[
+                                            (7, &dest.to_le_bytes()),
+                                            (13, &object.to_le_bytes()),
+                                            (19, &key.to_le_bytes()),
+                                            (25, &helper.to_le_bytes()),
+                                        ],
+                                    );
+                                }
+                                Codegen::C => {
+                                    stencil_count += 1;
+                                    relocations.push((ops.offset().0 as u32 + 25, helper));
+                                    c_read(&mut ops, dest, object, key, helper, read_miss);
+                                }
+                            }
+                            if codegen != Codegen::C {
+                                dynasm!(ops ; jz =>read_miss);
+                            }
+                            if instr.opcode() == OpCode::GetProperty {
+                                let collected = collected!();
+                                dynasm!(ops ; cmp eax, BYTE 1 ; ja =>collected);
+                            }
                             cold.push(ColdBlock::Packed {
                                 label: read_miss,
                                 kind: 4,
@@ -12563,72 +12458,6 @@ mod x64 {
                                 refund: 0,
                             });
                         }
-                    } else {
-                        let (object, key, helper) = match instr.opcode() {
-                            OpCode::GetProperty => {
-                                (reg(1)?, reg(2)?, index_helper as *const () as i64)
-                            }
-                            OpCode::LoadFromScope => (
-                                u32::try_from(instr.get_raw_operand_unsigned(1)).ok()? as i32,
-                                u32::try_from(instr.get_raw_operand_unsigned(2)).ok()? as i32,
-                                scope_helper as *const () as i64,
-                            ),
-                            OpCode::StoreToScope => (
-                                u32::try_from(instr.get_raw_operand_unsigned(1)).ok()? as i32,
-                                u32::try_from(instr.get_raw_operand_unsigned(2)).ok()? as i32,
-                                store_scope_helper as *const () as i64,
-                            ),
-                            OpCode::LoadConstant => (
-                                u32::try_from(instr.get_raw_operand_unsigned(1)).ok()? as i32,
-                                0,
-                                constant_helper as *const () as i64,
-                            ),
-                            OpCode::LoadGlobal | OpCode::LoadGlobalOrUnresolved => (
-                                u32::try_from(instr.get_raw_operand_unsigned(2)).ok()? as i32,
-                                0,
-                                global_helper as *const () as i64,
-                            ),
-                            _ => unreachable!(),
-                        };
-                        let read_miss = ops.new_dynamic_label();
-                        match codegen {
-                            Codegen::A => {
-                                dynasm!(ops ; mov r14d, edx
-                                ; mov rcx, r12 ; mov edx, dest ; mov r8d, object ; mov r9d, key
-                                );
-                                call_helper!(helper);
-                                dynasm!(ops
-                                ; mov rcx, rbx ; mov edx, r14d ; test eax, eax)
-                            }
-                            Codegen::B => {
-                                stencil_count += 1;
-                                relocations.push((ops.offset().0 as u32 + 25, helper));
-                                stencil(
-                                    &mut ops,
-                                    B_READ_CALL,
-                                    &[
-                                        (7, &dest.to_le_bytes()),
-                                        (13, &object.to_le_bytes()),
-                                        (19, &key.to_le_bytes()),
-                                        (25, &helper.to_le_bytes()),
-                                    ],
-                                );
-                            }
-                            Codegen::C => {
-                                stencil_count += 1;
-                                relocations.push((ops.offset().0 as u32 + 25, helper));
-                                c_read(&mut ops, dest, object, key, helper, read_miss);
-                            }
-                        }
-                        if codegen != Codegen::C {
-                            dynasm!(ops ; jz =>read_miss);
-                        }
-                        if instr.opcode() == OpCode::GetProperty {
-                            let collected = collected!();
-                            dynasm!(ops ; cmp eax, BYTE 1 ; ja =>collected);
-                        }
-                        cold.push(ColdBlock::Packed { label: read_miss, kind: 4, pc, refund: 0 });
-                    }
                     }
                 }
                 Route::Compare | Route::StrictCompare => {
@@ -12660,7 +12489,10 @@ mod x64 {
                         // SMI/pointer only for null/undefined
                         // (never). This keeps `s === null` in a
                         // loop off the helper.
-                        let literal = literal_known.get(&l).copied().map(|bits| (bits, r))
+                        let literal = literal_known
+                            .get(&l)
+                            .copied()
+                            .map(|bits| (bits, r))
                             .or_else(|| literal_known.get(&r).copied().map(|bits| (bits, l)));
                         let mut constant_result: Option<bool> = None;
                         let mut raw_compare = false;
@@ -12698,18 +12530,12 @@ mod x64 {
                         // Pointer identity: strict-equal iff the
                         // other slot holds identical bits.
                         let pointer_reg = if in_cache {
-                            loop_cache
-                                .as_ref()
-                                .and_then(|cache| {
-                                    cache
-                                        .pointer_reg(l)
-                                        .map(|reg| (reg, r))
-                                        .or_else(|| {
-                                            cache
-                                                .pointer_reg(r)
-                                                .map(|reg| (reg, l))
-                                        })
-                                })
+                            loop_cache.as_ref().and_then(|cache| {
+                                cache
+                                    .pointer_reg(l)
+                                    .map(|reg| (reg, r))
+                                    .or_else(|| cache.pointer_reg(r).map(|reg| (reg, l)))
+                            })
                         } else {
                             None
                         };
@@ -12741,8 +12567,7 @@ mod x64 {
                         } else {
                             if let Some(&imm) = imm_known.get(&r) {
                                 match operand_src(l) {
-                                    OperandSrc::Cached(reg)
-                                    | OperandSrc::Length(reg) => {
+                                    OperandSrc::Cached(reg) | OperandSrc::Length(reg) => {
                                         emit_cache_cmp_imm(&mut ops, reg, imm);
                                     }
                                     src => {
@@ -12782,10 +12607,10 @@ mod x64 {
                         });
                     } else {
                         dynasm!(ops ; mov r14d, edx
-                            ; mov rcx, r12 ; mov edx, dest ; mov r8, QWORD operands ; mov r9d, negate
-                            );
-                            call_helper!(helper);
-                            dynasm!(ops
+                        ; mov rcx, r12 ; mov edx, dest ; mov r8, QWORD operands ; mov r9d, negate
+                        );
+                        call_helper!(helper);
+                        dynasm!(ops
                             ; mov rcx, rbx ; mov edx, r14d
                             ; test eax, eax ; jz =>fallback);
                     }
@@ -12897,13 +12722,28 @@ mod x64 {
                         if op == PrivateOp::Get {
                             for (_, patch_key, plan) in getter_plans(pc) {
                                 emit_getter_plan(
-                                    &mut ops, plan, id, pc, *patch_key, value, object,
-                                    Some(key), *successor, &mut patch_sites,
+                                    &mut ops,
+                                    plan,
+                                    id,
+                                    pc,
+                                    *patch_key,
+                                    value,
+                                    object,
+                                    Some(key),
+                                    *successor,
+                                    &mut patch_sites,
                                 );
                             }
                         }
                         emit_private_op(
-                            &mut ops, op, id, pc, object, key, value, *successor,
+                            &mut ops,
+                            op,
+                            id,
+                            pc,
+                            object,
+                            key,
+                            value,
+                            *successor,
                             |ops, addr| {
                                 let index = match pool.iter().position(|&entry| entry == addr) {
                                     Some(index) => index,
@@ -12965,10 +12805,8 @@ mod x64 {
                         let entry_off = slot * 40;
                         let table_off = jit_bridge::ic_table_offset();
                         let key = ((id << 32) | pc as u64) as i64;
-                        let array_kind =
-                            crate::runtime::HeapItemKind::ArrayObject as i8;
-                        let dense_kind =
-                            crate::runtime::HeapItemKind::DenseArrayProperties as i8;
+                        let array_kind = crate::runtime::HeapItemKind::ArrayObject as i8;
+                        let dense_kind = crate::runtime::HeapItemKind::DenseArrayProperties as i8;
                         let empty_bits = Value::empty().as_raw_bits() as i64;
                         let undefined_bits = Value::undefined().as_raw_bits() as i64;
                         let true_bits = Value::bool(true).as_raw_bits() as i64;
@@ -13026,14 +12864,14 @@ mod x64 {
                             ((next_method as u32 as u64) << 32 | iterator as u32 as u64) as i64;
                         let site = ((id << 32) | pc as u64) as i64;
                         dynasm!(ops ; mov r14d, edx
-                            ; mov rcx, r12
-                            ; mov rdx, QWORD dest_offsets
-                            ; mov r8, QWORD source_offsets
-                            ; mov r9, QWORD site
-                            );
-                            call_helper!(helper);
-                            let collected = collected!();
-                            dynasm!(ops
+                        ; mov rcx, r12
+                        ; mov rdx, QWORD dest_offsets
+                        ; mov r8, QWORD source_offsets
+                        ; mov r9, QWORD site
+                        );
+                        call_helper!(helper);
+                        let collected = collected!();
+                        dynasm!(ops
                             ; mov rcx, rbx ; mov edx, r14d
                             ; cmp eax, BYTE 1
                             ; je =>labels[&successor_pc] ; ja =>collected);
@@ -13079,22 +12917,18 @@ mod x64 {
                         let key = ((id << 32) | pc as u64) as i64;
                         let len_off = crate::runtime::string_value::STRING_LEN_OFFSET as i32;
                         let kind_off = crate::runtime::string_value::STRING_KIND_OFFSET as i32;
-                        let data_off =
-                            crate::runtime::string_value::FLAT_STRING_DATA_OFFSET as i32;
+                        let data_off = crate::runtime::string_value::FLAT_STRING_DATA_OFFSET as i32;
                         let one_byte = crate::runtime::string_value::STRING_KIND_ONE_BYTE as i8;
                         let two_byte_kind =
                             crate::runtime::string_value::STRING_KIND_TWO_BYTE as i8;
-                        let sliced_kind =
-                            crate::runtime::string_value::STRING_KIND_SLICED as i8;
+                        let sliced_kind = crate::runtime::string_value::STRING_KIND_SLICED as i8;
                         let slice_offset_off =
                             crate::runtime::string_value::SLICED_OFFSET_OFFSET as i32;
                         let slice_parent_off =
                             crate::runtime::string_value::SLICED_PARENT_OFFSET as i32;
                         let string_kind = crate::runtime::HeapItemKind::StringValue as i8;
-                        let array_kind =
-                            crate::runtime::HeapItemKind::ArrayObject as i8;
-                        let dense_kind =
-                            crate::runtime::HeapItemKind::DenseArrayProperties as i8;
+                        let array_kind = crate::runtime::HeapItemKind::ArrayObject as i8;
+                        let dense_kind = crate::runtime::HeapItemKind::DenseArrayProperties as i8;
                         let nan_bits = Value::number(f64::NAN).as_raw_bits() as i64;
                         let writable_off =
                             crate::runtime::array_object::ARRAY_LENGTH_WRITABLE_OFFSET as i32;
@@ -13182,63 +13016,63 @@ mod x64 {
                             dynasm!(ops ; jmp =>slow);
                         }
                         dynasm!(ops
-                            ; =>math_path
-                            ; mov rax, QWORD [rcx+function]
-                            ; cmp QWORD [r9+16], rax ; jne =>slow
-                            ; mov rax, QWORD [rcx+argv]
-                            ; mov r8, rax ; shr r8, BYTE 48
-                            ; cmp r8d, 0x8001 ; je >math_smi
-                            ; cmp r8d, 0x8007 ; je >math_identity
-                            ; test r8d, r8d ; jz =>slow
-                            ; cmp r8d, 0x8002 ; jb >math_double
-                            ; cmp r8d, 0x8006 ; jbe =>slow
-                            ; math_double:
-                            ; movq xmm0, rax ; pcmpeqd xmm1, xmm1 ; xorpd xmm0, xmm1
-                            ; cmp QWORD [r9+24], BYTE 0 ; je >math_floor
-                            ; cmp QWORD [r9+24], BYTE 1 ; je >math_ceil
-                            ; cmp QWORD [r9+24], BYTE 2 ; je >math_trunc
-                            ; cmp QWORD [r9+24], BYTE 3 ; jne =>slow
-                            ; mov rax, QWORD 0x7fffffffffffffff as i64 ; movq xmm1, rax
-                            ; andpd xmm0, xmm1 ; jmp >math_store
-                            ; math_floor: ; roundsd xmm0, xmm0, BYTE 1 ; jmp >math_store
-                            ; math_ceil: ; roundsd xmm0, xmm0, BYTE 2 ; jmp >math_store
-                            ; math_trunc: ; roundsd xmm0, xmm0, BYTE 3
-                            ; math_store:
-                            ; ucomisd xmm0, xmm0 ; jp >math_nan
-                            ; cvttsd2si r11, xmm0
-                            ; cmp r11, 2147483647 ; jg >math_double_store
-                            ; cmp r11, -2147483648 ; jl >math_double_store
-                            ; cvtsi2sd xmm1, r11 ; ucomisd xmm0, xmm1 ; jne >math_double_store
-                            ; test r11, r11 ; jnz >math_smi_store
-                            ; movq rax, xmm0 ; test rax, rax ; js >math_double_store
-                            ; math_smi_store:
-                            ; mov r11d, r11d ; mov rax, QWORD tag ; or rax, r11
-                            ; mov QWORD [rcx+dest], rax ; jmp =>labels[&successor_pc]
-                            ; math_nan:
-                            ; mov rax, QWORD nan_bits
-                            ; mov QWORD [rcx+dest], rax ; jmp =>labels[&successor_pc]
-                            ; math_double_store:
-                            ; movq rax, xmm0 ; not rax
-                            ; mov QWORD [rcx+dest], rax ; jmp =>labels[&successor_pc]
-                            ; math_smi:
-                            ; cmp QWORD [r9+24], BYTE 3 ; jne >math_identity
-                            ; test eax, eax ; jns >math_identity
-                            ; cmp eax, -2147483648 ; je =>slow
-                            ; neg eax
-                            ; mov r11d, eax ; mov rax, QWORD tag ; or rax, r11
-                            ; mov QWORD [rcx+dest], rax ; jmp =>labels[&successor_pc]
-                            ; math_identity:
-                            ; mov QWORD [rcx+dest], rax ; jmp =>labels[&successor_pc]
-                            ; =>char_path
-                            ; mov rax, QWORD [rcx+function]
-                            ; cmp QWORD [r9+16], rax ; jne =>slow
-                            ; mov r14, QWORD [r9+24]
-                            ; mov rax, QWORD [rcx+receiver]
-                            ; mov r8, rax ; shr r8, BYTE 48
-                            ; test r8d, r8d ; jnz =>slow
-                            ; mov r8, QWORD [rax]
-                            ; cmp BYTE [r8+16], string_kind ; jne =>slow
-                            );
+                        ; =>math_path
+                        ; mov rax, QWORD [rcx+function]
+                        ; cmp QWORD [r9+16], rax ; jne =>slow
+                        ; mov rax, QWORD [rcx+argv]
+                        ; mov r8, rax ; shr r8, BYTE 48
+                        ; cmp r8d, 0x8001 ; je >math_smi
+                        ; cmp r8d, 0x8007 ; je >math_identity
+                        ; test r8d, r8d ; jz =>slow
+                        ; cmp r8d, 0x8002 ; jb >math_double
+                        ; cmp r8d, 0x8006 ; jbe =>slow
+                        ; math_double:
+                        ; movq xmm0, rax ; pcmpeqd xmm1, xmm1 ; xorpd xmm0, xmm1
+                        ; cmp QWORD [r9+24], BYTE 0 ; je >math_floor
+                        ; cmp QWORD [r9+24], BYTE 1 ; je >math_ceil
+                        ; cmp QWORD [r9+24], BYTE 2 ; je >math_trunc
+                        ; cmp QWORD [r9+24], BYTE 3 ; jne =>slow
+                        ; mov rax, QWORD 0x7fffffffffffffff as i64 ; movq xmm1, rax
+                        ; andpd xmm0, xmm1 ; jmp >math_store
+                        ; math_floor: ; roundsd xmm0, xmm0, BYTE 1 ; jmp >math_store
+                        ; math_ceil: ; roundsd xmm0, xmm0, BYTE 2 ; jmp >math_store
+                        ; math_trunc: ; roundsd xmm0, xmm0, BYTE 3
+                        ; math_store:
+                        ; ucomisd xmm0, xmm0 ; jp >math_nan
+                        ; cvttsd2si r11, xmm0
+                        ; cmp r11, 2147483647 ; jg >math_double_store
+                        ; cmp r11, -2147483648 ; jl >math_double_store
+                        ; cvtsi2sd xmm1, r11 ; ucomisd xmm0, xmm1 ; jne >math_double_store
+                        ; test r11, r11 ; jnz >math_smi_store
+                        ; movq rax, xmm0 ; test rax, rax ; js >math_double_store
+                        ; math_smi_store:
+                        ; mov r11d, r11d ; mov rax, QWORD tag ; or rax, r11
+                        ; mov QWORD [rcx+dest], rax ; jmp =>labels[&successor_pc]
+                        ; math_nan:
+                        ; mov rax, QWORD nan_bits
+                        ; mov QWORD [rcx+dest], rax ; jmp =>labels[&successor_pc]
+                        ; math_double_store:
+                        ; movq rax, xmm0 ; not rax
+                        ; mov QWORD [rcx+dest], rax ; jmp =>labels[&successor_pc]
+                        ; math_smi:
+                        ; cmp QWORD [r9+24], BYTE 3 ; jne >math_identity
+                        ; test eax, eax ; jns >math_identity
+                        ; cmp eax, -2147483648 ; je =>slow
+                        ; neg eax
+                        ; mov r11d, eax ; mov rax, QWORD tag ; or rax, r11
+                        ; mov QWORD [rcx+dest], rax ; jmp =>labels[&successor_pc]
+                        ; math_identity:
+                        ; mov QWORD [rcx+dest], rax ; jmp =>labels[&successor_pc]
+                        ; =>char_path
+                        ; mov rax, QWORD [rcx+function]
+                        ; cmp QWORD [r9+16], rax ; jne =>slow
+                        ; mov r14, QWORD [r9+24]
+                        ; mov rax, QWORD [rcx+receiver]
+                        ; mov r8, rax ; shr r8, BYTE 48
+                        ; test r8d, r8d ; jnz =>slow
+                        ; mov r8, QWORD [rax]
+                        ; cmp BYTE [r8+16], string_kind ; jne =>slow
+                        );
                         if instr.get_raw_operand_unsigned(4) == 0 {
                             // The index defaults to zero, and argv does not
                             // name an argument.
@@ -13294,8 +13128,7 @@ mod x64 {
                             ; mov edx, receiver ; shl rdx, BYTE 32
                             ; mov eax, dest ; or rdx, rax
                             ; mov rcx, r12);
-                        let mapset_helper =
-                            jit_bridge::jit_map_set_call as *const () as i64;
+                        let mapset_helper = jit_bridge::jit_map_set_call as *const () as i64;
                         call_helper!(mapset_helper);
                         dynasm!(ops
                             ; mov rcx, rbx ; mov edx, r14d
@@ -13328,8 +13161,7 @@ mod x64 {
                             ; mov edx, receiver ; shl rdx, BYTE 32
                             ; mov eax, dest ; or rdx, rax
                             ; mov rcx, r12);
-                        let splitjoin_helper =
-                            jit_bridge::jit_split_join_call as *const () as i64;
+                        let splitjoin_helper = jit_bridge::jit_split_join_call as *const () as i64;
                         call_helper!(splitjoin_helper);
                         dynasm!(ops
                             ; mov rcx, rbx ; mov edx, r14d
@@ -13345,8 +13177,7 @@ mod x64 {
                             ; mov edx, receiver ; shl rdx, BYTE 32
                             ; mov eax, dest ; or rdx, rax
                             ; mov rcx, r12);
-                        let regexp_helper =
-                            jit_bridge::jit_regexp_call as *const () as i64;
+                        let regexp_helper = jit_bridge::jit_regexp_call as *const () as i64;
                         call_helper!(regexp_helper);
                         dynasm!(ops
                             ; mov rcx, rbx ; mov edx, r14d
@@ -13362,8 +13193,7 @@ mod x64 {
                             ; mov edx, receiver ; shl rdx, BYTE 32
                             ; mov eax, dest ; or rdx, rax
                             ; mov rcx, r12);
-                        let number_helper =
-                            jit_bridge::jit_number_call as *const () as i64;
+                        let number_helper = jit_bridge::jit_number_call as *const () as i64;
                         call_helper!(number_helper);
                         dynasm!(ops
                             ; mov rcx, rbx ; mov edx, r14d
@@ -13381,8 +13211,7 @@ mod x64 {
                             ; mov edx, receiver ; shl rdx, BYTE 32
                             ; mov eax, dest ; or rdx, rax
                             ; mov rcx, r12);
-                        let builtin_op_helper =
-                            jit_bridge::jit_builtin_op_call as *const () as i64;
+                        let builtin_op_helper = jit_bridge::jit_builtin_op_call as *const () as i64;
                         call_helper!(builtin_op_helper);
                         dynasm!(ops
                             ; mov rcx, rbx ; mov edx, r14d
@@ -13424,8 +13253,7 @@ mod x64 {
                             ; mov edx, argv ; shl rdx, BYTE 32
                             ; mov eax, dest ; or rdx, rax
                             ; mov rcx, r12);
-                        let number_helper =
-                            jit_bridge::jit_number_call as *const () as i64;
+                        let number_helper = jit_bridge::jit_number_call as *const () as i64;
                         call_helper!(number_helper);
                         let collected = collected!();
                         dynasm!(ops
@@ -13449,21 +13277,20 @@ mod x64 {
                         let successor_pc = *successor_pc;
                         let slow = ops.new_dynamic_label();
                         let helper_path = ops.new_dynamic_label();
-                        let string_kind =
-                            crate::runtime::HeapItemKind::StringValue as i8;
+                        let string_kind = crate::runtime::HeapItemKind::StringValue as i8;
                         dynasm!(ops
-                            ; mov rax, QWORD [rcx+source]
-                            ; mov r8, rax ; shr r8, BYTE 48
-                            ; test r8d, r8d ; jnz =>helper_path
-                            ; mov r8, QWORD [rax]
-                            ; cmp BYTE [r8+16], string_kind ; jne =>slow
-                            ; mov QWORD [rcx+dest], rax
-                            ; jmp =>labels[&successor_pc]
-                            ; =>helper_path
-                            ; mov r14d, edx
-                            ; mov rcx, r12 ; mov edx, dest
-                            ; mov r8d, source ; xor r9d, r9d
-                            );
+                        ; mov rax, QWORD [rcx+source]
+                        ; mov r8, rax ; shr r8, BYTE 48
+                        ; test r8d, r8d ; jnz =>helper_path
+                        ; mov r8, QWORD [rax]
+                        ; cmp BYTE [r8+16], string_kind ; jne =>slow
+                        ; mov QWORD [rcx+dest], rax
+                        ; jmp =>labels[&successor_pc]
+                        ; =>helper_path
+                        ; mov r14d, edx
+                        ; mov rcx, r12 ; mov edx, dest
+                        ; mov r8d, source ; xor r9d, r9d
+                        );
                         let helper = jit_bridge::jit_to_string_fast as *const () as i64;
                         call_helper!(helper);
                         let collected = collected!();
@@ -13488,8 +13315,7 @@ mod x64 {
                         let source = reg(1)?;
                         let successor_pc = *successor_pc;
                         let slow = ops.new_dynamic_label();
-                        let shape_kind =
-                            crate::runtime::HeapItemKind::Shape as i8;
+                        let shape_kind = crate::runtime::HeapItemKind::Shape as i8;
                         dynasm!(ops
                             ; mov rax, QWORD [rcx+source]
                             ; mov r8, rax ; shr r8, BYTE 48
@@ -13533,12 +13359,14 @@ mod x64 {
                             let index = instr.get_raw_operand_unsigned(0) as usize;
                             function.constant_table_ptr().and_then(|table| {
                                 let value = table.get_constant(index);
-                                value.is::<crate::runtime::scope_names::ScopeNames>().then(|| {
-                                    value
-                                        .as_pointer()
-                                        .cast::<crate::runtime::scope_names::ScopeNames>()
-                                        .len()
-                                })
+                                value
+                                    .is::<crate::runtime::scope_names::ScopeNames>()
+                                    .then(|| {
+                                        value
+                                            .as_pointer()
+                                            .cast::<crate::runtime::scope_names::ScopeNames>()
+                                            .len()
+                                    })
                             })
                         }
                         _ => None,
@@ -13586,8 +13414,8 @@ mod x64 {
                         let gc_epoch_off = jit_bridge::gc_epoch_offset();
                         let named_off = jit_bridge::alloc_default_named_offset();
                         let array_off = jit_bridge::alloc_default_array_offset();
-                        let closure_slot = (crate::runtime::bytecode::stack_frame::CLOSURE_SLOT_INDEX
-                            * 8) as i32;
+                        let closure_slot =
+                            (crate::runtime::bytecode::stack_frame::CLOSURE_SLOT_INDEX * 8) as i32;
                         let function_off =
                             crate::runtime::bytecode::function::CLOSURE_FUNCTION_OFFSET as i32;
                         let named_field =
@@ -13617,8 +13445,7 @@ mod x64 {
                         let dense_header =
                             crate::runtime::array_properties::DENSE_ARRAY_HEADER_SIZE as i32;
                         let scope_slots = push_scope_slots.unwrap_or(0) as i32;
-                        let scope_data_off =
-                            crate::runtime::scope::SCOPE_SLOTS_DATA_OFFSET as i32;
+                        let scope_data_off = crate::runtime::scope::SCOPE_SLOTS_DATA_OFFSET as i32;
                         let size = if is_scope {
                             scope_data_off + scope_slots * 8
                         } else if is_object {
@@ -13720,64 +13547,64 @@ mod x64 {
                                 }
                             }
                         } else {
-                        dynasm!(ops
+                            dynasm!(ops
                             ; mov rax, QWORD [r10+8]
                             ; mov QWORD [r11], rax
                             ; mov rax, QWORD [r12+named_off]
                             ; mov QWORD [r11+named_field], rax);
-                        if is_array && capacity > 0 {
-                            // Array properties block follows the array
-                            // object in the same bump allocation.
-                            dynasm!(ops
+                            if is_array && capacity > 0 {
+                                // Array properties block follows the array
+                                // object in the same bump allocation.
+                                dynasm!(ops
                                 ; lea rax, [r11+array_object_size]
                                 ; mov QWORD [r11+array_field], rax);
-                        } else {
-                            dynasm!(ops
+                            } else {
+                                dynasm!(ops
                                 ; mov rax, QWORD [r12+array_off]
                                 ; mov QWORD [r11+array_field], rax);
-                        }
-                        dynasm!(ops ; mov QWORD [r11+hash_field], 0);
-                        if num_properties > 0 {
-                            dynasm!(ops ; mov rax, QWORD undefined_bits);
-                            for slot in 0..num_properties {
-                                let at = inline_base + slot * 8;
-                                dynasm!(ops ; mov QWORD [r11+at], rax);
                             }
-                        }
-                        if is_array {
-                            // is_length_writable byte plus padding, then
-                            // the dense block: shape (entry extra),
-                            // length 0, capacity. Elements stay
-                            // uninitialized exactly as in
-                            // DenseArrayProperties::new; GC visits only
-                            // `length` of them.
-                            let writable_off =
-                                crate::runtime::array_object::ARRAY_LENGTH_WRITABLE_OFFSET
-                                    as i32;
-                            dynasm!(ops ; mov DWORD [r11+writable_off], 1);
-                            if capacity > 0 {
-                                let dense_len_off = array_object_size
-                                    + crate::runtime::array_properties::DENSE_ARRAY_LEN_OFFSET
+                            dynasm!(ops ; mov QWORD [r11+hash_field], 0);
+                            if num_properties > 0 {
+                                dynasm!(ops ; mov rax, QWORD undefined_bits);
+                                for slot in 0..num_properties {
+                                    let at = inline_base + slot * 8;
+                                    dynasm!(ops ; mov QWORD [r11+at], rax);
+                                }
+                            }
+                            if is_array {
+                                // is_length_writable byte plus padding, then
+                                // the dense block: shape (entry extra),
+                                // length 0, capacity. Elements stay
+                                // uninitialized exactly as in
+                                // DenseArrayProperties::new; GC visits only
+                                // `length` of them.
+                                let writable_off =
+                                    crate::runtime::array_object::ARRAY_LENGTH_WRITABLE_OFFSET
                                         as i32;
-                                let dense_cap_off = array_object_size
+                                dynasm!(ops ; mov DWORD [r11+writable_off], 1);
+                                if capacity > 0 {
+                                    let dense_len_off = array_object_size
+                                        + crate::runtime::array_properties::DENSE_ARRAY_LEN_OFFSET
+                                            as i32;
+                                    let dense_cap_off = array_object_size
                                     + crate::runtime::array_properties::DENSE_ARRAY_CAPACITY_OFFSET
                                         as i32;
-                                dynasm!(ops
+                                    dynasm!(ops
                                     ; mov rax, QWORD [r10+24]
                                     ; mov QWORD [r11+array_object_size], rax
                                     ; mov QWORD [r11+dense_len_off], 0
                                     ; mov eax, capacity
                                     ; mov QWORD [r11+dense_cap_off], rax);
-                            }
-                        } else if !is_object {
-                            // Lazy closure: function constant from the
-                            // alloc entry, current scope from the frame.
-                            dynasm!(ops
+                                }
+                            } else if !is_object {
+                                // Lazy closure: function constant from the
+                                // alloc entry, current scope from the frame.
+                                dynasm!(ops
                                 ; mov rax, QWORD [r10+24]
                                 ; mov QWORD [r11+function_off], rax
                                 ; mov rax, QWORD [rcx+scope_slot]
                                 ; mov QWORD [r11+scope_off], rax);
-                        }
+                            }
                         }
                         dynasm!(ops
                             ; mov QWORD [rcx+dest], r11
@@ -13805,12 +13632,14 @@ mod x64 {
                         // entry (for construct, after the nested
                         // dispatch completes). Construct operands:
                         // dest, function, new_target, argv, argc.
-                        let with_receiver =
-                            instr.opcode() == OpCode::CallWithReceiver;
+                        let with_receiver = instr.opcode() == OpCode::CallWithReceiver;
                         let is_construct = instr.opcode() == OpCode::Construct;
-                        let argc = instr.get_raw_operand_unsigned(
-                            if with_receiver || is_construct { 4 } else { 3 },
-                        );
+                        let argc =
+                            instr.get_raw_operand_unsigned(if with_receiver || is_construct {
+                                4
+                            } else {
+                                3
+                            });
                         if argc <= 64 {
                             emit_chain_call(
                                 &mut ops,
@@ -13856,8 +13685,8 @@ mod x64 {
                     } else {
                         dynasm!(ops ; mov edx, pc as i32);
                     }
-                        call_helper!(call);
-                        dynasm!(ops
+                    call_helper!(call);
+                    dynasm!(ops
                         ; mov edx, r14d);
                     emit_effect_exit(
                         &mut ops,
@@ -13884,10 +13713,8 @@ mod x64 {
                     let can_resume = can_resume_at(successor, successor_pc, successor_route);
                     let miss = ops.new_dynamic_label();
                     let miss_save = ops.new_dynamic_label();
-                    let array_kind =
-                        crate::runtime::HeapItemKind::ArrayObject as i8;
-                    let dense_kind =
-                        crate::runtime::HeapItemKind::DenseArrayProperties as i8;
+                    let array_kind = crate::runtime::HeapItemKind::ArrayObject as i8;
+                    let dense_kind = crate::runtime::HeapItemKind::DenseArrayProperties as i8;
                     let empty_bits = Value::empty().as_raw_bits() as i64;
                     let is_append = instr.opcode() == OpCode::SetArrayProperty;
                     // Stats mode keeps counting typed array stores as
@@ -13982,15 +13809,14 @@ mod x64 {
                     if !is_append && !collect_stats {
                         // String-key own-existing store fast path
                         // before the generic effectful helper.
-                        let set_helper =
-                            jit_bridge::jit_set_element as *const () as i64;
+                        let set_helper = jit_bridge::jit_set_element as *const () as i64;
                         dynasm!(ops
-                            ; mov rcx, r12 ; mov edx, object
-                            ; mov r8d, key ; mov r9d, value
-                            );
-                            call_helper!(set_helper);
-                            let collected = collected!();
-                            dynasm!(ops
+                        ; mov rcx, r12 ; mov edx, object
+                        ; mov r8d, key ; mov r9d, value
+                        );
+                        call_helper!(set_helper);
+                        let collected = collected!();
+                        dynasm!(ops
                             ; mov rcx, rbx ; mov edx, r14d
                             ; cmp eax, BYTE 1
                             ; je =>labels[&successor_pc] ; ja =>collected);
@@ -14023,8 +13849,8 @@ mod x64 {
                     };
                     let (successor, successor_pc, successor_route) =
                         *instructions.get(index + 1)?;
-                    let combined_named_store = combined_named_store
-                        && instr.opcode() == OpCode::SetNamedProperty;
+                    let combined_named_store =
+                        combined_named_store && instr.opcode() == OpCode::SetNamedProperty;
                     let can_resume = resume_named_store
                         && can_resume_at(successor, successor_pc, successor_route);
                     let after_pc = i32::try_from(successor_pc).ok()?;
@@ -14035,9 +13861,8 @@ mod x64 {
                     } else {
                         0xff_ffff
                     };
-                    let packed = ((cache_index as u64)
-                        | ((pc as u64) << 20)
-                        | (ic_id << 40)) as i64;
+                    let packed =
+                        ((cache_index as u64) | ((pc as u64) << 20) | (ic_id << 40)) as i64;
                     if !combined_named_store
                         && tier.is_none()
                         && !collect_stats
@@ -14067,8 +13892,7 @@ mod x64 {
                         let mega_helper =
                             jit_bridge::jit_set_named_property_mega as *const () as i64;
                         let site = ((pc as u64) | (id << 20)) as i64;
-                        let slots =
-                            ((object as u32 as u64) | ((value as u32 as u64) << 32)) as i64;
+                        let slots = ((object as u32 as u64) | ((value as u32 as u64) << 32)) as i64;
                         let is_set = instr.opcode() == OpCode::SetNamedProperty;
                         if is_set {
                             // Store guard repatching, mirroring reads.
@@ -14094,9 +13918,7 @@ mod x64 {
                                 ; jmp =>after_helper
                                 ; =>patched_miss);
                             let ic_entry = ops.offset().0 as u32;
-                            patch_sites.push((
-                                pc, shape_off, disp_off, jne1, jne2, ic_entry,
-                            ));
+                            patch_sites.push((pc, shape_off, disp_off, jne1, jne2, ic_entry));
                         }
                         dynasm!(ops
                             ; mov rax, QWORD [rcx+object]
@@ -14150,21 +13972,21 @@ mod x64 {
                             ; mov QWORD [rax], r10 ; jmp =>after_helper
                             ; =>slow);
                         dynasm!(ops ; mov r14d, edx
-                            ; mov rcx, r12 ; mov edx, object ; mov r8d, value
-                            ; mov r9, QWORD packed
-                            );
-                            call_helper!(helper);
-                            dynasm!(ops
+                        ; mov rcx, r12 ; mov edx, object ; mov r8d, value
+                        ; mov r9, QWORD packed
+                        );
+                        call_helper!(helper);
+                        dynasm!(ops
                             ; test eax, eax ; jnz =>done_restore);
                         if is_set {
                             dynasm!(ops ; mov rcx, rbx
-                                ; mov rax, QWORD [rcx+32]
-                                ; mov r8, QWORD [rax+name_index*8+data_off]
-                                ; mov rcx, r12 ; mov rdx, QWORD site
-                                ; mov r9, QWORD slots
-                                );
-                                call_helper!(mega_helper);
-                                dynasm!(ops
+                            ; mov rax, QWORD [rcx+32]
+                            ; mov r8, QWORD [rax+name_index*8+data_off]
+                            ; mov rcx, r12 ; mov rdx, QWORD site
+                            ; mov r9, QWORD slots
+                            );
+                            call_helper!(mega_helper);
+                            dynasm!(ops
                                 ; test eax, eax ; jz =>miss_restore);
                         } else {
                             dynasm!(ops ; jmp =>miss_restore);
@@ -14197,19 +14019,19 @@ mod x64 {
                                 ; cmp r14d, BYTE 0 ; cmovz rax, r10 ; or r8, rax);
                         }
                         dynasm!(ops ; mov eax, r14d ; mov DWORD [r9+helper_remaining_offset], eax
-                            );
-                            call_helper!(combined);
-                            dynasm!(ops
+                        );
+                        call_helper!(combined);
+                        dynasm!(ops
                             ; mov edx, r14d
                             ; test eax, eax ; jnz =>miss
                             ; mov rcx, rbx);
                     } else {
                         dynasm!(ops ; mov r14d, edx
-                            ; mov rcx, r12 ; mov edx, object ; mov r8d, value
-                            ; mov r9, QWORD packed
-                            );
-                            call_helper!(helper);
-                            dynasm!(ops
+                        ; mov rcx, r12 ; mov edx, object ; mov r8d, value
+                        ; mov r9, QWORD packed
+                        );
+                        call_helper!(helper);
+                        dynasm!(ops
                             ; mov rcx, rbx ; mov edx, r14d
                             ; test eax, eax ; jz =>miss);
                     }
@@ -14277,16 +14099,16 @@ mod x64 {
                 }
                 Route::Literal => {
                     if !dead_writes.contains(&index) {
-                    let d = reg(0)?;
-                    let v = match instr.opcode() {
-                        OpCode::LoadTrue => Value::bool(true),
-                        OpCode::LoadFalse => Value::bool(false),
-                        OpCode::LoadNull => Value::null(),
-                        OpCode::LoadEmpty => Value::empty(),
-                        _ => Value::undefined(),
-                    }
-                    .as_raw_bits() as i64;
-                    dynasm!(ops ; mov rax, QWORD v ; mov QWORD [rcx+d], rax);
+                        let d = reg(0)?;
+                        let v = match instr.opcode() {
+                            OpCode::LoadTrue => Value::bool(true),
+                            OpCode::LoadFalse => Value::bool(false),
+                            OpCode::LoadNull => Value::null(),
+                            OpCode::LoadEmpty => Value::empty(),
+                            _ => Value::undefined(),
+                        }
+                        .as_raw_bits() as i64;
+                        dynasm!(ops ; mov rax, QWORD v ; mov QWORD [rcx+d], rax);
                     }
                 }
                 Route::Numeric => {
@@ -14373,8 +14195,8 @@ mod x64 {
                         // Division inlines like the numeric slow path;
                         // non-numbers take the guard exit.
                         let rhs = if immediate {
-                            Ok(Value::number(instr.get_raw_operand_signed(2) as i32)
-                                .as_raw_bits() as i64)
+                            Ok(Value::number(instr.get_raw_operand_signed(2) as i32).as_raw_bits()
+                                as i64)
                         } else {
                             Err(reg(2)?)
                         };
@@ -14433,8 +14255,8 @@ mod x64 {
                         }
                         let empty = Value::empty().as_raw_bits() as i64;
                         dynasm!(ops ; mov rcx, rax ; mov r8d, op );
-                            call_helper!(helper);
-                            dynasm!(ops
+                        call_helper!(helper);
+                        dynasm!(ops
                             ; mov rcx, rbx ; mov edx, r14d
                             ; mov r8, QWORD empty ; cmp rax, r8 ; je =>miss_target
                             ; mov QWORD [rcx+d], rax);
@@ -14476,9 +14298,7 @@ mod x64 {
                     // path below converts doubles via ToInt32
                     // instead of guard-exiting every iteration.
                     let operands_proven_smi = smi_known.contains(&l)
-                        && (immediate
-                            || imm_known.contains_key(&r)
-                            || smi_known.contains(&r));
+                        && (immediate || imm_known.contains_key(&r) || smi_known.contains(&r));
                     if codegen == Codegen::C && operands_proven_smi {
                         stencil_count += 1;
                         // Known-immediate supernode for bitwise ops.
@@ -14496,19 +14316,19 @@ mod x64 {
                             (emit, imm)
                         } else {
                             let emit = match instr.opcode() {
-                            OpCode::BitAnd => c_and_reg,
-                            OpCode::BitAndImm => c_and_imm,
-                            OpCode::BitOr => c_or_reg,
-                            OpCode::BitOrImm => c_or_imm,
-                            OpCode::BitXor => c_xor_reg,
-                            OpCode::BitXorImm => c_xor_imm,
-                            OpCode::ShiftLeft => c_shl_reg,
-                            OpCode::ShiftLeftImm => c_shl_imm,
-                            OpCode::ShiftRightArithmetic => c_sar_reg,
-                            OpCode::ShiftRightArithmeticImm => c_sar_imm,
-                            OpCode::ShiftRightLogical => c_shr_reg,
-                            OpCode::ShiftRightLogicalImm => c_shr_imm,
-                            _ => unreachable!(),
+                                OpCode::BitAnd => c_and_reg,
+                                OpCode::BitAndImm => c_and_imm,
+                                OpCode::BitOr => c_or_reg,
+                                OpCode::BitOrImm => c_or_imm,
+                                OpCode::BitXor => c_xor_reg,
+                                OpCode::BitXorImm => c_xor_imm,
+                                OpCode::ShiftLeft => c_shl_reg,
+                                OpCode::ShiftLeftImm => c_shl_imm,
+                                OpCode::ShiftRightArithmetic => c_sar_reg,
+                                OpCode::ShiftRightArithmeticImm => c_sar_imm,
+                                OpCode::ShiftRightLogical => c_shr_reg,
+                                OpCode::ShiftRightLogicalImm => c_shr_imm,
+                                _ => unreachable!(),
                             };
                             (emit, r)
                         };
@@ -14719,18 +14539,12 @@ mod x64 {
                                     || number_known.contains(&reg(2)?))));
                     // Cache/fact operand sources take the manual
                     // path; stencils load from slots.
-                    let manual_operands = !matches!(
-                        operand_src(l),
-                        OperandSrc::Slot(_)
-                    ) || (matches!(instr.opcode(), OpCode::Add | OpCode::Sub)
-                        && !matches!(
-                            operand_src(reg(2)?),
-                            OperandSrc::Slot(_)
-                        ));
+                    let manual_operands = !matches!(operand_src(l), OperandSrc::Slot(_))
+                        || (matches!(instr.opcode(), OpCode::Add | OpCode::Sub)
+                            && !matches!(operand_src(reg(2)?), OperandSrc::Slot(_)));
                     if double_path {
                         let lhs = double_operand!(l);
-                        let rhs = if matches!(instr.opcode(), OpCode::AddImm | OpCode::SubImm)
-                        {
+                        let rhs = if matches!(instr.opcode(), OpCode::AddImm | OpCode::SubImm) {
                             DoubleOperand::Imm(instr.get_raw_operand_signed(2) as i32)
                         } else {
                             double_operand!(reg(2)?)
@@ -14762,18 +14576,66 @@ mod x64 {
                             // Known-immediate supernode: LoadImmediate
                             // + Add/Sub uses the immediate stencil,
                             // skipping the rhs slot load/tag check.
-                            OpCode::Add if imm_known.contains_key(&r) => {
-                                c_add_imm(&mut ops, d, l, imm_known[&r], smi_tag, tag, numeric_slow, numeric_slow)
-                            }
-                            OpCode::Sub if imm_known.contains_key(&r) => {
-                                c_sub_imm(&mut ops, d, l, imm_known[&r], smi_tag, tag, numeric_slow, numeric_slow)
-                            }
-                            OpCode::Add => c_add_reg(&mut ops, d, l, r, smi_tag, tag, numeric_slow, numeric_slow),
-                            OpCode::Sub => c_sub_reg(&mut ops, d, l, r, smi_tag, tag, numeric_slow, numeric_slow),
-                            OpCode::AddImm => {
-                                c_add_imm(&mut ops, d, l, r, smi_tag, tag, numeric_slow, numeric_slow)
-                            }
-                            _ => c_sub_imm(&mut ops, d, l, r, smi_tag, tag, numeric_slow, numeric_slow),
+                            OpCode::Add if imm_known.contains_key(&r) => c_add_imm(
+                                &mut ops,
+                                d,
+                                l,
+                                imm_known[&r],
+                                smi_tag,
+                                tag,
+                                numeric_slow,
+                                numeric_slow,
+                            ),
+                            OpCode::Sub if imm_known.contains_key(&r) => c_sub_imm(
+                                &mut ops,
+                                d,
+                                l,
+                                imm_known[&r],
+                                smi_tag,
+                                tag,
+                                numeric_slow,
+                                numeric_slow,
+                            ),
+                            OpCode::Add => c_add_reg(
+                                &mut ops,
+                                d,
+                                l,
+                                r,
+                                smi_tag,
+                                tag,
+                                numeric_slow,
+                                numeric_slow,
+                            ),
+                            OpCode::Sub => c_sub_reg(
+                                &mut ops,
+                                d,
+                                l,
+                                r,
+                                smi_tag,
+                                tag,
+                                numeric_slow,
+                                numeric_slow,
+                            ),
+                            OpCode::AddImm => c_add_imm(
+                                &mut ops,
+                                d,
+                                l,
+                                r,
+                                smi_tag,
+                                tag,
+                                numeric_slow,
+                                numeric_slow,
+                            ),
+                            _ => c_sub_imm(
+                                &mut ops,
+                                d,
+                                l,
+                                r,
+                                smi_tag,
+                                tag,
+                                numeric_slow,
+                                numeric_slow,
+                            ),
                         }
                     } else if codegen == Codegen::B && !manual_operands {
                         stencil_count += 1;
@@ -14841,14 +14703,9 @@ mod x64 {
                             || (instr.opcode() == OpCode::Mul
                                 && (double_known.contains(&reg(2)?)
                                     || number_known.contains(&reg(2)?))));
-                    let manual_operands = !matches!(
-                        operand_src(l),
-                        OperandSrc::Slot(_)
-                    ) || (instr.opcode() == OpCode::Mul
-                        && !matches!(
-                            operand_src(reg(2)?),
-                            OperandSrc::Slot(_)
-                        ));
+                    let manual_operands = !matches!(operand_src(l), OperandSrc::Slot(_))
+                        || (instr.opcode() == OpCode::Mul
+                            && !matches!(operand_src(reg(2)?), OperandSrc::Slot(_)));
                     if double_path {
                         let lhs = double_operand!(l);
                         let rhs = if instr.opcode() == OpCode::MulImm {
@@ -14868,9 +14725,7 @@ mod x64 {
                         );
                     } else if codegen == Codegen::C && !manual_operands {
                         stencil_count += 1;
-                        if instr.opcode() == OpCode::Mul
-                            && imm_known.contains_key(&reg(2)?)
-                        {
+                        if instr.opcode() == OpCode::Mul && imm_known.contains_key(&reg(2)?) {
                             c_mul_imm(
                                 &mut ops,
                                 d,
@@ -14971,25 +14826,21 @@ mod x64 {
                             OpCode::GreaterThan => 8,
                             _ => 9,
                         };
-                        let fused = fused_branch.get(&index).map(
-                            |&(target_pc, jump_on_true)| {
-                                let target = match (&loop_cache, cache_body_label) {
-                                    (Some(cache), Some(body_label))
-                                        if cache.head_pc == target_pc
-                                            && cache.contains(index) =>
-                                    {
-                                        body_label
-                                    }
-                                    _ => labels[&target_pc],
-                                };
-                                (target, labels[&instructions[index + 2].1], jump_on_true)
-                            },
-                        );
+                        let fused = fused_branch.get(&index).map(|&(target_pc, jump_on_true)| {
+                            let target = match (&loop_cache, cache_body_label) {
+                                (Some(cache), Some(body_label))
+                                    if cache.head_pc == target_pc && cache.contains(index) =>
+                                {
+                                    body_label
+                                }
+                                _ => labels[&target_pc],
+                            };
+                            (target, labels[&instructions[index + 2].1], jump_on_true)
+                        });
                         emit_double_binary(&mut ops, d, lhs, rhs, op, miss_target, fused, None);
                     } else if let Some(&imm) = imm_known.get(&r) {
                         match operand_src(l) {
-                            OperandSrc::Cached(reg)
-                            | OperandSrc::Length(reg) => {
+                            OperandSrc::Cached(reg) | OperandSrc::Length(reg) => {
                                 emit_cache_cmp_imm(&mut ops, reg, imm);
                             }
                             src => {
@@ -15009,16 +14860,18 @@ mod x64 {
                         if let Some(&(target_pc, jump_on_true)) = fused_branch.get(&index) {
                             let target = match (&loop_cache, cache_body_label) {
                                 (Some(cache), Some(body_label))
-                                    if cache.head_pc == target_pc
-                                        && cache.contains(index) =>
+                                    if cache.head_pc == target_pc && cache.contains(index) =>
                                 {
                                     body_label
                                 }
                                 _ => labels[&target_pc],
                             };
                             let next = labels[&instructions[index + 2].1];
-                            let (taken, other) =
-                                if jump_on_true { (target, next) } else { (next, target) };
+                            let (taken, other) = if jump_on_true {
+                                (target, next)
+                            } else {
+                                (next, target)
+                            };
                             match instr.opcode() {
                                 OpCode::LessThan => dynasm!(ops ; jl =>taken),
                                 OpCode::LessThanOrEqual => dynasm!(ops ; jle =>taken),
@@ -15072,16 +14925,18 @@ mod x64 {
                     {
                         let target = match (&loop_cache, cache_body_label) {
                             (Some(cache), Some(body_label))
-                                if cache.head_pc == target_pc
-                                    && cache.contains(index) =>
+                                if cache.head_pc == target_pc && cache.contains(index) =>
                             {
                                 body_label
                             }
                             _ => labels[&target_pc],
                         };
                         let next = labels[&instructions[index + 2].1];
-                        let (taken, other) =
-                            if jump_on_true { (target, next) } else { (next, target) };
+                        let (taken, other) = if jump_on_true {
+                            (target, next)
+                        } else {
+                            (next, target)
+                        };
                         match instr.opcode() {
                             OpCode::LessThan => dynasm!(ops ; jl =>taken),
                             OpCode::LessThanOrEqual => dynasm!(ops ; jle =>taken),
@@ -15101,8 +14956,12 @@ mod x64 {
                     // branch instruction remains for other entries.
                     let mut threaded_branch = None;
                     let loop_ranges = [
-                        loop_cache.as_ref().map(|cache| (cache.head, cache.backedge)),
-                        double_loop.as_ref().map(|(head, backedge, _, _)| (*head, *backedge)),
+                        loop_cache
+                            .as_ref()
+                            .map(|cache| (cache.head, cache.backedge)),
+                        double_loop
+                            .as_ref()
+                            .map(|(head, backedge, _, _)| (*head, *backedge)),
                     ];
                     let loop_ranges: Vec<_> = loop_ranges.into_iter().flatten().collect();
                     let cache_head_pc = if in_cache {
@@ -15112,8 +14971,8 @@ mod x64 {
                     };
                     if !collect_stats && cache_head_pc != Some(target) {
                         for _ in 0..8 {
-                            let Ok(idx) = instructions
-                                .binary_search_by_key(&target, |(_, p, _)| *p)
+                            let Ok(idx) =
+                                instructions.binary_search_by_key(&target, |(_, p, _)| *p)
                             else {
                                 break;
                             };
@@ -15152,18 +15011,16 @@ mod x64 {
                                         .get(idx + 1)
                                         .map(|(_, next_pc, _)| *next_pc)
                             {
-                                threaded_branch =
-                                    Some((idx, target_pc, branch_target));
+                                threaded_branch = Some((idx, target_pc, branch_target));
                             }
                             break;
                         }
                     }
                     if let Some((branch_idx, branch_pc, branch_target)) = threaded_branch {
                         let branch_instr = instructions[branch_idx].0;
-                        let c = i32::try_from(
-                            branch_instr.get_raw_operand_signed(0).checked_mul(8)?,
-                        )
-                        .ok()?;
+                        let c =
+                            i32::try_from(branch_instr.get_raw_operand_signed(0).checked_mul(8)?)
+                                .ok()?;
                         let budget_label = ops.new_dynamic_label();
                         cold.push(ColdBlock::Budget {
                             label: budget_label,
@@ -15172,12 +15029,11 @@ mod x64 {
                         });
                         let taken = labels[&branch_target];
                         let fallthrough = labels[&instructions[branch_idx + 1].1];
-                        let (on_true, on_false) =
-                            if branch_instr.opcode() == OpCode::JumpTrue {
-                                (taken, fallthrough)
-                            } else {
-                                (fallthrough, taken)
-                            };
+                        let (on_true, on_false) = if branch_instr.opcode() == OpCode::JumpTrue {
+                            (taken, fallthrough)
+                        } else {
+                            (fallthrough, taken)
+                        };
                         dynasm!(ops ; dec edx ; js =>budget_label);
                         if bool_known.contains(&c) {
                             dynasm!(ops ; mov eax, DWORD [rcx+c] ; test eax, eax
@@ -15192,15 +15048,9 @@ mod x64 {
                     } else if let Some((head, backedge, head_pc, body_label)) =
                         match (&loop_cache, cache_body_label) {
                             (Some(cache), Some(body_label))
-                                if cache.contains(index)
-                                    && target == cache.head_pc =>
+                                if cache.contains(index) && target == cache.head_pc =>
                             {
-                                Some((
-                                    cache.head,
-                                    cache.backedge,
-                                    cache.head_pc,
-                                    body_label,
-                                ))
+                                Some((cache.head, cache.backedge, cache.head_pc, body_label))
                             }
                             _ => match (&double_loop, double_body_label) {
                                 (Some((head, backedge, head_pc, _)), Some(body_label))
@@ -15294,9 +15144,7 @@ mod x64 {
                                 | OpCode::JumpTrueConstant
                                 | OpCode::JumpFalseConstant
                         )
-                        && loop_cache
-                            .as_ref()
-                            .is_some_and(|cache| cache.is_cached(c))
+                        && loop_cache.as_ref().is_some_and(|cache| cache.is_cached(c))
                     {
                         // A cached SMI/double/pointer is neither
                         // the true nor the false bool: fall through.
@@ -15403,11 +15251,7 @@ mod x64 {
                         cold.push(ColdBlock::Budget {
                             label: budget_label,
                             pc: cache.head_pc,
-                            refund: if head_charge > 1 {
-                                head_charge
-                            } else {
-                                0
-                            },
+                            refund: if head_charge > 1 { head_charge } else { 0 },
                         });
                         dynasm!(ops ; =>fallthrough ; jmp =>after_stub
                             ; =>stub);
@@ -15431,7 +15275,10 @@ mod x64 {
             if matches!(route, Route::AddSub | Route::Mul | Route::Relational) {
                 let immediate = matches!(
                     instr.opcode(),
-                    OpCode::DivImm | OpCode::RemImm | OpCode::AddImm | OpCode::SubImm
+                    OpCode::DivImm
+                        | OpCode::RemImm
+                        | OpCode::AddImm
+                        | OpCode::SubImm
                         | OpCode::MulImm
                 );
                 let op = match instr.opcode() {
@@ -15452,15 +15299,13 @@ mod x64 {
                     fallback: miss_target,
                     dest: reg(0)?,
                     lhs: reg(1)?,
-                    string_add: (op == 3 && !immediate && numeric_miss.is_some()).then(|| collected!()),
+                    string_add: (op == 3 && !immediate && numeric_miss.is_some())
+                        .then(|| collected!()),
                     string_chain: op == 3
-                        && instructions.get(index + 1).is_some_and(
-                            |(next, _, _)| {
-                                next.opcode() == OpCode::Add
-                                    && next.get_raw_operand_signed(1)
-                                        == instr.get_raw_operand_signed(0)
-                            },
-                        ),
+                        && instructions.get(index + 1).is_some_and(|(next, _, _)| {
+                            next.opcode() == OpCode::Add
+                                && next.get_raw_operand_signed(1) == instr.get_raw_operand_signed(0)
+                        }),
                     rhs: if immediate {
                         Ok(Value::number(instr.get_raw_operand_signed(2) as i32).as_raw_bits()
                             as i64)
@@ -15483,15 +15328,14 @@ mod x64 {
             }
             {
                 // CSE maintenance (see cse_reads declaration).
-                if route == Route::SlotAccess
-                    && instr.opcode() == OpCode::GetNamedProperty
-                {
+                if route == Route::SlotAccess && instr.opcode() == OpCode::GetNamedProperty {
                     cse_reads.clear();
                     let hoist_length = in_cache
                         && loop_cache.as_ref().is_some_and(|cache| {
-                            cache.dense.as_ref().is_some_and(|dense| {
-                                dense.length_sites.contains(&index)
-                            })
+                            cache
+                                .dense
+                                .as_ref()
+                                .is_some_and(|dense| dense.length_sites.contains(&index))
                         });
                     if !hoist_length
                         // A getter runs on every read.
@@ -15499,10 +15343,7 @@ mod x64 {
                         && let (Some(dest), Some(object)) = (reg(0), reg(1))
                         && dest != object
                     {
-                        cse_reads.insert(
-                            (object, instr.get_raw_operand_unsigned(3)),
-                            dest,
-                        );
+                        cse_reads.insert((object, instr.get_raw_operand_unsigned(3)), dest);
                     }
                 } else if route.uses_helper()
                     || matches!(
@@ -15529,9 +15370,7 @@ mod x64 {
                             | Route::Vm
                     )
                 {
-                    cse_reads.retain(|(object, _), value| {
-                        *object != written && *value != written
-                    });
+                    cse_reads.retain(|(object, _), value| *object != written && *value != written);
                 }
                 // Fact update: unconditional producers set a fact,
                 // any other write to a slot drops it. Store/Branch/
@@ -15548,10 +15387,7 @@ mod x64 {
                     | Route::CheckEmpty
                     | Route::Vm => None,
                     Route::ScopeOp
-                        if matches!(
-                            instr.opcode(),
-                            OpCode::StoreToScope | OpCode::PopScope
-                        ) =>
+                        if matches!(instr.opcode(), OpCode::StoreToScope | OpCode::PopScope) =>
                     {
                         None
                     }
@@ -15559,9 +15395,7 @@ mod x64 {
                     _ => None,
                 };
                 // The elem fact only serves the immediate consumer.
-                if elem_fact
-                    .is_some_and(|(_, producer)| producer + 1 < index)
-                {
+                if elem_fact.is_some_and(|(_, producer)| producer + 1 < index) {
                     elem_fact = None;
                 }
                 // LoadConstant/LoadFromScope execute inline (slot
@@ -15569,10 +15403,7 @@ mod x64 {
                 // keeps a double-path temp's number fact alive
                 // across the constant load feeding its consumer.
                 if (route.uses_helper()
-                    && !matches!(
-                        instr.opcode(),
-                        OpCode::LoadConstant | OpCode::LoadFromScope
-                    ))
+                    && !matches!(instr.opcode(), OpCode::LoadConstant | OpCode::LoadFromScope))
                     || matches!(
                         route,
                         Route::Call
@@ -15600,16 +15431,11 @@ mod x64 {
                             !in_cache
                                 || loop_cache
                                     .as_ref()
-                                    .is_none_or(|cache| {
-                                        cache.smi_reg(d).is_none()
-                                    })
+                                    .is_none_or(|cache| cache.smi_reg(d).is_none())
                         })
                         && (matches!(route, Route::AddSub | Route::Mul)
                             || (route == Route::NumberBinary
-                                && matches!(
-                                    instr.opcode(),
-                                    OpCode::Div | OpCode::DivImm
-                                )))
+                                && matches!(instr.opcode(), OpCode::Div | OpCode::DivImm)))
                         && [1, 2].iter().any(|&op| {
                             !(op == 2
                                 && matches!(
@@ -15622,24 +15448,17 @@ mod x64 {
                                 && reg(op).is_some_and(|operand| {
                                     double_known.contains(&operand)
                                         || number_known.contains(&operand)
-                                        || const_double_known
-                                            .contains_key(&operand)
+                                        || const_double_known.contains_key(&operand)
                                 })
-                        })
-                    {
+                        }) {
                         dest
                     } else {
                         None
                     };
                     if in_cache {
                         let cache = loop_cache.as_ref().unwrap();
-                        smi_known =
-                            cache.smi.iter().map(|(slot, _)| *slot).collect();
-                        double_known = cache
-                            .double_candidates
-                            .iter()
-                            .copied()
-                            .collect();
+                        smi_known = cache.smi.iter().map(|(slot, _)| *slot).collect();
+                        double_known = cache.double_candidates.iter().copied().collect();
                     } else {
                         smi_known.clear();
                         double_known.clear();
@@ -15662,16 +15481,15 @@ mod x64 {
                     // temp slot must not keep it alive.
                     let length_producer = in_cache
                         && loop_cache.as_ref().is_some_and(|cache| {
-                            cache.dense.as_ref().is_some_and(|dense| {
-                                dense.length_sites.contains(&index)
-                            })
+                            cache
+                                .dense
+                                .as_ref()
+                                .is_some_and(|dense| dense.length_sites.contains(&index))
                         });
                     if length_fact.is_some() && !length_producer {
                         length_fact = None;
                     }
-                    if elem_fact
-                        .is_some_and(|(_, producer)| producer != index)
-                    {
+                    if elem_fact.is_some_and(|(_, producer)| producer != index) {
                         elem_fact = None;
                     }
                 } else if dead_writes.contains(&index) {
@@ -15684,9 +15502,7 @@ mod x64 {
                         number_known.remove(&dest);
                         noncanonical.remove(&dest);
                         literal_known.remove(&dest);
-                        if length_fact
-                            .is_some_and(|(fact_dest, _)| fact_dest == dest)
-                        {
+                        if length_fact.is_some_and(|(fact_dest, _)| fact_dest == dest) {
                             length_fact = None;
                         }
                     }
@@ -15727,13 +15543,12 @@ mod x64 {
                     smi_known.remove(&dest);
                     bool_known.remove(&dest);
                     imm_known.remove(&dest);
-                    let source_const_double = if matches!(route, Route::Mov)
-                        && instr.num_operands() > 1
-                    {
-                        reg(1).and_then(|slot| const_double_known.get(&slot).copied())
-                    } else {
-                        None
-                    };
+                    let source_const_double =
+                        if matches!(route, Route::Mov) && instr.num_operands() > 1 {
+                            reg(1).and_then(|slot| const_double_known.get(&slot).copied())
+                        } else {
+                            None
+                        };
                     let source_number = double_delay
                         && matches!(route, Route::Mov)
                         && instr.num_operands() > 1
@@ -15750,26 +15565,20 @@ mod x64 {
                         number_known.insert(dest);
                     }
                     noncanonical.remove(&dest);
-                    let source_literal = if matches!(route, Route::Mov)
-                        && instr.num_operands() > 1
+                    let source_literal = if matches!(route, Route::Mov) && instr.num_operands() > 1
                     {
                         reg(1).and_then(|slot| literal_known.get(&slot).copied())
                     } else {
                         None
                     };
                     literal_known.remove(&dest);
-                    if length_fact
-                        .is_some_and(|(fact_dest, _)| fact_dest == dest)
-                    {
+                    if length_fact.is_some_and(|(fact_dest, _)| fact_dest == dest) {
                         length_fact = None;
                     }
                     match route {
                         Route::Immediate => {
                             smi_known.insert(dest);
-                            imm_known.insert(
-                                dest,
-                                instr.get_raw_operand_signed(1) as i32,
-                            );
+                            imm_known.insert(dest, instr.get_raw_operand_signed(1) as i32);
                         }
                         Route::BitNot => {
                             smi_known.insert(dest);
@@ -15777,8 +15586,7 @@ mod x64 {
                         Route::Bitwise
                             if !matches!(
                                 instr.opcode(),
-                                OpCode::ShiftRightLogical
-                                    | OpCode::ShiftRightLogicalImm
+                                OpCode::ShiftRightLogical | OpCode::ShiftRightLogicalImm
                             ) =>
                         {
                             smi_known.insert(dest);
@@ -15797,8 +15605,7 @@ mod x64 {
                                     imm_known.insert(dest, value);
                                 }
                             }
-                            if (source_double && smi_cache_reg(dest).is_none())
-                                || must_double(dest)
+                            if (source_double && smi_cache_reg(dest).is_none()) || must_double(dest)
                             {
                                 double_known.insert(dest);
                             }
@@ -15815,9 +15622,7 @@ mod x64 {
                         Route::SlotAccess if is_smi_constant(instr) => {
                             smi_known.insert(dest);
                             if let Some(table) = function.constant_table_ptr() {
-                                let value = table.get_constant(
-                                    instr.get_raw_operand_unsigned(1),
-                                );
+                                let value = table.get_constant(instr.get_raw_operand_unsigned(1));
                                 imm_known.insert(dest, value.as_raw_bits() as i32);
                             }
                         }
@@ -15825,36 +15630,34 @@ mod x64 {
                             if double_delay {
                                 double_known.insert(dest);
                                 if let Some(table) = function.constant_table_ptr() {
-                                    let value = table.get_constant(
-                                        instr.get_raw_operand_unsigned(1),
-                                    );
+                                    let value =
+                                        table.get_constant(instr.get_raw_operand_unsigned(1));
                                     const_double_known
                                         .insert(dest, value.as_number().to_bits() as i64);
                                 }
                             }
                         }
                         Route::Literal => {
-                            if matches!(
-                                instr.opcode(),
-                                OpCode::LoadTrue | OpCode::LoadFalse
-                            ) {
+                            if matches!(instr.opcode(), OpCode::LoadTrue | OpCode::LoadFalse) {
                                 bool_known.insert(dest);
                             }
                             if collect_stats || tier.is_some() {
                                 // Keep stats/tier emission comparable.
                             } else {
-                            let bits = match instr.opcode() {
-                                OpCode::LoadTrue => Value::bool(true),
-                                OpCode::LoadFalse => Value::bool(false),
-                                OpCode::LoadNull => Value::null(),
-                                OpCode::LoadEmpty => Value::empty(),
-                                _ => Value::undefined(),
-                            }
-                            .as_raw_bits() as i64;
-                            literal_known.insert(dest, bits);
+                                let bits = match instr.opcode() {
+                                    OpCode::LoadTrue => Value::bool(true),
+                                    OpCode::LoadFalse => Value::bool(false),
+                                    OpCode::LoadNull => Value::null(),
+                                    OpCode::LoadEmpty => Value::empty(),
+                                    _ => Value::undefined(),
+                                }
+                                .as_raw_bits() as i64;
+                                literal_known.insert(dest, bits);
                             }
                         }
-                        Route::Relational | Route::Compare | Route::StrictCompare
+                        Route::Relational
+                        | Route::Compare
+                        | Route::StrictCompare
                         | Route::LogNot => {
                             bool_known.insert(dest);
                         }
@@ -15890,12 +15693,8 @@ mod x64 {
                                     OpCode::BitAnd => Some(lhs & rhs),
                                     OpCode::BitOr => Some(lhs | rhs),
                                     OpCode::BitXor => Some(lhs ^ rhs),
-                                    OpCode::ShiftLeft => {
-                                        Some(lhs << (rhs & 31))
-                                    }
-                                    OpCode::ShiftRightArithmetic => {
-                                        Some(lhs >> (rhs & 31))
-                                    }
+                                    OpCode::ShiftLeft => Some(lhs << (rhs & 31)),
+                                    OpCode::ShiftRightArithmetic => Some(lhs >> (rhs & 31)),
                                     _ => None,
                                 };
                                 if let Some(folded) = folded {
@@ -15965,13 +15764,13 @@ mod x64 {
                         dynasm!(ops ; =>label);
                         emit_canonicalize_slots(&mut ops, &noncanonical_global);
                         dynasm!(ops ; mov rcx, r12 ; mov edx, pc as i32
-                            );
-                            call_helper!(helper);
-                            // Exit through the shared stub: a budget
-                            // exit inside a chained callee must
-                            // abandon the chain levels' native stack
-                            // bytes, which only the shared exit does.
-                            dynasm!(ops
+                        );
+                        call_helper!(helper);
+                        // Exit through the shared stub: a budget
+                        // exit inside a chained callee must
+                        // abandon the chain levels' native stack
+                        // bytes, which only the shared exit does.
+                        dynasm!(ops
                             ; mov rax, QWORD ((2u64 << 32) | pc as u64) as i64
                             ; xor edx, edx
                             ; jmp >exit);
@@ -15993,7 +15792,17 @@ mod x64 {
                         dynasm!(ops ; mov eax, pc as i32 ; jmp =>shared);
                     }
                 }
-                ColdBlock::Numeric { label, fallback, dest, lhs, rhs, op, after, string_add, string_chain } => {
+                ColdBlock::Numeric {
+                    label,
+                    fallback,
+                    dest,
+                    lhs,
+                    rhs,
+                    op,
+                    after,
+                    string_add,
+                    string_chain,
+                } => {
                     dynasm!(ops ; =>label);
                     if let Some(collected) = string_add
                         && let Err(rhs_slot) = rhs
@@ -16007,8 +15816,7 @@ mod x64 {
                         // returns 0 before any side effect for
                         // object/Symbol operands, falling through
                         // to the numeric slow path and generic miss.
-                        let string_kind =
-                            crate::runtime::HeapItemKind::StringValue as i8;
+                        let string_kind = crate::runtime::HeapItemKind::StringValue as i8;
                         let concat = ops.new_dynamic_label();
                         let numeric_path = ops.new_dynamic_label();
                         let rhs_check = ops.new_dynamic_label();
@@ -16053,14 +15861,12 @@ mod x64 {
                             let rhs_smi = ops.new_dynamic_label();
                             let concat_copy = ops.new_dynamic_label();
                             let len_off = crate::runtime::string_value::STRING_LEN_OFFSET as i32;
-                            let kind_off =
-                                crate::runtime::string_value::STRING_KIND_OFFSET as i32;
+                            let kind_off = crate::runtime::string_value::STRING_KIND_OFFSET as i32;
                             let data_off =
                                 crate::runtime::string_value::FLAT_STRING_DATA_OFFSET as i32;
                             let hash_off =
                                 crate::runtime::string_value::FLAT_STRING_HASH_OFFSET as i32;
-                            let one_byte =
-                                crate::runtime::string_value::STRING_KIND_ONE_BYTE as i8;
+                            let one_byte = crate::runtime::string_value::STRING_KIND_ONE_BYTE as i8;
                             let smi_tag = (Value::raw_smi(0).as_raw_bits() >> 48) as i32;
                             // SMI payload in EAX -> decimal digits at
                             // [rsp..rsp+16], ptr in $ptr, length in RAX.
@@ -16185,10 +15991,10 @@ mod x64 {
                                 ; mov edx, r14d);
                         }
                         dynasm!(ops
-                            ; mov r14d, edx
-                            ; mov rcx, r12 ; mov edx, dest
-                            ; mov r8d, lhs ; mov r9d, rhs_slot
-                            );
+                        ; mov r14d, edx
+                        ; mov rcx, r12 ; mov edx, dest
+                        ; mov r8d, lhs ; mov r9d, rhs_slot
+                        );
                         let helper = if string_chain {
                             jit_bridge::jit_string_add_chain as *const () as i64
                         } else {
@@ -16216,8 +16022,8 @@ mod x64 {
                         Err(r) => dynasm!(ops ; mov rdx, QWORD [rcx+r]),
                     }
                     dynasm!(ops ; mov rcx, rax ; mov r8d, op );
-                            call_helper!(helper);
-                            dynasm!(ops
+                    call_helper!(helper);
+                    dynasm!(ops
                         ; mov rcx, rbx ; mov edx, r14d
                         ; mov r8, QWORD empty ; cmp rax, r8 ; je =>fallback
                         ; mov QWORD [rcx+dest], rax);
@@ -16252,10 +16058,10 @@ mod x64 {
                         None => dynasm!(ops ; jmp =>trap),
                     }
                     dynasm!(ops ; =>helper_path ; mov r14d, edx
-                        ; mov rcx, r12 ; mov edx, dest ; mov r8, QWORD operands ; mov r9d, negate
-                        );
-                        call_helper!(helper);
-                        dynasm!(ops
+                    ; mov rcx, r12 ; mov edx, dest ; mov r8, QWORD operands ; mov r9d, negate
+                    );
+                    call_helper!(helper);
+                    dynasm!(ops
                         ; mov rcx, rbx ; mov edx, r14d
                         ; test eax, eax ; jz =>fallback);
                     match after {
@@ -16265,10 +16071,10 @@ mod x64 {
                 }
                 ColdBlock::HelperRead { label, fallback, dest, arg1, arg2, helper, after } => {
                     dynasm!(ops ; =>label ; mov r14d, edx
-                        ; mov rcx, r12 ; mov edx, dest ; mov r8d, arg1 ; mov r9d, arg2
-                        );
-                        call_helper!(helper);
-                        dynasm!(ops
+                    ; mov rcx, r12 ; mov edx, dest ; mov r8d, arg1 ; mov r9d, arg2
+                    );
+                    call_helper!(helper);
+                    dynasm!(ops
                         ; mov rcx, rbx ; mov edx, r14d
                         ; test eax, eax ; jz =>fallback);
                     match after {
@@ -16279,8 +16085,8 @@ mod x64 {
                 ColdBlock::LogNot { label, dest, source, helper, after } => {
                     dynasm!(ops ; =>label ; mov r14d, edx
                         ; mov rcx, QWORD [rcx+source] );
-                            call_helper!(helper);
-                            dynasm!(ops
+                    call_helper!(helper);
+                    dynasm!(ops
                         ; mov rcx, rbx ; mov edx, r14d
                         ; mov QWORD [rcx+dest], rax);
                     match after {
@@ -16306,8 +16112,8 @@ mod x64 {
                         ; and r8d, 0xfffd ; cmp r8d, 0x8004 ; je =>false_value
                         ; mov r14d, edx
                         ; mov rcx, rax );
-                            call_helper!(helper);
-                            dynasm!(ops
+                    call_helper!(helper);
+                    dynasm!(ops
                         ; mov rcx, rbx ; mov edx, r14d
                         ; test eax, eax ; jz =>false_value ; jmp =>truthy
                         ; =>smi_path ; test eax, eax ; jz =>false_value ; jmp =>truthy);
@@ -16333,11 +16139,11 @@ mod x64 {
                             dynasm!(ops ; mov r9d, JitNamedStoreResume::Ineligible as i32);
                         }
                         dynasm!(ops
-                            ; mov rcx, r12 ; mov r8, r13
-                            ; mov DWORD [r8+helper_remaining_offset], edx ; mov edx, pc as i32
-                            );
-                            call_helper!(effectful);
-                            dynasm!(ops
+                        ; mov rcx, r12 ; mov r8, r13
+                        ; mov DWORD [r8+helper_remaining_offset], edx ; mov edx, pc as i32
+                        );
+                        call_helper!(effectful);
+                        dynasm!(ops
                             ; mov edx, r14d);
                     }
                     // The effectful helper returns PreflightMiss
@@ -16348,14 +16154,7 @@ mod x64 {
                     // interpreter re-executes it; without the retry
                     // pc the exit carried after_pc and the store was
                     // silently dropped.
-                    emit_effect_exit(
-                        &mut ops,
-                        successor,
-                        Some(pc as u32),
-                        after_pc,
-                        None,
-                        None,
-                    );
+                    emit_effect_exit(&mut ops, successor, Some(pc as u32), after_pc, None, None);
                     // emit_effect_exit always exits or resumes at the
                     // successor; this point is unreachable.
                     match after {
@@ -16372,16 +16171,16 @@ mod x64 {
                     let eligible = JitNamedStoreResume::Eligible as i32;
                     let exhausted = JitNamedStoreResume::BudgetExhausted as i32;
                     dynasm!(ops
-                        ; mov r14d, edx
-                        ; lea r10d, [edx+refund]
-                        ; mov r9d, eligible ; mov eax, exhausted
-                        ; test r10d, r10d ; cmovz r9d, eax
-                        ; mov rcx, r12 ; mov r8, r13
-                        ; mov DWORD [r8+helper_remaining_offset], r10d
-                        ; mov edx, pc as i32
-                        );
-                        call_helper!(helper);
-                        dynasm!(ops
+                    ; mov r14d, edx
+                    ; lea r10d, [edx+refund]
+                    ; mov r9d, eligible ; mov eax, exhausted
+                    ; test r10d, r10d ; cmovz r9d, eax
+                    ; mov rcx, r12 ; mov r8, r13
+                    ; mov DWORD [r8+helper_remaining_offset], r10d
+                    ; mov edx, pc as i32
+                    );
+                    call_helper!(helper);
+                    dynasm!(ops
                         ; mov edx, r14d
                         ; cmp eax, super::JIT_RESUME_NATIVE as i32 ; je >numeric_resume
                         ; add edx, refund
@@ -16434,13 +16233,7 @@ mod x64 {
                     emit_cache_load_pointer(&mut ops, reg, slot, exit);
                 }
                 if let Some(dense) = &cache.dense {
-                    emit_dense_hoist_guard(
-                        &mut ops,
-                        dense.object,
-                        dense.elem,
-                        dense.len,
-                        exit,
-                    );
+                    emit_dense_hoist_guard(&mut ops, dense.object, dense.elem, dense.len, exit);
                 }
                 for &(slot, xmm) in &cache.double {
                     emit_load_double_cache(&mut ops, slot, xmm);
@@ -16465,8 +16258,7 @@ mod x64 {
             // still open when a chained callee exits the segment
             // (guard/budget/throw/completed): 16 bytes per level
             // (saved code id/slot + hardware return address).
-            let depth_off =
-                std::mem::offset_of!(JitHelperResult, chain_depth) as i32;
+            let depth_off = std::mem::offset_of!(JitHelperResult, chain_depth) as i32;
             dynasm!(ops ; exit:
                 ; mov r8d, DWORD [r13+depth_off]
                 ; shl r8, BYTE 4
@@ -16487,13 +16279,13 @@ mod x64 {
             // above the shadow space); the tail jump keeps this frame
             // and the pinned VM/result, updating frame and budget only.
             dynasm!(ops ; =>direct_link_stub
-                ; shl rdx, BYTE 40 ; or rax, rdx
-                ; mov QWORD [rsp+32], rax
-                ; test rdx, rdx ; jz >direct_link_exit
-                ; mov r8, rax ; mov rcx, r12 ; mov rdx, r13
-                );
-                call_helper!(helper);
-                dynasm!(ops
+            ; shl rdx, BYTE 40 ; or rax, rdx
+            ; mov QWORD [rsp+32], rax
+            ; test rdx, rdx ; jz >direct_link_exit
+            ; mov r8, rax ; mov rcx, r12 ; mov rdx, r13
+            );
+            call_helper!(helper);
+            dynasm!(ops
                 ; test rax, rax ; jz >direct_link_exit
                 ; mov rcx, rax ; mov rbx, rax
                 ; mov rdx, QWORD [rsp+32] ; shr rdx, BYTE 40
@@ -16511,8 +16303,7 @@ mod x64 {
             let pool_base = code.len();
             for (disp_offset, index) in &pool_patches {
                 let disp = (pool_base + index * 8) as i64 - (*disp_offset as i64 + 4);
-                code[*disp_offset..*disp_offset + 4]
-                    .copy_from_slice(&(disp as i32).to_le_bytes());
+                code[*disp_offset..*disp_offset + 4].copy_from_slice(&(disp as i32).to_le_bytes());
             }
             for (index, addr) in pool.iter().enumerate() {
                 relocations.push(((pool_base + index * 8) as u32, *addr));
@@ -16563,23 +16354,35 @@ mod x64 {
         };
         let generated = timing.map(|start| start.elapsed());
         let published = timing.map(|_| std::time::Instant::now());
-        let result = publish_with_frame(code, if nonleaf { Prologue::Pinned } else { Prologue::Leaf }, id, entry)
-            .map(|mut code| {
-                code.continuations = continuations;
-                code.direct_continuations = direct_continuations;
-                code.entries = entries;
-                code.entry_is_function = is_function;
-                code.accepts_links = direct_link;
-                code.relocations = relocations;
-                code.seeds = seeds;
-                code.patch_sites = patch_sites;
-                code.epoch_sites = epoch_sites;
-                code.has_plans = !inline_plans.is_empty() || !fusion_plans.is_empty();
-                code.dense_loop = loop_cache.as_ref().and_then(|cache| {
-                    cache.dense.as_ref().map(|dense| (cache.head_pc, dense.object))
-                });
-                code
+        let result = publish_with_frame(
+            code,
+            if nonleaf {
+                Prologue::Pinned
+            } else {
+                Prologue::Leaf
+            },
+            id,
+            entry,
+        )
+        .map(|mut code| {
+            code.continuations = continuations;
+            code.direct_continuations = direct_continuations;
+            code.entries = entries;
+            code.entry_is_function = is_function;
+            code.accepts_links = direct_link;
+            code.relocations = relocations;
+            code.seeds = seeds;
+            code.patch_sites = patch_sites;
+            code.epoch_sites = epoch_sites;
+            code.has_plans = !inline_plans.is_empty() || !fusion_plans.is_empty();
+            code.dense_loop = loop_cache.as_ref().and_then(|cache| {
+                cache
+                    .dense
+                    .as_ref()
+                    .map(|dense| (cache.head_pc, dense.object))
             });
+            code
+        });
         // Collecting the features walks and formats the bytecode.
         if result.is_some() && crate::runtime::bytecode::p1::enabled() {
             crate::runtime::bytecode::p1::record_compile(
@@ -16610,7 +16413,16 @@ mod x64 {
     /// Finish the buffer and register unwind data before it becomes callable.
     #[cfg(test)]
     fn publish(code: Vec<u8>, nonleaf: bool, id: u64, entry: usize) -> Option<Code> {
-        publish_with_frame(code, if nonleaf { Prologue::Alloc(56) } else { Prologue::Leaf }, id, entry)
+        publish_with_frame(
+            code,
+            if nonleaf {
+                Prologue::Alloc(56)
+            } else {
+                Prologue::Leaf
+            },
+            id,
+            entry,
+        )
     }
 
     /// The prologue a body was emitted with, for unwind registration.
@@ -16756,8 +16568,8 @@ mod x64 {
             assert_eq!(
                 &own[..17],
                 &[
-                    0x48, 0x8b, 0x81, 16, 0, 0, 0, 0x49, 0x89, 0xc0, 0x49, 0xc1, 0xe8, 0x30,
-                    0x45, 0x85, 0xc0,
+                    0x48, 0x8b, 0x81, 16, 0, 0, 0, 0x49, 0x89, 0xc0, 0x49, 0xc1, 0xe8, 0x30, 0x45,
+                    0x85, 0xc0,
                 ]
             );
             assert_eq!(&own[17..19], &[0x0f, 0x85]); // jnz miss
@@ -17237,7 +17049,12 @@ mod x64 {
                 calls: u32,
                 status: u32,
             }
-            extern "win64" fn helper(fp: usize, budget: u32, vm: usize, record: *mut Record) -> u32 {
+            extern "win64" fn helper(
+                fp: usize,
+                budget: u32,
+                vm: usize,
+                record: *mut Record,
+            ) -> u32 {
                 let record = unsafe { &mut *record };
                 record.fp = fp;
                 record.budget = budget;
@@ -17326,7 +17143,8 @@ mod x64 {
                 i32::try_from(std::mem::offset_of!(JitHelperResult, resume_target)).unwrap();
             dynasm!(ops ; jmp QWORD [r9+target]);
             let code =
-                publish_with_frame(ops.finalize().unwrap().to_vec(), Prologue::Alloc(72), 0, 0).unwrap();
+                publish_with_frame(ops.finalize().unwrap().to_vec(), Prologue::Alloc(72), 0, 0)
+                    .unwrap();
             let f: extern "win64" fn(u64, u32, u64, *mut Record) -> u32 =
                 unsafe { std::mem::transmute(code.buffer.as_ptr()) };
             for status in 0..5 {
@@ -17339,42 +17157,43 @@ mod x64 {
             }
             #[cfg(target_os = "windows")]
             {
-            let pc = code.buffer.as_ptr() as u64;
-            let mut base = 0;
-            let entry = unsafe { RtlLookupFunctionEntry(pc + 4, &mut base, std::ptr::null_mut()) };
-            assert!(!entry.is_null());
-            assert_eq!(base, pc);
-            #[repr(align(16))]
-            struct Context([u8; 1232]);
-            for control_pc in [pc + 4, pc + transfer_offset as u64] {
-                let mut context = Context([0; 1232]);
-                let mut stack = [0u64; 16];
-                stack[9] = 0x1234_5678;
-                let rsp = stack.as_mut_ptr() as u64;
-                unsafe {
-                    let info = std::slice::from_raw_parts(
-                        (base as *const u8).add((*entry).unwind_data as usize),
-                        8,
-                    );
-                    assert_eq!(info, &[1, 4, 1, 0, 4, 0x82, 0, 0]);
-                    *(context.0.as_mut_ptr().add(152) as *mut u64) = rsp;
-                    *(context.0.as_mut_ptr().add(248) as *mut u64) = control_pc;
-                    let mut data = std::ptr::null_mut();
-                    let mut establisher = 0;
-                    RtlVirtualUnwind(
-                        0,
-                        base,
-                        control_pc,
-                        entry,
-                        context.0.as_mut_ptr(),
-                        &mut data,
-                        &mut establisher,
-                        std::ptr::null_mut(),
-                    );
-                    assert_eq!(*(context.0.as_ptr().add(152) as *const u64), rsp + 80);
-                    assert_eq!(*(context.0.as_ptr().add(248) as *const u64), 0x1234_5678);
+                let pc = code.buffer.as_ptr() as u64;
+                let mut base = 0;
+                let entry =
+                    unsafe { RtlLookupFunctionEntry(pc + 4, &mut base, std::ptr::null_mut()) };
+                assert!(!entry.is_null());
+                assert_eq!(base, pc);
+                #[repr(align(16))]
+                struct Context([u8; 1232]);
+                for control_pc in [pc + 4, pc + transfer_offset as u64] {
+                    let mut context = Context([0; 1232]);
+                    let mut stack = [0u64; 16];
+                    stack[9] = 0x1234_5678;
+                    let rsp = stack.as_mut_ptr() as u64;
+                    unsafe {
+                        let info = std::slice::from_raw_parts(
+                            (base as *const u8).add((*entry).unwind_data as usize),
+                            8,
+                        );
+                        assert_eq!(info, &[1, 4, 1, 0, 4, 0x82, 0, 0]);
+                        *(context.0.as_mut_ptr().add(152) as *mut u64) = rsp;
+                        *(context.0.as_mut_ptr().add(248) as *mut u64) = control_pc;
+                        let mut data = std::ptr::null_mut();
+                        let mut establisher = 0;
+                        RtlVirtualUnwind(
+                            0,
+                            base,
+                            control_pc,
+                            entry,
+                            context.0.as_mut_ptr(),
+                            &mut data,
+                            &mut establisher,
+                            std::ptr::null_mut(),
+                        );
+                        assert_eq!(*(context.0.as_ptr().add(152) as *const u64), rsp + 80);
+                        assert_eq!(*(context.0.as_ptr().add(248) as *const u64), 0x1234_5678);
+                    }
                 }
-            }
             }
         }
 
@@ -17416,9 +17235,8 @@ mod x64 {
                 ; mov QWORD [r13+24], r13
                 ; add rsp, BYTE 40 ; pop r15 ; pop r14 ; pop r13 ; pop r12 ; pop rdi ; pop rsi ; pop rbp ; pop rbx
                 ; ret);
-            let code =
-                publish_with_frame(ops.finalize().unwrap().to_vec(), Prologue::Pinned, 0, 0)
-                    .unwrap();
+            let code = publish_with_frame(ops.finalize().unwrap().to_vec(), Prologue::Pinned, 0, 0)
+                .unwrap();
             // Caller wrapper: plant sentinels in the callee-saved
             // registers, call the body, and report which survived.
             let mut wrapper = dynasmrt::x64::Assembler::new().unwrap();
@@ -17448,13 +17266,9 @@ mod x64 {
                 ; done:
                 ; add rsp, BYTE 40 ; pop r15 ; pop r14 ; pop r13 ; pop r12 ; pop rdi ; pop rsi ; pop rbp ; pop rbx
                 ; ret);
-            let wrapper_code = publish_with_frame(
-                wrapper.finalize().unwrap().to_vec(),
-                Prologue::Pinned,
-                0,
-                0,
-            )
-            .unwrap();
+            let wrapper_code =
+                publish_with_frame(wrapper.finalize().unwrap().to_vec(), Prologue::Pinned, 0, 0)
+                    .unwrap();
             let f: extern "win64" fn(u64, u32, u64, *mut Record) -> u32 =
                 unsafe { std::mem::transmute(wrapper_code.buffer.as_ptr()) };
             let mut record = Record { frame: 0, budget: 0, calls: 0, vm: 0, result: 0 };
@@ -17498,8 +17312,8 @@ mod x64 {
                     assert_eq!(
                         info,
                         &[
-                            1, 16, 9, 0, 16, 0x42, 12, 0xf0, 10, 0xe0, 8, 0xd0, 6, 0xc0, 4,
-                            0x70, 3, 0x60, 2, 0x50, 1, 0x30, 0, 0
+                            1, 16, 9, 0, 16, 0x42, 12, 0xf0, 10, 0xe0, 8, 0xd0, 6, 0xc0, 4, 0x70,
+                            3, 0x60, 2, 0x50, 1, 0x30, 0, 0
                         ]
                     );
                     *(context.0.as_mut_ptr().add(152) as *mut u64) = rsp;
@@ -17587,21 +17401,17 @@ mod x64 {
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) use x64::{
-    BAIL, MATCH, RegExpCode, RegExpContext, RegExpEntry, compile_regexp,
-    GETTER_IC_KEY, GETTER_PATCH_KEY, MAX_APPLY_ARGS, PlanVia,
-    Code, EpochVariant, FusionMethod, FusionPlan, InlineInstr, InlinePlan,
-    PLAN_BUILTIN_CHAR_AT, PLAN_BUILTIN_CHAR_AT_NOARG, PLAN_BUILTIN_CHAR_CODE_AT,
-    PLAN_BUILTIN_DELETE, PLAN_BUILTIN_HAS, PLAN_BUILTIN_JOIN, PLAN_BUILTIN_JOIN_NOARG,
-    PLAN_BUILTIN_MAP_GET, PLAN_BUILTIN_MAP_SET, PLAN_BUILTIN_POP, PLAN_BUILTIN_PUSH,
-    PLAN_BUILTIN_REPLACE, PLAN_BUILTIN_REPLACE_ALL, PLAN_BUILTIN_REPLACE_ALL_COMPILED,
-    PLAN_BUILTIN_REPLACE_COMPILED, PLAN_BUILTIN_SEARCH, PLAN_BUILTIN_SEARCH_COMPILED,
-    PLAN_BUILTIN_SET_ADD, PLAN_BUILTIN_SPLIT, PLAN_BUILTIN_SPLIT_LIMIT,
-    PLAN_BUILTIN_SPLIT_NOARG, PLAN_BUILTIN_TEST, PLAN_BUILTIN_TEST_COMPILED,
-    PLAN_BUILTIN_MATCH, PLAN_BUILTIN_EXEC, PLAN_BUILTIN_MATCH_COMPILED,
-    PLAN_BUILTIN_EXEC_COMPILED, PLAN_BUILTIN_TO_FIXED,
-    PLAN_BUILTIN_TO_FIXED_NOARG, PLAN_BUILTIN_TO_STRING,
-    PLAN_BUILTIN_TO_STRING_NOARG,
-    analyze_inline, analyze_inline_mutual, compile, compile_comparator_stub,
-    compile_for_each_stub,
-    repair_value_bits,
+    BAIL, Code, EpochVariant, FusionMethod, FusionPlan, GETTER_IC_KEY, GETTER_PATCH_KEY,
+    InlineInstr, InlinePlan, MATCH, MAX_APPLY_ARGS, PLAN_BUILTIN_CHAR_AT,
+    PLAN_BUILTIN_CHAR_AT_NOARG, PLAN_BUILTIN_CHAR_CODE_AT, PLAN_BUILTIN_DELETE, PLAN_BUILTIN_EXEC,
+    PLAN_BUILTIN_EXEC_COMPILED, PLAN_BUILTIN_HAS, PLAN_BUILTIN_JOIN, PLAN_BUILTIN_JOIN_NOARG,
+    PLAN_BUILTIN_MAP_GET, PLAN_BUILTIN_MAP_SET, PLAN_BUILTIN_MATCH, PLAN_BUILTIN_MATCH_COMPILED,
+    PLAN_BUILTIN_POP, PLAN_BUILTIN_PUSH, PLAN_BUILTIN_REPLACE, PLAN_BUILTIN_REPLACE_ALL,
+    PLAN_BUILTIN_REPLACE_ALL_COMPILED, PLAN_BUILTIN_REPLACE_COMPILED, PLAN_BUILTIN_SEARCH,
+    PLAN_BUILTIN_SEARCH_COMPILED, PLAN_BUILTIN_SET_ADD, PLAN_BUILTIN_SPLIT,
+    PLAN_BUILTIN_SPLIT_LIMIT, PLAN_BUILTIN_SPLIT_NOARG, PLAN_BUILTIN_TEST,
+    PLAN_BUILTIN_TEST_COMPILED, PLAN_BUILTIN_TO_FIXED, PLAN_BUILTIN_TO_FIXED_NOARG,
+    PLAN_BUILTIN_TO_STRING, PLAN_BUILTIN_TO_STRING_NOARG, PlanVia, RegExpCode, RegExpContext,
+    RegExpEntry, analyze_inline, analyze_inline_mutual, compile, compile_comparator_stub,
+    compile_for_each_stub, compile_regexp, repair_value_bits,
 };

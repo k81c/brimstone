@@ -29,8 +29,13 @@ pub enum PropertyLocation {
 
 #[derive(Clone, Copy)]
 pub enum TransitionKind {
-    DefineProperty { key: PropertyKey, attributes: PropertyFlags },
-    SetPrototype { prototype: Option<HeapPtr<ObjectValue>> },
+    DefineProperty {
+        key: PropertyKey,
+        attributes: PropertyFlags,
+    },
+    SetPrototype {
+        prototype: Option<HeapPtr<ObjectValue>>,
+    },
     PreventExtensions,
     /// A closure's lazily-declared `length`/`name`/`prototype` properties were
     /// materialized into external storage. Definitions are unchanged; only

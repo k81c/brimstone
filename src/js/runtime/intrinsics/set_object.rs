@@ -4,8 +4,7 @@ use crate::{
         Context, EvalResult, Handle, HeapPtr, Value,
         alloc_error::AllocResult,
         collections::{
-            BsIndexSet, BsIndexSetField, HashDosResistantHasher, IndexMapEntry,
-            IndexSetInstance,
+            BsIndexSet, BsIndexSetField, HashDosResistantHasher, IndexMapEntry, IndexSetInstance,
         },
         gc::{HeapItem, HeapVisitor},
         intrinsics::intrinsics::Intrinsic,

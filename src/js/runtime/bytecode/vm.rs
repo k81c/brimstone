@@ -3,12 +3,12 @@ pub(super) mod jit_bridge;
 mod jit_dispatch;
 mod jit_state;
 
-use jit_state::JitState;
-
 use std::{
     collections::HashSet,
     mem::{MaybeUninit, transmute},
 };
+
+use jit_state::JitState;
 
 #[cfg(all(test, feature = "alloc_error"))]
 #[path = "vm_alloc_failure_tests.rs"]
@@ -31,6 +31,7 @@ use crate::{
             ArrayObject, array_create, array_create_with_capacity, create_dense_data_property,
         },
         async_generator_object::{AsyncGeneratorObject, async_generator_complete_step},
+        bound_function_object::BoundFunctionObject,
         boxed_value::BoxedValue,
         bytecode::{
             cache::{
@@ -77,11 +78,12 @@ use crate::{
                 LoadGlobalOrUnresolvedInstruction, LoadImmediateInstruction, LoadNullInstruction,
                 LoadTrueInstruction, LoadUndefinedInstruction, LogNotInstruction,
                 LooseEqualInstruction, LooseNotEqualInstruction, MovInstruction, MulImmInstruction,
-                MulInstruction, NegInstruction, NewAccessorInstruction, NewArrayInstruction,
-                NewAsyncClosureInstruction, NewAsyncGeneratorInstruction, NewClassInstruction,
-                NewClosureInstruction, NewForInIteratorInstruction, NewGeneratorInstruction,
+                MulInstruction, NegInstruction, NewAccessorInstruction,
+                NewArrayFromTemplateInstruction, NewArrayInstruction, NewAsyncClosureInstruction,
+                NewAsyncGeneratorInstruction, NewClassInstruction, NewClosureInstruction,
+                NewForInIteratorInstruction, NewGeneratorInstruction,
                 NewMappedArgumentsInstruction, NewObjectInstruction, NewPrivateSymbolInstruction,
-                NewArrayFromTemplateInstruction, NewPromiseInstruction, NewRegExpInstruction, NewUnmappedArgumentsInstruction,
+                NewPromiseInstruction, NewRegExpInstruction, NewUnmappedArgumentsInstruction,
                 OpCode, PopScopeInstruction, PushFunctionScopeInstruction,
                 PushLexicalScopeInstruction, PushWithScopeInstruction, RejectPromiseInstruction,
                 RemImmInstruction, RemInstruction, ResolvePromiseInstruction,
@@ -127,7 +129,6 @@ use crate::{
         },
         eval_result::EvalError,
         execution_control::{DEFAULT_SAFEPOINT_INTERVAL, ExecutionControl},
-        bound_function_object::BoundFunctionObject,
         for_in_iterator::ForInIterator,
         function::build_function_name,
         gc::{AnyHeapItem, HeapItemKind, HeapVisitor},
@@ -902,9 +903,9 @@ impl VM {
         // The entry frame is already on the VM stack. A stop at this first
         // safepoint must unwind it just like a stop during dispatch.
         self.nested_dispatch_depth += 1;
-        let result = self.safepoint(0).and_then(|()| {
-            handle_scope!(self.cx(), self.dispatch_loop_inner())
-        });
+        let result = self
+            .safepoint(0)
+            .and_then(|()| handle_scope!(self.cx(), self.dispatch_loop_inner()));
         self.nested_dispatch_depth -= 1;
 
         match result {
@@ -1031,10 +1032,16 @@ impl VM {
 
                     // Publish and reload PC around the potentially allocating call
                     self.publish_pc_after(instr);
-                    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+                    #[cfg(all(
+                        any(target_os = "windows", target_os = "linux"),
+                        target_arch = "x86_64"
+                    ))]
                     let caller_fp = self.fp().addr();
                     let new_pc = maybe_throw!(self.$func::<$width>(instr));
-                    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+                    #[cfg(all(
+                        any(target_os = "windows", target_os = "linux"),
+                        target_arch = "x86_64"
+                    ))]
                     if self.fp().addr() != caller_fp {
                         jit.on_call(self);
                     }
@@ -1050,7 +1057,10 @@ impl VM {
                     // Does not allocate or throw so the use the local PC
                     let after_pc = self.get_pc_after(instr);
                     let new_pc = self.$func(local_pc, instr);
-                    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+                    #[cfg(all(
+                        any(target_os = "windows", target_os = "linux"),
+                        target_arch = "x86_64"
+                    ))]
                     jit.on_branch(self, local_pc, new_pc, Some(new_pc != after_pc));
                     set_local_pc!(new_pc)
                 }};
@@ -1072,7 +1082,10 @@ impl VM {
                             let after_pc = self.get_pc_after(instr);
                             let new_pc =
                                 self.try_fuse_conditional_jump(after_pc, instr.dest(), result);
-                            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+                            #[cfg(all(
+                                any(target_os = "windows", target_os = "linux"),
+                                target_arch = "x86_64"
+                            ))]
                             jit.on_branch(self, after_pc, new_pc, None);
                             set_local_pc!(new_pc);
                         }
@@ -1093,7 +1106,10 @@ impl VM {
                     let return_value = self.read_register(instr.return_value());
 
                     return_!(return_value);
-                    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+                    #[cfg(all(
+                        any(target_os = "windows", target_os = "linux"),
+                        target_arch = "x86_64"
+                    ))]
                     jit.on_return(self, local_pc);
                 }};
             }
@@ -1217,7 +1233,10 @@ impl VM {
             self.instructions_since_safepoint += 1;
             if self.instructions_since_safepoint >= DEFAULT_SAFEPOINT_INTERVAL {
                 self.instructions_since_safepoint = 0;
-                #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+                #[cfg(all(
+                    any(target_os = "windows", target_os = "linux"),
+                    target_arch = "x86_64"
+                ))]
                 if self.cx().options.jit {
                     self.jit.sample_interp_cost(DEFAULT_SAFEPOINT_INTERVAL);
                 }
@@ -2356,8 +2375,7 @@ impl VM {
             if p1_opcodes {
                 let counted = match prefix_or_opcode {
                     OpCode::WidePrefix => unsafe {
-                        *(wide_prefix_index_to_opcode_index(local_pc as usize)
-                            as *const OpCode)
+                        *(wide_prefix_index_to_opcode_index(local_pc as usize) as *const OpCode)
                     },
                     OpCode::ExtraWidePrefix => unsafe {
                         *(extra_wide_prefix_index_to_opcode_index(local_pc as usize)
@@ -3005,11 +3023,8 @@ impl VM {
             // gathering. Anything else (bound arguments, proxy
             // or bound target) takes the generic path.
             if function_id == RuntimeFunction::BoundFunctionObject_call.to_id()
-                && let Some(new_pc) = self.try_fast_bound_call(
-                    closure_ptr,
-                    args,
-                    return_value_address,
-                )?
+                && let Some(new_pc) =
+                    self.try_fast_bound_call(closure_ptr, args, return_value_address)?
             {
                 return Ok(new_pc);
             }
@@ -3157,15 +3172,13 @@ impl VM {
                     index
                 };
                 if index < 0 || index >= len {
-                    return Ok(Some(
-                        if id == RuntimeFunction::StringPrototype_char_at.to_id() {
-                            *self.cx().names.empty_string().as_string().as_value()
-                        } else if id == RuntimeFunction::StringPrototype_at.to_id() {
-                            Value::undefined()
-                        } else {
-                            Value::nan()
-                        },
-                    ));
+                    return Ok(Some(if id == RuntimeFunction::StringPrototype_char_at.to_id() {
+                        *self.cx().names.empty_string().as_string().as_value()
+                    } else if id == RuntimeFunction::StringPrototype_at.to_id() {
+                        Value::undefined()
+                    } else {
+                        Value::nan()
+                    }));
                 }
                 // Flat/sliced read in O(1) without allocating;
                 // concat ropes take the generic path (which
@@ -3210,7 +3223,9 @@ impl VM {
                 let cx = self.cx();
                 handle_scope!(cx, {
                     let Some(regexp_object) =
-                        receiver.to_handle(cx).as_opt::<crate::runtime::intrinsics::regexp_object::RegExpObject>()
+                        receiver
+                            .to_handle(cx)
+                            .as_opt::<crate::runtime::intrinsics::regexp_object::RegExpObject>()
                     else {
                         return Ok(None);
                     };
@@ -3254,9 +3269,7 @@ impl VM {
                     return Ok(None);
                 };
                 if start >= end {
-                    return Ok(Some(
-                        *self.cx().names.empty_string().as_string().as_value(),
-                    ));
+                    return Ok(Some(*self.cx().names.empty_string().as_string().as_value()));
                 }
                 let cx = self.cx();
                 handle_scope!(cx, {
@@ -5401,11 +5414,7 @@ impl VM {
         // Allocates; template is handle-rooted and its dense
         // storage is re-read after the allocation. The copy
         // itself does not allocate.
-        let array = crate::runtime::array_object::array_create(
-            self.cx(),
-            u64::from(len),
-            None,
-        )?;
+        let array = crate::runtime::array_object::array_create(self.cx(), u64::from(len), None)?;
         if let (Some(template_dense), Some(mut array_dense)) = (
             template.as_object().array_properties().as_dense_opt(),
             array.as_object().array_properties().as_dense_opt(),
@@ -7574,7 +7583,8 @@ impl VM {
     /// Repair JIT weak tables after a moving GC (see JitState).
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub fn fix_jit_weak_tables(&mut self, gc: &crate::runtime::gc::GarbageCollector) {
-        self.jit.repair_for_gc(&|addr| gc.resolve_weak_address(addr));
+        self.jit
+            .repair_for_gc(&|addr| gc.resolve_weak_address(addr));
     }
 
     /// Visit all heap roots in the VM during GC root collection. Rewrites the stack in place,

@@ -59,12 +59,22 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_private_op(
     let location = if op == PrivateOp::In as u64 {
         let present = def.is_some();
         unsafe { *register(fp, value) = Value::bool(present) };
-        if present { PRIVATE_IN_PRESENT } else { PRIVATE_IN_ABSENT }
+        if present {
+            PRIVATE_IN_PRESENT
+        } else {
+            PRIVATE_IN_ABSENT
+        }
     } else {
         let Some(def) = def else { return 0 };
         let is_set = op == PrivateOp::Set as u64;
         if op == PrivateOp::Get as u64 && def.attributes.is_accessor() {
-            record_private_getter(vm, object, key, ObjectValue::cached_location(def.location), site);
+            record_private_getter(
+                vm,
+                object,
+                key,
+                ObjectValue::cached_location(def.location),
+                site,
+            );
             return 0;
         }
         if def.attributes.is_accessor()
@@ -121,7 +131,9 @@ fn record_private_getter(
     site: u64,
 ) {
     let accessor = object.lookup_cached_location_unchecked(location);
-    let Some(getter) = accessor.as_pointer().cast::<Accessor>().get else { return };
+    let Some(getter) = accessor.as_pointer().cast::<Accessor>().get else {
+        return;
+    };
     let location = match location {
         CachedPropertyLocation::Inline { byte_offset } => u32::from(byte_offset),
         CachedPropertyLocation::External { byte_offset } => u32::from(byte_offset) | (1 << 16),
@@ -172,9 +184,7 @@ fn ordinary_instance_of(vm: &mut VM, object: Value, constructor: Value, site: u6
     } else {
         let location = match constructor_prototype_location(cx, constructor)? {
             CachedPropertyLocation::Inline { byte_offset } => u32::from(byte_offset),
-            CachedPropertyLocation::External { byte_offset } => {
-                u32::from(byte_offset) | (1 << 16)
-            }
+            CachedPropertyLocation::External { byte_offset } => u32::from(byte_offset) | (1 << 16),
         };
         // Shapes of prototype objects, such as a class with subclasses,
         // change in place.

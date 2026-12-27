@@ -240,9 +240,6 @@ fn promise_then_handler_enters_native_code() {
             "#,
         );
         let stats = cx.vm().jit_stats();
-        assert!(
-            stats.function_entries > 0,
-            "no function entries: {stats:?}"
-        );
+        assert!(stats.function_entries > 0, "no function entries: {stats:?}");
     });
 }

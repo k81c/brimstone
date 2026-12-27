@@ -93,18 +93,19 @@ impl Programs {
         }
         key.extend(instructions.iter().flat_map(|word| word.to_ne_bytes()));
         key.extend(regexp.constants_as_slice());
-        if self.programs.len() >= MAX_PROGRAMS
-            && !self.by_content.contains_key(key.as_slice())
-        {
+        if self.programs.len() >= MAX_PROGRAMS && !self.by_content.contains_key(key.as_slice()) {
             self.programs.clear();
             self.by_content.clear();
             self.by_address.clear();
         }
         let programs = &mut self.programs;
-        let index = *self.by_content.entry(key.into_boxed_slice()).or_insert_with(|| {
-            programs.push(Program { tiers: [Tier::Counting(0), Tier::Counting(0)] });
-            programs.len() - 1
-        });
+        let index = *self
+            .by_content
+            .entry(key.into_boxed_slice())
+            .or_insert_with(|| {
+                programs.push(Program { tiers: [Tier::Counting(0), Tier::Counting(0)] });
+                programs.len() - 1
+            });
         self.by_address.insert(regexp.as_ptr().addr(), index);
         index
     }
@@ -201,13 +202,15 @@ impl<T: RegExpLexerStream> Searcher<T> {
         {
             while self.lexer.has_current() {
                 let pos = self.lexer.pos();
-                let Some(literal_pos) =
-                    self.lexer.find_required_literal(&mut searcher, pos + literal.min_offset())
+                let Some(literal_pos) = self
+                    .lexer
+                    .find_required_literal(&mut searcher, pos + literal.min_offset())
                 else {
                     return Outcome::NoMatch;
                 };
                 if literal_pos > pos + literal.max_offset() {
-                    self.lexer.advance_n(literal_pos - literal.max_offset() - pos);
+                    self.lexer
+                        .advance_n(literal_pos - literal.max_offset() - pos);
                     continue;
                 }
                 if kind == MatchStartKind::CodePoints {
@@ -228,7 +231,8 @@ impl<T: RegExpLexerStream> Searcher<T> {
 
         let only_here = search == MatchSearch::StartOnly || kind == MatchStartKind::InputStart;
         let may_match = if only_here {
-            self.lexer.may_match_required_literal_at_current_pos(literal)
+            self.lexer
+                .may_match_required_literal_at_current_pos(literal)
         } else {
             self.lexer.matches_required_literal_anywhere(literal)
         };
@@ -361,7 +365,11 @@ pub(super) fn try_run(
     let two_byte = text.width() == StringWidth::TwoByte;
     let remaining = len.saturating_sub(start) as usize;
     let mut vm_cx = cx;
-    let code = vm_cx.vm().jit.regexp_programs.code(regexp, two_byte, remaining)?;
+    let code = vm_cx
+        .vm()
+        .jit
+        .regexp_programs
+        .code(regexp, two_byte, remaining)?;
     let range = offset as usize..(offset + len) as usize;
     if two_byte {
         let units = &text.as_two_byte_slice()[range];

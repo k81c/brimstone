@@ -533,8 +533,7 @@ const DENSE_ARRAY_DATA_OFFSET: usize = std::mem::offset_of!(DenseArrayProperties
 pub(crate) const DENSE_ARRAY_HEADER_SIZE: usize =
     DENSE_ARRAY_DATA_OFFSET + std::mem::size_of::<usize>();
 pub(crate) const DENSE_ARRAY_LEN_OFFSET: usize = std::mem::offset_of!(DenseArrayProperties, len);
-pub(crate) const DENSE_ARRAY_KIND_OFFSET: usize =
-    std::mem::offset_of!(DenseArrayProperties, kind);
+pub(crate) const DENSE_ARRAY_KIND_OFFSET: usize = std::mem::offset_of!(DenseArrayProperties, kind);
 pub(crate) const DENSE_ARRAY_CAPACITY_OFFSET: usize =
     std::mem::offset_of!(DenseArrayProperties, array);
 

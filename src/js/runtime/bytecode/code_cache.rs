@@ -358,7 +358,11 @@ impl CodeCache {
         self.by_id.remove(&removed.code.id);
         for &(pc, _) in removed.code.continuations() {
             let addr = key + pc;
-            if self.returns.get(&addr).is_some_and(|site| site.owner == key) {
+            if self
+                .returns
+                .get(&addr)
+                .is_some_and(|site| site.owner == key)
+            {
                 self.returns.remove(&addr);
             }
         }
@@ -410,8 +414,7 @@ impl CodeCache {
         debug_assert!(!self.contains_key(&key));
         let mut victims = Vec::new();
         while !self.entries.is_empty()
-            && (self.entries.len() >= self.limit
-                || self.bytes + code.size() > self.byte_budget)
+            && (self.entries.len() >= self.limit || self.bytes + code.size() > self.byte_budget)
         {
             match self.evict_one(stats) {
                 Some(victim) => victims.push(victim),
@@ -488,10 +491,13 @@ impl CodeCache {
             }
             let target = last.target;
             super::p1::set_current_code(body.code.id);
-            return Some(site.enter(interp_ticks_per_instr).map(|(retry, generation)| {
-                body.admit(&mut self.clock, self.usage_shift);
-                (body.code.clone(), retry, generation, target)
-            }));
+            return Some(
+                site.enter(interp_ticks_per_instr)
+                    .map(|(retry, generation)| {
+                        body.admit(&mut self.clock, self.usage_shift);
+                        (body.code.clone(), retry, generation, target)
+                    }),
+            );
         }
         let body = self.entries.get(&base)?.clone();
         let (site_index, site, target) = body.code.entry_target_indexed(pc, is_function)?;
@@ -507,10 +513,13 @@ impl CodeCache {
             return None;
         }
         super::p1::set_current_code(body.code.id);
-        Some(site.enter(interp_ticks_per_instr).map(|(retry, generation)| {
-            body.admit(&mut self.clock, self.usage_shift);
-            (body.code.clone(), retry, generation, target)
-        }))
+        Some(
+            site.enter(interp_ticks_per_instr)
+                .map(|(retry, generation)| {
+                    body.admit(&mut self.clock, self.usage_shift);
+                    (body.code.clone(), retry, generation, target)
+                }),
+        )
     }
 
     /// Like enter_site, but the dispatch cooldown mirror already counted
@@ -529,7 +538,10 @@ impl CodeCache {
         {
             let body = last.body.clone();
             super::p1::set_current_code(body.code.id);
-            let entered = body.code.site_at(last.site_index).enter_after_cooldown(interp_ticks_per_instr);
+            let entered = body
+                .code
+                .site_at(last.site_index)
+                .enter_after_cooldown(interp_ticks_per_instr);
             return Some(entered.map(|(retry, generation)| {
                 body.admit(&mut self.clock, self.usage_shift);
                 (body.code.clone(), retry, generation, last.target)
@@ -611,10 +623,7 @@ impl CodeCache {
     /// table entry: (code, target, code id, site cooling). The Rc
     /// keeps the executable alive while generated code may jump to
     /// it without a segment owner.
-    pub fn function_entry_pin(
-        &self,
-        base: usize,
-    ) -> Option<(Rc<Code>, *const u8, u64, bool)> {
+    pub fn function_entry_pin(&self, base: usize) -> Option<(Rc<Code>, *const u8, u64, bool)> {
         let body = self.entries.get(&base)?;
         let (index, target) = body.function_entry?;
         let cooling = body.code.site_at(index).cooling();

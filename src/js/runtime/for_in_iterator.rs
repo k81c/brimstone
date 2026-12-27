@@ -340,14 +340,7 @@ impl ForInIterator {
             data: *data,
         });
 
-        Ok(Some(Self::new_fast(
-            cx,
-            object,
-            data,
-            receiver_epoch,
-            proto_epoch,
-            has_proto,
-        )?))
+        Ok(Some(Self::new_fast(cx, object, data, receiver_epoch, proto_epoch, has_proto)?))
     }
 
     /// Enumeration data layout in a ValueVec:
@@ -568,8 +561,7 @@ impl Handle<ForInIterator> {
                     let len = dense.len();
                     let mut index = self.indexed_cursor;
                     while index < len {
-                        if !dense.is_hole(index)
-                            && !self.indexed_shadowed(data, self.level, index)
+                        if !dense.is_hole(index) && !self.indexed_shadowed(data, self.level, index)
                         {
                             found = Some(index);
                             break;
