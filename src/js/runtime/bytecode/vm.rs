@@ -7074,7 +7074,7 @@ impl VM {
     /// taking care to rewrite the current PC and return addresses.
     pub fn visit_roots(&mut self, visitor: &mut impl HeapVisitor) {
         #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-        self.jit.invalidate_for_gc();
+        self.jit.visit_roots(visitor);
         visitor.visit_pointer_opt(&mut self.thrown_non_error_info);
 
         if !self.is_executing() {

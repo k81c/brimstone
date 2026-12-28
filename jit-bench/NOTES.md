@@ -1603,3 +1603,22 @@ See APP_GAP.md section 10.
   scripts could be compiled.
 Tests: core 38/38, integration 167/167 in debug and release, test262 unchanged at
 thresholds 1 and 64, micros in all modes, each with and without CHAIN_CALL.
+
+## Code survives collections (2026-12-28)
+See APP_GAP.md section 11. BRIMSTONE_JIT_KEEP_CODE=0 turns it off.
+- Whoever emits a 64-bit immediate with a heap address must call mark_ref (or
+  mark_value for constants) right behind it. An address without a mark is found by
+  Code::is_movable, and the body is dropped at every collection, which is safe but
+  slow. Pointers to Rust data are not found: pin such bodies (see `movable`).
+- JitState::visit_roots moves the bodies, the chain table and the admission state.
+  Everything else keyed by addresses is cleared, including inline plans. has_plan
+  keeps a site whose code still has its plan from recording a new one.
+- The epoch still changes, so running segments leave at their next helper.
+- It is off with statistics, direct links, read tiers and BRIMSTONE_JIT_CHAIN=0.
+- The chain table has two places per function, and Code::inlinable caches the
+  analysis that publish_chain_target needs.
+- fresh_regexp_is_ordinary: inlined regexp literals ignored overrides on
+  RegExp.prototype, at default settings and since before this series.
+Tests: core 38/38, integration 171/171 in debug and release; gc_keep_correct.js and
+regex_override_correct.js are new; test262 unchanged at thresholds 1 and 64. With
+KEEP_CODE=0 the test that counts compilations fails, as intended.

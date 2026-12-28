@@ -1,6 +1,10 @@
 use super::OpCode;
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 use super::{Handle, HeapPtr, VM, Value};
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+use crate::runtime::bytecode::cache::CachedPropertyLocation;
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+use crate::runtime::gc::{AnyHeapItem, HeapVisitor};
 
 /// Direct-mapped fast path in front of the warmup/rejection hash maps.
 ///
@@ -91,6 +95,17 @@ pub(super) fn plan_calls(caller_len: usize) -> u32 {
 /// Calls at another site of the same caller before its plan is included.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) const PLAN_CALLS_TOGETHER: u32 = 8;
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+type RegExpFlagGetters = (usize, Vec<(CachedPropertyLocation, u64, usize)>);
+
+/// Whether code survives collections, for comparisons.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+static KEEP_CODE: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var("BRIMSTONE_JIT_KEEP_CODE").as_deref() != Ok("0"));
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+const HEAP_BLOCK: u64 = crate::common::constants::MAX_HEAP_SIZE as u64;
 
 /// Entries counted by each warmup map before it is cleared.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -376,6 +391,10 @@ pub(super) struct JitState {
     pub(super) strkey_table: Box<[StrKeyEntry]>,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) plan_builtin_cache: [PlanBuiltinCacheEntry; 32],
+    /// Shape of RegExp.prototype when it had the builtin flag getters, with the
+    /// location, accessor and function of each. Cleared on GC.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) regexp_flag_getters: Option<RegExpFlagGetters>,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) short_strings: Box<[ShortStringEntry]>,
 }
@@ -480,6 +499,8 @@ impl JitState {
             strkey_table: vec![StrKeyEntry::default(); slots(STRKEY_SLOTS)].into_boxed_slice(),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             plan_builtin_cache: [PlanBuiltinCacheEntry::default(); 32],
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+            regexp_flag_getters: None,
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             short_strings: vec![ShortStringEntry::default(); slots(SHORT_STRING_SLOTS)].into_boxed_slice(),
         }
@@ -631,6 +652,12 @@ impl JitState {
     fn invalidate_code(&mut self) {
         self.code.clear(&mut self.stats, self.chain.is_active());
         self.chain.clear();
+        self.invalidate_code_state();
+    }
+
+    /// Everything derived from the code or keyed by addresses.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    fn invalidate_code_state(&mut self) {
         self.hot.clear();
         self.function_hot.clear();
         for slot in self.admission.iter() {
@@ -678,11 +705,78 @@ impl JitState {
         self.inline_invalidations += 1;
     }
 
+    /// Called at the start of a collection. Code in use moves along with the objects
+    /// it refers to, and keeps them alive. The rest is discarded, like all other state
+    /// with addresses.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) fn visit_roots(&mut self, visitor: &mut impl HeapVisitor) {
+        let is_movable = self.chain_enabled
+            && !self.stats_enabled
+            && !self.direct_link
+            && self.read_tier.is_none()
+            && self.chain.bytecode_offset() != 0;
+        if !is_movable || !*KEEP_CODE {
+            self.invalidate_for_gc();
+            return;
+        }
+        let bytecode_offset = self.chain.bytecode_offset();
+        // The heap is aligned to its maximum size.
+        let in_block = |address: u64, block: u64| address / HEAP_BLOCK == block;
+        let mut kept = vec![];
+        if let Some(function) = self.code.any_key() {
+            let block = (function - bytecode_offset) as u64 / HEAP_BLOCK;
+            let chain = &self.chain;
+            kept = self.code.take_movable(
+                &mut self.stats,
+                chain.is_active(),
+                |bits| in_block(bits, block),
+                |base| chain.was_called(base - bytecode_offset),
+            );
+        }
+        let mut visit = |address: usize| {
+            // The code has the addresses of heap items, not of parts of them.
+            let mut item = HeapPtr::<AnyHeapItem>::from_ptr(address as *mut AnyHeapItem);
+            visitor.visit(&mut item);
+            item.as_ptr().addr()
+        };
+        let mut moved = rustc_hash::FxHashMap::default();
+        for (base, body) in &kept {
+            let function = base - bytecode_offset;
+            let new_function = visit(function);
+            body.code()
+                .relocate(new_function.wrapping_sub(function) as isize, &mut visit);
+            moved.insert(function, new_function);
+        }
+        self.chain.relocate(&moved, &mut visit);
+        self.invalidate_for_gc_except_code();
+        for (base, body) in kept {
+            let base = moved[&(base - bytecode_offset)] + bytecode_offset;
+            // Entries that were warm stay so. Functions that are only worth calling
+            // from native code stay rejected for the interpreter.
+            if body.code().entry_target(0, true).is_some() {
+                self.admission_record(base, u32::MAX, ADMISSION_READY, 0);
+            } else {
+                self.admission_record(base, u32::MAX, ADMISSION_REJECTED, 0);
+                self.function_hot.insert(base, FunctionWarmup::Rejected);
+            }
+            for pc in body.code().active_loops() {
+                self.admission_record(base, pc as u32, ADMISSION_READY, 0);
+            }
+            self.code.restore(base, body);
+        }
+    }
+
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     #[inline(always)]
     pub(super) fn invalidate_for_gc(&mut self) {
-        self.short_osr_streak = 0;
         self.invalidate_code();
+        self.invalidate_for_gc_except_code();
+    }
+
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    fn invalidate_for_gc_except_code(&mut self) {
+        self.invalidate_code_state();
+        self.short_osr_streak = 0;
         self.regexp_programs.forget_addresses();
         self.string_units.fill(None);
         self.smi_strings.fill(None);
@@ -690,6 +784,7 @@ impl JitState {
         self.last_planless_inline_site = None;
         self.fusion_sites.clear();
         self.strkey_table.fill(StrKeyEntry::default());
+        self.regexp_flag_getters = None;
         self.plan_builtin_cache
             .fill(PlanBuiltinCacheEntry::default());
         self.short_strings.fill(ShortStringEntry::default());

@@ -242,10 +242,9 @@ pub(super) fn jit_string_literal_op(
 /// materialized: the CompiledRegExp constant supplies pattern
 /// and flags, lastIndex starts at 0 on a fresh unobservable
 /// object, so sticky/global forms are exact and idempotent
-/// under epoch-miss re-execution. Symbol.replace/search and
-/// flag getters are not read by this path; the caller validated
-/// the String.prototype / RegExp.prototype method identity, and
-/// a fresh literal's prototype chain is the realm one. Any
+/// under epoch-miss re-execution. The caller validated the
+/// String.prototype / RegExp.prototype method identity, and with
+/// fresh_regexp_is_ordinary all that a fresh literal inherits. Any
 /// non-literal pattern or non-string replacement misses before
 /// side effects and the generic call materializes the RegExp.
 pub(super) fn jit_string_literal_compiled_op(
@@ -1046,9 +1045,8 @@ fn jit_build_match_object(
 /// constant without materializing the object or re-validating
 /// the prototype chain. `text` is the string operand; op is the
 /// jit_regexp_op op code. The caller validated the
-/// String.prototype / RegExp.prototype method identity; Symbol
-/// protocol and flag getters are not read, matching a fresh
-/// literal whose prototype chain is the realm one.
+/// String.prototype / RegExp.prototype method identity, and with
+/// fresh_regexp_is_ordinary all that a fresh literal inherits.
 pub(super) fn jit_regexp_compiled_op(
     vm: &mut VM,
     text: Value,

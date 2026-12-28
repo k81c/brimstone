@@ -441,5 +441,10 @@ pub(super) fn publish_with_frame(
         chain_entry: None,
         chain_sites: Vec::new(),
         patch_sites: Vec::new(),
+        heap_refs: Vec::new(),
+        bytecode_refs: Vec::new(),
+        planned: Vec::new(),
+        movable: Default::default(),
+        inlinable: Default::default(),
     })
 }

@@ -139,8 +139,13 @@ pub(super) fn emit_stub(ops: &mut Assembler) {
         ; mov rax, QWORD [r10+32]
         ; mov r9, rax ; shr r9, BYTE 4 ; and r9d, mask ; shl r9, BYTE 6
         ; mov rdx, QWORD [rsp+VM]
-        ; add r9, QWORD [rdx+chain::table_offset()]
-        ; cmp QWORD [r9+entry!(function)], rax ; jne >miss
+        ; mov rdx, QWORD [rdx+chain::table_offset()]
+        ; cmp QWORD [r9+rdx+entry!(function)], rax ; je >found
+        // Its other place.
+        ; xor r9, BYTE 64
+        ; cmp QWORD [r9+rdx+entry!(function)], rax ; jne >miss
+        ; found:
+        ; add r9, rdx
         ; movzx eax, WORD [r9+entry!(flags)]
         ; test al, (CHAIN_CALL | CHAIN_APPLY) as i8 ; jnz >reflective
         ; test al, BYTE CHAIN_INLINABLE as i8 ; jz >settled

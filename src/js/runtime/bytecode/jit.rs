@@ -719,12 +719,127 @@ mod x64 {
         /// lets the bridge patch the shape immediate and load
         /// displacement after the first IC fill, so the hot
         /// path is one compare against an immediate instead of
-        /// an IC table walk. GC clears the whole code cache, so
-        /// a patched shape address can never outlive its shape.
+        /// an IC table walk. The collector updates or discards the
+        /// code, so a patched shape address can never outlive its shape.
         pub patch_sites: Vec<(usize, u32, u32, u32, u32, u32)>,
+        /// Offsets of the pointers to heap items in the code.
+        heap_refs: Vec<u32>,
+        /// Offsets of the addresses in the bytecode of the function.
+        bytecode_refs: Vec<u32>,
+        /// Call sites and property reads with an inline plan.
+        planned: Vec<usize>,
+        /// Whether the code can follow objects that the collector moves. Unknown until
+        /// the first collection, and never if it has pointers to anything else that a
+        /// collection discards.
+        movable: std::cell::Cell<Option<bool>>,
+        /// Whether the function can be inlined into its callers, once that is known.
+        pub inlinable: std::cell::OnceCell<bool>,
+    }
+
+    /// Entries of `patch_sites` with these keys mark a 64-bit immediate during
+    /// compilation: a pointer to a heap item, and an address in the bytecode.
+    const HEAP_REF: usize = usize::MAX;
+    const BYTECODE_REF: usize = usize::MAX - 1;
+
+    /// Mark the 64-bit immediate that ends the code so far.
+    fn mark_ref(
+        ops: &VecAssembler<dynasmrt::x64::X64Relocation>,
+        patch_sites: &mut Vec<(usize, u32, u32, u32, u32, u32)>,
+        kind: usize,
+    ) {
+        patch_sites.push((kind, ops.offset().0 as u32 - 8, 0, 0, 0, 0));
+    }
+
+    /// The same for the bits of a value, which may be a pointer.
+    fn mark_value(
+        ops: &VecAssembler<dynasmrt::x64::X64Relocation>,
+        patch_sites: &mut Vec<(usize, u32, u32, u32, u32, u32)>,
+        bits: u64,
+    ) {
+        if bits != 0 && Value::from_raw_bits(bits).is_pointer() {
+            mark_ref(ops, patch_sites, HEAP_REF);
+        }
     }
 
     impl Code {
+        pub fn has_plan(&self, pc: usize) -> bool {
+            self.planned.contains(&pc)
+        }
+
+        /// PCs of the loops that have been entered.
+        pub fn active_loops(&self) -> impl Iterator<Item = usize> {
+            self.entries
+                .iter()
+                .filter(|site| !site.is_function && site.active())
+                .map(|site| site.pc)
+        }
+
+        /// Whether `relocate` can update all pointers in the code. `is_heap` tells
+        /// whether bits may be an address in the heap. An unknown one, wherever it
+        /// comes from, means that the code has to go.
+        pub fn is_movable(&self, is_heap: impl Fn(u64) -> bool) -> bool {
+            if let Some(movable) = self.movable.get() {
+                return movable;
+            }
+            let movable = self.has_only_known_refs(is_heap);
+            self.movable.set(Some(movable));
+            movable
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        fn has_only_known_refs(&self, _is_heap: impl Fn(u64) -> bool) -> bool {
+            false
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        fn has_only_known_refs(&self, is_heap: impl Fn(u64) -> bool) -> bool {
+            let CodeBuffer::Arena { .. } = &self.buffer else {
+                return false;
+            };
+            let code = unsafe { std::slice::from_raw_parts(self.buffer.as_ptr(), self.size()) };
+            let mut known: Vec<u32> = self
+                .heap_refs
+                .iter()
+                .chain(&self.bytecode_refs)
+                .copied()
+                .chain(self.patch_sites.iter().map(|site| site.1))
+                // Helpers and shared code, which may be mapped near the heap.
+                .chain(self.relocations.iter().map(|&(at, _)| at))
+                .collect();
+            known.sort_unstable();
+            code.windows(8).enumerate().all(|(offset, bytes)| {
+                !is_heap(u64::from_le_bytes(bytes.try_into().unwrap()))
+                    || known.binary_search(&(offset as u32)).is_ok()
+            })
+        }
+
+        /// Update the pointers in movable code, whose function moves by
+        /// `bytecode_delta`. `visit` maps the address of a heap item to the new one.
+        pub fn relocate(&self, bytecode_delta: isize, mut visit: impl FnMut(usize) -> usize) {
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            if let CodeBuffer::Arena { chunk, offset, .. } = &self.buffer {
+                let update = |at: u32, map: &mut dyn FnMut(usize) -> usize| unsafe {
+                    let immediate = chunk.rw.add(offset + at as usize).cast::<usize>();
+                    let old = immediate.read_unaligned();
+                    let new = map(old);
+                    if new != old {
+                        immediate.write_unaligned(new);
+                    }
+                };
+                for &at in &self.heap_refs {
+                    update(at, &mut visit);
+                }
+                // The guards start as null, and offset 0 stands for none.
+                for &(_, at, ..) in self.patch_sites.iter().filter(|site| site.1 != 0) {
+                    update(at, &mut |old| if old == 0 { 0 } else { visit(old) });
+                }
+                for &at in &self.bytecode_refs {
+                    update(at, &mut |old| old.wrapping_add_signed(bytecode_delta));
+                }
+            }
+            let _ = (bytecode_delta, &mut visit);
+        }
+
         /// Entry address of a comparator stub body (offset 0).
         pub fn stub_entry(&self) -> *const u8 {
             self.buffer.ptr(dynasmrt::AssemblyOffset(0))
@@ -1833,11 +1948,12 @@ mod x64 {
         write: SetNamedPropertyCache,
         value: i32,
         slow: dynasmrt::DynamicLabel,
+        patch_sites: &mut Vec<(usize, u32, u32, u32, u32, u32)>,
     ) {
-        let check_shape = |ops: &mut VecAssembler<_>, shape: usize| {
-            dynasm!(ops
-                ; mov r10, QWORD shape as i64
-                ; cmp QWORD [rax], r10 ; jne =>slow);
+        let mut check_shape = |ops: &mut VecAssembler<_>, shape: usize| {
+            dynasm!(ops ; mov r10, QWORD shape as i64);
+            mark_ref(ops, patch_sites, HEAP_REF);
+            dynasm!(ops ; cmp QWORD [rax], r10 ; jne =>slow);
         };
         match write {
             SetNamedPropertyCache::Own { shape, location, .. } => {
@@ -1857,8 +1973,9 @@ mod x64 {
                 check_shape(ops, shape.as_ptr().addr());
                 if let Some(guard) = guard {
                     // The guard cell has a boolean at 8, whose payload is the low byte.
+                    dynasm!(ops ; mov r8, QWORD guard.inner_ptr() as i64);
+                    mark_ref(ops, patch_sites, HEAP_REF);
                     dynasm!(ops
-                        ; mov r8, QWORD guard.inner_ptr() as i64
                         ; cmp BYTE [r8+8], BYTE 0 ; je =>slow);
                 }
                 match location {
@@ -1879,9 +1996,9 @@ mod x64 {
                             ; inc QWORD [r8+8]);
                     }
                 }
-                dynasm!(ops
-                    ; mov r10, QWORD new_shape.as_ptr().addr() as i64
-                    ; mov QWORD [rax], r10);
+                dynasm!(ops ; mov r10, QWORD new_shape.as_ptr().addr() as i64);
+                mark_ref(ops, patch_sites, HEAP_REF);
+                dynasm!(ops ; mov QWORD [rax], r10);
             }
             SetNamedPropertyCache::ProtoAccessor { .. } => {
                 unreachable!("excluded by known_writes")
@@ -1921,6 +2038,7 @@ mod x64 {
         ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>,
         read: GetNamedPropertyCache,
         slow: dynasmrt::DynamicLabel,
+        patch_sites: &mut Vec<(usize, u32, u32, u32, u32, u32)>,
     ) {
         use crate::runtime::HeapItemKind;
         let smi_bits = Value::raw_smi(0).as_raw_bits() as i64;
@@ -1950,15 +2068,17 @@ mod x64 {
             }
             GetNamedPropertyCache::NotFound { .. } => unreachable!("excluded by the callers"),
         };
-        dynasm!(ops
-            ; mov r10, QWORD shape.as_ptr().addr() as i64
-            ; cmp QWORD [rax], r10 ; jne =>slow);
+        dynasm!(ops ; mov r10, QWORD shape.as_ptr().addr() as i64);
+        mark_ref(ops, patch_sites, HEAP_REF);
+        dynasm!(ops ; cmp QWORD [rax], r10 ; jne =>slow);
         if let GetNamedPropertyCache::Proto { guard, proto, .. } = read {
             // The guard cell has a boolean at 8, whose payload is the low byte.
+            dynasm!(ops ; mov r8, QWORD guard.inner_ptr() as i64);
+            mark_ref(ops, patch_sites, HEAP_REF);
             dynasm!(ops
-                ; mov r8, QWORD guard.inner_ptr() as i64
                 ; cmp BYTE [r8+8], BYTE 0 ; je =>slow
                 ; mov rax, QWORD proto.as_ptr().addr() as i64);
+            mark_ref(ops, patch_sites, HEAP_REF);
         }
         match location {
             CachedPropertyLocation::Inline { byte_offset } => {
@@ -3991,8 +4111,9 @@ mod x64 {
         dynasm!(ops
             ; mov r9, rax ; shr r9, BYTE 48 ; test r9d, r9d ; jnz =>miss
             ; mov r9, QWORD [rax+32]
-            ; mov r10, QWORD function
-            ; cmp r9, r10 ; jne =>miss);
+            ; mov r10, QWORD function);
+        mark_ref(ops, patch_sites, HEAP_REF);
+        dynasm!(ops ; cmp r9, r10 ; jne =>miss);
         // A sloppy function sees a primitive receiver converted to an object
         // and a nullish one replaced, which only the ordinary call does. Plans
         // with this-props check the shape of an object below.
@@ -4119,6 +4240,7 @@ mod x64 {
                     },
                     InlineLoc::Const(bits) => {
                         dynasm!(ops ; mov $reg, QWORD bits);
+                        mark_value(ops, patch_sites, bits as u64);
                     }
                 }
             };
@@ -4985,8 +5107,9 @@ mod x64 {
                         dynasm!(ops ; mov rax, QWORD [rax+parent_off]);
                     }
                     dynasm!(ops ; mov rax, QWORD [rax+slot_off]
-                        ; mov r9, QWORD bits as i64
-                        ; cmp rax, r9 ; jne =>miss);
+                        ; mov r9, QWORD bits as i64);
+                    mark_value(ops, patch_sites, bits);
+                    dynasm!(ops ; cmp rax, r9 ; jne =>miss);
                     store_loc!(dest, rax);
                 }
                 InlineInstr::StoreScope { src, index, depth } => {
@@ -5106,8 +5229,9 @@ mod x64 {
                         dynasm!(ops ; add rsp, 64 ; jmp =>miss);
                         continue;
                     }
+                    dynasm!(ops ; mov rdx, QWORD function);
+                    mark_ref(ops, patch_sites, HEAP_REF);
                     dynasm!(ops
-                        ; mov rdx, QWORD function
                         ; mov r8d, cache_index as i32
                         ; mov rax, QWORD helper
                         ; call rax
@@ -5167,7 +5291,9 @@ mod x64 {
                         ; mov r9, rax ; shr r9, BYTE 48
                         ; test r9d, r9d ; jnz =>miss
                         ; mov r9, QWORD [rax+32]
-                        ; mov r10, QWORD function
+                        ; mov r10, QWORD function);
+                    mark_ref(ops, patch_sites, HEAP_REF);
+                    dynasm!(ops
                         ; cmp r9, r10 ; jne =>miss
                         ; mov QWORD [rsp+receiver_slot], rax);
                     load_loc!(arg0, r9);
@@ -5305,9 +5431,9 @@ mod x64 {
             PlanVia::Getter => return,
         };
         if let Some(bits) = guard_bits {
-            dynasm!(ops
-                ; mov r10, QWORD bits
-                ; cmp QWORD [rcx+function], r10 ; jne =>after);
+            dynasm!(ops ; mov r10, QWORD bits);
+            mark_value(ops, patch_sites, bits as u64);
+            dynasm!(ops ; cmp QWORD [rcx+function], r10 ; jne =>after);
         }
         let frame = InlineAddr::Frame;
         match (plan.via, receiver) {
@@ -8239,7 +8365,7 @@ mod x64 {
                             .into_iter();
                             let patch = if let Some(first) = known.next() {
                                 dynasm!(ops ; jnz =>table);
-                                emit_known_read(&mut ops, first, slow);
+                                emit_known_read(&mut ops, first, slow, &mut patch_sites);
                                 None
                             } else {
                                 let jne1 = ops.offset().0 as u32 + 2;
@@ -9097,6 +9223,7 @@ mod x64 {
                             };
                             has_chain_sites = true;
                             let packed = chain::emit_call(&mut ops, &site);
+                            mark_ref(&ops, &mut patch_sites, BYTECODE_REF);
                             call_helper!(shared.chain_call);
                             chain::emit_after_call(
                                 &mut ops,
@@ -9291,7 +9418,7 @@ mod x64 {
                             dynasm!(ops
                                 ; mov rax, QWORD [rcx+object]
                                 ; mov r8, rax ; shr r8, BYTE 48 ; jnz =>table);
-                            emit_known_write(&mut ops, first, value, slow);
+                            emit_known_write(&mut ops, first, value, slow, &mut patch_sites);
                         } else if is_set {
                             dynasm!(ops
                                 ; mov rax, QWORD [rcx+object]
@@ -10868,7 +10995,7 @@ mod x64 {
                     dynasm!(ops ; =>slow);
                     for write in others {
                         let next = ops.new_dynamic_label();
-                        emit_known_write(&mut ops, write, site.second, next);
+                        emit_known_write(&mut ops, write, site.second, next, &mut patch_sites);
                         dynasm!(ops ; jmp =>done ; =>next);
                     }
                     if let Some((pc, shape_off, disp_off, jne1, jne2)) = patch {
@@ -10904,7 +11031,7 @@ mod x64 {
                     dynasm!(ops ; =>slow);
                     for read in others {
                         let next = ops.new_dynamic_label();
-                        emit_known_read(&mut ops, read, next);
+                        emit_known_read(&mut ops, read, next, &mut patch_sites);
                         dynasm!(ops ; mov QWORD [rcx+site.first], rax ; jmp =>done ; =>next);
                     }
                     for (read, settled, return_pc, successor) in getters {
@@ -10913,12 +11040,13 @@ mod x64 {
                         let next = ops.new_dynamic_label();
                         let getter = std::mem::offset_of!(crate::runtime::accessor::Accessor, get);
                         dynasm!(ops ; mov r11, rax);
-                        emit_known_read(&mut ops, read, next);
+                        emit_known_read(&mut ops, read, next, &mut patch_sites);
                         dynasm!(ops
                             ; mov r10, QWORD [rax+getter as i32]
                             ; test r10, r10 ; jz =>miss);
                         let packed =
                             chain::emit_getter_call(&mut ops, site.first, settled, return_pc);
+                        mark_ref(&ops, &mut patch_sites, BYTECODE_REF);
                         call_helper!(shared.chain_call);
                         chain::emit_after_call(&mut ops, successor, id, function.num_registers());
                         chain_sites.push((patch_pc, packed));
@@ -11255,6 +11383,16 @@ mod x64 {
                 code
             );
         }
+        let mut heap_refs = vec![];
+        let mut bytecode_refs = vec![];
+        patch_sites.retain(|&(kind, at, ..)| {
+            match kind {
+                HEAP_REF => heap_refs.push(at),
+                BYTECODE_REF => bytecode_refs.push(at),
+                _ => return true,
+            }
+            false
+        });
         // Store for the persistent cache before publishing consumes
         // the code bytes. Unknown helper addresses skip the store.
         let cache_store = if cache_key.is_some() {
@@ -11295,6 +11433,17 @@ mod x64 {
                 code.relocations = relocations;
                 code.seeds = seeds;
                 code.patch_sites = patch_sites;
+                code.heap_refs = heap_refs;
+                code.bytecode_refs = bytecode_refs;
+                code.planned = inline_plans.iter().map(|(pc, _)| *pc).collect();
+                // These refer to other code or data that a collection discards.
+                if !fusion_plans.is_empty()
+                    || inline_plans
+                        .iter()
+                        .any(|(_, plan)| plan.has_builtin_call || plan.string_methods != 0)
+                {
+                    code.movable.set(Some(false));
+                }
                 code.chain_entry = chain_entry;
                 code.chain_sites = chain_sites;
                 code

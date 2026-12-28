@@ -7900,6 +7900,67 @@ fn compiled_getters_are_called_in_native_code() {
 }
 
 #[test]
+fn compiled_code_moves_with_its_function_in_a_collection() {
+    with_test_context(OptionsBuilder::new().jit(true).expose_gc(true), |cx| {
+        eval_checked(cx, include_str!("../../jit-bench/micro/gc_keep_correct.js"));
+    });
+    with_test_context(OptionsBuilder::new().jit(true), |mut cx| {
+        eval_checked(
+            cx,
+            r#"
+            class Point { constructor(x) { this.x = x; } get twice() { let s = 0; for (let i = 0; i < 2; i++) s += this.x; return s; } }
+            function read(p) { let s = 0; for (let i = 0; i < 3; i++) s += p.x; return s + p.twice; }
+            function run(n) { let s = 0; for (let i = 0; i < n; i++) s += read(new Point(i)); return s; }
+            for (let i = 0; i < 10; i++) if (run(500) !== 623750) throw Error('before');
+        "#,
+        );
+        let before = cx.vm().jit_stats();
+        for _ in 0..5 {
+            Heap::run_gc(cx, GcType::Normal);
+            eval_checked(cx, "if (run(500) !== 623750) throw Error('after');");
+        }
+        let after = cx.vm().jit_stats();
+        // Without this, every collection would compile the three functions again.
+        assert!(after.compilations <= before.compilations + 2, "{before:?} {after:?}");
+        assert!(after.chain_calls > before.chain_calls + 4_000, "{before:?} {after:?}");
+    });
+}
+
+#[test]
+fn inlined_regexp_literals_respect_overrides() {
+    with_test_context(OptionsBuilder::new().jit(true), |cx| {
+        eval_checked(cx, include_str!("../../jit-bench/micro/regex_override_correct.js"));
+    });
+}
+
+/// Code refers to its function strongly, but only for as long as it is used.
+#[test]
+fn unused_code_does_not_keep_its_function_alive() {
+    with_test_context(OptionsBuilder::new().jit(true), |cx| {
+        eval_checked(
+            cx,
+            r#"
+            var refs = [];
+            for (let k = 0; k < 20; k++) {
+                const proto = { v: k };
+                refs.push(new WeakRef(proto));
+                const f = new Function('o', 'let s = 0; for (let i = 0; i < 3; i++) s += o.v; return s;');
+                const o = Object.create(proto);
+                for (let i = 0; i < 300; i++) if (f(o) !== 3 * k) throw Error('value');
+            }
+        "#,
+        );
+        for _ in 0..3 {
+            Heap::run_gc(cx, GcType::Normal);
+        }
+        eval_checked(
+            cx,
+            "const alive = refs.filter((r) => r.deref()).length; if (alive > 1) throw Error('alive ' + alive);",
+        );
+    });
+}
+
+#[test]
 fn missed_fast_paths_finish_in_native_code() {
     for direct_gc_stress in [false, true] {
         with_test_context(

@@ -115,6 +115,8 @@ impl Usage {
 struct CachedBody {
     code: Rc<Code>,
     usage: Cell<Usage>,
+    /// Compiled since the last collection.
+    fresh: Cell<bool>,
     /// Function-entry site index and target, resolved once at insert so
     /// direct links do not search the entry table per call.
     function_entry: Option<(usize, *const u8)>,
@@ -138,6 +140,15 @@ impl CachedBody {
         let (retry, generation) = self.code.site_at(index).enter_link()?;
         self.admit(clock, shift);
         Some((self.code.clone(), retry, generation, target))
+    }
+}
+
+/// A body on its way through a collection.
+pub(super) struct MovedBody(Rc<CachedBody>);
+
+impl MovedBody {
+    pub fn code(&self) -> &Code {
+        &self.0.code
     }
 }
 
@@ -300,6 +311,10 @@ impl CodeCache {
         }
     }
 
+    pub fn any_key(&self) -> Option<Key> {
+        self.entries.keys().next().copied()
+    }
+
     pub fn contains_key(&self, key: &Key) -> bool {
         self.entries.contains_key(key)
     }
@@ -359,6 +374,25 @@ impl CodeCache {
         }
     }
 
+    /// Record a body in everything but the map of bodies.
+    fn index(&mut self, key: Key, code: &Code) {
+        self.bytes += code.size();
+        for &(pc, offset) in code.continuations() {
+            let addr = key + pc;
+            self.filter[(addr >> 6) % FILTER_WORDS] |= 1 << (addr & 63);
+            let site = self.returns.entry(addr).or_default();
+            site.owner = key;
+            site.id = code.id;
+            site.offset = u32::try_from(offset).unwrap_or(u32::MAX);
+        }
+        if code.entry_target(0, true).is_some() {
+            let hash = key >> 3;
+            self.function_filter[(hash >> 6) % FILTER_WORDS] |= 1 << (hash & 63);
+        }
+        self.by_id.insert(code.id, key);
+        self.clock_queue.push_back((key, code.id));
+    }
+
     /// Insert a body, evicting others until both the entry limit and the byte
     /// budget have room. Returns the evicted keys, whose admission state the
     /// caller must clear. A body larger than the whole budget is still admitted.
@@ -373,19 +407,7 @@ impl CodeCache {
             };
             victims.push(victim);
         }
-        self.bytes += code.size();
-        for &(pc, offset) in code.continuations() {
-            let addr = key + pc;
-            self.filter[(addr >> 6) % FILTER_WORDS] |= 1 << (addr & 63);
-            let site = self.returns.entry(addr).or_default();
-            site.owner = key;
-            site.id = code.id;
-            site.offset = u32::try_from(offset).unwrap_or(u32::MAX);
-        }
-        if code.entry_target(0, true).is_some() {
-            let hash = key >> 3;
-            self.function_filter[(hash >> 6) % FILTER_WORDS] |= 1 << (hash & 63);
-        }
+        self.index(key, &code);
         for last in &mut self.last_entries {
             if last.as_ref().is_some_and(|last| last.base == key) {
                 *last = None;
@@ -394,8 +416,6 @@ impl CodeCache {
         let function_entry = code
             .entry_target_indexed(0, true)
             .map(|(index, _, target)| (index, target));
-        self.by_id.insert(code.id, key);
-        self.clock_queue.push_back((key, code.id));
         // Bodies removed outside of the clock leave stale entries behind.
         if self.clock_queue.len() > 4 * self.limit {
             let entries = &self.entries;
@@ -406,7 +426,12 @@ impl CodeCache {
         }
         self.entries.insert(
             key,
-            Rc::new(CachedBody { code: Rc::new(code), usage: Cell::default(), function_entry }),
+            Rc::new(CachedBody {
+                code: Rc::new(code),
+                usage: Cell::default(),
+                fresh: Cell::new(true),
+                function_entry,
+            }),
         );
         stats.cache_peak_entries = stats.cache_peak_entries.max(self.entries.len());
         stats.cache_peak_code_bytes = stats.cache_peak_code_bytes.max(self.bytes);
@@ -695,9 +720,51 @@ impl CodeCache {
         self.retired.clear();
     }
 
-    pub fn chain_target(&self, key: Key) -> Option<(u64, *const u8)> {
+    pub fn chain_target(&self, key: Key) -> Option<(&Code, *const u8)> {
         let code = &self.entries.get(&key)?.code;
-        Some((code.id, code.chain_target()?))
+        Some((code, code.chain_target()?))
+    }
+
+    /// Clear the cache for a collection, and return the bodies to insert again under
+    /// the new addresses of their functions with `restore`. The rest was not used since
+    /// the last collection, which would otherwise never free their functions, or
+    /// cannot be moved.
+    pub fn take_movable(
+        &mut self,
+        stats: &mut JitStats,
+        active: bool,
+        is_heap: impl Fn(u64) -> bool,
+        was_called: impl Fn(Key) -> bool,
+    ) -> Vec<(Key, MovedBody)> {
+        let keep = |key: &Key, body: &Rc<CachedBody>| {
+            (body.fresh.get() || body.usage.get().last != 0 || was_called(*key))
+                && body.code.is_movable(&is_heap)
+        };
+        // In clock order, which decides the next evictions.
+        let mut kept = Vec::with_capacity(self.entries.len());
+        for (key, id) in std::mem::take(&mut self.clock_queue) {
+            if let Some(body) = self.entries.get(&key)
+                && body.code.id == id
+                && keep(&key, body)
+                && let Some(body) = self.entries.remove(&key)
+            {
+                body.fresh.set(false);
+                body.usage.set(Usage::default());
+                kept.push((key, MovedBody(body)));
+            }
+        }
+        self.clear(stats, active);
+        kept
+    }
+
+    pub fn restore(&mut self, key: Key, body: MovedBody) {
+        self.index(key, &body.0.code);
+        self.entries.insert(key, body.0);
+    }
+
+    pub fn has_plan(&self, id: u64, pc: usize) -> bool {
+        self.body_by_id(id)
+            .is_some_and(|body| body.code.has_plan(pc))
     }
 
     pub fn clear(&mut self, stats: &mut JitStats, active: bool) {

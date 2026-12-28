@@ -109,8 +109,35 @@ impl ChainState {
         }
     }
 
+    /// Where the entry of a function is looked up first. Its other place differs in
+    /// the lowest bit.
     fn slot(function: usize) -> usize {
         (function >> 4) & (CHAIN_SLOTS - 1)
+    }
+
+    fn find(&mut self, function: usize) -> Option<&mut ChainEntry> {
+        let slot = Self::slot(function);
+        let slot = [slot, slot ^ 1].into_iter().find(|&slot| {
+            self.table
+                .get(slot)
+                .is_some_and(|entry| entry.function == function)
+        })?;
+        self.table.get_mut(slot)
+    }
+
+    /// Add the entry of a function that has none, in place of the less used one.
+    fn insert(&mut self, entry: ChainEntry) {
+        let first = Self::slot(entry.function);
+        let is_free = |slot: usize| self.table[slot].function == 0;
+        let slot = if is_free(first)
+            || !is_free(first ^ 1) && self.table[first].calls <= self.table[first ^ 1].calls
+        {
+            first
+        } else {
+            first ^ 1
+        };
+        self.past_calls += u64::from(self.table[slot].calls);
+        self.table[slot] = entry;
     }
 
     pub(in crate::runtime::bytecode) fn clear(&mut self) {
@@ -119,15 +146,60 @@ impl ChainState {
         self.exits.clear();
     }
 
+    pub(in crate::runtime::bytecode) fn bytecode_offset(&self) -> usize {
+        self.bytecode_offset
+    }
+
+    pub(in crate::runtime::bytecode) fn was_called(&self, function: usize) -> bool {
+        let slot = Self::slot(function);
+        [slot, slot ^ 1].into_iter().any(|slot| {
+            self.table
+                .get(slot)
+                .is_some_and(|entry| entry.function == function && entry.calls > 0)
+        })
+    }
+
+    /// Keep the entries of the functions in `moved`, which maps their addresses to
+    /// the new ones. `visit` does so for any heap item.
+    pub(in crate::runtime::bytecode) fn relocate(
+        &mut self,
+        moved: &rustc_hash::FxHashMap<usize, usize>,
+        mut visit: impl FnMut(usize) -> usize,
+    ) {
+        let entries: Vec<_> = self
+            .table
+            .iter()
+            .filter(|entry| {
+                entry.function != 0
+                    && (entry.flags & (CHAIN_CALL | CHAIN_APPLY) != 0
+                        || moved.contains_key(&entry.function))
+            })
+            .copied()
+            .collect();
+        self.clear();
+        for mut entry in entries {
+            entry.calls = 0;
+            entry.function = visit(entry.function);
+            if entry.target != 0 {
+                entry.bytecode = entry.function + self.bytecode_offset;
+                entry.global_object = visit(entry.global_object as usize) as u64;
+                for table in [&mut entry.constant_table, &mut entry.caches] {
+                    if *table != 0 {
+                        *table = visit(*table);
+                    }
+                }
+            }
+            self.insert(entry);
+        }
+    }
+
     /// Forget the function whose bytecode is at `base`, because its code is no
     /// longer resident. A chained activation may still run that code.
     pub(in crate::runtime::bytecode) fn forget(&mut self, base: usize) {
         let function = base - self.bytecode_offset;
-        if let Some(entry) = self.table.get_mut(Self::slot(function))
-            && entry.function == function
-        {
-            self.past_calls += u64::from(entry.calls);
-            *entry = ChainEntry::default();
+        if let Some(entry) = self.find(function) {
+            let calls = std::mem::take(entry).calls;
+            self.past_calls += u64::from(calls);
         }
     }
 
@@ -181,28 +253,25 @@ impl VM {
             .function_ptr()
             .as_ptr()
             .addr();
-        let slot = ChainState::slot(address);
-        if self.jit.chain.table.is_empty() || self.jit.chain.table[slot].function == address {
+        if self.jit.chain.table.is_empty() || self.jit.chain.find(address).is_some() {
             return;
         }
-        self.jit.chain.past_calls += u64::from(self.jit.chain.table[slot].calls);
-        self.jit.chain.table[slot] = ChainEntry {
+        self.jit.chain.insert(ChainEntry {
             function: address,
             flags: if is_call { CHAIN_CALL } else { CHAIN_APPLY },
             ..ChainEntry::default()
-        };
+        });
     }
 
     /// Make a resident function callable from native code.
     pub(super) fn publish_chain_target(&mut self, closure: HeapPtr<ClosureObject>) {
         let function = closure.function_ptr();
         let address = function.as_ptr().addr();
-        let slot = ChainState::slot(address);
-        if self.jit.chain.table.is_empty() || self.jit.chain.table[slot].function == address {
+        if self.jit.chain.table.is_empty() || self.jit.chain.find(address).is_some() {
             return;
         }
         let bytecode = function.bytecode().as_ptr().addr();
-        let Some((code_id, target)) = self.jit.code.chain_target(bytecode) else {
+        let Some((code, target)) = self.jit.code.chain_target(bytecode) else {
             return;
         };
         // These need more than a new frame.
@@ -219,7 +288,7 @@ impl VM {
             return;
         }
         let (Ok(code_id), Ok(num_parameters)) =
-            (u32::try_from(code_id), u16::try_from(function.num_parameters()))
+            (u32::try_from(code.id), u16::try_from(function.num_parameters()))
         else {
             return;
         };
@@ -229,16 +298,17 @@ impl VM {
         }
         // The arity does not decide whether a plan exists, so ask for the declared one.
         let argc = usize::from(num_parameters);
-        if [false, true].into_iter().any(|with_receiver| {
-            super::super::super::jit::analyze_inline(closure, argc, with_receiver).is_some()
+        if *code.inlinable.get_or_init(|| {
+            [false, true].into_iter().any(|with_receiver| {
+                super::super::super::jit::analyze_inline(closure, argc, with_receiver).is_some()
+            })
         }) {
             flags |= CHAIN_INLINABLE;
         }
         self.jit.chain.bytecode_offset = bytecode - address;
         self.jit.chain.stack_limit =
             unsafe { self.stack_ptr_start().add(self.stack_reserve_slots()) }.addr();
-        self.jit.chain.past_calls += u64::from(self.jit.chain.table[slot].calls);
-        self.jit.chain.table[slot] = ChainEntry {
+        self.jit.chain.insert(ChainEntry {
             function: address,
             target: target.addr(),
             bytecode,
@@ -258,7 +328,7 @@ impl VM {
             num_parameters,
             flags,
             calls: 0,
-        };
+        });
     }
 
     /// The segment ended inside a chained callee for a reason that will probably
@@ -266,12 +336,7 @@ impl VM {
     pub(super) fn record_chain_exit(&mut self) {
         let function = self.stack_frame().closure().function_ptr();
         let address = function.as_ptr().addr();
-        let entry = self.jit.chain.table[ChainState::slot(address)];
-        let calls = if entry.function == address {
-            entry.calls
-        } else {
-            0
-        };
+        let calls = self.jit.chain.find(address).map_or(0, |entry| entry.calls);
         let exits = self.jit.chain.exits.entry(address).or_insert(Some(0));
         let Some(count) = exits else { return };
         *count += 1;
