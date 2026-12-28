@@ -1595,8 +1595,9 @@ See APP_GAP.md section 10.
   the interpreter's.
 - Dispatch::new checks admission for functions that natives call. It is off with
   statistics and direct links, whose tests count entries.
-- BRIMSTONE_JIT_CHAIN_CALL=1 publishes Function.prototype.call and apply in the
-  chain table (CHAIN_CALL, CHAIN_APPLY). Off by default: traces lose their lines.
+- Function.prototype.call and apply are in the chain table too (CHAIN_CALL,
+  CHAIN_APPLY). Traces lose their lines once warm, which the user accepted;
+  BRIMSTONE_JIT_CHAIN_CALL=0 keeps them.
 - analyze_inline read operand 0 of instructions without operands (PopScope at
   the end of a script) and panicked. test262 at threshold 1 found it once whole
   scripts could be compiled.

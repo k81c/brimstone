@@ -7828,6 +7828,35 @@ fn getters_and_reflective_calls_match_the_interpreter() {
         .unwrap();
 }
 
+#[test]
+fn call_and_apply_stay_in_native_code() {
+    with_test_context(OptionsBuilder::new().jit(true), |mut cx| {
+        eval_checked(
+            cx,
+            r#"
+            function sum(a, b) { let s = this.v; for (let i = 0; i < 3; i++) s += a - b; return s; }
+            const o = { v: 1 };
+            function viaCall(i) { return sum.call(o, i, 2); }
+            function viaApply(i) { return sum.apply(o, [i, 2]); }
+            for (let i = 0; i < 20000; i++) {
+                if (viaCall(i) !== 3 * i - 5 || viaApply(i) !== 3 * i - 5) throw Error('sum ' + i);
+            }
+            // Only the lines of call and apply disappear from traces.
+            function trace() { let s = 0; for (let i = 0; i < 3; i++) s += i; return new Error().stack; }
+            function outer() { return trace.call(null); }
+            const cold = outer();
+            let hot;
+            for (let i = 0; i < 2000; i++) hot = outer();
+            const lines = (stack) => stack.split('\n').map((l) => l.trim().split(' ')[1]);
+            const expected = lines(cold).filter((name) => name !== 'call').slice(0, 3).join();
+            if (lines(hot).slice(0, 3).join() !== expected) throw Error(cold + hot);
+        "#,
+        );
+        let stats = cx.vm().jit_stats();
+        assert!(stats.chain_calls > 70_000, "{stats:?}");
+    });
+}
+
 /// A script or function compiled as a whole may end in an instruction without
 /// operands, which the analysis for inlining has to expect.
 #[test]

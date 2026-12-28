@@ -166,13 +166,13 @@ impl ChainState {
 }
 
 impl VM {
-    /// Let native code see through `Function.prototype.call` or `apply`. Off unless
-    /// asked for, because stack traces then lack the lines of these two.
+    /// Let native code see through `Function.prototype.call` or `apply`. Stack traces
+    /// then lack the lines of these two, as in V8. `BRIMSTONE_JIT_CHAIN_CALL=0` keeps
+    /// them.
     pub(super) fn publish_reflective_call(&mut self, builtin: Value, is_call: bool) {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ENABLED.get_or_init(|| {
-            std::env::var("BRIMSTONE_JIT_CHAIN_CALL").is_ok_and(|value| value == "1")
-        }) {
+        if !*ENABLED.get_or_init(|| std::env::var("BRIMSTONE_JIT_CHAIN_CALL").as_deref() != Ok("0"))
+        {
             return;
         }
         let address = builtin
