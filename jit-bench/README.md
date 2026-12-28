@@ -17,6 +17,9 @@ Measurement scripts, micro benchmarks, and design/measurement notes for the
   the jit/perf constraints, ranked candidates, and jit/integrated ideas.
 - `ENGINE_ANALYSIS.md` — other JavaScript engines judged not applicable, with
   the reasons and the lessons kept from them.
+- `APP_GAP.md` — why real libraries run slower with the JIT, measured by cause.
+- `apps.py` — real libraries from npm, interpreter vs JIT (`--instr` counts
+  instructions); `micro/app_shapes.js` isolates the causes.
 - `CALL_BOUNDARY.md` — call-boundary candidates and inlining results.
 - `CALLBACK_FUSION.md` — callback fusion design and phase status.
 - `REPRESENTATION_PRIOR.md` — representation lattice / prior-seeding notes.
