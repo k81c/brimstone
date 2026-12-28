@@ -1,6 +1,6 @@
 # JIT 高速化手法サーベイ (2026-12-26、2026-12-28 更新)
 
-> Imported to jit/integrated 2026-12-28 from jit/perf tip 0f11ee11
+> Imported to jit/integrated 2026-12-28 from jit/perf tip 40b856d6
 > (together with ENGINE_ANALYSIS.md). Rankings below are under
 > jit/perf constraints; integrated status is in NOTES.md.
 
@@ -198,7 +198,7 @@ RegExp JIT の補足: 既存 matcher には memchr による開始位置フィ�
 4. **機械語にとどまる範囲の拡張を最優先にする**(2026-12-28 の診断、[`APP_GAP.md`](APP_GAP.md))。実ライブラリでは、
    呼び出しごとの出入りの費用が JIT の利得を打ち消している。2.1-2 → 2.1-6(pinning → chain call)と 2.1-3(plan 拡張)が該当する。
    chain call は上流改変 0 行の別方式で実装した(APP_GAP 7 節)。生成コードの縮小とコンパイル費用の削減も実装した(同 8、9 節)。
-   getter の直接呼び出しは実装済み、`call`/`apply` は実装済みで既定は無効(同 10 節)。
+   getter と `call`/`apply` の直接呼び出しも実装済み(同 10 節)。
    次は GC を越えてコードを残すこと。
 5. 2.1-1(レジスタキャッシュ)と 2.1-7(GC をまたぐ維持)はその後。前者の効果は長いループに限られる。
    2.2-13〜15 の読み取り再利用は、2.5 節の計測により見送る。
