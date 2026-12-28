@@ -10613,14 +10613,14 @@ mod x64 {
             let hot = 1;
             let oldest_cold = 2;
             let newest_cold = 3;
-            assert_eq!(cache.insert(hot, make(1), &mut stats), None);
+            assert!(cache.insert(hot, make(1), &mut stats).is_empty());
             cache.enter(hot, 0, false).unwrap();
             cache.enter(hot, 0, false).unwrap();
             cache.insert(oldest_cold, make(2), &mut stats);
             let (active, _, _) = cache.enter(oldest_cold, 0, false).unwrap();
             cache.insert(newest_cold, make(3), &mut stats);
             cache.enter(newest_cold, 0, false).unwrap();
-            assert_eq!(cache.insert(4, make(4), &mut stats), Some(oldest_cold));
+            assert_eq!(cache.insert(4, make(4), &mut stats), [oldest_cold]);
             assert!(cache.contains_key(&hot));
             assert!(cache.contains_key(&newest_cold));
             assert!(!cache.contains_key(&oldest_cold));
@@ -10634,6 +10634,59 @@ mod x64 {
             cache.clear(&mut stats);
             assert!(!cache.contains_key(&hot));
             assert_eq!(stats.cache_invalidations, 1);
+        }
+
+        #[test]
+        fn cache_byte_budget_evicts_below_the_entry_limit() {
+            use crate::runtime::bytecode::{code_cache::CodeCache, jit::JitStats};
+
+            let mut cache = CodeCache::with_limits(100, 4);
+            let mut stats = JitStats::default();
+            let make = |id, len| publish(vec![0xc3; len], false, id, 0).unwrap();
+            let size = make(0, 1).size();
+            assert_eq!(size, 1);
+            for id in 1..=4 {
+                assert!(
+                    cache
+                        .insert(id as usize, make(id, 1), &mut stats)
+                        .is_empty()
+                );
+            }
+            // One large body can push out several.
+            assert_eq!(cache.insert(5, make(5, 3), &mut stats), [1, 2, 3]);
+            assert!(cache.contains_key(&4) && cache.contains_key(&5));
+            // A body over the whole budget is still admitted, alone.
+            assert_eq!(cache.insert(6, make(6, 9), &mut stats), [4, 5]);
+            assert!(cache.contains_key(&6));
+            assert_eq!(stats.cache_evictions, 5);
+        }
+
+        #[test]
+        fn cache_eviction_skips_bodies_that_were_already_removed() {
+            use crate::runtime::bytecode::{code_cache::CodeCache, jit::JitStats};
+
+            let mut cache = CodeCache::with_limit(2);
+            let mut stats = JitStats::default();
+            let make = |id| {
+                let mut code = publish(vec![0xc3], false, id, 0).unwrap();
+                code.entries.push(EntrySite::new(0, false, 0));
+                code
+            };
+            cache.insert(1, make(1), &mut stats);
+            // Recompile the same key many times, as plan changes do.
+            for id in 2..50 {
+                assert_eq!(cache.evict(1), Some(id - 1));
+                assert_eq!(cache.evict(1), None);
+                assert!(cache.insert(1, make(id), &mut stats).is_empty());
+            }
+            cache.insert(2, make(50), &mut stats);
+            assert_eq!(stats.cache_evictions, 0);
+            // If every body is hot, the oldest one still has to go.
+            for key in [1, 2, 1, 2] {
+                cache.enter(key, 0, false).unwrap();
+            }
+            assert_eq!(cache.insert(3, make(51), &mut stats), [1]);
+            assert!(cache.contains_key(&2) && cache.contains_key(&3));
         }
 
         fn return_code(id: u64, pc: usize) -> Code {
@@ -10759,7 +10812,7 @@ mod x64 {
                 assert!(cache.enter_return(base, pc).is_none());
             }
             assert!(cache.link_return(base, pc).is_some());
-            assert_eq!(cache.insert(0x4000, return_code(2, pc), &mut stats), Some(base));
+            assert_eq!(cache.insert(0x4000, return_code(2, pc), &mut stats), [base]);
             assert!(cache.enter_return(base, pc).is_none());
             assert!(cache.link_return(base, pc).is_none());
             assert_eq!(std::rc::Rc::strong_count(&code), 1);

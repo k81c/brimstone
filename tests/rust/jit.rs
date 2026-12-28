@@ -3201,7 +3201,26 @@ fn named_store_resume_uses_after_pc_when_successful_setter_collects() {
 
 #[test]
 fn named_store_resume_is_invalidated_by_nested_jit_cache_eviction() {
-    // Exceed even the largest experimental cache capacity during one setter.
+    // The capacity is read from the environment once per VM, so pin it in a child
+    // process and exceed it during one setter.
+    const CHILD: &str = "BRIMSTONE_TEST_STORE_EVICTION_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "rust::jit::named_store_resume_is_invalidated_by_nested_jit_cache_eviction",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("BRIMSTONE_JIT_CACHE_LIMIT", "256")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout}\n{stderr}");
+        assert!(stdout.contains("1 passed"), "the child ran no test: {stdout}");
+        return;
+    }
     // Each worker must cross even the raised OSR threshold during a burst.
     const WORKERS: u64 = 769;
     let mut script = String::from(
@@ -7751,6 +7770,51 @@ fn raw_value_across_allocation_regression() {
             eval_checked(cx, script);
         },
     );
+}
+
+#[test]
+fn plan_maturation_recompiles_only_the_caller() {
+    // Warm many bodies, then let one long loop mature a plan. The loop must pick
+    // up the plan and stay correct, and the other bodies must stay compiled.
+    const OTHERS: u64 = 300;
+    let mut script = String::new();
+    for index in 0..OTHERS {
+        script.push_str(&format!(
+            "function other{index}(x) {{ let s = x; for (let i = 0; i < 100; i++) s += i; return s; }}\n"
+        ));
+    }
+    let calls: String = (0..OTHERS)
+        .map(|index| format!("if (other{index}(1) !== 4951) throw Error('other{index}');\n"))
+        .collect();
+    script.push_str(&calls);
+    script.push_str(
+        r#"
+        const point = { x: 3, get(n) { return this.x + n; } };
+        function caller(n) {
+            let sum = 0;
+            for (let i = 0; i < n; i++) {
+                if (i === 5000) point.x = 4;
+                sum += point.get(i);
+            }
+            return sum;
+        }
+        if (caller(10000) !== 50030000) throw Error('caller');
+    "#,
+    );
+    script.push_str(&calls);
+    with_test_context(OptionsBuilder::new().jit(true), |mut cx| {
+        let source = Rc::new(
+            Source::new_for_string("<plan maturation>", Wtf8String::from_str(&script)).unwrap(),
+        );
+        let result = cx
+            .evaluate_script(source)
+            .map_err(|e| e.format(cx, &FormatOptions::default()));
+        assert!(result.is_ok(), "{result:?}");
+        let stats = cx.vm().jit_stats();
+        assert_eq!(stats.cache_invalidations, 0, "{stats:?}");
+        assert!(stats.compilations > OTHERS, "{stats:?}");
+        assert!(stats.compilations < OTHERS + 20, "{stats:?}");
+    });
 }
 
 #[test]

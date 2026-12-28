@@ -67,7 +67,19 @@ pub(super) const ADMISSION_AWAITING_LINK: u8 = 4;
 pub(super) const ADMISSION_COOLDOWN: u8 = 5;
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-const ADMISSION_SLOTS: usize = 1024;
+const ADMISSION_SLOTS: usize = 8192;
+
+/// Call sites tracked for inline plans, and separately for callback fusion.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(super) const PLAN_SITE_LIMIT: usize = 1024;
+
+/// Bodies recompiled to install or drop a plan, until the VM ends.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(super) const PLAN_RECOMPILE_LIMIT: u32 = 512;
+
+/// Entries counted by each warmup map before it is cleared.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(super) const WARMUP_LIMIT: usize = 4096;
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) enum Admission {
@@ -104,7 +116,7 @@ pub(super) struct IcEntry {
 }
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-pub(super) const IC_SLOTS: usize = 1024;
+pub(super) const IC_SLOTS: usize = 8192;
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) fn ic_slot(code_id: u64, pc: usize) -> usize {
@@ -200,7 +212,7 @@ pub(super) struct StrKeyEntry {
 }
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-pub(super) const STRKEY_SLOTS: usize = 1024;
+pub(super) const STRKEY_SLOTS: usize = 4096;
 
 /// Cached prototype-method location for InlinePlan BuiltinCall
 /// identity validation: shape lookup on a prototype is a linear
@@ -234,7 +246,7 @@ pub(super) struct ShortStringEntry {
     pub(super) bytes: [u8; 16],
 }
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-pub(super) const SHORT_STRING_SLOTS: usize = 1024;
+pub(super) const SHORT_STRING_SLOTS: usize = 4096;
 
 pub(super) struct JitState {
     /// Snapshot of options.jit_stats at VM creation (the opcode-stats
@@ -298,9 +310,9 @@ pub(super) struct JitState {
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) auto_link: bool,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-    admission: Box<[std::cell::Cell<AdmissionSlot>; ADMISSION_SLOTS]>,
+    admission: Box<[std::cell::Cell<AdmissionSlot>]>,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-    pub(super) ic_table: Box<[IcEntry; IC_SLOTS]>,
+    pub(super) ic_table: Box<[IcEntry]>,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) regexp_programs: super::jit_bridge::regexp_native::Programs,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -329,16 +341,22 @@ pub(super) struct JitState {
     pub(super) last_planless_inline_site: Option<(usize, usize, usize)>,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) fusion_sites: rustc_hash::FxHashMap<(usize, usize), FusionSite>,
-    /// Whole-cache invalidations performed to install matured
-    /// inline plans; capped so plan churn cannot thrash the cache.
+    /// Bodies evicted so that they recompile with a changed plan; capped so
+    /// plan churn cannot thrash the cache.
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) inline_invalidations: u32,
+    /// Code IDs of the bodies counted above. A segment still running one of
+    /// them must leave at its next helper instead of resuming, or a long loop
+    /// would never pick up the plan. All other bodies stay valid, so the code
+    /// epoch does not change. Cleared when the epoch does.
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-    pub(super) strkey_table: Box<[StrKeyEntry; STRKEY_SLOTS]>,
+    pub(super) plan_invalidated: rustc_hash::FxHashSet<u64>,
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) strkey_table: Box<[StrKeyEntry]>,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) plan_builtin_cache: [PlanBuiltinCacheEntry; 32],
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-    pub(super) short_strings: Box<[ShortStringEntry; SHORT_STRING_SLOTS]>,
+    pub(super) short_strings: Box<[ShortStringEntry]>,
 }
 
 impl JitState {
@@ -348,6 +366,10 @@ impl JitState {
         let link = std::env::var("BRIMSTONE_JIT_DIRECT_LINK").unwrap_or_default();
         #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
         let direct_link = matches!(link.as_str(), "1" | "wide" | "auto");
+        // Only the JIT uses the tables, and filling them is a measurable part of
+        // creating a VM.
+        #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+        let slots = |count| if options.jit { count } else { 0 };
         Self {
             stats_enabled,
             link_eligible: options.jit_read_tier.is_none()
@@ -404,9 +426,11 @@ impl JitState {
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             auto_link: link == "auto",
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-            admission: Box::new(std::array::from_fn(|_| std::cell::Cell::default())),
+            // Build the tables on the heap: an array literal of this size
+            // could overflow the stack of a small thread.
+            admission: vec![Default::default(); slots(ADMISSION_SLOTS)].into_boxed_slice(),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-            ic_table: Box::new([IcEntry::default(); IC_SLOTS]),
+            ic_table: vec![IcEntry::default(); slots(IC_SLOTS)].into_boxed_slice(),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             regexp_programs: Default::default(),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -426,11 +450,13 @@ impl JitState {
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             inline_invalidations: 0,
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-            strkey_table: Box::new([StrKeyEntry::default(); STRKEY_SLOTS]),
+            plan_invalidated: rustc_hash::FxHashSet::default(),
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+            strkey_table: vec![StrKeyEntry::default(); slots(STRKEY_SLOTS)].into_boxed_slice(),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             plan_builtin_cache: [PlanBuiltinCacheEntry::default(); 32],
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-            short_strings: Box::new([ShortStringEntry::default(); SHORT_STRING_SLOTS]),
+            short_strings: vec![ShortStringEntry::default(); slots(SHORT_STRING_SLOTS)].into_boxed_slice(),
         }
     }
 
@@ -574,14 +600,22 @@ impl JitState {
         self.link_return_cache = None;
         self.link_recorded_entry = None;
         self.link_recorded_return = None;
+        self.plan_invalidated.clear();
         self.code_epoch = self.code_epoch.wrapping_add(1);
         self.admission_epoch = self.admission_epoch.wrapping_add(1);
     }
 
-    /// Keep the matured plans for the caller's next compilation.
+    /// A plan changed at a call site of the function at `base`. Evict only that
+    /// body: its admission state stays ready, so its next entry recompiles it.
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-    pub(super) fn invalidate_code_keep_inline_plans(&mut self) {
-        self.invalidate_code();
+    pub(super) fn evict_caller_for_plan(&mut self, base: usize) {
+        if let Some(id) = self.code.evict(base) {
+            self.plan_invalidated.insert(id);
+        }
+        self.link_call_cache = None;
+        self.link_return_cache = None;
+        self.link_recorded_entry = None;
+        self.link_recorded_return = None;
         self.inline_invalidations += 1;
     }
 

@@ -126,8 +126,8 @@ embed API への影響は分類とは別に見る。A でも `ExecutionControl` 
 | 1 | ループの複数スロット・レジスタキャッシュ + dense length/elements hoist (67f24ca) | A | 0 | bench 359→278ms (−22%)。arraySum 31→11、doubleMath 53→30 | pinning(次項)が前提。型が途中で変わるループは区間を抜けて遅くなる |
 | 2 | callee-saved register pinning (a2cf2ca) | A | 0 | 単独ではほぼ中立 (bench +0.5%, realworld −0.7%) | 1 の土台。Windows unwind 情報と persistent cache の ABI 版更新が必要 |
 | 3 | インラインプラン拡張: 2〜4 相、scope-store fusion、CallArg、callee 内ループ、相互再帰 (06d20a8) | A | 0 | poly4 1513→44ms、forEachAcc 494→25、callbackPipeline 23→11 | poly4 の比較元は chain call 導入後の値。jit/perf では要再計測 |
-| 4 | plan 成熟時の無効化を caller だけに限定 (6669578, 2f69ca0) | A | 0 | typescript 1.225→1.265、terser 1.36→1.46(同ラウンドの合算) | jit/perf は成熟のたびに全コードを消す(上限 32 回)。resume 検査を必ず併せて入れる |
-| 5 | code cache 拡大、バイト予算、clock eviction、再コンパイル抑制 (509b97f, ee48e22, 6b968e0) | A | 0 | Web Tooling 幾何平均 0.68→0.78、typescript のコンパイル 46,249→1,772 回 | 大規模プログラム向け。小さな bench では中立 |
+| 4 | plan 成熟時の無効化を caller だけに限定 (6669578, 2f69ca0) | A | 0 | typescript 1.225→1.265、terser 1.36→1.46(同ラウンドの合算) | **jit/perf に移植済み**(2026-12-28、2.6 節)。resume 検査も含む |
+| 5 | code cache 拡大、バイト予算、clock eviction、再コンパイル抑制 (509b97f, ee48e22, 6b968e0) | A | 0 | Web Tooling 幾何平均 0.68→0.78、typescript のコンパイル 46,249→1,772 回 | **cache 拡大、バイト予算、clock eviction、表の拡大は jit/perf に移植済み**(2026-12-28、2.6 節)。追い出し後の再コンパイル抑制は、integrated の feedback 構造が前提のため未移植 |
 | 6 | 生成コードによる frame push(chain call)(581c6f2, 0fbcb53, a6f3a56) | **B** | +25 (`function.rs` 9, `vm.rs` 16) | realworld −13%。treeTraversal 189→77、callbackPipeline 76→23 | 2 が前提。過去に chain 由来のフラグ漏れバグがあり、検証負荷が高い |
 | 7 | GC をまたぐコード・IC の維持 (828ed0e) | **B** | +55/−3 | realworld −4.3%、gc_many のコンパイル 2419→122 回 | 下の代替案なら上流改変をほぼ増やさずに済む可能性がある |
 | 8 | shape/global epoch による proto 読み取りの repatching (9caa503) | **B** | +58/−1 | bench −3.5%、protoRead 20→16 | jit/perf 単独版は単相を遅くして却下済み。epoch なしで再試行しない |
@@ -190,7 +190,7 @@ RegExp JIT の補足: 既存 matcher には memchr による開始位置フィ�
 
 1. (完了)1.1 と 1.2 の修正(両ブランチ)。
 2. (完了)TypedArray と組み込みの追加。
-3. **2.1-4 と 2.1-5(無効化の限定、cache の拡張)。次に着手する候補**。2.6 節の TypeScript で不足が直接観測された。
+3. (完了)2.1-4 と 2.1-5(無効化の限定、cache の拡張)。効果は 2.6 節。
 4. 2.1-2 → 2.1-1 → 2.1-3(pinning → レジスタキャッシュ → plan 拡張)。
 5. B 分類(chain call、GC をまたぐ維持)を入れるか判断する。
    2.2-13〜15 の読み取り再利用は、2.5 節の計測により見送る。
@@ -258,6 +258,25 @@ jit/perf の JIT 統計:
 - jit/integrated では差が縮むが、acorn 以外はまだ JIT が負けている。移植だけで解消するとは言えない。
 - `bench.js` / `realworld.js` は JIT が大きく勝つため、**この問題は現在のベンチでは見えない**。実ライブラリを常設ベンチに加える必要がある。
 - 1 プロセス 0.3〜7 秒の計測で、さらに長く動くプログラムでの傾向は未確認。
+
+**2.1-4、2.1-5 の移植後 (2026-12-28、jit/perf)**〔実測〕。時間は 5 回の中央値(ms、uglify と typescript などは 6 回反復の合計)、
+命令数は 1 回実行の callgrind(百万)。移植前後を交互に実行した。上の表とは別の回の計測。
+
+| 対象 | interp | 移植前 | 移植後 | 命令数 interp | 移植前 | 移植後 |
+|---|---:|---:|---:|---:|---:|---:|
+| typescript | 1234 | 2280 | 1711 (−25%) | 3827 | 5059 | 4463 (−12%) |
+| acorn | 2403 | 2804 | 2841 | 2785 | 3607 | 3145 (−13%) |
+| uglify-js | 1461 | 1695 | 1642 | 2365 | 2586 | 2379 (−8%) |
+| prettier | 172 | 250 | 230 | 1683 | 2163 | 1950 (−10%) |
+| marked | 297 | 346 | 308 | 532 | 600 | 580 (−3%) |
+| `bench.js` | 1131 | 260 | 256 | — | — | — |
+| `realworld.js` | 2783 | 1050 | 1020 | — | — | — |
+
+- typescript のコンパイルは 7,331 → 1,047 回、追い出しは 6,811 → 0 回。cache の最大使用は 592 本、3.4MB。
+- 時間の計測は回ごとに 1〜2 割動く。typescript 以外の時間差は判定できず、命令数で確認した。
+- **どの実ライブラリでも、まだインタプリタより遅い。** cache 不足は解消したので、残りは出入りの費用と、短い関数の早すぎるコンパイルが疑わしい。
+- 関数の閾値を 64 → 1024 にすると、命令数がさらに 3〜6% 減った(環境変数での試行)。integrated は 128 本を超えたプログラムにだけ
+  高い閾値を使う(18ef359、1bb2ba6)。これは未移植。
 
 ## 3. 添付 MATRIX.md からの更新
 
@@ -333,7 +352,7 @@ heap 成長と JSON は JIT と独立しており、上流への提案候補に�
 | tag register | 即値を短くする技法で、狙いはコードサイズ。上と同じ理由で優先度が低い |
 | copy-and-patch / TPDE への置き換え | コンパイル約 9µs、公開 0.22µs で律速ではない。TPDE は SSA 入力が前提。JS での成功例(cloison)と撤回例(go-quickjs)の比較は ENGINE_ANALYSIS 2.3 |
 | background compile | 1 回の生成が小さすぎる。LibJS のような重い最適化 tier 向け |
-| huge page / code layout 最適化 | 既定の cache は 256 本。今回見た body は約 2KB で、総量が小さく iTLB 圧迫の前提がない |
+| huge page / code layout 最適化 | body は平均約 6KB、typescript でも総量 3.4MB(cache 拡張後)。iTLB への影響は未計測 |
 | 閾値調整、早期コンパイル | 0〜128 で無感応、閾値 1 は悪化〔記録〕 |
 | LRU による IC 並べ替え | SpiderMonkey での評価は「結果はまちまち」、最悪のサブテストは大幅悪化 [S1] |
 | scalar replacement、世代別 GC | integrated で計測のうえ却下。再検討条件は同 NOTES の E2 |

@@ -1515,3 +1515,23 @@ workspace, as CI does. It passes now in debug and release builds.
   IC (bc9aa77): the megamorphic helper handled the store that should promote
   the interpreter cache. The test now adds a property instead.
 Tests: core 36/36, integration 160/160.
+
+## Code cache for large programs (2026-12-28)
+Ported from jit/integrated (ee48e22, 6b968e0, fe60a14, 6669578, 2f69ca0 and the
+table part of 8c718d0), in JIT files only.
+- 4096 bodies and 48 MiB of code instead of 256 bodies, with clock eviction and
+  an index by code ID. BRIMSTONE_JIT_CACHE_LIMIT (1..16384) and
+  BRIMSTONE_JIT_CACHE_BYTES override them.
+- Admission and IC tables 1024 -> 8192 slots, string tables and warmup maps to
+  4096. They are only allocated with the JIT on: otherwise they added 0.2ms to
+  every VM.
+- A matured plan evicts only its caller (plan_invalidated stops a running
+  segment from resuming), so 1024 call sites and 512 recompiles are allowed.
+Not ported: the re-admission price after an eviction (509b97f) and the higher
+threshold for large programs (18ef359, 1bb2ba6), which need its feedback words.
+typescript.js transpile x6: 2280 -> 1711 ms (interpreter 1234), evictions
+6811 -> 0. Instructions: typescript -12%, acorn -13%, prettier -10%, uglify
+-8%, marked -3%. bench.js and realworld.js unchanged. Startup with the JIT on
+is about 0.1-0.2ms longer.
+Tests: core 38/38, integration 161/161 in debug and release. test262 with the
+JIT on and a function threshold of 1 has the same failures as before.

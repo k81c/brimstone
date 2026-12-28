@@ -2,6 +2,7 @@
 
 use std::{
     cell::Cell,
+    collections::VecDeque,
     rc::{Rc, Weak},
 };
 
@@ -13,9 +14,12 @@ type Key = usize;
 type Activation = (Rc<Code>, bool, u64, *const u8);
 type LinkedActivation = (Rc<Code>, bool, u64, *const u8, bool);
 
-const DEFAULT_LIMIT: usize = 256;
-const MAX_LIMIT: usize = 384;
-const AUTO_LIMIT: usize = 768;
+// Large programs warm up thousands of functions. A cache of a few hundred bodies
+// spends more time recompiling evicted ones than native code saves. The byte
+// budget bounds the memory that the entry limit alone would allow.
+const DEFAULT_LIMIT: usize = 4096;
+const MAX_LIMIT: usize = 16384;
+const DEFAULT_BYTE_BUDGET: usize = 48 * 1024 * 1024;
 const LINK_SLOTS: usize = 256;
 const AUTO_LINK_HITS: u8 = 8;
 
@@ -96,15 +100,14 @@ struct Usage {
 
 impl Usage {
     // Halve old popularity after each window of admitted native entries. Decay lazily so an
-    // ordinary hit only updates one entry. Break ties by least recent execution.
-    fn priority(&self, now: u64, shift: u32) -> (u8, u64) {
+    // ordinary hit only updates one entry.
+    fn recent_hits(&self, now: u64, shift: u32) -> u8 {
         let age = (now >> shift) - (self.last >> shift);
-        let hits = if age >= 8 { 0 } else { self.hits >> age };
-        (hits, self.last)
+        if age >= 8 { 0 } else { self.hits >> age }
     }
 
     fn touch(&mut self, now: u64, shift: u32) {
-        self.hits = self.priority(now, shift).0.saturating_add(1);
+        self.hits = self.recent_hits(now, shift).saturating_add(1);
         self.last = now;
     }
 }
@@ -119,14 +122,12 @@ struct CachedBody {
 
 impl CachedBody {
     fn admit(&self, clock: &mut u64, shift: u32) {
-        // Usage only feeds eviction priority; sampling the touch keeps
-        // the ordering approximate without a Cell round-trip per entry.
+        // Eviction compares these counts across thousands of bodies, so a
+        // sampled count could not tell repeated use from a single entry.
         *clock = clock.saturating_add(1);
-        if *clock & 15 == 0 {
-            let mut usage = self.usage.get();
-            usage.touch(*clock, shift);
-            self.usage.set(usage);
-        }
+        let mut usage = self.usage.get();
+        usage.touch(*clock, shift);
+        self.usage.set(usage);
     }
 
     fn link(&self, clock: &mut u64, shift: u32) -> Option<Activation> {
@@ -195,6 +196,10 @@ struct LastEntry {
 
 pub(super) struct CodeCache {
     entries: FxHashMap<Key, Rc<CachedBody>>,
+    /// Code ID to key, so that patching a guard does not scan every body.
+    by_id: FxHashMap<u64, Key>,
+    /// Eviction order. Entries whose code ID is no longer resident are stale.
+    clock_queue: VecDeque<(Key, u64)>,
     last_entries: [Option<LastEntry>; 4],
     link_hints: Option<Box<[Option<LinkHint>; LINK_SLOTS]>>,
     link_opportunities: Option<Box<[LinkOpportunity; LINK_SLOTS]>>,
@@ -208,23 +213,23 @@ pub(super) struct CodeCache {
     clock: u64,
     bytes: usize,
     limit: usize,
+    byte_budget: usize,
     return_call_limit: u32,
 }
 
 impl CodeCache {
     pub fn new(direct_link: bool, auto_link: bool) -> Self {
         // An experimental override for capacity comparisons and pressure tests.
-        let (default, max) = if auto_link {
-            (AUTO_LIMIT, AUTO_LIMIT)
-        } else {
-            (DEFAULT_LIMIT, MAX_LIMIT)
-        };
         let limit = std::env::var("BRIMSTONE_JIT_CACHE_LIMIT")
             .ok()
             .and_then(|value| value.parse().ok())
-            .filter(|n| (1..=max).contains(n))
-            .unwrap_or(default);
-        let mut cache = Self::with_limit(limit);
+            .filter(|n| (1..=MAX_LIMIT).contains(n))
+            .unwrap_or(DEFAULT_LIMIT);
+        let byte_budget = std::env::var("BRIMSTONE_JIT_CACHE_BYTES")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(DEFAULT_BYTE_BUDGET);
+        let mut cache = Self::with_limits(limit, byte_budget);
         cache.link_hints = direct_link.then(|| Box::new(std::array::from_fn(|_| None)));
         if auto_link {
             cache.link_opportunities = Some(Box::new([LinkOpportunity::default(); LINK_SLOTS]));
@@ -237,10 +242,17 @@ impl CodeCache {
         cache
     }
 
+    #[cfg(test)]
     pub fn with_limit(limit: usize) -> Self {
-        assert!((1..=AUTO_LIMIT).contains(&limit));
+        Self::with_limits(limit, DEFAULT_BYTE_BUDGET)
+    }
+
+    pub fn with_limits(limit: usize, byte_budget: usize) -> Self {
+        assert!((1..=MAX_LIMIT).contains(&limit));
         Self {
             entries: FxHashMap::default(),
+            by_id: FxHashMap::default(),
+            clock_queue: VecDeque::new(),
             last_entries: [None, None, None, None],
             link_hints: None,
             link_opportunities: None,
@@ -251,34 +263,30 @@ impl CodeCache {
             clock: 0,
             bytes: 0,
             limit,
+            byte_budget,
             return_call_limit: 0,
         }
     }
 
+    fn body_by_id(&self, id: u64) -> Option<&CachedBody> {
+        self.entries.get(self.by_id.get(&id)?).map(|body| &**body)
+    }
+
     pub fn patch_guard(&self, id: u64, pc: usize, shape: usize, disp: i32) {
-        for body in self.entries.values() {
-            if body.code.id == id {
-                body.code.patch_guard(pc, shape, disp);
-                return;
-            }
+        if let Some(body) = self.body_by_id(id) {
+            body.code.patch_guard(pc, shape, disp);
         }
     }
 
     pub fn patch_guard_key(&self, id: u64, key: usize, shape: usize, disp: i32) {
-        for body in self.entries.values() {
-            if body.code.id == id {
-                body.code.patch_guard_key(key, shape, disp);
-                return;
-            }
+        if let Some(body) = self.body_by_id(id) {
+            body.code.patch_guard_key(key, shape, disp);
         }
     }
 
     pub fn flip_guard_to_ic(&self, id: u64, pc: usize) {
-        for body in self.entries.values() {
-            if body.code.id == id {
-                body.code.flip_guard_to_ic(pc);
-                return;
-            }
+        if let Some(body) = self.body_by_id(id) {
+            body.code.flip_guard_to_ic(pc);
         }
     }
 
@@ -292,36 +300,67 @@ impl CodeCache {
             .is_some_and(|body| body.code.entry_target(pc, is_function).is_some())
     }
 
-    pub fn insert(&mut self, key: Key, code: Code, stats: &mut JitStats) -> Option<Key> {
-        debug_assert!(!self.contains_key(&key));
-        let victim = if self.entries.len() >= self.limit {
-            let (&old, _) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, body)| body.usage.get().priority(self.clock, self.usage_shift))
-                .unwrap();
-            let removed = self.entries.remove(&old).unwrap();
-            for &(pc, _) in removed.code.continuations() {
-                let addr = old + pc;
-                if self
-                    .returns
-                    .get(&addr)
-                    .is_some_and(|site| site.owner == old)
-                {
-                    self.returns.remove(&addr);
-                }
+    /// Remove one body and its return sites, and return its code ID. Its clock queue entry stays behind
+    /// and is skipped later, because the code ID no longer matches.
+    pub fn evict(&mut self, key: Key) -> Option<u64> {
+        let removed = self.entries.remove(&key)?;
+        self.by_id.remove(&removed.code.id);
+        for &(pc, _) in removed.code.continuations() {
+            let addr = key + pc;
+            if self
+                .returns
+                .get(&addr)
+                .is_some_and(|site| site.owner == key)
+            {
+                self.returns.remove(&addr);
             }
-            self.bytes -= removed.code.size();
+        }
+        self.bytes -= removed.code.size();
+        for last in &mut self.last_entries {
+            if last.as_ref().is_some_and(|last| last.base == key) {
+                *last = None;
+            }
+        }
+        Some(removed.code.id)
+    }
+
+    /// Evict one body in clock order. A body used repeatedly since its last turn
+    /// gets a second chance at the back of the queue, at most once per rotation,
+    /// so choosing a victim is amortized O(1).
+    fn evict_one(&mut self, stats: &mut JitStats) -> Option<Key> {
+        let mut second_chances = self.clock_queue.len();
+        loop {
+            let (key, id) = self.clock_queue.pop_front()?;
+            let Some(body) = self.entries.get(&key).filter(|body| body.code.id == id) else {
+                continue;
+            };
+            let hits = body.usage.get().recent_hits(self.clock, self.usage_shift);
+            if hits >= 2 && second_chances > 0 {
+                second_chances -= 1;
+                body.usage.set(Usage::default());
+                self.clock_queue.push_back((key, id));
+                continue;
+            }
+            self.evict(key);
             stats.cache_evictions += 1;
-            for last in &mut self.last_entries {
-                if last.as_ref().is_some_and(|last| last.base == old) {
-                    *last = None;
-                }
-            }
-            Some(old)
-        } else {
-            None
-        };
+            return Some(key);
+        }
+    }
+
+    /// Insert a body, evicting others until both the entry limit and the byte
+    /// budget have room. Returns the evicted keys, whose admission state the
+    /// caller must clear. A body larger than the whole budget is still admitted.
+    pub fn insert(&mut self, key: Key, code: Code, stats: &mut JitStats) -> Vec<Key> {
+        debug_assert!(!self.contains_key(&key));
+        let mut victims = Vec::new();
+        while self.entries.len() >= self.limit
+            || (!self.entries.is_empty() && self.bytes + code.size() > self.byte_budget)
+        {
+            let Some(victim) = self.evict_one(stats) else {
+                break;
+            };
+            victims.push(victim);
+        }
         self.bytes += code.size();
         for &(pc, offset) in code.continuations() {
             let addr = key + pc;
@@ -343,13 +382,23 @@ impl CodeCache {
         let function_entry = code
             .entry_target_indexed(0, true)
             .map(|(index, _, target)| (index, target));
+        self.by_id.insert(code.id, key);
+        self.clock_queue.push_back((key, code.id));
+        // Bodies removed outside of the clock leave stale entries behind.
+        if self.clock_queue.len() > 4 * self.limit {
+            let entries = &self.entries;
+            let added = code.id;
+            self.clock_queue.retain(|(key, id)| {
+                *id == added || entries.get(key).is_some_and(|body| body.code.id == *id)
+            });
+        }
         self.entries.insert(
             key,
             Rc::new(CachedBody { code: Rc::new(code), usage: Cell::default(), function_entry }),
         );
         stats.cache_peak_entries = stats.cache_peak_entries.max(self.entries.len());
         stats.cache_peak_code_bytes = stats.cache_peak_code_bytes.max(self.bytes);
-        victim
+        victims
     }
 
     // Outer None means cold or unavailable; inner Err is a site in cooldown,
@@ -634,6 +683,8 @@ impl CodeCache {
             stats.cache_invalidations += 1;
         }
         self.entries.clear();
+        self.by_id.clear();
+        self.clock_queue.clear();
         self.last_entries = [None, None, None, None];
         if let Some(hints) = &mut self.link_hints {
             hints.fill_with(|| None);
@@ -745,9 +796,9 @@ mod tests {
         for now in 1..=255 {
             hot.touch(now, 8);
         }
-        assert_eq!(hot.priority(256, 8), (127, 255));
-        assert_eq!(hot.priority(2048, 8), (0, 255));
+        assert_eq!(hot.recent_hits(256, 8), 127);
+        assert_eq!(hot.recent_hits(2048, 8), 0);
         hot.touch(2049, 8);
-        assert_eq!(hot.priority(2049, 8), (1, 2049));
+        assert_eq!(hot.recent_hits(2049, 8), 1);
     }
 }

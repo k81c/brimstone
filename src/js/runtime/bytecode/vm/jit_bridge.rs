@@ -2175,8 +2175,9 @@ impl JitEffectActivation {
         }
     }
 
-    fn can_resume(self, vm: &VM, epoch: u64, after_pc: usize) -> bool {
+    fn can_resume(self, vm: &VM, epoch: u64, code_id: u64, after_pc: usize) -> bool {
         current_epoch(vm) == epoch
+            && !vm.jit.plan_invalidated.contains(&code_id)
             && vm.fp().addr() == self.fp
             && vm.sp().addr() == self.sp
             && vm.published_pc().addr() == after_pc
@@ -2226,7 +2227,7 @@ fn jit_finish_effect(
                 if (vm.instructions_since_safepoint + u64::from(result.helper_remaining)
                     < DEFAULT_SAFEPOINT_INTERVAL
                     || !vm.control.requires_poll())
-                    && activation.can_resume(vm, result.code_epoch, after_pc) =>
+                    && activation.can_resume(vm, result.code_epoch, result.code_id, after_pc) =>
             {
                 return JitEffectOutcome::Resume;
             }
@@ -3239,6 +3240,7 @@ fn record_inline_site(
     args_rev: &[Value],
     via: PlanVia,
 ) {
+    use super::jit_state::{PLAN_RECOMPILE_LIMIT, PLAN_SITE_LIMIT};
     let base = vm
         .stack_frame()
         .closure()
@@ -3292,7 +3294,7 @@ fn record_inline_site(
                         if !site.mature
                             && site.plan.is_some()
                             && site.count >= 8
-                            && vm.jit.inline_invalidations < 32
+                            && vm.jit.inline_invalidations < PLAN_RECOMPILE_LIMIT
                         {
                             site.mature = true;
                             just_matured = true;
@@ -3307,7 +3309,7 @@ fn record_inline_site(
                         }
                     }
                     None => {
-                        if vm.jit.fusion_sites.len() < 128 {
+                        if vm.jit.fusion_sites.len() < PLAN_SITE_LIMIT {
                             let plan = fusion_plan_for(method, closure_addr, callback_closure);
                             vm.jit.fusion_sites.insert(
                                 key,
@@ -3323,7 +3325,7 @@ fn record_inline_site(
                     }
                 }
                 if just_matured {
-                    vm.jit.invalidate_code_keep_inline_plans();
+                    vm.jit.evict_caller_for_plan(base);
                 }
                 return;
             }
@@ -3355,7 +3357,7 @@ fn record_inline_site(
                 // would otherwise pay for a failed comparison and guard
                 // patching before every ordinary call.
                 site.guard_misses = site.guard_misses.saturating_add(1);
-                if site.guard_misses >= 512 && vm.jit.inline_invalidations < 32 {
+                if site.guard_misses >= 512 && vm.jit.inline_invalidations < PLAN_RECOMPILE_LIMIT {
                     site.plan = None;
                     just_matured = true;
                 }
@@ -3363,7 +3365,7 @@ fn record_inline_site(
             if !site.mature
                 && site.plan.is_some()
                 && site.count >= 8
-                && vm.jit.inline_invalidations < 32
+                && vm.jit.inline_invalidations < PLAN_RECOMPILE_LIMIT
             {
                 site.mature = true;
                 just_matured = true;
@@ -3381,7 +3383,7 @@ fn record_inline_site(
             site.plan = analyze();
         }
         None => {
-            if vm.jit.inline_sites.len() >= 128 {
+            if vm.jit.inline_sites.len() >= PLAN_SITE_LIMIT {
                 return;
             }
             let plan = analyze();
@@ -3406,7 +3408,7 @@ fn record_inline_site(
         vm.jit.last_planless_inline_site = Some((base, offset as usize, closure_addr));
     }
     if just_matured {
-        vm.jit.invalidate_code_keep_inline_plans();
+        vm.jit.evict_caller_for_plan(base);
         return;
     }
     // Patch the receiver shape/disp guard for mature this-prop
@@ -6117,7 +6119,7 @@ impl VM {
     ) -> Option<EvalResult<JitDispatchOutcome>> {
         use super::jit_state::{
             ADMISSION_AWAITING_LINK, ADMISSION_COOLDOWN, ADMISSION_COUNTING, ADMISSION_READY,
-            ADMISSION_REJECTED, Admission, FunctionWarmup,
+            ADMISSION_REJECTED, Admission, FunctionWarmup, WARMUP_LIMIT,
         };
         let mut budget = super::super::jit::BUDGET;
         if self.control.requires_poll() {
@@ -6253,7 +6255,7 @@ impl VM {
                 if admission_ready {
                     // Threshold already met in the admission table.
                 } else if is_function {
-                    if self.jit.function_hot.len() >= 256
+                    if self.jit.function_hot.len() >= WARMUP_LIMIT
                         && !self.jit.function_hot.contains_key(&base)
                     {
                         self.jit.function_hot.clear();
@@ -6282,7 +6284,7 @@ impl VM {
                         _ => {}
                     }
                 } else {
-                    if self.jit.hot.len() >= 256 && !self.jit.hot.contains_key(&key) {
+                    if self.jit.hot.len() >= WARMUP_LIMIT && !self.jit.hot.contains_key(&key) {
                         self.jit.hot.clear();
                     }
                     let count = self.jit.hot.entry(key).or_default();
@@ -6465,12 +6467,15 @@ impl VM {
                     if self.cx().options.jit_read_tier.is_none() && !self.jit.stats_enabled {
                         seed_ic_from_caches(self, function, code.id, &code.seeds);
                     }
-                    if let Some(old) = self.jit.code.insert(base, code, &mut self.jit.stats) {
+                    let evicted = self.jit.code.insert(base, code, &mut self.jit.stats);
+                    if !evicted.is_empty() {
                         // A discarded entry must warm up again. An active caller
                         // retains its Rc and will check the epoch before resuming.
-                        self.jit.hot.retain(|(base, _), _| *base != old);
-                        self.jit.function_hot.remove(&old);
-                        self.jit.admission_clear_base(old);
+                        for old in evicted {
+                            self.jit.hot.retain(|(base, _), _| *base != old);
+                            self.jit.function_hot.remove(&old);
+                            self.jit.admission_clear_base(old);
+                        }
                         self.jit.code_epoch = self.jit.code_epoch.wrapping_add(1);
                     }
                     self.jit
