@@ -21,6 +21,8 @@ The timing scripts are standalone.
 - `APP_GAP.md` — why real libraries run slower with the JIT, measured by cause.
 - `apps.py` — real libraries from npm, interpreter vs JIT (`--instr` counts
   instructions); `micro/app_shapes.js` isolates the causes.
+- `TRIALS.md` — numbered log of what was tried and what came of it (append with
+  `trial.py`).
 - `CALL_BOUNDARY.md` — call-boundary candidates and inlining results.
 - `CALLBACK_FUSION.md` — callback fusion design and phase status.
 - `REPRESENTATION_PRIOR.md` — representation lattice / prior-seeding notes.
