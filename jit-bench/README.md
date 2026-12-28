@@ -16,6 +16,8 @@ The timing scripts are standalone.
 - `MATRIX.md` — technique classification matrix (2026-12-19 snapshot).
 - `TECHNIQUE_SURVEY.md` — literature/implementation survey, feasibility under
   the jit/perf constraints, ranked candidates, and jit/integrated ideas.
+- `ENGINE_ANALYSIS.md` — other JavaScript engines judged not applicable, with
+  the reasons and the lessons kept from them.
 - `CALL_BOUNDARY.md` — call-boundary candidates and inlining results.
 - `CALLBACK_FUSION.md` — callback fusion design and phase status.
 - `REPRESENTATION_PRIOR.md` — representation lattice / prior-seeding notes.

@@ -1,7 +1,10 @@
-# JIT 高速化手法サーベイ (2026-12-26)
+# JIT 高速化手法サーベイ (2026-12-26、2026-12-28 更新)
 
 対象: `jit/perf` a7da1fe(1 章の修正を除く)、`jit/integrated` a6f3a56。
 目的: 論文・他実装の手法を集め、jit/perf の制約下で実装できるかを分類し、見込み順に並べる。
+
+2026-12-28 の更新: 2025〜2026 年の論文と 13 エンジンを追加で確認した。適用外と判断したエンジンの分析は
+[`ENGINE_ANALYSIS.md`](ENGINE_ANALYSIS.md) に分けた。追加計測は `jit/perf` bd30986 で行った。
 
 **根拠の印**: 〔実測〕= 今回この環境で計測 / 〔記録〕= 両ブランチの NOTES.md の計測値 /
 〔文献〕= 出典の数値(他エンジンの値で、Brimstone での効果ではない) / 〔推定〕= 未検証の見立て。
@@ -18,8 +21,10 @@
    callee-saved pinning も改変 0 行だった。
 3. **どちらのブランチにもない新規候補**のうち、TypedArray 要素 inline は実装済み。Math/String/Array 組み込みの追加も実装済み。
    小さい関数の `call`/`apply` と getter の展開、private field と `instanceof`、RegExp JIT も
-   両ブランチに実装済み。残りはループピーリングが有望。
+   両ブランチに実装済み。残りでは、**プロパティ読み取りの再利用**(2.2-13)を最初に試す価値がある。
+   余地は micro で命令数 −21〜42%〔実測〕。ループピーリングは、費用の実例が見つかったため順位を下げた。
 4. **1 ソースから両 tier を作る統合手法**は jit/integrated 向け。最初の一歩は「命令定義の共有生成」(4.2 節)。
+   もう一つの柱は**正しさの機械的な検査**(GC をまたぐ生値の検出、JIT と interpreter の状態比較。4.2-10、11)。
 5. IC の読み取り命令を数個削る類の最適化は、もう追わない。文献でも jit/perf の実測でも効果が出ていない(5 節)。
 
 ### 分類
@@ -33,7 +38,7 @@
 
 「JIT 側ファイル」= `jit.rs`, `jit/`, `code_cache.rs`, `vm/jit_*.rs`, `vm/jit_bridge/`, `build.rs`。
 `common/options.rs` は上流にもあるが、以下の改変行数の集計からは除いた。
-現在の jit/perf は、これ以外で `vm.rs` +184/−86、`gc/heap.rs` +30/−12、`string_value.rs` +20/−1 などを
+2026-12-26 時点の jit/perf は、これ以外で `vm.rs` +184/−86、`gc/heap.rs` +30/−12、`string_value.rs` +20/−1 などを
 origin/main に対して持つ。
 
 embed API への影響は分類とは別に見る。A でも `ExecutionControl` の safepoint/budget 会計と、
@@ -137,17 +142,36 @@ WeakRef や FinalizationRegistry の回収も遅れ得るので、embed API の�
 | 順 | 手法 | 分類 | 現状の計測〔実測〕 | 見込み〔推定〕 | 出典・参考 |
 |---:|---|---|---|---|---|
 | 済 | TypedArray 要素の inline 読み書き、`length` | A(上流改変 0 行) | 対 interp で約 4〜6x、修正前 JIT 比で約 4〜7x。`i < a.length` ループは 95→17ms | 実装済み(2026-12-26、jit/integrated には 650b7c5 で移植)。詳細は NOTES | JSC は typed array 用の IC handler を持つ [W1] |
-| 済 | 組み込みの追加: Math 8 種、`fromCharCode`、String 7 種、Array 4 種(計 20) | A(上流改変 0 行) | 対 interp で約 2〜8x。Array slice のみ約 1.4x | 実装済み(2026-12-26、jit/integrated には 650b7c5 で移植)。詳細は NOTES |
-| 済 | `f.call` / `f.apply` を inline plan に渡す | A(上流改変 0 行) | 対 interp で約 20x(小さい関数)。大きい関数・`arguments` は従来どおり | 両ブランチに実装済み(2026-12-26、integrated は 028f898)。詳細は NOTES |
-| 済(getter) | getter を inline plan で展開。setter は未対応 | A(上流改変 0 行) | 対 interp で約 13〜20x(小さい getter) | 両ブランチに実装済み(2026-12-26、integrated は 028f898)。詳細は NOTES |
+| 済 | 組み込みの追加: Math 8 種、`fromCharCode`、String 7 種、Array 4 種(計 20) | A(上流改変 0 行) | 対 interp で約 2〜8x。Array slice のみ約 1.4x | 実装済み(2026-12-26、jit/integrated には 650b7c5 で移植)。詳細は NOTES | — |
+| 済 | `f.call` / `f.apply` を inline plan に渡す | A(上流改変 0 行) | 対 interp で約 20x(小さい関数)。大きい関数・`arguments` は従来どおり | 両ブランチに実装済み(2026-12-26、integrated は 028f898)。詳細は NOTES | — |
+| 済(getter) | getter を inline plan で展開。setter は未対応 | A(上流改変 0 行) | 対 interp で約 13〜20x(小さい getter) | 両ブランチに実装済み(2026-12-26、integrated は 028f898)。詳細は NOTES | — |
 | 済 | private field (`#x`) と `instanceof` | A(上流改変 0 行) | 対 interp で private 約 7〜20x、`instanceof` 約 7x | 中 | 両ブランチに実装済み(2026-12-26、integrated は b1bdbdf)。private setter とコンストラクタでの field 定義は未対応。詳細は NOTES |
 | 済 | RegExp JIT(bytecode からの直接生成) | A(`matcher.rs` に呼び出し口 5 行) | 修正前 JIT 比で約 1.2〜5.6x、専用ベンチの命令数 −50% | 長い文字列・反復ほど効く | 両ブランチに実装済み(2026-12-26、integrated は b1bdbdf)。split・matchAll・関数での replace にも効く。詳細は NOTES |
-| 7 | ループピーリング(1 周目を複製し、型事実を 2 周目以降へ渡す) | A | — | 中。レジスタキャッシュの入口 guard で救えない polymorphic ループ向け | LuaJIT は guard が多い言語では LICM より複製+冗長除去が有効とする [L1] |
-| 8 | 版数上限つき BBV(合流点で事実を捨てず、2〜3 版まで複製) | A | — | 中。現在の facts は合流点で消える | 上限 5 版で型検査を 71% 削減、最大 50% 高速化〔文献〕[B1] |
+| 7 | ループピーリング(1 周目を複製し、型事実を 2 周目以降へ渡す) | A | — | 中 → **小〜中に下方修正**。レジスタキャッシュの入口 guard で救えない polymorphic ループ向け | LuaJIT は guard が多い言語では LICM より複製+冗長除去が有効とする [L1]。go-quickjs は値の数が 9〜54% 増え、同じ段階の変更全体で初回実行が最大 22% 悪化〔文献〕[G2] |
+| 8 | 版数上限つき BBV(合流点で事実を捨てず、2〜3 版まで複製) | A | — | 中。現在の facts は合流点で消える。ただし SMI の分岐 2 つの micro では、分岐なしとの命令数差が出なかった〔実測〕 | 上限 5 版で型検査を 71% 削減、最大 50% 高速化〔文献〕[B1]。上限を増やすと検査が増える場合もある [B3]。cloison は関数サイズで上限を 4/2/1 に変える [C1] |
 | 9 | callee 入口・戻り先の型特殊化 | A(chain call 前提) | — | 中。inline できない呼び出しに効く | 型検査 94.3% 削減、平均 14.5% 高速化、コード +2.2%〔文献〕[B2] |
 | 10 | 合流点での 1 レジスタ複数スロット対応と定数追跡 | A | — | 小〜中 | Wizard では定数追跡が最も効き、次が複数スロット。定数畳み込み自体は小さい〔文献〕[T1] |
 | 11 | arena を実行ファイルの ±2GB 以内に置き、helper を直接 call | A | — | 小。CPU 依存 | V8 は間接 call の予測失敗を避けるため採用 [V1] |
 | 12 | shape 違い・同一 offset の IC エントリ統合(Stub Folding) | A | poly 8way まで対応済み | 小。8 相超のみ | SpiderMonkey で最大 25%。ただし jshint 系で悪化例〔文献〕[S1] |
+| **13** | **直線コード内のプロパティ読み取り再利用を複数件に拡張** | A | 現在は直前の 1 件だけ保持し、helper を持つ命令で全消去。余地は下表 | 中。同じオブジェクトを何度も読むコード向け | ZJIT は基本ブロック内の load/store 除去で `setivar` 5ms→2ms(YJIT 比)〔文献〕[Z1] |
+| 14 | ループ不変のプロパティ読み取りと guard を外へ出す | A(レジスタキャッシュ前提) | 余地は下表 | 中。ループ内に呼び出しがない場合に限る | cloison [C1]、LibJS の LICM [LB4]、Starling の carried fields |
+| 15 | 合流点で一致する事実だけ残す(前向き解析の積集合) | A | — | 小〜中。BBV より安い。コード複製なし | SafeJIT は 1 回目の生成で合流点の型を集め、2 回目に使う [SJ1]。抽象解釈型 baseline は平均でコード −12%、速度 +10%〔文献〕[AI1] |
+
+**13、14 の余地**〔実測〕。同じ計算を、読み取りのままと、手で局所変数に移した形とで比べた上限値(`micro/load_reuse.js`)。
+命令数は callgrind で測った 1 反復あたりの差分、時間は 1,000 万回の最良値(3 プロセスの差は 2ms 以内)。
+`micro/load_reuse.js` が再現するのは時間だけで、命令数は同じ形の関数を 1 つずつ別 script にして測った。
+
+| 形 | 命令数 | 時間 (ms) |
+|---|---:|---:|
+| `o.x` を 4 回 → 1 回 | 168 → 119 (−29%) | 84 → 60 |
+| `o.x`, `o.y` を 2 回ずつ → 1 回ずつ | 168 → 133 (−21%) | 83 → 66 |
+| `o.a.b.c` → ループ外で 1 回 | 102 → 60 (−42%) | 50 → 30 |
+| `o.v = o.v + i` → 局所変数 | 90 → 60 (−33%) | 44 → 30 |
+
+- 上限値であり、実装後の効果ではない。`bench.js` / `realworld.js` にこの形がどれだけあるかは未計測。**着手前に、再利用できる読み取りの実行回数を数える。**
+- 難所は失敗経路。いまは miss 時の helper が getter を実行し、他のプロパティを変え得るため、1 件しか保持できない。
+  複数件にするには、miss した側を「再利用を仮定しないコード」へ合流させるか、区間を抜ける必要がある。
+- 14 の最後の形(フィールドを局所変数として運ぶ)は、ループ内で他のコードが `o.v` を観測しないことの証明が要る。**最初は読み取り専用に限る。**
 
 RegExp JIT の補足: 既存 matcher には memchr による開始位置フィルタと必須リテラルフィルタがあり、「候補位置へ飛ぶ」利得は
 すでに取れている。そのため 5x をそのまま期待しない。V8 の計測でも、改良後のインタプリタは短い入力では JIT に近い [R3]。
@@ -167,7 +191,8 @@ RegExp JIT の補足: 既存 matcher には memchr による開始位置フィ�
 3. 2.1-4 と 2.1-5(無効化の限定、cache の拡張)。大規模プログラムの安定化。
 4. 2.1-2 → 2.1-1 → 2.1-3(pinning → レジスタキャッシュ → plan 拡張)。
 5. B 分類(chain call、GC をまたぐ維持)を入れるか判断する。
-6. ピーリング、BBV は、事前プロファイルで余地を確かめてから。
+6. 2.2-13。実プログラムでの再利用可能回数を数え、見合えば直線コードから始める。続けて 2.2-15。
+7. 2.2-14 は 2.1-1 の後。ピーリング、BBV は、15 で足りない場合にだけ検討する。
 
 今回の環境では 2 割未満の時間差を判定できなかった。callgrind の命令数比較(1.2 節の注意を参照)を併用するのがよい。
 
@@ -208,14 +233,16 @@ RegExp JIT の補足: 既存 matcher には memchr による開始位置フィ�
 | 1 | **opcode メタデータの単一化**: 副作用、GC 有無、読み書きスロット、route、サイズを `instruction.rs` の宣言から生成し、JIT の `route()` や facts 消去を導出 | 速度より**正しさと保守**。過去のバグ(GC をまたぐ生値、resume pc、flag 漏れ)は、この種の規約が手書きで散在していることと関係が深い | 上流の命令追加に追従できるマクロ設計 |
 | 2 | **IC レシピのデータ化**(CacheIR 縮小版): guard + load 列を 1 形式で持ち、interpreter は解釈、JIT は展開 | IC 種別追加の二重実装を解消。kind bit の取り違え(a7da1fe で修正)を型で防げる | 既存 cache 形式の置き換え |
 | 3 | **helper 本体の共有**: `jit_*` helper と interpreter handler を同じ関数にする | fast path が interpreter にも効き、上流にも提案しやすい。JIT 側約 2 万行の縮小 | handler の境界をそろえる大規模な整理 |
-| 4 | **Rust handler から stencil を抽出**(copy-and-patch) | 意味定義が 1 本になる。コンパイル速度は現状約 9µs なので利得ではない | rustc 出力の relocation とレジスタ規約が不安定。TPDE 論文の比較では copy-and-patch のコードは LLVM -O0 より 2.38x 遅い [TP1] |
+| 4 | **Rust handler から stencil を抽出**(copy-and-patch) | 意味定義が 1 本になる。コンパイル速度は現状約 9µs なので利得ではない | rustc 出力の relocation とレジスタ規約が不安定。TPDE 論文の比較では copy-and-patch のコードは LLVM -O0 より 2.38x 遅い [TP1]。go-quickjs は handler を写す方式を実装後に置き換えた [G2]。cloison は成功したが、handler とは別に JIT 専用の stencil を書いている [C1]。詳細は ENGINE_ANALYSIS 2.3 |
 | 5 | **interpreter からの meta-compile**(Druid 型) | interpreter の平均 2x、手書き JIT の 0.7x。約 60 箇所の注釈で済んだ例〔文献〕[DR1] | 現在の手書き JIT(約 4〜7x)より**遅くなる**公算。cold opcode の補完用途に限る |
 | 6 | **weval 型の部分評価** | SpiderMonkey interpreter で 2.17x〔文献〕[WE1] | 対象は Wasm。x86-64 native に同等の道具がない |
-| 7 | **tail-call dispatch**(`become`) | interpreter 高速化。VM 比で x86 の Fibonacci 4.70→3.23、Mandelbrot 264→175〔文献〕[TC1] | nightly 限定。本リポジトリは stable 1.100.1 固定。Wasm では逆に大幅悪化 |
+| 7 | **tail-call dispatch**(`become`) | interpreter 高速化。VM 比で x86 の Fibonacci 4.70→3.23、Mandelbrot 264→175〔文献〕[TC1] | nightly 限定。本リポジトリは stable 1.100.1 固定。Wasm では逆に大幅悪化。cloison は `become` の interpreter で Octane 7,697(同じ表の V8 Ignition は 5,669)〔文献〕[C1] |
 | 8 | generator/async の continuation を JIT 入口にする | LibJS は ARES-6 Basic −50%〔文献〕[LB3] | 中断 frame の配置共有。現状 generator は対 interp 1.1〜1.3x〔実測〕 |
 | 9 | 文字列 for-of の iterator 確保を省く | JSC で 1.06〜1.29x〔文献〕[W3] | interpreter、GC、exit すべてが sentinel 表現を理解する必要 |
+| 10 | **GC をまたぐ生値の機械的な検出**: 確保し得る関数をまたいで生の値を持てない型にする(cloison の `Fresh`)か、静的解析で検出する(SpiderMonkey の hazard analysis) | 速度は変わらず、正しさが上がる。cloison では約 50 件の実バグを発見、費用は micro で 1% 以内〔文献〕[C1]。この JIT でも同種の不具合が実際に出ている | 型で縛ると helper と VM の署名が広く変わる。解析方式なら改変は少ないが rustc の内部 API に依存する。**JIT helper だけを対象にする縮小版なら分類 A** |
+| 11 | **JIT と interpreter の frame 状態の差分テスト** | 出力だけの比較より早い時点で食い違いを捕まえる。DUMPLING は V8 で 10 件発見〔文献〕[DP1] | frame 配置が共通(L0)なので、変換なしに比べられる。exit と safepoint でスロットを記録し、JIT なしの実行と照合する。テスト専用なら **分類 A** |
 
-推奨は 1 → 2 → 3。1 は挙動を変えずに入れられ、2 と 3 の土台になる。
+推奨は 1 → 2 → 3。10、11 は速度に影響しないため、並行して進められる。1 は挙動を変えずに入れられ、2 と 3 の土台になる。
 LibJS は 2026 年に手書き asm interpreter → 自作 DSL (Flap) → JIT へ進み、JIT の decoder をその DSL から生成した。
 「先に interpreter の定義を機械可読にし、そこから JIT を導く」順序の実例になる。
 
@@ -241,13 +268,16 @@ heap 成長と JSON は JIT と独立しており、上流への提案候補に�
 |---|---|
 | IC の memory load を即値化して削る | Hopc の実験では読み取りを減らしても平均 0.03% 低下。CPU が先行実行で吸収していた [H1]。jit/perf でも proto/external 版は悪化 |
 | tag register | 即値を短くする技法で、狙いはコードサイズ。上と同じ理由で優先度が低い |
-| copy-and-patch / TPDE への置き換え | コンパイル約 9µs、公開 0.22µs で律速ではない。TPDE は SSA 入力が前提 |
+| copy-and-patch / TPDE への置き換え | コンパイル約 9µs、公開 0.22µs で律速ではない。TPDE は SSA 入力が前提。JS での成功例(cloison)と撤回例(go-quickjs)の比較は ENGINE_ANALYSIS 2.3 |
 | background compile | 1 回の生成が小さすぎる。LibJS のような重い最適化 tier 向け |
 | huge page / code layout 最適化 | 既定の cache は 256 本。今回見た body は約 2KB で、総量が小さく iTLB 圧迫の前提がない |
 | 閾値調整、早期コンパイル | 0〜128 で無感応、閾値 1 は悪化〔記録〕 |
 | LRU による IC 並べ替え | SpiderMonkey での評価は「結果はまちまち」、最悪のサブテストは大幅悪化 [S1] |
 | scalar replacement、世代別 GC | integrated で計測のうえ却下。再検討条件は同 NOTES の E2 |
-| trace JIT、SSA 最適化 tier、多段化 | 方針で除外。CPython の trace 型 JIT も 3.15 時点で x86-64 +7〜8% [P1] |
+| trace JIT、SSA 最適化 tier、多段化 | 方針で除外。CPython の trace 型 JIT も 3.15 時点で x86-64 +7〜8% [P1]。j8、go-quickjs の上位 tier、ecmar もこの分類 |
+| 命令融合、dispatch 改善(ekuma、jswani-go、okojo、quickjs-rust など) | interpreter の dispatch を減らす技法。機械語では dispatch 自体がない |
+| 型 feedback の記録削減 | Ř では記録に平均 1.2x の費用がかかり、使われるスロットは平均 26%〔文献〕[TF1]。jit/perf の記録は interpreter の IC と呼び出し先の情報が中心で、演算ごとの型は記録しないため、削る対象が少ない。integrated の feedback vector を広げるときは、**使う場所を先に決めてから記録を足す** |
+| 既存 interpreter を Wasm 化して trace JIT にかける | QuickJS で変更 27 行、最大約 6x だが 36 例中 17 例は native に届かない〔文献〕[WT1]。Wasm 実行系の同梱が前提 |
 | script context の mutable heap number | Brimstone の double は Value に直接入り、heap 確保がないため対象外 [V3] |
 
 ## 6. 調査の限界
@@ -255,30 +285,43 @@ heap 成長と JSON は JIT と独立しており、上流への提案候補に�
 - 本文を読んだもの: arXiv 論文 12 本のうち主要な節、LibJS の PR、Boa の議論、YJIT の PR。
   V8、JSC、YJIT、Erlang、CPython、go-quickjs、SpiderMonkey の記事・論文は Parallel の抜粋取得で確認した。
 - 読めなかったもの: WebKit bug 277992(適応型 DataIC)は表題のみ、JSC megamorphic cache の 2023 年コミットは 403。
-- TinyFish はプロファイル設定用ツールしか提供されておらず、検索・取得には使っていない。
+- 2026-12-28 の追加分: 13 エンジンはリポジトリを取得して文書と関係箇所を読んだ(実行はしていない)。
+  ECOOP 2026 の型 feedback、SafeJIT、DUMPLING、SBBV、JSSST 2026、ZJIT の記事は、本文の抜粋で確認した。
+- 要旨だけのもの: CGO 2026 の抽象解釈型 baseline(HAL と出版社の両方で本文を取得できず)、arXiv 2612.35530。
+  表題だけのもの: 「Understanding and Finding JIT Compiler Performance Bugs」(取得できず)。1 章の性能バグと主題が近く、読む価値がある。
+- 検索には標準検索、Parallel、TinyFish を併用した。網羅的な文献調査ではない。
+- 2.2-13〜15 は設計段階。余地は micro の上限値で、jit/perf 以外では測っていない。
 - 〔記録〕の値は integrated の環境・版での計測。jit/perf に移したときの効果は再計測が必要。
 - Windows は今回検証していない。
 
 ## 7. 出典
 
+- [AI1] Are Abstract-Interpreter Baseline JITs Worth It? (CGO 2026、要旨のみ) — https://www.computer.org/csdl/proceedings-article/cgo/2026/11395197/2elc0WAnquc
 - [B1] Simple and Effective Type Check Removal through Lazy Basic Block Versioning — https://arxiv.org/abs/1411.0352
+- [B3] Static Basic Block Versioning (ECOOP 2024) — https://drops.dagstuhl.de/storage/00lipics/lipics-vol313-ecoop2024/LIPIcs.ECOOP.2024.28/LIPIcs.ECOOP.2024.28.pdf
 - [B2] Interprocedural Type Specialization of JavaScript Programs Without Type Analysis — https://arxiv.org/abs/1511.02956
-- [D1] Deegen: A JIT-Capable VM Generator for Dynamic Languages — https://arxiv.org/abs/2411.11469
+- [C1] cloison f09b77e — https://github.com/cesar-kunz/cloison
+- [D1] Deegen: A JIT-Capable VM Generator for Dynamic Languages — https://arxiv.org/abs/2411.11469 (PACMPL 2026: https://dl.acm.org/doi/10.1145/3798246)
+- [DP1] DUMPLING: Fine-grained Differential JavaScript Engine Fuzzing (NDSS 2025) — https://www.ndss-symposium.org/wp-content/uploads/2025-1411-paper.pdf
 - [DR1] Meta-compilation of Baseline JIT Compilers with Druid — https://arxiv.org/abs/2502.20543
 - [G1] go-quickjs v0.48.0 — https://github.com/go-quickjs/go-quickjs/releases/tag/v0.48.0 (設計: https://github.com/go-quickjs/go-quickjs/blob/main/docs/jit-design.md)
+- [G2] go-quickjs 6bca812 の `docs/jit-design.md` — https://github.com/go-quickjs/go-quickjs/blob/6bca812/docs/jit-design.md
 - [H1] The False Lead of Optimizing Inline Caches — https://arxiv.org/abs/2502.20547
 - [L1] LuaJIT `lj_opt_loop.c` — https://docs.rs/crate/wmlua-src/0.1.1/source/luajit2/src/lj_opt_loop.c
 - [LB1] LibJS JIT: https://github.com/LadybirdBrowser/ladybird/pull/12592 , https://github.com/LadybirdBrowser/ladybird/pull/12594 , https://github.com/LadybirdBrowser/ladybird/pull/12595
 - [LB2] LibJS JIT 既定有効化(主スレッド命令数 −53.5%) — https://github.com/LadybirdBrowser/ladybird/pull/12613
 - [LB3] LibJS generator の JIT — https://github.com/LadybirdBrowser/ladybird/pull/12767
+- [LB4] LibJS JIT architecture — https://github.com/LadybirdBrowser/ladybird/blob/master/Libraries/LibJS/JIT/ARCHITECTURE.md
 - [P1] What's New in Python 3.15 — https://docs.python.org/3/whatsnew/3.15.html
 - [R1] SquirrelFish Extreme — https://webkit.org/blog/214/introducing-squirrelfish-extreme
 - [R2] V8 RegExp architecture — https://github.com/v8/v8/blob/main/docs/regexp/architecture.md
 - [R3] Improving V8 regular expressions — https://v8.dev/blog/regexp-tier-up
 - [S1] On Policy Decisions of Polymorphic Inline Caches — https://webdocs.cs.ualberta.ca/~amaral/thesis/NathanHendersonMSc.pdf (概要: https://dl.acm.org/doi/abs/10.5555/3615924.3615936)
 - [S2] CacheIR: The Benefits of a Structured Representation for Inline Caches — https://bernsteinbear.com/assets/img/cacheir.pdf
+- [SJ1] SafeJIT: A Speculating JIT Engine Verified Down to the Machine Code — https://arxiv.org/abs/2611.28436
 - [T1] Whose baseline compiler is it anyway? — https://arxiv.org/abs/2305.13241
 - [TC1] A tail-call interpreter in (nightly) Rust — https://www.mattkeeter.com/blog/2026-04-05-tailcall/
+- [TF1] Characterizing Type Feedback in Just-In-Time Compilation (ECOOP 2026) — https://drops.dagstuhl.de/entities/document/10.4230/LIPIcs.ECOOP.2026.16
 - [TP1] TPDE: A Fast Adaptable Compiler Back-End Framework — https://arxiv.org/abs/2505.22610
 - [V1] Short builtin calls — https://v8.dev/blog/short-builtin-calls
 - [V2] Sparkplug — https://v8.dev/blog/sparkplug
@@ -286,9 +329,12 @@ heap 成長と JSON は JIT と独立しており、上流への提案候補に�
 - [W1] JSC pre-generated handler IC thunks — https://github.com/WebKit/WebKit/pull/84791 , https://github.com/WebKit/WebKit/commit/d4f5ee762996457ca62432a9ef08f7ccf35b850d
 - [W2] JSC private field megamorphic IC — http://webkitweekly.com/report/2026-W47/commits/567d5ec90f
 - [W3] JSC String iteration without JSStringIterator — http://webkitweekly.com/report/2026-W39/commits/5330149c55
-- [WE1] Partial Evaluation, Whole-Program Compilation — https://arxiv.org/abs/2411.10559
+- [WE1] Partial Evaluation, Whole-Program Compilation — https://arxiv.org/abs/2411.10559 (PACMPL 2025: https://dl.acm.org/doi/10.1145/3729259)
+- [WT1] 既存インタプリタを Wasm 化して trace JIT にかける方式(JSSST 2026) — https://jssst.or.jp/files/user/taikai/2026/papers/3b-2-R.pdf
+- [Z1] How ZJIT removes redundant object loads and stores — https://railsatscale.com/2026-03-18-how-zjit-removes-redundant-object-loads-and-stores
 
 その他に確認したもの: Extending BBV with Typed Object Shapes (https://arxiv.org/abs/1507.02437)、
 Copy-and-Patch (https://arxiv.org/abs/2011.13127)、YJIT 3.4 (https://railsatscale.com/2025-01-10-yjit-3-4-even-faster-and-more-memory-efficient/)、
+SpiderMonkey の rooting hazard analysis (https://firefox-source-docs.mozilla.org/js/HazardAnalysis/index.html)、
 Boa の Cranelift 試作 (https://github.com/boa-dev/boa/discussions/4487)。Boa の試作は NavierStokes 2.16x の一方で
 RayTrace 0.86x・EarleyBoyer 0.91x と悪化しており、helper 呼び出しが増えると JIT が負ける点は、修正前の 1.2 節と同じ構図になる。
