@@ -18,6 +18,8 @@ Measurement scripts, micro benchmarks, and design/measurement notes for the
 - `ENGINE_ANALYSIS.md` — other JavaScript engines judged not applicable, with
   the reasons and the lessons kept from them.
 - `APP_GAP.md` — why real libraries run slower with the JIT, measured by cause.
+- `MUSE.md` — chronological summary of the work and research done by Muse
+  (2026-12-18 to 2026-12-28), with attribution and measurement caveats.
 - `apps.py` — real libraries from npm, interpreter vs JIT (`--instr` counts
   instructions); `micro/app_shapes.js` isolates the causes.
 - `CALL_BOUNDARY.md` — call-boundary candidates and inlining results.
