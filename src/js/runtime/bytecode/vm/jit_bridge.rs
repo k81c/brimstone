@@ -195,8 +195,10 @@ fn fill_ic(vm: &mut VM, code_id: u64, pc: usize, ways: usize, entry: super::jit_
     }
     // In-place guard repatching for own-inline reads: patch the
     // shape immediate and load displacement in the published
-    // code through the arena RW alias.
-    if entry.proto == 0 && entry.guard == 0 && entry.location < (1 << 16) {
+    // code through the arena RW alias. A site with several shapes
+    // keeps the first: writing to running code stalls the processor,
+    // and no single shape would last.
+    if !polymorphic && entry.proto == 0 && entry.guard == 0 && entry.location < (1 << 16) {
         vm.jit
             .code
             .patch_guard(code_id, pc, entry.shape, entry.location as i32);
@@ -2095,6 +2097,8 @@ pub(in crate::runtime::bytecode) struct JitHelperResult {
     /// Calls between compiled functions that have not returned.
     chain_depth: u32,
     chain_limit: u32,
+    /// PCs of the instruction that called an effectful helper, for generated code.
+    pub(in crate::runtime::bytecode) pcs: u64,
     segment: NativeSegment,
 }
 
@@ -2129,6 +2133,7 @@ impl NativeSegment {
             accounted: 0,
             chain_depth: 0,
             chain_limit: 0,
+            pcs: 0,
             segment: self,
         }
     }

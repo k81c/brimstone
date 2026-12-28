@@ -42,18 +42,10 @@ pub(super) struct Site {
     pub successor: DynamicLabel,
 }
 
-/// Call the function in a register if it is compiled, and continue at the
-/// successor. Falls through with nothing changed otherwise. Returns the offset
-/// of the packed argument count, for `SETTLED` to be set later.
-pub(super) fn emit_call(
-    ops: &mut Assembler,
-    stub: DynamicLabel,
-    site: &Site,
-    id: u64,
-    num_registers: u32,
-) -> usize {
-    let miss = ops.new_dynamic_label();
-    let Site { dest, function, argv, successor, .. } = *site;
+/// Set up a call of `emit_stub`, which has to follow. Returns the offset of the
+/// packed argument count, for `SETTLED` to be set later.
+pub(super) fn emit_call(ops: &mut Assembler, site: &Site) -> usize {
+    let Site { dest, function, argv, .. } = *site;
     let undefined = Value::undefined().as_raw_bits() as i64;
     let packed = site.argc | if site.settled { SETTLED } else { 0 };
     dynasm!(ops ; .arch x64 ; mov r10, QWORD [rcx+function]);
@@ -61,7 +53,6 @@ pub(super) fn emit_call(
         Some(receiver) => dynasm!(ops ; mov r11, QWORD [rcx+receiver]),
         None => dynasm!(ops ; mov r11, QWORD undefined),
     }
-    let registers = num_registers as i32 * -8;
     dynasm!(ops
         ; lea r8, [rcx+argv]
         // The shadow space of this frame is free between helper calls.
@@ -69,8 +60,17 @@ pub(super) fn emit_call(
     let packed_offset = ops.offset().0 - 4;
     dynasm!(ops
         ; mov DWORD [rsp+16], dest
-        ; mov rax, QWORD site.return_pc as i64
-        ; call =>stub
+        ; mov rax, QWORD site.return_pc as i64);
+    packed_offset
+}
+
+/// Continue at the successor of the call if the callee ran. Falls through with
+/// nothing changed otherwise.
+pub(super) fn emit_after_call(ops: &mut Assembler, site: &Site, id: u64, num_registers: u32) {
+    let miss = ops.new_dynamic_label();
+    let registers = num_registers as i32 * -8;
+    dynasm!(ops
+        ; .arch x64
         ; test eax, eax ; jz =>miss
         // The callee returned. It restored the frame pointer and the PC.
         ; mov r8, QWORD [rsp+32]
@@ -78,9 +78,8 @@ pub(super) fn emit_call(
         ; mov QWORD [r8+chain::sp_offset()], rax
         ; mov r8, QWORD [rsp+56]
         ; mov QWORD [r8+chain::code_id_offset()], id as i32
-        ; jmp =>successor
+        ; jmp =>site.successor
         ; =>miss);
-    packed_offset
 }
 
 /// The part of a call that does not depend on the site, once per body.
@@ -89,7 +88,7 @@ pub(super) fn emit_call(
 /// argument (the others are below it), RAX return PC, and the caller's scratch
 /// slots. Returns 0 in EAX if the call has to go through the helper. Otherwise
 /// jumps to the callee, which returns 1 to the site.
-pub(super) fn emit_stub(ops: &mut Assembler, stub: DynamicLabel) {
+pub(super) fn emit_stub(ops: &mut Assembler) {
     // The return address is on top of the site's frame.
     const ARGC: i32 = 8 + 8;
     const DEST: i32 = 8 + 16;
@@ -104,8 +103,6 @@ pub(super) fn emit_stub(ops: &mut Assembler, stub: DynamicLabel) {
     let mask = CHAIN_SLOTS as i32 - 1;
     dynasm!(ops
         ; .arch x64
-        ; .align 16
-        ; =>stub
         ; mov QWORD [rsp+RETURN_PC], rax
         ; mov DWORD [rsp+BUDGET], edx
         ; mov rax, r10 ; shr rax, BYTE 48 ; test eax, eax ; jnz >miss
@@ -221,23 +218,28 @@ pub(super) fn emit_entry(ops: &mut Assembler, body: DynamicLabel) -> usize {
     offset
 }
 
-/// Return to a chained caller. Falls through if the segment started in this
-/// function, whose caller the VM has to resume.
-pub(super) fn emit_return(ops: &mut Assembler, value: i32) {
+/// Return the value in a register to a caller in native code. Goes on at
+/// `unchained` if there is none, and otherwise ends with a jump to the shared part.
+pub(super) fn emit_return(ops: &mut Assembler, value: i32, unchained: DynamicLabel) {
     dynasm!(ops
         ; .arch x64
         ; mov r9, QWORD [rsp+56]
-        ; cmp DWORD [r9+chain::depth_offset()], BYTE 0 ; je >unchained
+        ; cmp DWORD [r9+chain::depth_offset()], BYTE 0 ; je =>unchained
+        ; mov rax, QWORD [rcx+value]);
+}
+
+/// RAX is the value, and R9 the result of the segment.
+pub(super) fn emit_shared_return(ops: &mut Assembler) {
+    dynasm!(ops
+        ; .arch x64
         ; dec DWORD [r9+chain::depth_offset()]
-        ; mov rax, QWORD [rcx+value]
         ; mov r8, QWORD [rcx+16] ; mov QWORD [r8], rax
         ; mov r8, QWORD [rsp+32]
         ; mov rax, QWORD [rcx+8] ; mov QWORD [r8+chain::published_pc_offset()], rax
         ; mov rcx, QWORD [rcx] ; mov QWORD [r8+chain::fp_offset()], rcx
         ; mov eax, 1
         ; add rsp, BYTE 72
-        ; ret
-        ; unchained:);
+        ; ret);
 }
 
 /// Drop the native frames of all chained calls before leaving the segment.
