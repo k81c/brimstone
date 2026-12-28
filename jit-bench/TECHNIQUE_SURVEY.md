@@ -1,6 +1,6 @@
 # JIT 高速化手法サーベイ (2026-12-26、2026-12-28 更新)
 
-> Imported to jit/integrated 2026-12-28 from jit/perf tip 7bb3c23d
+> Imported to jit/integrated 2026-12-28 from jit/perf tip ac0cf1b9
 > (together with ENGINE_ANALYSIS.md). Rankings below are under
 > jit/perf constraints; integrated status is in NOTES.md.
 
@@ -197,7 +197,8 @@ RegExp JIT の補足: 既存 matcher には memchr による開始位置フィ�
 3. (完了)2.1-4 と 2.1-5(無効化の限定、cache の拡張)。効果は 2.6 節。
 4. **機械語にとどまる範囲の拡張を最優先にする**(2026-12-28 の診断、[`APP_GAP.md`](APP_GAP.md))。実ライブラリでは、
    呼び出しごとの出入りの費用が JIT の利得を打ち消している。2.1-2 → 2.1-6(pinning → chain call)と 2.1-3(plan 拡張)が該当する。
-   chain call は上流改変 0 行の別方式で実装した(APP_GAP 7 節)。次は**生成コードの縮小**とコンパイル費用の削減。
+   chain call は上流改変 0 行の別方式で実装した(APP_GAP 7 節)。生成コードの縮小とコンパイル費用の削減も実装した(同 8 節)。
+   次は 1 回目のコンパイル費用と、GC を越えてコードを残すこと。
 5. 2.1-1(レジスタキャッシュ)と 2.1-7(GC をまたぐ維持)はその後。前者の効果は長いループに限られる。
    2.2-13〜15 の読み取り再利用は、2.5 節の計測により見送る。
 
@@ -358,7 +359,7 @@ heap 成長と JSON は JIT と独立しており、上流への提案候補に�
 | tag register | 即値を短くする技法で、狙いはコードサイズ。上と同じ理由で優先度が低い |
 | copy-and-patch / TPDE への置き換え | コンパイル約 9µs、公開 0.22µs で律速ではない。TPDE は SSA 入力が前提。JS での成功例(cloison)と撤回例(go-quickjs)の比較は ENGINE_ANALYSIS 2.3 |
 | background compile | 1 回の生成が小さすぎる。LibJS のような重い最適化 tier 向け |
-| huge page / code layout 最適化 | body は平均約 6KB、typescript でも総量 3.4MB で、iTLB 対策の優先度は低い。**ただし L1 命令キャッシュのミスは実ライブラリで 3.5〜9 倍に増えており、生成コードの縮小は見送りの対象から外す**(APP_GAP 3.5) |
+| huge page / code layout 最適化 | body は平均約 6KB、typescript でも総量 3.4MB で、iTLB 対策の優先度は低い。**ただし L1 命令キャッシュのミスは実ライブラリで 3.5〜9 倍に増えており、生成コードの縮小は見送りの対象から外す**(APP_GAP 3.5)。共通部分の一本化などを実装済み(同 8 節) |
 | 閾値調整、早期コンパイル | 0〜128 で無感応、閾値 1 は悪化〔記録〕 |
 | LRU による IC 並べ替え | SpiderMonkey での評価は「結果はまちまち」、最悪のサブテストは大幅悪化 [S1] |
 | scalar replacement、世代別 GC | integrated で計測のうえ却下。再検討条件は同 NOTES の E2 |
