@@ -1573,3 +1573,17 @@ See APP_GAP.md section 8 for results and TRIALS.md for what did not work.
   Statistics mode keeps the old guard exits, which the read tier tests rely on.
 Tests: core 38/38, integration 164/164 in debug and release; exits_correct.js is
 new. test262 with the JIT on (thresholds 1 and 64) fails the same tests as before.
+
+## Compile cost (2026-12-28)
+See APP_GAP.md section 9 for results.
+- SharedCode also holds builtin calls, named stores, comparisons, truthiness,
+  string concatenation and arithmetic. compile_shared_code names the helpers
+  itself: it used to take the read helper of whichever body compiled first, so a
+  VM with statistics could have passed its helper on to others in the process.
+- known_writes embeds the stores the interpreter has cached, including shape
+  transitions.
+- plan_calls scales the calls before a plan is installed with the length of the
+  caller, and evict_caller_for_plan takes along the other plans of the body. A
+  fixed threshold of 32 made methodCall three times slower.
+Tests: as before (38/38, 164/164, test262 unchanged at thresholds 1 and 64).
+exits_correct.js also covers stores, arithmetic and builtin calls.

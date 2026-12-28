@@ -81,6 +81,16 @@ pub(super) const PLAN_TARGET_CHANGES: u8 = 16;
 /// Bodies recompiled to install or drop a plan, until the VM ends.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) const PLAN_RECOMPILE_LIMIT: u32 = 512;
+/// Calls at a site before its caller is compiled again with the plan of the site.
+/// That takes time in proportion to the length of the caller, which more calls have
+/// to repay, and meanwhile other sites get plans to include.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(super) fn plan_calls(caller_len: usize) -> u32 {
+    (caller_len / 32).clamp(PLAN_CALLS_TOGETHER as usize, 128) as u32
+}
+/// Calls at another site of the same caller before its plan is included.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(super) const PLAN_CALLS_TOGETHER: u32 = 8;
 
 /// Entries counted by each warmup map before it is cleared.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -641,6 +651,17 @@ impl JitState {
     /// an entry of its own because it is only worth calling from native code.
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) fn evict_caller_for_plan(&mut self, base: usize) {
+        // Other plans of the body come along, to not compile it again for each.
+        for ((site_base, _), site) in &mut self.inline_sites {
+            if *site_base == base && site.plan.is_some() && site.count >= PLAN_CALLS_TOGETHER {
+                site.mature = true;
+            }
+        }
+        for ((site_base, _), site) in &mut self.fusion_sites {
+            if *site_base == base && site.plan.is_some() && site.count >= PLAN_CALLS_TOGETHER {
+                site.mature = true;
+            }
+        }
         self.chain.forget(base);
         if let Some(id) = self.code.evict(base) {
             self.plan_invalidated.insert(id);

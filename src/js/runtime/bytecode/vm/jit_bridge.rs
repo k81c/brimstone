@@ -1162,7 +1162,7 @@ fn record_getter_at(
 }
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-unsafe extern "win64" fn jit_get_named_property<
+pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_get_named_property<
     const STATS: bool,
     const ARRAY_LENGTH: bool,
     const PROTO: bool,
@@ -1954,7 +1954,7 @@ unsafe extern "win64" fn jit_get_dense_index<const STATS: bool>(
 }
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-unsafe extern "win64" fn jit_strict_compare(
+pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_strict_compare(
     vm: *mut VM,
     dest: i32,
     operands: u64,
@@ -1987,7 +1987,7 @@ unsafe extern "win64" fn jit_strict_compare(
 }
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-unsafe extern "win64" fn jit_loose_compare<const STATS: bool>(
+pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_loose_compare<const STATS: bool>(
     vm: *mut VM,
     dest: i32,
     operands: u64,
@@ -3285,14 +3285,12 @@ fn record_inline_site(
     args_rev: &[Value],
     via: PlanVia,
 ) {
-    use super::jit_state::{PLAN_RECOMPILE_LIMIT, PLAN_SITE_LIMIT, PLAN_TARGET_CHANGES};
-    let base = vm
-        .stack_frame()
-        .closure()
-        .function_ptr()
-        .bytecode()
-        .as_ptr()
-        .addr();
+    use super::jit_state::{
+        PLAN_RECOMPILE_LIMIT, PLAN_SITE_LIMIT, PLAN_TARGET_CHANGES, plan_calls,
+    };
+    let caller = vm.stack_frame().closure().function_ptr();
+    let base = caller.bytecode().as_ptr().addr();
+    let caller_len = caller.bytecode().len();
     let with_receiver = receiver.is_some();
     let argc = args_rev.len();
     let closure_addr = closure.function_ptr().as_ptr().addr();
@@ -3411,7 +3409,7 @@ fn record_inline_site(
             }
             if !site.mature
                 && site.plan.is_some()
-                && site.count >= 8
+                && site.count >= plan_calls(caller_len)
                 && vm.jit.inline_invalidations < PLAN_RECOMPILE_LIMIT
             {
                 site.mature = true;

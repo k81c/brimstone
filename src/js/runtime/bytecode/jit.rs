@@ -526,7 +526,7 @@ mod x64 {
 
     use super::super::vm::jit_bridge::object_op::{PRIVATE_WAYS, PrivateOp};
     use super::super::{
-        cache::{Cache, CachedPropertyLocation, GetNamedPropertyCache},
+        cache::{Cache, CachedPropertyLocation, GetNamedPropertyCache, SetNamedPropertyCache},
         function::BytecodeFunction,
         instruction::{Instruction, InstructionIterator, OpCode, get_jump_offset},
         vm::{
@@ -539,6 +539,7 @@ mod x64 {
         NAMED_STORE_RESUME_SHIFT,
     };
     use crate::runtime::HeapPtr;
+    use crate::runtime::transitions::PropertyLocation;
     use crate::runtime::{type_utilities::to_boolean, value::Value};
 
     unsafe extern "win64" fn jit_log_not(bits: u64) -> u64 {
@@ -1800,6 +1801,94 @@ mod x64 {
         entries.iter().filter_map(read).collect()
     }
 
+    /// The same for a store.
+    fn known_writes(
+        function: HeapPtr<BytecodeFunction>,
+        cache_index: usize,
+    ) -> Vec<SetNamedPropertyCache> {
+        let Some(caches) = function
+            .caches_ptr()
+            .filter(|caches| cache_index < caches.len())
+        else {
+            return vec![];
+        };
+        let cache = caches.get(cache_index);
+        let entries = match &cache {
+            Cache::Polymorphic(caches) => caches.as_slice(),
+            cache => std::slice::from_ref(cache),
+        };
+        let write = |entry: &Cache| match entry {
+            Cache::SetNamedProperty(
+                write @ (SetNamedPropertyCache::Own { is_accessor: false, .. }
+                | SetNamedPropertyCache::TransitionStore { .. }),
+            ) => Some(*write),
+            _ => None,
+        };
+        entries.iter().filter_map(write).collect()
+    }
+
+    /// Store the value at a frame offset. RAX is the receiver, a pointer.
+    fn emit_known_write(
+        ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>,
+        write: SetNamedPropertyCache,
+        value: i32,
+        slow: dynasmrt::DynamicLabel,
+    ) {
+        let check_shape = |ops: &mut VecAssembler<_>, shape: usize| {
+            dynasm!(ops
+                ; mov r10, QWORD shape as i64
+                ; cmp QWORD [rax], r10 ; jne =>slow);
+        };
+        match write {
+            SetNamedPropertyCache::Own { shape, location, .. } => {
+                check_shape(ops, shape.as_ptr().addr());
+                dynasm!(ops ; mov r11, QWORD [rcx+value]);
+                match location {
+                    CachedPropertyLocation::Inline { byte_offset } => {
+                        dynasm!(ops ; mov QWORD [rax+i32::from(byte_offset)], r11);
+                    }
+                    CachedPropertyLocation::External { byte_offset } => {
+                        dynasm!(ops ; mov rax, QWORD [rax+8]
+                            ; mov QWORD [rax+i32::from(byte_offset)], r11);
+                    }
+                }
+            }
+            SetNamedPropertyCache::TransitionStore { shape, guard, new_shape, location } => {
+                check_shape(ops, shape.as_ptr().addr());
+                if let Some(guard) = guard {
+                    // The guard cell has a boolean at 8, whose payload is the low byte.
+                    dynasm!(ops
+                        ; mov r8, QWORD guard.inner_ptr() as i64
+                        ; cmp BYTE [r8+8], BYTE 0 ; je =>slow);
+                }
+                match location {
+                    PropertyLocation::Inline { byte_offset } => {
+                        dynasm!(ops
+                            ; mov r11, QWORD [rcx+value]
+                            ; mov QWORD [rax+byte_offset as i32], r11);
+                    }
+                    PropertyLocation::ExternalArray { index } => {
+                        let index = index as i32;
+                        // Length at 8, capacity at 16, elements at 24.
+                        dynasm!(ops
+                            ; mov r8, QWORD [rax+8]
+                            ; cmp QWORD [r8+8], index ; jne =>slow
+                            ; cmp QWORD [r8+16], index ; jbe =>slow
+                            ; mov r11, QWORD [rcx+value]
+                            ; mov QWORD [r8+index*8+24], r11
+                            ; inc QWORD [r8+8]);
+                    }
+                }
+                dynasm!(ops
+                    ; mov r10, QWORD new_shape.as_ptr().addr() as i64
+                    ; mov QWORD [rax], r10);
+            }
+            SetNamedPropertyCache::ProtoAccessor { .. } => {
+                unreachable!("excluded by known_writes")
+            }
+        }
+    }
+
     /// RAX is the receiver, a pointer, and stays that until nothing can miss any
     /// more. Leaves the value in RAX.
     fn emit_known_read(
@@ -1856,13 +1945,13 @@ mod x64 {
         }
     }
 
-    /// What the shared part of a named property read needs to know about the site.
+    /// What the shared part of a named property read or store needs to know about the site.
     /// It is stored in the code, where generated code reads it by these offsets.
-    struct GetNamedSite {
-        /// Frame offsets, 0 and 4. Together the `slots` argument of the helper for
-        /// megamorphic sites.
-        dest: i32,
-        object: i32,
+    struct NamedSite {
+        /// Frame offsets, 0 and 4: destination and object of a read, object and value of
+        /// a store. Together the `slots` argument of the helpers for megamorphic sites.
+        first: i32,
+        second: i32,
         /// Offset of the first way in the inline cache table, 8.
         entry: i32,
         /// Offset of the name in the constant table, 12.
@@ -1877,8 +1966,9 @@ mod x64 {
 
     /// Distance from the return address of the call to the site.
     const GET_NAMED_SITE_OFFSET: i32 = 22;
+    const SET_NAMED_SITE_OFFSET: i32 = 13;
 
-    impl GetNamedSite {
+    impl NamedSite {
         const SIZE: usize = 40;
 
         fn encode(&self) -> [u8; Self::SIZE] {
@@ -1886,8 +1976,8 @@ mod x64 {
             let mut put = |offset: usize, field: &[u8]| {
                 bytes[offset..offset + field.len()].copy_from_slice(field);
             };
-            put(0, &self.dest.to_le_bytes());
-            put(4, &self.object.to_le_bytes());
+            put(0, &self.first.to_le_bytes());
+            put(4, &self.second.to_le_bytes());
             put(8, &self.entry.to_le_bytes());
             put(12, &self.name.to_le_bytes());
             put(16, &self.key.to_le_bytes());
@@ -5895,45 +5985,484 @@ mod x64 {
         /// see `emit_shared_effect_exit`. The zero flag tells whether to resume.
         effect: i64,
         effect_resume: i64,
+        /// Builtin calls by argument count, see `emit_builtin_call`.
+        builtin_calls: [i64; 3],
+        set_named: i64,
+        define_named: i64,
+        loose_compare: i64,
+        strict_compare: i64,
+        truthiness: i64,
+        string_add: i64,
+        string_add_chain: i64,
+        /// Arithmetic and comparisons, from `SHARED_NUMERIC_OPS`.
+        numeric: [i64; 7],
     }
 
-    /// `read_helper` is the same for all bodies that call `get_named`.
-    fn shared_code(read_helper: i64) -> Option<&'static SharedCode> {
+    /// Operation codes of `jit_number_binary` from addition to comparisons.
+    const SHARED_NUMERIC_OPS: std::ops::Range<usize> = 3..10;
+
+    fn shared_code() -> Option<&'static SharedCode> {
         static SHARED: std::sync::OnceLock<Option<SharedCode>> = std::sync::OnceLock::new();
-        SHARED
-            .get_or_init(|| compile_shared_code(read_helper))
-            .as_ref()
+        SHARED.get_or_init(compile_shared_code).as_ref()
     }
 
-    fn compile_shared_code(read_helper: i64) -> Option<SharedCode> {
-        let mut ops = VecAssembler::<dynasmrt::x64::X64Relocation>::new(0);
-        let mut entries = vec![];
-        let mut entry = |ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>| {
+    fn compile_shared_code() -> Option<SharedCode> {
+        type Assembler = VecAssembler<dynasmrt::x64::X64Relocation>;
+        let mut ops = Assembler::new(0);
+        let mut offsets = vec![];
+        let mut add = |emit: &dyn Fn(&mut Assembler)| {
             dynasm!(ops ; .align 16);
-            entries.push(ops.offset().0);
+            offsets.push(ops.offset().0);
+            emit(&mut ops);
         };
-        entry(&mut ops);
-        chain::emit_stub(&mut ops);
-        entry(&mut ops);
-        chain::emit_shared_return(&mut ops);
-        entry(&mut ops);
-        emit_get_named(&mut ops, read_helper);
-        entry(&mut ops);
-        emit_effect_call(&mut ops, false);
-        entry(&mut ops);
-        emit_effect_call(&mut ops, true);
+        add(&chain::emit_stub);
+        add(&chain::emit_shared_return);
+        add(&emit_get_named);
+        for can_resume in [false, true] {
+            add(&|ops| emit_effect_call(ops, can_resume));
+        }
+        for argc in 0..3 {
+            add(&|ops| emit_builtin_call(ops, argc));
+        }
+        for is_set in [true, false] {
+            add(&|ops| emit_set_named(ops, is_set));
+        }
+        for helper in [
+            jit_bridge::jit_loose_compare::<false> as *const () as i64,
+            jit_bridge::jit_strict_compare as *const () as i64,
+        ] {
+            add(&|ops| emit_compare_call(ops, helper));
+        }
+        add(&emit_truthiness_call);
+        for helper in [
+            jit_bridge::jit_string_add as *const () as i64,
+            jit_bridge::jit_string_add_chain as *const () as i64,
+        ] {
+            add(&|ops| emit_string_add_call(ops, helper));
+        }
+        for op in SHARED_NUMERIC_OPS {
+            add(&|ops| emit_numeric_call(ops, op as i32));
+        }
         let code = publish_with_frame(ops.finalize().ok()?, Some(72), 0, 0)?;
-        let address = |index: usize| Some(code.target_at_offset(entries[index])?.addr() as i64);
+        let mut addresses = offsets
+            .iter()
+            .map(|&offset| Some(code.target_at_offset(offset)?.addr() as i64));
+        let mut next = || addresses.next().flatten();
+        // In the order above.
         let shared = SharedCode {
-            chain_call: address(0)?,
-            chain_return: address(1)?,
-            get_named: address(2)?,
-            effect: address(3)?,
-            effect_resume: address(4)?,
+            chain_call: next()?,
+            chain_return: next()?,
+            get_named: next()?,
+            effect: next()?,
+            effect_resume: next()?,
+            builtin_calls: [next()?, next()?, next()?],
+            set_named: next()?,
+            define_named: next()?,
+            loose_compare: next()?,
+            strict_compare: next()?,
+            truthiness: next()?,
+            string_add: next()?,
+            string_add_chain: next()?,
+            numeric: [
+                next()?,
+                next()?,
+                next()?,
+                next()?,
+                next()?,
+                next()?,
+                next()?,
+            ],
         };
         // It lives as long as the process.
         std::mem::forget(code);
         Some(shared)
+    }
+
+    /// Call a helper from shared code in the plain frame it expects, and return its
+    /// status. `arguments` sets up registers other than R11, RCX still being the frame
+    /// pointer unless it is an argument.
+    fn emit_shared_helper_call(
+        ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>,
+        helper: i64,
+        arguments: impl FnOnce(&mut VecAssembler<dynasmrt::x64::X64Relocation>),
+    ) {
+        dynasm!(ops
+            ; pop r11
+            ; mov QWORD [rsp+64], r11
+            ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx);
+        arguments(ops);
+        dynasm!(ops
+            ; mov rax, QWORD helper
+            ; call rax
+            ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
+            ; push QWORD [rsp+64]
+            ; ret);
+    }
+
+    /// Compare the values at the frame offsets in the halves of R8, negate the result
+    /// if R9 is 1, and store it at the offset in R10. Returns 0 for a miss.
+    fn emit_compare_call(ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>, helper: i64) {
+        let nan_bits = Value::number(f64::NAN).as_raw_bits() as i64;
+        let true_bits = Value::bool(true).as_raw_bits() as i64;
+        // Identical bits are equal, except NaN.
+        dynasm!(ops
+            ; movsxd rax, r8d
+            ; mov rax, QWORD [rcx+rax]
+            ; mov r11, r8 ; sar r11, BYTE 32
+            ; cmp rax, QWORD [rcx+r11] ; jne >helper
+            ; mov r11, QWORD nan_bits
+            ; cmp rax, r11 ; je >helper
+            ; mov rax, QWORD true_bits
+            ; xor rax, r9
+            ; movsxd r10, r10d
+            ; mov QWORD [rcx+r10], rax
+            ; mov eax, 1
+            ; ret
+            ; helper:);
+        emit_shared_helper_call(ops, helper, |ops| {
+            dynasm!(ops ; mov edx, r10d ; mov rcx, QWORD [rsp+32]);
+        });
+    }
+
+    /// Returns in EAX whether the value in RAX is truthy.
+    fn emit_truthiness_call(ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>) {
+        let shape_kind = crate::runtime::HeapItemKind::Shape as i8;
+        dynasm!(ops
+            ; mov r8, rax ; shr r8, BYTE 48 ; jz >pointer
+            // An integer is its own truth.
+            ; cmp r8d, 0x8001 ; je >done
+            ; and r8d, 0xfffd ; cmp r8d, 0x8004 ; jne >helper
+            ; xor eax, eax
+            ; done:
+            ; ret
+            ; pointer:
+            // Objects come before shapes.
+            ; mov r8, QWORD [rax]
+            ; cmp BYTE [r8+16], shape_kind ; jae >helper
+            ; mov eax, 1
+            ; ret
+            ; helper:);
+        emit_shared_helper_call(ops, jit_truthiness as *const () as i64, |ops| {
+            dynasm!(ops ; mov rcx, rax);
+        });
+    }
+
+    /// Concatenate if one of the operands at the frame offsets in R8 and R9 is a string
+    /// and the other a string or a primitive that is not a pointer. R10 is the offset
+    /// of the destination. Returns 0 for a miss, 1 when done, 2 when done after a
+    /// collection. The helper checks the operands again before any side effect.
+    fn emit_string_add_call(ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>, helper: i64) {
+        let string_kind = crate::runtime::HeapItemKind::StringValue as i8;
+        dynasm!(ops
+            ; movsxd rax, r8d
+            ; mov rax, QWORD [rcx+rax]
+            ; mov r11, rax ; shr r11, BYTE 48 ; jnz >right
+            ; mov r11, QWORD [rax]
+            ; cmp BYTE [r11+16], string_kind ; je >concatenate
+            ; jmp >miss
+            ; right:
+            ; movsxd rax, r9d
+            ; mov rax, QWORD [rcx+rax]
+            ; mov r11, rax ; shr r11, BYTE 48 ; jnz >miss
+            ; mov r11, QWORD [rax]
+            ; cmp BYTE [r11+16], string_kind ; je >concatenate
+            ; miss:
+            ; xor eax, eax
+            ; ret
+            ; concatenate:);
+        emit_shared_helper_call(ops, helper, |ops| {
+            dynasm!(ops ; mov edx, r10d ; mov rcx, QWORD [rsp+32]);
+        });
+    }
+
+    /// Compute with the numbers in R8 and R9, and return the value in R8. EAX is 0 if
+    /// one is not a number.
+    fn emit_numeric_call(ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>, op: i32) {
+        let done = ops.new_dynamic_label();
+        let miss = ops.new_dynamic_label();
+        // The home area of the frame serves as registers.
+        dynasm!(ops
+            ; mov QWORD [rsp+8], r8
+            ; mov QWORD [rsp+16], r9
+            ; mov QWORD [rsp+32], rcx
+            ; lea rcx, [rsp+8]);
+        emit_numeric_inline(ops, 16, 0, Err(8), op, miss, Some(done), done);
+        dynasm!(ops
+            ; =>miss
+            ; mov rcx, QWORD [rsp+32]
+            ; xor eax, eax
+            ; ret
+            ; =>done
+            ; mov rcx, QWORD [rsp+32]
+            ; mov r8, QWORD [rsp+24]
+            ; mov eax, 1
+            ; ret);
+    }
+
+    /// Store to a named property whose shape the code of its site does not know. R11
+    /// points to the site, and RAX is the helper for the cache of the interpreter.
+    /// Returns 0 for a miss.
+    fn emit_set_named(ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>, is_set: bool) {
+        let table = jit_bridge::ic_table_offset();
+        dynasm!(ops
+            ; mov QWORD [rsp+8], rax
+            ; movsxd rax, DWORD [r11]
+            ; mov rax, QWORD [rcx+rax]
+            ; mov r9, QWORD [rsp+8+32] ; mov r9, QWORD [r9+table]
+            ; mov r10d, DWORD [r11+8] ; add r9, r10
+            ; lea r10, [r9+8*40]
+            ; mov r8, rax ; shr r8, BYTE 48 ; jnz >helper
+            ; mov r8, QWORD [rax]
+            ; way:
+            ; cmp QWORD [r9+8], r8 ; je >same_shape
+            ; next_way:
+            ; add r9, 40 ; cmp r9, r10 ; jb <way
+            ; jmp >helper
+            ; same_shape:
+            ; mov r8, QWORD [r9]
+            ; cmp r8, QWORD [r11+16] ; je >found
+            ; mov r8, QWORD [r9+8]
+            ; jmp <next_way
+            ; found:
+            ; mov r10d, DWORD [r9+32]
+            ; test r10d, 0x400000 ; jnz >transition
+            ; cmp QWORD [r9+24], BYTE 0 ; jne >helper
+            ; test r10d, 0x10000 ; jz >inline_slot
+            ; mov rax, QWORD [rax+8]
+            ; inline_slot:
+            ; movzx r10d, r10w
+            ; movsxd r8, DWORD [r11+4]
+            ; mov r8, QWORD [rcx+r8]
+            ; mov QWORD [rax+r10], r8
+            ; mov eax, 1
+            ; ret
+            // Add the property and install the new shape (in place of the holder).
+            // External locations hold an index; the array of named properties has
+            // its length at 8, its capacity at 16 and its elements at 24.
+            ; transition:
+            ; mov r8, QWORD [r9+24]
+            ; test r8, r8 ; jz >valid
+            ; cmp BYTE [r8+8], BYTE 0 ; je >helper
+            ; valid:
+            ; test r10d, 0x10000 ; jnz >external
+            ; mov r8, QWORD [r9+16]
+            ; mov QWORD [rax], r8
+            ; jmp <inline_slot
+            ; external:
+            ; movzx r10d, r10w
+            ; mov r8, QWORD [rax+8]
+            ; cmp r10, QWORD [r8+8] ; jne >helper
+            ; cmp r10, QWORD [r8+16] ; jae >helper
+            ; mov r9, QWORD [r9+16]
+            ; mov QWORD [rax], r9
+            ; movsxd r9, DWORD [r11+4]
+            ; mov r9, QWORD [rcx+r9]
+            ; mov QWORD [r8+r10*8+24], r9
+            ; inc QWORD [r8+8]
+            ; mov eax, 1
+            ; ret
+            ; helper:
+            // Helpers expect the plain frame.
+            ; pop r10
+            ; mov QWORD [rsp+64], r10
+            ; mov rax, QWORD [rsp]
+            ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
+            ; mov rcx, QWORD [rsp+32]
+            ; mov edx, DWORD [r11] ; mov r8d, DWORD [r11+4]
+            ; mov r9, QWORD [r11+24]
+            ; call rax);
+        if is_set {
+            let mega_helper = jit_bridge::jit_set_named_property_mega as *const () as i64;
+            dynasm!(ops
+                ; test eax, eax ; jnz >helped
+                ; mov r11, QWORD [rsp+64]
+                ; add r11, SET_NAMED_SITE_OFFSET
+                ; mov rcx, QWORD [rsp+40]
+                ; mov rax, QWORD [rcx+32] ; movsxd r8, DWORD [r11+12]
+                ; mov r8, QWORD [rax+r8]
+                ; mov rcx, QWORD [rsp+32]
+                ; mov rdx, QWORD [r11+32] ; mov r9, QWORD [r11]
+                ; mov rax, QWORD mega_helper
+                ; call rax
+                ; helped:);
+        }
+        dynasm!(ops
+            ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
+            ; push QWORD [rsp+64]
+            ; ret);
+    }
+
+    /// Call the builtin in the inline cache entry in R9, which has been checked for the
+    /// site and the function. R10 holds the frame offsets of the destination and, above
+    /// it, the receiver, and R8 that of the arguments. Returns the status of the
+    /// helpers in EAX: 0 for a miss, 1 when done, 2 when done after a collection.
+    ///
+    /// The entry has a bit for the kind of builtin, and the operation in place of the
+    /// guard: Map and Set (bit 26), string and regexp methods with literal arguments
+    /// (27), split and join (28), regexp (29), number functions (30), other Math,
+    /// String and Array methods (23), `push` and `pop` (24), and with one argument
+    /// Math (25) and `charCodeAt` (20).
+    fn emit_builtin_call(ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>, argc: usize) {
+        use crate::runtime::{HeapItemKind, array_object, string_value};
+        // The home area of the frame, below the return address.
+        const ARGV: i32 = 8;
+        const SLOTS: i32 = 16;
+        let tag = Value::raw_smi(0).as_raw_bits() as i64;
+        let smi_tag = (Value::raw_smi(0).as_raw_bits() >> 48) as i32;
+        let empty_bits = Value::empty().as_raw_bits() as i64;
+        let undefined_bits = Value::undefined().as_raw_bits() as i64;
+        let array_kind = HeapItemKind::ArrayObject as i8;
+        let dense_kind = HeapItemKind::DenseArrayProperties as i8;
+        let writable_off = array_object::ARRAY_LENGTH_WRITABLE_OFFSET as i32;
+        dynasm!(ops
+            ; mov QWORD [rsp+ARGV], r8
+            ; mov QWORD [rsp+SLOTS], r10
+            ; mov r11d, DWORD [r9+32]
+            ; test r11d, 0x1000000 ; jnz >array);
+        if argc == 1 {
+            dynasm!(ops
+                ; test r11d, 0x100000 ; jnz >char_code
+                ; test r11d, 0x2000000 ; jnz >math);
+        }
+        for (bit, helper) in [
+            (26, jit_bridge::jit_map_set_call as *const () as i64),
+            (27, jit_bridge::jit_string_literal_call as *const () as i64),
+            (28, jit_bridge::jit_split_join_call as *const () as i64),
+            (29, jit_bridge::jit_regexp_call as *const () as i64),
+            (30, jit_bridge::jit_number_call as *const () as i64),
+            (23, jit_bridge::jit_builtin_op_call as *const () as i64),
+        ] {
+            dynasm!(ops
+                ; mov rax, QWORD helper
+                ; test r11d, 1 << bit ; jnz >helper);
+        }
+        dynasm!(ops
+            ; miss:
+            ; xor eax, eax
+            ; ret
+            ; helper:
+            // Helpers expect the plain frame.
+            ; pop r11
+            ; mov QWORD [rsp+64], r11
+            ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
+            ; mov r9, QWORD [r9+24] ; shl r9, BYTE 32 ; or r8, r9
+            ; mov rdx, r10
+            ; mov rcx, QWORD [rsp+32]
+            ; call rax
+            ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
+            ; push QWORD [rsp+64]
+            ; ret
+            ; array:
+            ; sar r10, BYTE 32
+            ; mov rax, QWORD [rcx+r10]
+            ; mov r8, rax ; shr r8, BYTE 48 ; jnz <miss
+            ; mov r8, QWORD [rax]
+            ; cmp BYTE [r8+16], array_kind ; jne <miss
+            ; test BYTE [r8+17], BYTE 4 ; jz <miss
+            ; cmp BYTE [rax+writable_off], BYTE 0 ; je <miss
+            ; mov r10, QWORD [rax+16]
+            ; mov r8, QWORD [r10]
+            ; cmp BYTE [r8+16], dense_kind ; jne <miss
+            ; mov r11d, DWORD [r10+8]);
+        match argc {
+            0 => dynasm!(ops
+                ; cmp QWORD [r9+24], BYTE 1 ; jne <miss
+                ; mov rax, QWORD undefined_bits
+                ; test r11d, r11d ; jz >done
+                ; dec r11d
+                ; mov rax, QWORD [r10+r11*8+24]
+                ; mov r8, QWORD empty_bits
+                ; cmp rax, r8 ; je <miss
+                ; mov DWORD [r10+8], r11d
+                ; mov QWORD [r10+r11*8+24], r8
+                ; jmp >done),
+            1 => dynasm!(ops
+                ; cmp QWORD [r9+24], BYTE 0 ; jne <miss
+                ; cmp r11, QWORD [r10+16] ; jae <miss
+                ; movsxd rax, DWORD [rsp+ARGV]
+                ; mov rax, QWORD [rcx+rax]
+                ; mov QWORD [r10+r11*8+24], rax
+                ; inc DWORD [r10+8]
+                ; lea eax, [r11+1]
+                ; jmp >smi),
+            _ => dynasm!(ops ; jmp <miss),
+        }
+        if argc == 1 {
+            let nan_bits = Value::number(f64::NAN).as_raw_bits() as i64;
+            let string_kind = HeapItemKind::StringValue as i8;
+            let len_off = string_value::STRING_LEN_OFFSET as i32;
+            let kind_off = string_value::STRING_KIND_OFFSET as i32;
+            let data_off = string_value::FLAT_STRING_DATA_OFFSET as i32;
+            let one_byte = string_value::STRING_KIND_ONE_BYTE as i8;
+            let two_byte = string_value::STRING_KIND_TWO_BYTE as i8;
+            dynasm!(ops
+                ; char_code:
+                ; sar r10, BYTE 32
+                ; mov rax, QWORD [rcx+r10]
+                ; movsxd r8, r8d
+                ; mov r9, QWORD [rcx+r8]
+                ; mov r8, rax ; shr r8, BYTE 48 ; jnz <miss
+                ; mov r8, QWORD [rax]
+                ; cmp BYTE [r8+16], string_kind ; jne <miss
+                ; mov r11, r9 ; shr r11, BYTE 48
+                ; cmp r11d, smi_tag ; jne <miss
+                // A negative index is out of range as an unsigned one.
+                ; mov r9d, r9d
+                ; cmp r9d, DWORD [rax+len_off] ; jae <miss
+                ; cmp BYTE [rax+kind_off], one_byte ; jne >two_byte
+                ; movzx eax, BYTE [rax+r9+data_off]
+                ; jmp >smi
+                ; two_byte:
+                ; cmp BYTE [rax+kind_off], two_byte ; jne <miss
+                ; movzx eax, WORD [rax+r9*2+data_off]
+                ; jmp >smi
+                ; math:
+                ; movsxd r8, r8d
+                ; mov rax, QWORD [rcx+r8]
+                ; mov r8, rax ; shr r8, BYTE 48 ; jz <miss
+                ; cmp r8d, 0x8001 ; je >math_smi
+                ; cmp r8d, 0x8007 ; je >done
+                ; cmp r8d, 0x8002 ; jb >math_double
+                ; cmp r8d, 0x8006 ; jbe <miss
+                ; math_double:
+                ; movq xmm0, rax ; pcmpeqd xmm1, xmm1 ; xorpd xmm0, xmm1
+                ; mov r8d, DWORD [r9+24]
+                ; cmp r8d, BYTE 1 ; jb >math_floor ; je >math_ceil
+                ; cmp r8d, BYTE 3 ; jb >math_trunc ; jne <miss
+                ; mov rax, QWORD 0x7fffffffffffffff_i64 ; movq xmm1, rax
+                ; andpd xmm0, xmm1 ; jmp >math_number
+                ; math_floor: ; roundsd xmm0, xmm0, BYTE 1 ; jmp >math_number
+                ; math_ceil: ; roundsd xmm0, xmm0, BYTE 2 ; jmp >math_number
+                ; math_trunc: ; roundsd xmm0, xmm0, BYTE 3
+                ; math_number:
+                ; mov rax, QWORD nan_bits
+                ; ucomisd xmm0, xmm0 ; jp >done
+                ; movq rax, xmm0 ; not rax
+                ; cvttsd2si r11, xmm0
+                ; cmp r11, 2147483647 ; jg >done
+                ; cmp r11, -2147483648 ; jl >done
+                ; cvtsi2sd xmm1, r11 ; ucomisd xmm0, xmm1 ; jne >done
+                // Zero may be negative.
+                ; test r11, r11 ; jnz >math_integer
+                ; movq r8, xmm0 ; test r8, r8 ; js >done
+                ; math_integer:
+                ; mov eax, r11d
+                ; jmp >smi
+                ; math_smi:
+                ; cmp DWORD [r9+24], BYTE 3 ; jne >done
+                ; test eax, eax ; jns >done
+                ; cmp eax, i32::MIN ; je <miss
+                ; neg eax);
+        }
+        dynasm!(ops
+            // EAX is an integer, whose upper half is zero.
+            ; smi:
+            ; mov r8, QWORD tag ; or rax, r8
+            ; done:
+            ; movsxd r8, DWORD [rsp+SLOTS]
+            ; mov QWORD [rcx+r8], rax
+            ; mov eax, 1
+            ; ret);
     }
 
     fn emit_effect_call(ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>, can_resume: bool) {
@@ -5966,7 +6495,9 @@ mod x64 {
             ; ret);
     }
 
-    fn emit_get_named(ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>, read_helper: i64) {
+    fn emit_get_named(ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>) {
+        let read_helper =
+            jit_bridge::jit_get_named_property::<false, true, true, true> as *const () as i64;
         // A read that missed the shape in the code of its site, which R11 points
         // to. Returns the status of the helpers in EAX: 0 for a miss, 1 when
         // done, 2 when done after a collection.
@@ -6334,7 +6865,7 @@ mod x64 {
         } else {
             None
         };
-        let shared = shared_code(read_helper as *const () as i64)?;
+        let shared = shared_code()?;
         // Helper identities are indices into this list on both store and load.
         let helper_identities = || {
             [
@@ -6355,6 +6886,23 @@ mod x64 {
                 shared.get_named,
                 shared.effect,
                 shared.effect_resume,
+                shared.builtin_calls[0],
+                shared.builtin_calls[1],
+                shared.builtin_calls[2],
+                shared.set_named,
+                shared.define_named,
+                shared.loose_compare,
+                shared.strict_compare,
+                shared.truthiness,
+                shared.string_add,
+                shared.string_add_chain,
+                shared.numeric[0],
+                shared.numeric[1],
+                shared.numeric[2],
+                shared.numeric[3],
+                shared.numeric[4],
+                shared.numeric[5],
+                shared.numeric[6],
                 jit_bridge::jit_set_named_property_mega as *const () as i64,
                 jit_log_not as *const () as i64,
                 jit_truthiness as *const () as i64,
@@ -6481,6 +7029,17 @@ mod x64 {
         // is entered with RCX/EDX in contract state, exactly as the inline
         // stubs were, and exits through the one shared exit sequence.
         enum ColdBlock {
+            SetNamed {
+                slow: dynasmrt::DynamicLabel,
+                others: Vec<SetNamedPropertyCache>,
+                table: dynasmrt::DynamicLabel,
+                miss: dynasmrt::DynamicLabel,
+                done: dynasmrt::DynamicLabel,
+                patch: Option<(usize, u32, u32, u32, u32)>,
+                routine: i64,
+                helper: i64,
+                site: NamedSite,
+            },
             GetNamed {
                 slow: dynasmrt::DynamicLabel,
                 others: Vec<GetNamedPropertyCache>,
@@ -6489,7 +7048,7 @@ mod x64 {
                 collected: dynasmrt::DynamicLabel,
                 done: dynasmrt::DynamicLabel,
                 patch: Option<(usize, u32, u32, u32, u32)>,
-                site: GetNamedSite,
+                site: NamedSite,
             },
             Packed {
                 label: dynasmrt::DynamicLabel,
@@ -6503,6 +7062,8 @@ mod x64 {
                 refund: i32,
             },
             Numeric {
+                /// Keep the operation out of line but not shared.
+                in_loop: bool,
                 label: dynasmrt::DynamicLabel,
                 fallback: dynasmrt::DynamicLabel,
                 dest: i32,
@@ -6562,7 +7123,6 @@ mod x64 {
             Truthiness {
                 label: dynasmrt::DynamicLabel,
                 slot: i32,
-                helper: i64,
                 false_value: dynasmrt::DynamicLabel,
                 truthy: dynasmrt::DynamicLabel,
             },
@@ -6606,6 +7166,16 @@ mod x64 {
         dynasm!(ops ; .arch x64 ; mov rax, QWORD [r9+target] ; jmp rax);
         // Backward jump targets are loop headers; align them to 16 bytes
         // so the hot loop does not straddle fetch windows.
+        let mut in_loop = vec![false; instructions.len()];
+        for (index, (instr, pc, _)) in instructions.iter().enumerate() {
+            if let Some(delta) = get_jump_offset(function, *instr)
+                && delta < 0
+                && let Some(head) = pc.checked_add_signed(delta)
+                && let Ok(head) = instructions.binary_search_by_key(&head, |(_, pc, _)| *pc)
+            {
+                in_loop[head..=index].fill(true);
+            }
+        }
         let backward_targets: HashSet<usize> = instructions
             .iter()
             .filter_map(|(instr, pc, _)| {
@@ -7672,9 +8242,9 @@ mod x64 {
                                 collected,
                                 done,
                                 patch,
-                                site: GetNamedSite {
-                                    dest,
-                                    object,
+                                site: NamedSite {
+                                    first: dest,
+                                    second: object,
                                     entry: slot * 40,
                                     name: name_index * 8 + data_off,
                                     key: (id << 32) | pc as u64,
@@ -8343,336 +8913,44 @@ mod x64 {
                             ; cmp eax, BYTE 1
                             ; je =>labels[&successor_pc] ; ja =>collected);
                     }
-                    if instr.opcode() == OpCode::CallWithReceiver
-                        && instr.get_raw_operand_unsigned(4) <= 2
+                    let builtin_operands = match instr.opcode() {
+                        OpCode::CallWithReceiver => Some((reg(2)?, reg(3)?, 4)),
+                        // Only number functions such as parseInt, which ignore the
+                        // receiver.
+                        OpCode::Call if instr.get_raw_operand_unsigned(3) > 0 => {
+                            Some((reg(2)?, reg(2)?, 3))
+                        }
+                        _ => None,
+                    };
+                    if let Some((receiver, argv, argc)) = builtin_operands
+                        && let argc @ 0..=2 = instr.get_raw_operand_unsigned(argc)
                         && tier.is_none()
                         && !collect_stats
                         && id < 0xff_ffff
-                        && instructions.get(index + 1).is_some()
+                        && let Some((_, successor_pc, _)) = instructions.get(index + 1)
                     {
-                        // Builtin inline caches: charCodeAt (bit 20),
-                        // Array.prototype.push (bit 24), Math (bit 25),
-                        // Map/Set methods (bit 26, op in guard) and
-                        // literal string/regexp methods (bit 27, op
-                        // in guard) and split/join (bit 28, op in
-                        // guard), keyed by method identity and
-                        // filled by the helpers. Two-argument sites
-                        // only take the Map/Set, literal, and
-                        // split paths.
-                        let dest = reg(0)?;
-                        let function = reg(1)?;
-                        let receiver = reg(2)?;
-                        let argv = reg(3)?;
-                        let successor_pc = instructions[index + 1].1;
+                        // The helpers for builtins remember the method they served at
+                        // this site. Most sites call JS functions and have no entry.
                         let slow = ops.new_dynamic_label();
-                        let two_byte = ops.new_dynamic_label();
-                        let char_path = ops.new_dynamic_label();
-                        let math_path = ops.new_dynamic_label();
-                        let mapset_path = ops.new_dynamic_label();
-                        let literal_path = ops.new_dynamic_label();
-                        let splitjoin_path = ops.new_dynamic_label();
-                        let regexp_path = ops.new_dynamic_label();
-                        let number_path = ops.new_dynamic_label();
-                        let array_path = ops.new_dynamic_label();
-                        let builtin_op_path = ops.new_dynamic_label();
-                        let collected = collected!();
-                        let pop_empty = ops.new_dynamic_label();
-                        let slot = jit_bridge::ic_slot(id, pc) as i32;
-                        let entry_off = slot * 40;
+                        let entry_off = jit_bridge::ic_slot(id, pc) as i32 * 40;
                         let table_off = jit_bridge::ic_table_offset();
                         let key = ((id << 32) | pc as u64) as i64;
-                        let len_off = crate::runtime::string_value::STRING_LEN_OFFSET as i32;
-                        let kind_off = crate::runtime::string_value::STRING_KIND_OFFSET as i32;
-                        let data_off = crate::runtime::string_value::FLAT_STRING_DATA_OFFSET as i32;
-                        let one_byte = crate::runtime::string_value::STRING_KIND_ONE_BYTE as i8;
-                        let two_byte_kind =
-                            crate::runtime::string_value::STRING_KIND_TWO_BYTE as i8;
-                        let string_kind = crate::runtime::HeapItemKind::StringValue as i8;
-                        let array_kind = crate::runtime::HeapItemKind::ArrayObject as i8;
-                        let dense_kind = crate::runtime::HeapItemKind::DenseArrayProperties as i8;
-                        let nan_bits = Value::number(f64::NAN).as_raw_bits() as i64;
-                        let writable_off =
-                            crate::runtime::array_object::ARRAY_LENGTH_WRITABLE_OFFSET as i32;
-                        let empty_bits = Value::empty().as_raw_bits() as i64;
-                        let undefined_bits = Value::undefined().as_raw_bits() as i64;
-                        dynasm!(ops
-                            ; mov r9, QWORD [rsp+32] ; mov r9, QWORD [r9+table_off]
-                            ; lea r9, [r9+entry_off]
-                            ; mov r10, QWORD key
-                            ; cmp QWORD [r9], r10 ; jne =>slow
-                            ; test DWORD [r9+32], 0x4000000 ; jnz =>mapset_path
-                            ; test DWORD [r9+32], 0x8000000 ; jnz =>literal_path
-                            ; test DWORD [r9+32], 0x10000000 ; jnz =>splitjoin_path
-                            ; test DWORD [r9+32], 0x20000000 ; jnz =>regexp_path
-                            ; test DWORD [r9+32], 0x40000000 ; jnz =>number_path
-                            ; test DWORD [r9+32], 0x1000000 ; jnz =>array_path);
-                        if instr.get_raw_operand_unsigned(4) != 1 {
-                            dynasm!(ops
-                                ; test DWORD [r9+32], 0x800000 ; jnz =>builtin_op_path
-                                ; jmp =>slow);
-                        }
-                        dynasm!(ops
-                            ; test DWORD [r9+32], 0x2000000 ; jnz =>math_path
-                            ; test DWORD [r9+32], 0x100000 ; jnz =>char_path
-                            ; test DWORD [r9+32], 0x800000 ; jnz =>builtin_op_path
-                            ; jmp =>slow
-                            ; =>array_path
-                            ; mov rax, QWORD [rcx+function]
-                            ; cmp QWORD [r9+16], rax ; jne =>slow
-                            ; mov rax, QWORD [rcx+receiver]
-                            ; mov r8, rax ; shr r8, BYTE 48
-                            ; test r8d, r8d ; jnz =>slow
-                            ; mov r8, QWORD [rax]
-                            ; cmp BYTE [r8+16], array_kind ; jne =>slow
-                            ; test BYTE [r8+17], BYTE 4 ; jz =>slow
-                            ; cmp BYTE [rax+writable_off], BYTE 0 ; je =>slow
-                            ; mov r10, QWORD [rax+16]
-                            ; mov r8, QWORD [r10]
-                            ; cmp BYTE [r8+16], dense_kind ; jne =>slow
-                            ; mov r11d, DWORD [r10+8]);
-                        if instr.get_raw_operand_unsigned(4) == 1 {
-                            dynasm!(ops
-                            ; cmp QWORD [r9+24], BYTE 0 ; jne =>slow
-                            ; cmp r11, QWORD [r10+16] ; jae =>slow
-                            ; mov rax, QWORD [rcx+argv]
-                            ; mov QWORD [r10+r11*8+24], rax
-                            ; inc DWORD [r10+8]
-                            ; lea r11d, [r11+1]
-                            ; mov rax, QWORD tag ; or rax, r11
-                            ; mov QWORD [rcx+dest], rax
-                            ; jmp =>labels[&successor_pc]);
-                        } else if instr.get_raw_operand_unsigned(4) == 0 {
-                            dynasm!(ops
-                            ; cmp QWORD [r9+24], BYTE 1 ; jne =>slow
-                            ; test r11d, r11d ; jz =>pop_empty
-                            ; dec r11d
-                            ; mov rax, QWORD [r10+r11*8+24]
-                            ; mov r8, QWORD empty_bits
-                            ; cmp rax, r8 ; je =>slow
-                            ; mov DWORD [r10+8], r11d
-                            ; mov QWORD [r10+r11*8+24], r8
-                            ; mov QWORD [rcx+dest], rax
-                            ; jmp =>labels[&successor_pc]
-                            ; =>pop_empty
-                            ; mov rax, QWORD undefined_bits
-                            ; mov QWORD [rcx+dest], rax
-                            ; jmp =>labels[&successor_pc]);
-                        } else {
-                            dynasm!(ops ; jmp =>slow);
-                        }
-                        dynasm!(ops
-                            ; =>math_path
-                            ; mov rax, QWORD [rcx+function]
-                            ; cmp QWORD [r9+16], rax ; jne =>slow
-                            ; mov rax, QWORD [rcx+argv]
-                            ; mov r8, rax ; shr r8, BYTE 48
-                            ; cmp r8d, 0x8001 ; je >math_smi
-                            ; cmp r8d, 0x8007 ; je >math_identity
-                            ; test r8d, r8d ; jz =>slow
-                            ; cmp r8d, 0x8002 ; jb >math_double
-                            ; cmp r8d, 0x8006 ; jbe =>slow
-                            ; math_double:
-                            ; movq xmm0, rax ; pcmpeqd xmm1, xmm1 ; xorpd xmm0, xmm1
-                            ; cmp QWORD [r9+24], BYTE 0 ; je >math_floor
-                            ; cmp QWORD [r9+24], BYTE 1 ; je >math_ceil
-                            ; cmp QWORD [r9+24], BYTE 2 ; je >math_trunc
-                            ; cmp QWORD [r9+24], BYTE 3 ; jne =>slow
-                            ; mov rax, QWORD 0x7fffffffffffffff_i64 ; movq xmm1, rax
-                            ; andpd xmm0, xmm1 ; jmp >math_store
-                            ; math_floor: ; roundsd xmm0, xmm0, BYTE 1 ; jmp >math_store
-                            ; math_ceil: ; roundsd xmm0, xmm0, BYTE 2 ; jmp >math_store
-                            ; math_trunc: ; roundsd xmm0, xmm0, BYTE 3
-                            ; math_store:
-                            ; ucomisd xmm0, xmm0 ; jp >math_nan
-                            ; cvttsd2si r11, xmm0
-                            ; cmp r11, 2147483647 ; jg >math_double_store
-                            ; cmp r11, -2147483648 ; jl >math_double_store
-                            ; cvtsi2sd xmm1, r11 ; ucomisd xmm0, xmm1 ; jne >math_double_store
-                            ; test r11, r11 ; jnz >math_smi_store
-                            ; movq rax, xmm0 ; test rax, rax ; js >math_double_store
-                            ; math_smi_store:
-                            ; mov r11d, r11d ; mov rax, QWORD tag ; or rax, r11
-                            ; mov QWORD [rcx+dest], rax ; jmp =>labels[&successor_pc]
-                            ; math_nan:
-                            ; mov rax, QWORD nan_bits
-                            ; mov QWORD [rcx+dest], rax ; jmp =>labels[&successor_pc]
-                            ; math_double_store:
-                            ; movq rax, xmm0 ; not rax
-                            ; mov QWORD [rcx+dest], rax ; jmp =>labels[&successor_pc]
-                            ; math_smi:
-                            ; cmp QWORD [r9+24], BYTE 3 ; jne >math_identity
-                            ; test eax, eax ; jns >math_identity
-                            ; cmp eax, -2147483648 ; je =>slow
-                            ; neg eax
-                            ; mov r11d, eax ; mov rax, QWORD tag ; or rax, r11
-                            ; mov QWORD [rcx+dest], rax ; jmp =>labels[&successor_pc]
-                            ; math_identity:
-                            ; mov QWORD [rcx+dest], rax ; jmp =>labels[&successor_pc]
-                            ; =>char_path
-                            ; mov rax, QWORD [rcx+function]
-                            ; cmp QWORD [r9+16], rax ; jne =>slow
-                            ; mov rax, QWORD [rcx+receiver]
-                            ; mov r8, rax ; shr r8, BYTE 48
-                            ; test r8d, r8d ; jnz =>slow
-                            ; mov r8, QWORD [rax]
-                            ; cmp BYTE [r8+16], string_kind ; jne =>slow
-                            ; mov r9, QWORD [rcx+argv]
-                            ; mov r11, r9 ; shr r11, BYTE 48
-                            ; cmp r11d, smi_tag ; jne =>slow
-                            ; test r9d, r9d ; js =>slow
-                            ; mov r9d, r9d
-                            ; cmp r9d, DWORD [rax+len_off] ; jae =>slow
-                            ; cmp BYTE [rax+kind_off], one_byte ; jne =>two_byte
-                            ; movzx eax, BYTE [rax+r9+data_off]
-                            ; jmp >unit_done
-                            ; =>two_byte
-                            ; cmp BYTE [rax+kind_off], two_byte_kind ; jne =>slow
-                            ; movzx eax, WORD [rax+r9*2+data_off]
-                            ; unit_done:
-                            ; mov r10d, eax ; mov rax, QWORD tag ; or rax, r10
-                            ; mov QWORD [rcx+dest], rax
-                            ; jmp =>labels[&successor_pc]
-                            ; =>mapset_path
-                            ; mov rax, QWORD [rcx+function]
-                            ; cmp QWORD [r9+16], rax ; jne =>slow
-                            ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
-                            ; mov r8, QWORD [r9+24] ; shl r8, BYTE 32
-                            ; mov eax, argv ; or r8, rax
-                            ; mov edx, receiver ; shl rdx, BYTE 32
-                            ; mov eax, dest ; or rdx, rax
-                            ; mov rcx, QWORD [rsp+32]);
-                        let mapset_helper = jit_bridge::jit_map_set_call as *const () as i64;
-                        call_helper!(mapset_helper);
-                        dynasm!(ops
-                            ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
-                            ; cmp eax, BYTE 1
-                            ; je =>labels[&successor_pc] ; ja =>collected
-                            ; jmp =>slow
-                            ; =>literal_path
-                            ; mov rax, QWORD [rcx+function]
-                            ; cmp QWORD [r9+16], rax ; jne =>slow
-                            ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
-                            ; mov r8, QWORD [r9+24] ; shl r8, BYTE 32
-                            ; mov eax, argv ; or r8, rax
-                            ; mov edx, receiver ; shl rdx, BYTE 32
-                            ; mov eax, dest ; or rdx, rax
-                            ; mov rcx, QWORD [rsp+32]);
-                        let literal_helper =
-                            jit_bridge::jit_string_literal_call as *const () as i64;
-                        call_helper!(literal_helper);
-                        dynasm!(ops
-                            ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
-                            ; cmp eax, BYTE 1
-                            ; je =>labels[&successor_pc] ; ja =>collected
-                            ; jmp =>slow
-                            ; =>splitjoin_path
-                            ; mov rax, QWORD [rcx+function]
-                            ; cmp QWORD [r9+16], rax ; jne =>slow
-                            ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
-                            ; mov r8, QWORD [r9+24] ; shl r8, BYTE 32
-                            ; mov eax, argv ; or r8, rax
-                            ; mov edx, receiver ; shl rdx, BYTE 32
-                            ; mov eax, dest ; or rdx, rax
-                            ; mov rcx, QWORD [rsp+32]);
-                        let splitjoin_helper = jit_bridge::jit_split_join_call as *const () as i64;
-                        call_helper!(splitjoin_helper);
-                        dynasm!(ops
-                            ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
-                            ; cmp eax, BYTE 1
-                            ; je =>labels[&successor_pc] ; ja =>collected
-                            ; jmp =>slow
-                            ; =>regexp_path
-                            ; mov rax, QWORD [rcx+function]
-                            ; cmp QWORD [r9+16], rax ; jne =>slow
-                            ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
-                            ; mov r8, QWORD [r9+24] ; shl r8, BYTE 32
-                            ; mov eax, argv ; or r8, rax
-                            ; mov edx, receiver ; shl rdx, BYTE 32
-                            ; mov eax, dest ; or rdx, rax
-                            ; mov rcx, QWORD [rsp+32]);
-                        let regexp_helper = jit_bridge::jit_regexp_call as *const () as i64;
-                        call_helper!(regexp_helper);
-                        dynasm!(ops
-                            ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
-                            ; cmp eax, BYTE 1
-                            ; je =>labels[&successor_pc] ; ja =>collected
-                            ; jmp =>slow
-                            ; =>number_path
-                            ; mov rax, QWORD [rcx+function]
-                            ; cmp QWORD [r9+16], rax ; jne =>slow
-                            ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
-                            ; mov r8, QWORD [r9+24] ; shl r8, BYTE 32
-                            ; mov eax, argv ; or r8, rax
-                            ; mov edx, receiver ; shl rdx, BYTE 32
-                            ; mov eax, dest ; or rdx, rax
-                            ; mov rcx, QWORD [rsp+32]);
-                        let number_helper = jit_bridge::jit_number_call as *const () as i64;
-                        call_helper!(number_helper);
-                        dynasm!(ops
-                            ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
-                            ; cmp eax, BYTE 1
-                            ; je =>labels[&successor_pc] ; ja =>collected
-                            ; jmp =>slow
-                            // Math, String and Array operations (bit 23,
-                            // operation and argument count in guard).
-                            ; =>builtin_op_path
-                            ; mov rax, QWORD [rcx+function]
-                            ; cmp QWORD [r9+16], rax ; jne =>slow
-                            ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
-                            ; mov r8, QWORD [r9+24] ; shl r8, BYTE 32
-                            ; mov eax, argv ; or r8, rax
-                            ; mov edx, receiver ; shl rdx, BYTE 32
-                            ; mov eax, dest ; or rdx, rax
-                            ; mov rcx, QWORD [rsp+32]);
-                        let builtin_op_helper = jit_bridge::jit_builtin_op_call as *const () as i64;
-                        call_helper!(builtin_op_helper);
-                        dynasm!(ops
-                            ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
-                            ; cmp eax, BYTE 1
-                            ; je =>labels[&successor_pc] ; ja =>collected
-                            ; =>slow);
-                    }
-                    if instr.opcode() == OpCode::Call
-                        && matches!(instr.get_raw_operand_unsigned(3), 1 | 2)
-                        && tier.is_none()
-                        && !collect_stats
-                        && id < 0xff_ffff
-                        && instructions.get(index + 1).is_some()
-                    {
-                        // Global number functions (bit 30, op in
-                        // guard): parseFloat/parseInt/Number/String
-                        // keyed by function identity. Receiver slot
-                        // is packed as argv (ignored by the helper).
-                        let dest = reg(0)?;
+                        let slots = reg(0)? as u32 as u64 | (receiver as u32 as u64) << 32;
                         let function = reg(1)?;
-                        let argv = reg(2)?;
-                        let successor_pc = instructions[index + 1].1;
-                        let slow = ops.new_dynamic_label();
-                        let slot = jit_bridge::ic_slot(id, pc) as i32;
-                        let entry_off = slot * 40;
-                        let table_off = jit_bridge::ic_table_offset();
-                        let key = ((id << 32) | pc as u64) as i64;
-                        dynasm!(ops
-                            ; mov r9, QWORD [rsp+32] ; mov r9, QWORD [r9+table_off]
-                            ; lea r9, [r9+entry_off]
-                            ; mov r10, QWORD key
-                            ; cmp QWORD [r9], r10 ; jne =>slow
-                            ; test DWORD [r9+32], 0x40000000 ; jz =>slow
-                            ; mov rax, QWORD [rcx+function]
-                            ; cmp QWORD [r9+16], rax ; jne =>slow
-                            ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
-                            ; mov r8, QWORD [r9+24] ; shl r8, BYTE 32
-                            ; mov eax, argv ; or r8, rax
-                            ; mov edx, argv ; shl rdx, BYTE 32
-                            ; mov eax, dest ; or rdx, rax
-                            ; mov rcx, QWORD [rsp+32]);
-                        let number_helper = jit_bridge::jit_number_call as *const () as i64;
-                        call_helper!(number_helper);
                         let collected = collected!();
                         dynasm!(ops
-                            ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
+                            ; mov r9, QWORD [rsp+32] ; mov r9, QWORD [r9+table_off]
+                            ; add r9, entry_off
+                            ; mov r10, QWORD key
+                            ; cmp QWORD [r9], r10 ; jne =>slow
+                            ; mov rax, QWORD [rcx+function]
+                            ; cmp QWORD [r9+16], rax ; jne =>slow
+                            ; mov r10, QWORD slots as i64
+                            ; mov r8d, argv);
+                        call_helper!(shared.builtin_calls[argc]);
+                        dynasm!(ops
                             ; cmp eax, BYTE 1
-                            ; je =>labels[&successor_pc] ; ja =>collected
+                            ; je =>labels[successor_pc] ; ja =>collected
                             ; =>slow);
                     }
                     if instr.opcode() == OpCode::ToString
@@ -8941,136 +9219,73 @@ mod x64 {
                         && !collect_stats
                         && ic_id != 0xff_ffff
                     {
-                        // Eight-way inline-cache store check, mirroring
-                        // the read IC: r9 walks the slot group, r11d
-                        // counts ways until the value load.
+                        // As for reads, the shape seen first is checked here, others
+                        // the interpreter knows in a cold block, and the rest in
+                        // shared code.
                         let slow = ops.new_dynamic_label();
-                        let after_helper = ops.new_dynamic_label();
-                        let external = ops.new_dynamic_label();
-                        let transition = ops.new_dynamic_label();
-                        let transition_external = ops.new_dynamic_label();
-                        let check_way = ops.new_dynamic_label();
-                        let miss_way = ops.new_dynamic_label();
-                        let slot = (jit_bridge::ic_slot(id, pc) & !7) as i32;
-                        let entry_off = slot * 40;
-                        let table_off = jit_bridge::ic_table_offset();
-                        let key = ((id << 32) | pc as u64) as i64;
-                        let true_bits = Value::bool(true).as_raw_bits() as i64;
-                        let done_restore = ops.new_dynamic_label();
-                        let miss_restore = ops.new_dynamic_label();
+                        let table = ops.new_dynamic_label();
+                        let done = ops.new_dynamic_label();
+                        let mut known = if persistent_cache::enabled() {
+                            vec![]
+                        } else {
+                            known_writes(function, cache_index)
+                        }
+                        .into_iter();
+                        let is_set = instr.opcode() == OpCode::SetNamedProperty;
+                        let mut patch = None;
+                        if let Some(first) = known.next() {
+                            dynasm!(ops
+                                ; mov rax, QWORD [rcx+object]
+                                ; mov r8, rax ; shr r8, BYTE 48 ; jnz =>table);
+                            emit_known_write(&mut ops, first, value, slow);
+                        } else if is_set {
+                            dynasm!(ops
+                                ; mov rax, QWORD [rcx+object]
+                                ; mov r8, rax ; shr r8, BYTE 48);
+                            let jne1 = ops.offset().0 as u32 + 2;
+                            dynasm!(ops
+                                ; jnz =>table
+                                ; mov r10, QWORD 0);
+                            let shape_off = (ops.offset().0 - 8) as u32;
+                            dynasm!(ops ; cmp QWORD [rax], r10);
+                            let jne2 = ops.offset().0 as u32 + 2;
+                            dynasm!(ops
+                                ; jne =>table
+                                ; mov r11, QWORD [rcx+value]
+                                ; mov QWORD [rax+256], r11);
+                            let disp_off = (ops.offset().0 - 4) as u32;
+                            patch = Some((pc, shape_off, disp_off, jne1, jne2));
+                        } else {
+                            dynasm!(ops ; jmp =>table);
+                        }
+                        dynasm!(ops ; =>done);
                         let name_index = instr.get_raw_operand_unsigned(1) as i32;
                         let data_off =
                             crate::runtime::bytecode::constant_table::CONSTANT_TABLE_DATA_OFFSET
                                 as i32;
-                        let mega_helper =
-                            jit_bridge::jit_set_named_property_mega as *const () as i64;
-                        let site = ((pc as u64) | (id << 20)) as i64;
-                        let slots = ((object as u32 as u64) | ((value as u32 as u64) << 32)) as i64;
-                        let is_set = instr.opcode() == OpCode::SetNamedProperty;
-                        if is_set {
-                            // Store guard repatching, mirroring reads.
-                            let patched_miss = ops.new_dynamic_label();
-                            dynasm!(ops
-                                ; mov rax, QWORD [rcx+object]
-                                ; mov r8, rax ; shr r8, BYTE 48
-                                ; test r8d, r8d);
-                            let jne1 = ops.offset().0 as u32 + 2;
-                            dynasm!(ops
-                                ; jnz =>slow
-                                ; mov r8, QWORD [rax]
-                                ; mov r10, QWORD 0);
-                            let shape_off = (ops.offset().0 - 8) as u32;
-                            dynasm!(ops ; cmp r8, r10);
-                            let jne2 = ops.offset().0 as u32 + 2;
-                            dynasm!(ops
-                                ; jne =>slow
-                                ; mov r11, QWORD [rcx+value]
-                                ; mov QWORD [rax+256], r11);
-                            let disp_off = (ops.offset().0 - 4) as u32;
-                            dynasm!(ops
-                                ; jmp =>after_helper
-                                ; =>patched_miss);
-                            let ic_entry = ops.offset().0 as u32;
-                            patch_sites.push((pc, shape_off, disp_off, jne1, jne2, ic_entry));
-                        }
-                        dynasm!(ops
-                            ; mov rax, QWORD [rcx+object]
-                            ; mov r8, rax ; shr r8, BYTE 48
-                            ; test r8d, r8d ; jnz =>slow
-                            ; mov r8, QWORD [rax]
-                            ; mov r9, QWORD [rsp+32] ; mov r9, QWORD [r9+table_off]
-                            ; lea r9, [r9+entry_off]
-                            ; xor r11d, r11d
-                            ; mov r10, QWORD key
-                            ; =>check_way
-                            ; cmp QWORD [r9+8], r8 ; jne =>miss_way
-                            ; cmp QWORD [r9], r10 ; jne =>miss_way
-                            ; mov r10d, DWORD [r9+32]
-                            ; test r10d, 0x400000 ; jnz =>transition
-                            ; cmp QWORD [r9+24], BYTE 0 ; jne =>slow
-                            ; mov r11, QWORD [rcx+value]
-                            ; test r10d, 0x10000 ; jnz =>external
-                            ; movzx r10d, r10w
-                            ; mov QWORD [rax+r10], r11 ; jmp =>after_helper
-                            ; =>external ; mov rax, QWORD [rax+8]
-                            ; movzx r10d, r10w
-                            ; mov QWORD [rax+r10], r11 ; jmp =>after_helper
-                            ; =>miss_way
-                            ; inc r11d ; cmp r11d, BYTE 8 ; jae =>slow
-                            ; add r9, BYTE 40 ; jmp =>check_way
-                            // Shape transition: validate the guard, then
-                            // store and install the new shape (proto field).
-                            // External locations hold an index; the named
-                            // properties vec is len@8, capacity@16, data@24.
-                            ; =>transition
-                            ; cmp QWORD [r9+24], BYTE 0 ; je >guard_ok
-                            ; mov r11, QWORD [r9+24]
-                            ; mov r8, QWORD true_bits
-                            ; cmp QWORD [r11+8], r8 ; jne =>slow
-                            ; guard_ok:
-                            ; mov r11, QWORD [rcx+value]
-                            ; test r10d, 0x10000 ; jnz =>transition_external
-                            ; movzx r10d, r10w
-                            ; mov QWORD [rax+r10], r11
-                            ; mov r10, QWORD [r9+16]
-                            ; mov QWORD [rax], r10 ; jmp =>after_helper
-                            ; =>transition_external
-                            ; movzx r10d, r10w
-                            ; mov r8, QWORD [rax+8]
-                            ; cmp r10, QWORD [r8+8] ; jne =>slow
-                            ; cmp r10, QWORD [r8+16] ; jae =>slow
-                            ; mov QWORD [r8+r10*8+24], r11
-                            ; inc QWORD [r8+8]
-                            ; mov r10, QWORD [r9+16]
-                            ; mov QWORD [rax], r10 ; jmp =>after_helper
-                            ; =>slow);
-                        dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
-                        ; mov rcx, QWORD [rsp+32] ; mov edx, object ; mov r8d, value
-                        ; mov r9, QWORD packed
-                        );
-                        call_helper!(helper);
-                        dynasm!(ops
-                            ; test eax, eax ; jnz =>done_restore);
-                        if is_set {
-                            dynasm!(ops ; mov rcx, QWORD [rsp+40]
-                            ; mov rax, QWORD [rcx+32]
-                            ; mov r8, QWORD [rax+name_index*8+data_off]
-                            ; mov rcx, QWORD [rsp+32] ; mov rdx, QWORD site
-                            ; mov r9, QWORD slots
-                            );
-                            call_helper!(mega_helper);
-                            dynasm!(ops
-                                ; test eax, eax ; jz =>miss_restore);
-                        } else {
-                            dynasm!(ops ; jmp =>miss_restore);
-                        }
-                        dynasm!(ops ; =>done_restore
-                            ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
-                            ; jmp =>after_helper
-                            ; =>miss_restore
-                            ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
-                            ; jmp =>miss
-                            ; =>after_helper);
+                        cold.push(ColdBlock::SetNamed {
+                            slow,
+                            others: known.collect(),
+                            table,
+                            miss,
+                            done,
+                            patch,
+                            routine: if is_set {
+                                shared.set_named
+                            } else {
+                                shared.define_named
+                            },
+                            helper,
+                            site: NamedSite {
+                                first: object,
+                                second: value,
+                                entry: (jit_bridge::ic_slot(id, pc) & !7) as i32 * 40,
+                                name: name_index * 8 + data_off,
+                                key: (id << 32) | pc as u64,
+                                packed: packed as u64,
+                                mega: (pc as u64) | (id << 20),
+                            },
+                        });
                     } else if combined_named_store {
                         // Bytecode is bounded to 16 KiB above; cache occupies the low 32 bits,
                         // followed by a 16-bit PC and the two-bit resume state.
@@ -10162,14 +10377,12 @@ mod x64 {
                     } else if route == Route::TruthinessBranch {
                         let truthy = ops.new_dynamic_label();
                         let slow = ops.new_dynamic_label();
-                        let helper = jit_truthiness as *const () as i64;
                         dynasm!(ops ; mov rax, QWORD [rcx+c] ; mov r8, QWORD false_bits
                             ; cmp rax, r8 ; je =>false_value ; mov r8, QWORD true_bits
                             ; cmp rax, r8 ; jne =>slow ; =>truthy);
                         cold.push(ColdBlock::Truthiness {
                             label: slow,
                             slot: c,
-                            helper,
                             false_value,
                             truthy,
                         });
@@ -10253,6 +10466,7 @@ mod x64 {
                     lhs: reg(1)?,
                     string_add: (op == 3 && !immediate && numeric_miss.is_some())
                         .then(|| collected!()),
+                    in_loop: in_loop[index],
                     string_chain: op == 3
                         && instructions.get(index + 1).is_some_and(|(next, _, _)| {
                             next.opcode() == OpCode::Add
@@ -10586,6 +10800,37 @@ mod x64 {
         let mut shared_exits: HashMap<u64, dynasmrt::DynamicLabel> = Default::default();
         for block in cold {
             match block {
+                ColdBlock::SetNamed {
+                    slow,
+                    others,
+                    table,
+                    miss,
+                    done,
+                    patch,
+                    routine,
+                    helper,
+                    site,
+                } => {
+                    dynasm!(ops ; =>slow);
+                    for write in others {
+                        let next = ops.new_dynamic_label();
+                        emit_known_write(&mut ops, write, site.second, next);
+                        dynasm!(ops ; jmp =>done ; =>next);
+                    }
+                    if let Some((pc, shape_off, disp_off, jne1, jne2)) = patch {
+                        let ic_entry = ops.offset().0 as u32;
+                        patch_sites.push((pc, shape_off, disp_off, jne1, jne2, ic_entry));
+                    }
+                    dynasm!(ops ; =>table ; lea r11, [>site] ; mov rax, QWORD helper);
+                    relocations.push((ops.offset().0 as u32 - 8, helper));
+                    call_helper!(routine);
+                    let returned = ops.offset().0;
+                    dynasm!(ops
+                        ; test eax, eax ; jnz =>done ; jmp =>miss
+                        ; site:);
+                    assert_eq!(ops.offset().0 - returned, SET_NAMED_SITE_OFFSET as usize);
+                    ops.extend(site.encode());
+                }
                 ColdBlock::GetNamed { slow, others, table, miss, collected, done, patch, site } => {
                     if let Some((pc, shape_off, disp_off, jne1, jne2)) = patch {
                         let ic_entry = ops.offset().0 as u32;
@@ -10595,7 +10840,7 @@ mod x64 {
                     for read in others {
                         let next = ops.new_dynamic_label();
                         emit_known_read(&mut ops, read, next);
-                        dynasm!(ops ; mov QWORD [rcx+site.dest], rax ; jmp =>done ; =>next);
+                        dynasm!(ops ; mov QWORD [rcx+site.first], rax ; jmp =>done ; =>next);
                     }
                     dynasm!(ops ; =>table ; lea r11, [>site]);
                     call_helper!(shared.get_named);
@@ -10657,60 +10902,45 @@ mod x64 {
                     after,
                     string_add,
                     string_chain,
+                    in_loop,
                 } => {
                     dynasm!(ops ; =>label);
+                    let after = after.unwrap_or(trap);
                     if let Some(collected) = string_add
                         && let Err(rhs_slot) = rhs
                     {
-                        // String concatenation (template chains,
-                        // `s += ...`): the SMI stencil already
-                        // missed, so this check costs numeric code
-                        // nothing. One operand must be a string and
-                        // the other a string or non-pointer
-                        // primitive; the helper revalidates and
-                        // returns 0 before any side effect for
-                        // object/Symbol operands, falling through
-                        // to the numeric slow path and generic miss.
-                        let string_kind = crate::runtime::HeapItemKind::StringValue as i8;
-                        let concat = ops.new_dynamic_label();
-                        let numeric_path = ops.new_dynamic_label();
-                        let rhs_check = ops.new_dynamic_label();
                         dynasm!(ops
-                        ; mov rax, QWORD [rcx+lhs]
-                        ; mov r8, rax ; shr r8, BYTE 48
-                        ; test r8d, r8d ; jnz =>rhs_check
-                        ; mov r8, QWORD [rax]
-                        ; cmp BYTE [r8+16], string_kind ; je =>concat
-                        ; =>rhs_check
-                        ; mov rax, QWORD [rcx+rhs_slot]
-                        ; mov r8, rax ; shr r8, BYTE 48
-                        ; test r8d, r8d ; jnz =>numeric_path
-                        ; mov r8, QWORD [rax]
-                        ; cmp BYTE [r8+16], string_kind ; jne =>numeric_path
-                        ; mov rax, QWORD [rcx+lhs]
-                        ; shr rax, BYTE 48
-                        ; test eax, eax ; jz =>numeric_path
-                        ; =>concat
-                        ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
-                        ; mov rcx, QWORD [rsp+32] ; mov edx, dest
-                        ; mov r8d, lhs ; mov r9d, rhs_slot
-                        );
-                        let helper = if string_chain {
-                            jit_bridge::jit_string_add_chain as *const () as i64
+                            ; mov r8d, lhs ; mov r9d, rhs_slot ; mov r10d, dest);
+                        call_helper!(if string_chain {
+                            shared.string_add_chain
                         } else {
-                            jit_bridge::jit_string_add as *const () as i64
-                        };
-                        call_helper!(helper);
+                            shared.string_add
+                        });
                         dynasm!(ops
-                            ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
-                            ; cmp eax, BYTE 1 ; jb =>numeric_path ; ja =>collected);
-                        match after {
-                            Some(after) => dynasm!(ops ; jmp =>after),
-                            None => dynasm!(ops ; jmp =>trap),
-                        }
-                        dynasm!(ops ; =>numeric_path);
+                            ; cmp eax, BYTE 1 ; je =>after ; ja =>collected);
                     }
-                    emit_numeric_inline(&mut ops, dest, lhs, rhs, op, fallback, after, trap);
+                    if in_loop {
+                        emit_numeric_inline(
+                            &mut ops,
+                            dest,
+                            lhs,
+                            rhs,
+                            op,
+                            fallback,
+                            Some(after),
+                            trap,
+                        );
+                    } else {
+                        dynasm!(ops ; mov r8, QWORD [rcx+lhs]);
+                        match rhs {
+                            Ok(bits) => dynasm!(ops ; mov r9, QWORD bits),
+                            Err(rhs) => dynasm!(ops ; mov r9, QWORD [rcx+rhs]),
+                        }
+                        call_helper!(shared.numeric[op as usize - SHARED_NUMERIC_OPS.start]);
+                        dynasm!(ops
+                            ; test eax, eax ; jz =>fallback
+                            ; mov QWORD [rcx+dest], r8 ; jmp =>after);
+                    }
                 }
                 ColdBlock::NumberHelper { label, fallback, dest, lhs, rhs, op, after } => {
                     let helper = jit_number_binary as *const () as i64;
@@ -10743,6 +10973,21 @@ mod x64 {
                     helper,
                     after,
                 } => {
+                    if tier.is_none() && !collect_stats {
+                        dynasm!(ops ; =>label
+                            ; mov r8, QWORD operands ; mov r9d, negate ; mov r10d, dest);
+                        call_helper!(if helper == strict_compare_helper as *const () as i64 {
+                            shared.strict_compare
+                        } else {
+                            shared.loose_compare
+                        });
+                        dynasm!(ops ; test eax, eax ; jz =>fallback);
+                        match after {
+                            Some(after) => dynasm!(ops ; jmp =>after),
+                            None => dynasm!(ops ; jmp =>trap),
+                        }
+                        continue;
+                    }
                     // Identical bits are equal for both loose and strict
                     // comparison, except canonical NaN. This catches
                     // pointer/bool/null identity without the helper.
@@ -10804,19 +11049,10 @@ mod x64 {
                         None => dynasm!(ops ; jmp =>trap),
                     }
                 }
-                ColdBlock::Truthiness { label, slot, helper, false_value, truthy } => {
-                    let smi_path = ops.new_dynamic_label();
-                    dynasm!(ops ; =>label ; mov rax, QWORD [rcx+slot] ; mov r8, rax
-                        ; shr r8, BYTE 48
-                        ; cmp r8d, 0x8001 ; je =>smi_path
-                        ; and r8d, 0xfffd ; cmp r8d, 0x8004 ; je =>false_value
-                        ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx
-                        ; mov rcx, rax );
-                    call_helper!(helper);
-                    dynasm!(ops
-                        ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
-                        ; test eax, eax ; jz =>false_value ; jmp =>truthy
-                        ; =>smi_path ; test eax, eax ; jz =>false_value ; jmp =>truthy);
+                ColdBlock::Truthiness { label, slot, false_value, truthy } => {
+                    dynasm!(ops ; =>label ; mov rax, QWORD [rcx+slot]);
+                    call_helper!(shared.truthiness);
+                    dynasm!(ops ; test eax, eax ; jz =>false_value ; jmp =>truthy);
                 }
                 ColdBlock::StoreMiss {
                     label,
