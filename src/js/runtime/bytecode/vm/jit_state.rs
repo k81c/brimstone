@@ -73,6 +73,11 @@ const ADMISSION_SLOTS: usize = 8192;
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) const PLAN_SITE_LIMIT: usize = 1024;
 
+/// Changes of target after which an immature site is given up as polymorphic.
+/// Every change analyses the new target again.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(super) const PLAN_TARGET_CHANGES: u8 = 16;
+
 /// Bodies recompiled to install or drop a plan, until the VM ends.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) const PLAN_RECOMPILE_LIMIT: u32 = 512;
@@ -173,6 +178,7 @@ pub(super) struct InlineSite {
     /// Cumulative helper visits after a recursive or SMI equality plan
     /// matures. Native hits do not enter the helper or reset this count.
     pub(super) guard_misses: u32,
+    pub(super) target_changes: u8,
 }
 
 /// Callback fusion site state, keyed like InlineSite. `plan: None`
@@ -184,6 +190,7 @@ pub(super) struct FusionSite {
     pub(super) count: u32,
     pub(super) plan: Option<std::rc::Rc<super::super::jit::FusionPlan>>,
     pub(super) mature: bool,
+    pub(super) target_changes: u8,
 }
 
 /// One dynamic string-key property cache entry: own data property
@@ -310,6 +317,10 @@ pub(super) struct JitState {
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) auto_link: bool,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) chain_enabled: bool,
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) chain: super::jit_bridge::chain::ChainState,
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     admission: Box<[std::cell::Cell<AdmissionSlot>]>,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) ic_table: Box<[IcEntry]>,
@@ -425,6 +436,10 @@ impl JitState {
             link_short_functions: link == "wide",
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             auto_link: link == "auto",
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+            chain_enabled: std::env::var("BRIMSTONE_JIT_CHAIN").as_deref() != Ok("0"),
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+            chain: super::jit_bridge::chain::ChainState::new(options.jit),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             // Build the tables on the heap: an array literal of this size
             // could overflow the stack of a small thread.
@@ -585,11 +600,27 @@ impl JitState {
         }
     }
 
+    /// Whether the call site at `pc` in the function at `base` no longer waits for
+    /// an inline plan.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) fn plan_site_settled(&self, base: usize, pc: usize) -> bool {
+        if self.inline_invalidations >= PLAN_RECOMPILE_LIMIT {
+            return true;
+        }
+        match self.inline_sites.get(&(base, pc)) {
+            Some(site) => {
+                site.mature || site.plan.is_none() || site.target_changes >= PLAN_TARGET_CHANGES
+            }
+            None => self.inline_sites.len() >= PLAN_SITE_LIMIT,
+        }
+    }
+
     /// Clear all state tied to published code, including admission and link caches.
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     #[inline]
     fn invalidate_code(&mut self) {
-        self.code.clear(&mut self.stats);
+        self.code.clear(&mut self.stats, self.chain.is_active());
+        self.chain.clear();
         self.hot.clear();
         self.function_hot.clear();
         for slot in self.admission.iter() {
@@ -606,11 +637,18 @@ impl JitState {
     }
 
     /// A plan changed at a call site of the function at `base`. Evict only that
-    /// body: its admission state stays ready, so its next entry recompiles it.
+    /// body, and let its next entry recompile it. The VM may have rejected it as
+    /// an entry of its own because it is only worth calling from native code.
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) fn evict_caller_for_plan(&mut self, base: usize) {
+        self.chain.forget(base);
         if let Some(id) = self.code.evict(base) {
             self.plan_invalidated.insert(id);
+        }
+        if let Some(FunctionWarmup::Rejected) = self.function_hot.get(&base) {
+            self.function_hot.remove(&base);
+            self.admission_record(base, u32::MAX, ADMISSION_READY, 0);
+            self.admission_epoch = self.admission_epoch.wrapping_add(1);
         }
         self.link_call_cache = None;
         self.link_return_cache = None;

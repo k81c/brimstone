@@ -1,0 +1,250 @@
+//! Generated code for calls between compiled functions. `jit_bridge/chain.rs`
+//! describes the protocol and owns the table of callees.
+//!
+//! Every body has the same 72-byte native frame, and a chained callee gets one
+//! of its own below its caller's. An exit from a callee therefore only has to
+//! drop 80 bytes for each level before it leaves like any other exit.
+
+use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, VecAssembler, dynasm, x64::X64Relocation};
+
+use crate::runtime::{
+    HeapItemKind, Value,
+    bytecode::vm::jit_bridge::chain::{
+        self, CHAIN_INLINABLE, CHAIN_SLOTS, CHAIN_STRICT, ChainEntry,
+    },
+};
+
+type Assembler = VecAssembler<X64Relocation>;
+
+/// Bytes of native stack per chained call: the frame and the return address.
+const LEVEL: i32 = 80;
+
+/// Set in the packed argument count if the site no longer needs to record calls
+/// for an inline plan.
+pub(super) const SETTLED: i32 = 1 << 16;
+
+macro_rules! entry {
+    ($field:ident) => {
+        std::mem::offset_of!(ChainEntry, $field) as i32
+    };
+}
+
+pub(super) struct Site {
+    pub dest: i32,
+    pub function: i32,
+    pub receiver: Option<i32>,
+    pub argv: i32,
+    pub argc: i32,
+    pub settled: bool,
+    /// Address of the bytecode instruction after the call. Bytecode only moves
+    /// in a collection, which also discards this code.
+    pub return_pc: usize,
+    pub successor: DynamicLabel,
+}
+
+/// Call the function in a register if it is compiled, and continue at the
+/// successor. Falls through with nothing changed otherwise. Returns the offset
+/// of the packed argument count, for `SETTLED` to be set later.
+pub(super) fn emit_call(
+    ops: &mut Assembler,
+    stub: DynamicLabel,
+    site: &Site,
+    id: u64,
+    num_registers: u32,
+) -> usize {
+    let miss = ops.new_dynamic_label();
+    let Site { dest, function, argv, successor, .. } = *site;
+    let undefined = Value::undefined().as_raw_bits() as i64;
+    let packed = site.argc | if site.settled { SETTLED } else { 0 };
+    dynasm!(ops ; .arch x64 ; mov r10, QWORD [rcx+function]);
+    match site.receiver {
+        Some(receiver) => dynasm!(ops ; mov r11, QWORD [rcx+receiver]),
+        None => dynasm!(ops ; mov r11, QWORD undefined),
+    }
+    let registers = num_registers as i32 * -8;
+    dynasm!(ops
+        ; lea r8, [rcx+argv]
+        // The shadow space of this frame is free between helper calls.
+        ; mov DWORD [rsp+8], packed);
+    let packed_offset = ops.offset().0 - 4;
+    dynasm!(ops
+        ; mov DWORD [rsp+16], dest
+        ; mov rax, QWORD site.return_pc as i64
+        ; call =>stub
+        ; test eax, eax ; jz =>miss
+        // The callee returned. It restored the frame pointer and the PC.
+        ; mov r8, QWORD [rsp+32]
+        ; lea rax, [rcx+registers]
+        ; mov QWORD [r8+chain::sp_offset()], rax
+        ; mov r8, QWORD [rsp+56]
+        ; mov QWORD [r8+chain::code_id_offset()], id as i32
+        ; jmp =>successor
+        ; =>miss);
+    packed_offset
+}
+
+/// The part of a call that does not depend on the site, once per body.
+///
+/// In: RCX frame, EDX budget, R10 callee, R11 receiver, R8 address of the first
+/// argument (the others are below it), RAX return PC, and the caller's scratch
+/// slots. Returns 0 in EAX if the call has to go through the helper. Otherwise
+/// jumps to the callee, which returns 1 to the site.
+pub(super) fn emit_stub(ops: &mut Assembler, stub: DynamicLabel) {
+    // The return address is on top of the site's frame.
+    const ARGC: i32 = 8 + 8;
+    const DEST: i32 = 8 + 16;
+    const RETURN_PC: i32 = 8 + 24;
+    const VM: i32 = 8 + 32;
+    const BUDGET: i32 = 8 + 48;
+    const RESULT: i32 = 8 + 56;
+    let closure_kind = HeapItemKind::ClosureObject as i8;
+    let shape_kind = HeapItemKind::Shape as i8;
+    let undefined = Value::undefined().as_raw_bits() as i64;
+    let null = Value::null().as_raw_bits() as i64;
+    let mask = CHAIN_SLOTS as i32 - 1;
+    dynasm!(ops
+        ; .arch x64
+        ; .align 16
+        ; =>stub
+        ; mov QWORD [rsp+RETURN_PC], rax
+        ; mov DWORD [rsp+BUDGET], edx
+        ; mov rax, r10 ; shr rax, BYTE 48 ; test eax, eax ; jnz >miss
+        ; mov rax, QWORD [r10]
+        ; cmp BYTE [rax+16], closure_kind ; jne >miss
+        ; mov rax, QWORD [r10+32]
+        ; mov r9, rax ; shr r9, BYTE 4 ; and r9d, mask ; shl r9, BYTE 6
+        ; mov rdx, QWORD [rsp+VM]
+        ; add r9, QWORD [rdx+chain::table_offset()]
+        ; cmp QWORD [r9+entry!(function)], rax ; jne >miss
+        ; movzx eax, WORD [r9+entry!(flags)]
+        ; test al, BYTE CHAIN_INLINABLE as i8 ; jz >settled
+        ; test DWORD [rsp+ARGC], SETTLED ; jz >miss
+        ; settled:
+        // A sloppy function needs an object receiver.
+        ; test al, BYTE CHAIN_STRICT as i8 ; jnz >receiver
+        ; mov rax, r11 ; shr rax, BYTE 48 ; test eax, eax ; jnz >not_pointer
+        ; mov rax, QWORD [r11]
+        ; cmp BYTE [rax+16], shape_kind ; jb >receiver
+        ; miss:
+        ; mov edx, DWORD [rsp+BUDGET]
+        ; xor eax, eax
+        ; ret
+        ; not_pointer:
+        ; mov rax, QWORD undefined ; cmp r11, rax ; je >global
+        ; mov rax, QWORD null ; cmp r11, rax ; jne <miss
+        ; global:
+        ; mov r11, QWORD [r9+entry!(global_object)]
+        ; receiver:
+        // Reserve the frame.
+        ; mov rdx, QWORD [rsp+RESULT]
+        ; mov eax, DWORD [rdx+chain::depth_offset()]
+        ; cmp eax, DWORD [rdx+chain::limit_offset()] ; jae <miss
+        ; movzx eax, WORD [rsp+ARGC]
+        ; movzx edx, WORD [r9+entry!(num_parameters)]
+        ; cmp eax, edx ; cmovb eax, edx
+        ; mov edx, DWORD [r9+entry!(num_registers)]
+        ; lea rax, [rax+rdx+9]
+        ; neg rax
+        ; mov rdx, QWORD [rsp+VM]
+        ; mov rdx, QWORD [rdx+chain::sp_offset()]
+        ; lea rdx, [rdx+rax*8]
+        ; mov rax, QWORD [rsp+VM]
+        ; cmp rdx, QWORD [rax+chain::stack_limit_offset()] ; jb <miss
+        // Nothing can fail from here on. RDX is the new stack pointer.
+        ; mov QWORD [rax+chain::sp_offset()], rdx
+        ; inc DWORD [r9+entry!(calls)]
+        ; mov rax, QWORD [rsp+RESULT]
+        ; inc DWORD [rax+chain::depth_offset()]
+        ; mov eax, DWORD [r9+entry!(num_registers)]
+        ; lea rax, [rdx+rax*8]
+        ; movq xmm0, QWORD [>undefined]
+        ; punpcklqdq xmm0, xmm0
+        // An odd count also writes the saved frame pointer, which comes next.
+        ; cmp rdx, rax ; jae >registers_done
+        ; registers:
+        ; movups [rdx], xmm0
+        ; add rdx, BYTE 16
+        ; cmp rdx, rax ; jb <registers
+        ; registers_done:
+        ; mov QWORD [rax], rcx
+        ; mov rdx, QWORD [rsp+RETURN_PC] ; mov QWORD [rax+8], rdx
+        ; movsxd rdx, DWORD [rsp+DEST] ; add rdx, rcx ; mov QWORD [rax+16], rdx
+        ; mov rdx, QWORD [r10+40] ; mov QWORD [rax+24], rdx
+        ; mov rdx, QWORD [r9+entry!(constant_table)] ; mov QWORD [rax+32], rdx
+        ; mov rdx, QWORD [r9+entry!(caches)] ; mov QWORD [rax+40], rdx
+        ; mov QWORD [rax+48], r10
+        ; movzx edx, WORD [rsp+ARGC] ; mov QWORD [rax+56], rdx
+        ; mov QWORD [rax+64], r11
+        ; lea r10, [rax+72]
+        ; test edx, edx ; jz >arguments_done
+        ; arguments:
+        ; mov r11, QWORD [r8] ; mov QWORD [r10], r11
+        ; sub r8, BYTE 8 ; add r10, BYTE 8
+        ; dec edx ; jnz <arguments
+        ; arguments_done:
+        ; movzx r11d, WORD [rsp+ARGC]
+        ; movzx edx, WORD [r9+entry!(num_parameters)]
+        ; sub edx, r11d ; jle >missing_done
+        ; missing:
+        ; movq QWORD [r10], xmm0
+        ; add r10, BYTE 8
+        ; dec edx ; jnz <missing
+        ; missing_done:
+        // Enter it.
+        ; mov r8, QWORD [rsp+VM]
+        ; mov QWORD [r8+chain::fp_offset()], rax
+        ; mov rcx, rax
+        ; mov rdx, QWORD [r9+entry!(bytecode)]
+        ; mov QWORD [r8+chain::published_pc_offset()], rdx
+        ; mov r10, QWORD [rsp+RESULT]
+        ; mov edx, DWORD [r9+entry!(code_id)]
+        ; mov QWORD [r10+chain::code_id_offset()], rdx
+        ; mov edx, DWORD [rsp+BUDGET]
+        ; mov rax, QWORD [r9+entry!(target)]
+        ; mov r9, r10
+        ; jmp rax
+        ; .align 8
+        ; undefined:
+        ; .i64 undefined);
+}
+
+/// Entry of a body for chained calls. R8 is the VM and R9 the helper result, as
+/// in an ordinary entry.
+pub(super) fn emit_entry(ops: &mut Assembler, body: DynamicLabel) -> usize {
+    dynasm!(ops ; .arch x64 ; .align 16);
+    let offset = ops.offset().0;
+    dynasm!(ops
+        ; sub rsp, BYTE 72
+        ; mov QWORD [rsp+32], r8
+        ; mov QWORD [rsp+56], r9
+        ; jmp =>body);
+    offset
+}
+
+/// Return to a chained caller. Falls through if the segment started in this
+/// function, whose caller the VM has to resume.
+pub(super) fn emit_return(ops: &mut Assembler, value: i32) {
+    dynasm!(ops
+        ; .arch x64
+        ; mov r9, QWORD [rsp+56]
+        ; cmp DWORD [r9+chain::depth_offset()], BYTE 0 ; je >unchained
+        ; dec DWORD [r9+chain::depth_offset()]
+        ; mov rax, QWORD [rcx+value]
+        ; mov r8, QWORD [rcx+16] ; mov QWORD [r8], rax
+        ; mov r8, QWORD [rsp+32]
+        ; mov rax, QWORD [rcx+8] ; mov QWORD [r8+chain::published_pc_offset()], rax
+        ; mov rcx, QWORD [rcx] ; mov QWORD [r8+chain::fp_offset()], rcx
+        ; mov eax, 1
+        ; add rsp, BYTE 72
+        ; ret
+        ; unchained:);
+}
+
+/// Drop the native frames of all chained calls before leaving the segment.
+pub(super) fn emit_unwind(ops: &mut Assembler) {
+    dynasm!(ops
+        ; .arch x64
+        ; mov r8, QWORD [rsp+56]
+        ; imul r8d, DWORD [r8+chain::depth_offset()], LEVEL
+        ; add rsp, r8);
+}

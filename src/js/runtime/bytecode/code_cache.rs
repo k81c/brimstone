@@ -198,6 +198,9 @@ pub(super) struct CodeCache {
     entries: FxHashMap<Key, Rc<CachedBody>>,
     /// Code ID to key, so that patching a guard does not scan every body.
     by_id: FxHashMap<u64, Key>,
+    /// Removed bodies that a chained call may still be running. The active
+    /// segment only pins the body it started in.
+    retired: Vec<Rc<CachedBody>>,
     /// Eviction order. Entries whose code ID is no longer resident are stale.
     clock_queue: VecDeque<(Key, u64)>,
     last_entries: [Option<LastEntry>; 4],
@@ -252,6 +255,7 @@ impl CodeCache {
         Self {
             entries: FxHashMap::default(),
             by_id: FxHashMap::default(),
+            retired: Vec::new(),
             clock_queue: VecDeque::new(),
             last_entries: [None, None, None, None],
             link_hints: None,
@@ -270,6 +274,12 @@ impl CodeCache {
 
     fn body_by_id(&self, id: u64) -> Option<&CachedBody> {
         self.entries.get(self.by_id.get(&id)?).map(|body| &**body)
+    }
+
+    pub fn settle_chain_site(&self, id: u64, pc: usize) {
+        if let Some(body) = self.body_by_id(id) {
+            body.code.settle_chain_site(pc);
+        }
     }
 
     pub fn patch_guard(&self, id: u64, pc: usize, shape: usize, disp: i32) {
@@ -321,7 +331,9 @@ impl CodeCache {
                 *last = None;
             }
         }
-        Some(removed.code.id)
+        let id = removed.code.id;
+        self.retired.push(removed);
+        Some(id)
     }
 
     /// Evict one body in clock order. A body used repeatedly since its last turn
@@ -678,9 +690,23 @@ impl CodeCache {
         }
     }
 
-    pub fn clear(&mut self, stats: &mut JitStats) {
+    /// No native code is running, so nothing can return into a removed body.
+    pub fn drop_retired(&mut self) {
+        self.retired.clear();
+    }
+
+    pub fn chain_target(&self, key: Key) -> Option<(u64, *const u8)> {
+        let code = &self.entries.get(&key)?.code;
+        Some((code.id, code.chain_target()?))
+    }
+
+    pub fn clear(&mut self, stats: &mut JitStats, active: bool) {
         if !self.entries.is_empty() {
             stats.cache_invalidations += 1;
+        }
+        if active {
+            self.retired
+                .extend(self.entries.drain().map(|(_, body)| body));
         }
         self.entries.clear();
         self.by_id.clear();

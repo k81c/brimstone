@@ -1,0 +1,251 @@
+//! Calls between compiled functions that never leave native code.
+//!
+//! The generated stub (see `jit/x64/chain.rs`) looks the callee up in a table
+//! indexed by its function, pushes an ordinary VM frame and jumps to the
+//! callee's body. The frame is complete before the callee runs, so the
+//! collector, exceptions, stack traces and a later exit to the interpreter see
+//! the same stack as after an interpreted call.
+
+use super::*;
+
+pub(in crate::runtime::bytecode) const CHAIN_SLOTS: usize = 4096;
+
+/// Nested chained calls in all native segments of the VM together. Each takes 80
+/// bytes of native stack.
+const MAX_CHAIN_DEPTH: u32 = 1024;
+
+/// A chained callee that leaves native code this often, and in more than one of
+/// `CALLS_PER_EXIT` calls, is no longer entered: each exit abandons every caller
+/// in the chain.
+const MIN_CHAIN_EXITS: u32 = 64;
+const CALLS_PER_EXIT: u32 = 16;
+
+/// The receiver is passed on without conversion.
+pub(in crate::runtime::bytecode) const CHAIN_STRICT: u16 = 1;
+/// The callee is small enough to inline. A site that has not settled whether to
+/// do so must miss, because only the call helper records inline plans.
+pub(in crate::runtime::bytecode) const CHAIN_INLINABLE: u16 = 2;
+
+/// What the generated stub needs to know to call a compiled function. All
+/// addresses are raw, so the table is cleared along with the code cache before
+/// every collection.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(in crate::runtime::bytecode) struct ChainEntry {
+    pub(in crate::runtime::bytecode) function: usize,
+    pub(in crate::runtime::bytecode) target: usize,
+    pub(in crate::runtime::bytecode) bytecode: usize,
+    pub(in crate::runtime::bytecode) constant_table: usize,
+    pub(in crate::runtime::bytecode) caches: usize,
+    /// Receiver of a sloppy function that is called with a nullish one.
+    pub(in crate::runtime::bytecode) global_object: u64,
+    pub(in crate::runtime::bytecode) code_id: u32,
+    pub(in crate::runtime::bytecode) num_registers: u32,
+    pub(in crate::runtime::bytecode) num_parameters: u16,
+    pub(in crate::runtime::bytecode) flags: u16,
+    pub(in crate::runtime::bytecode) calls: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<ChainEntry>() == 64);
+
+pub(in crate::runtime::bytecode) struct ChainState {
+    /// Empty unless the JIT is enabled.
+    table: Box<[ChainEntry]>,
+    /// Lowest address of a VM stack slot that a call may use.
+    stack_limit: usize,
+    /// Calls of functions that are no longer in the table.
+    past_calls: u64,
+    /// Exits per function while it was running as a chained callee. None if the
+    /// function must not be entered again.
+    exits: rustc_hash::FxHashMap<usize, Option<u32>>,
+    /// Distance from a function to its inline bytecode, once one is published.
+    bytecode_offset: usize,
+    /// The innermost native segment, or null. It lives in a frame of `try_jit`.
+    segment: *const JitHelperResult,
+}
+
+macro_rules! offsets {
+    ($($name:ident: $first:ident $(. $rest:ident)*;)*) => {
+        $(pub(in crate::runtime::bytecode) fn $name() -> i32 {
+            std::mem::offset_of!(VM, $first $(. $rest)*) as i32
+        })*
+    };
+}
+offsets! {
+    fp_offset: fp;
+    sp_offset: sp;
+    published_pc_offset: published_pc;
+    table_offset: jit.chain.table;
+    stack_limit_offset: jit.chain.stack_limit;
+}
+
+pub(in crate::runtime::bytecode) fn depth_offset() -> i32 {
+    std::mem::offset_of!(JitHelperResult, chain_depth) as i32
+}
+
+pub(in crate::runtime::bytecode) fn limit_offset() -> i32 {
+    std::mem::offset_of!(JitHelperResult, chain_limit) as i32
+}
+
+pub(in crate::runtime::bytecode) fn code_id_offset() -> i32 {
+    std::mem::offset_of!(JitHelperResult, code_id) as i32
+}
+
+impl ChainState {
+    pub(in crate::runtime::bytecode) fn new(enabled: bool) -> Self {
+        Self {
+            table: vec![ChainEntry::default(); if enabled { CHAIN_SLOTS } else { 0 }]
+                .into_boxed_slice(),
+            stack_limit: 0,
+            past_calls: 0,
+            exits: Default::default(),
+            bytecode_offset: 0,
+            segment: std::ptr::null(),
+        }
+    }
+
+    fn slot(function: usize) -> usize {
+        (function >> 4) & (CHAIN_SLOTS - 1)
+    }
+
+    pub(in crate::runtime::bytecode) fn clear(&mut self) {
+        self.past_calls = self.calls();
+        self.table.fill(ChainEntry::default());
+        self.exits.clear();
+    }
+
+    /// Forget the function whose bytecode is at `base`, because its code is no
+    /// longer resident. A chained activation may still run that code.
+    pub(in crate::runtime::bytecode) fn forget(&mut self, base: usize) {
+        let function = base - self.bytecode_offset;
+        if let Some(entry) = self.table.get_mut(Self::slot(function))
+            && entry.function == function
+        {
+            self.past_calls += u64::from(entry.calls);
+            *entry = ChainEntry::default();
+        }
+    }
+
+    /// Calls made without leaving native code.
+    pub(in crate::runtime::bytecode) fn calls(&self) -> u64 {
+        let current: u64 = self.table.iter().map(|entry| u64::from(entry.calls)).sum();
+        self.past_calls + current
+    }
+
+    /// Start a segment inside the current one, and return the latter for
+    /// `leave_segment`. The new one gets the native stack that is left.
+    pub(super) fn enter_segment(
+        &mut self,
+        segment: &mut JitHelperResult,
+    ) -> *const JitHelperResult {
+        segment.chain_limit = if self.segment.is_null() {
+            MAX_CHAIN_DEPTH
+        } else {
+            // Generated code changes the depth.
+            unsafe {
+                (&raw const (*self.segment).chain_limit).read_volatile()
+                    - (&raw const (*self.segment).chain_depth).read_volatile()
+            }
+        };
+        std::mem::replace(&mut self.segment, segment)
+    }
+
+    pub(super) fn leave_segment(&mut self, outer: *const JitHelperResult) {
+        self.segment = outer;
+    }
+
+    /// Whether native code may be running or waiting for a helper to return.
+    pub(in crate::runtime::bytecode) fn is_active(&self) -> bool {
+        !self.segment.is_null()
+    }
+}
+
+impl VM {
+    /// Make a resident function callable from native code.
+    pub(super) fn publish_chain_target(&mut self, closure: HeapPtr<ClosureObject>) {
+        let function = closure.function_ptr();
+        let address = function.as_ptr().addr();
+        let slot = ChainState::slot(address);
+        if self.jit.chain.table.is_empty() || self.jit.chain.table[slot].function == address {
+            return;
+        }
+        let bytecode = function.bytecode().as_ptr().addr();
+        let Some((code_id, target)) = self.jit.code.chain_target(bytecode) else {
+            return;
+        };
+        // These need more than a new frame.
+        if function.is_generator()
+            || function.is_async()
+            || function.is_class_constructor()
+            || self
+                .jit
+                .chain
+                .exits
+                .get(&address)
+                .is_some_and(|exits| exits.is_none())
+        {
+            return;
+        }
+        let (Ok(code_id), Ok(num_parameters)) =
+            (u32::try_from(code_id), u16::try_from(function.num_parameters()))
+        else {
+            return;
+        };
+        let mut flags = 0;
+        if function.is_strict() {
+            flags |= CHAIN_STRICT;
+        }
+        // The arity does not decide whether a plan exists, so ask for the declared one.
+        let argc = usize::from(num_parameters);
+        if [false, true].into_iter().any(|with_receiver| {
+            super::super::super::jit::analyze_inline(closure, argc, with_receiver).is_some()
+        }) {
+            flags |= CHAIN_INLINABLE;
+        }
+        self.jit.chain.bytecode_offset = bytecode - address;
+        self.jit.chain.stack_limit =
+            unsafe { self.stack_ptr_start().add(self.stack_reserve_slots()) }.addr();
+        self.jit.chain.past_calls += u64::from(self.jit.chain.table[slot].calls);
+        self.jit.chain.table[slot] = ChainEntry {
+            function: address,
+            target: target.addr(),
+            bytecode,
+            constant_table: function
+                .constant_table_ptr()
+                .map_or(0, |table| table.as_ptr().addr()),
+            caches: function
+                .caches_ptr()
+                .map_or(0, |caches| caches.as_ptr().addr()),
+            global_object: function
+                .realm_ptr()
+                .global_object_ptr()
+                .as_value()
+                .as_raw_bits(),
+            code_id,
+            num_registers: function.num_registers(),
+            num_parameters,
+            flags,
+            calls: 0,
+        };
+    }
+
+    /// The segment ended inside a chained callee for a reason that will probably
+    /// recur, such as a failed type guard.
+    pub(super) fn record_chain_exit(&mut self) {
+        let function = self.stack_frame().closure().function_ptr();
+        let address = function.as_ptr().addr();
+        let entry = self.jit.chain.table[ChainState::slot(address)];
+        let calls = if entry.function == address {
+            entry.calls
+        } else {
+            0
+        };
+        let exits = self.jit.chain.exits.entry(address).or_insert(Some(0));
+        let Some(count) = exits else { return };
+        *count += 1;
+        if *count >= MIN_CHAIN_EXITS && *count > calls / CALLS_PER_EXIT {
+            *exits = None;
+            self.jit.chain.forget(function.bytecode().as_ptr().addr());
+        }
+    }
+}

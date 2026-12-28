@@ -7773,6 +7773,56 @@ fn raw_value_across_allocation_regression() {
 }
 
 #[test]
+fn compiled_functions_call_each_other_in_native_code() {
+    // The script nests natives up to the dispatch limit, which takes more than
+    // the default stack of a test thread in debug builds, even interpreted.
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            check_chained_calls(false);
+            check_chained_calls(true);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn check_chained_calls(direct_gc_stress: bool) {
+    let options = OptionsBuilder::new()
+        .jit(true)
+        .jit_direct_gc_stress(direct_gc_stress);
+    with_test_context(options, |mut cx| {
+        eval_checked(cx, include_str!("../../jit-bench/micro/chain_correct.js"));
+        let stats = cx.vm().jit_stats();
+        // Stress collects at every budget exit, so less code stays warm.
+        let expected = if direct_gc_stress { 1_000 } else { 100_000 };
+        assert!(stats.chain_calls > expected, "{stats:?}");
+        // Collections discarded code that chained calls were running.
+        assert!(stats.cache_invalidations > 0, "{stats:?}");
+    });
+}
+
+#[test]
+fn call_sites_with_changing_targets_stay_in_native_code() {
+    with_test_context(OptionsBuilder::new().jit(true), |mut cx| {
+        eval_checked(
+            cx,
+            r#"
+            const targets = [];
+            for (let i = 0; i < 12; i++) targets.push(new Function('x', `return (x * 3 + ${i}) | 0;`));
+            let s = 0;
+            for (let i = 0; i < 30000; i++) s = targets[i % 12](s);
+            let expected = 0;
+            for (let i = 0; i < 30000; i++) expected = (expected * 3 + i % 12) | 0;
+            if (s !== expected) throw Error(s + ' !== ' + expected);
+        "#,
+        );
+        let stats = cx.vm().jit_stats();
+        assert!(stats.chain_calls > 25_000, "{stats:?}");
+    });
+}
+
+#[test]
 fn plan_maturation_recompiles_only_the_caller() {
     // Warm many bodies, then let one long loop mature a plan. The loop must pick
     // up the plan and stay correct, and the other bodies must stay compiled.

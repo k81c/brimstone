@@ -1535,3 +1535,24 @@ typescript.js transpile x6: 2280 -> 1711 ms (interpreter 1234), evictions
 is about 0.1-0.2ms longer.
 Tests: core 38/38, integration 161/161 in debug and release. test262 with the
 JIT on and a function threshold of 1 has the same failures as before.
+
+## Calls between compiled functions (2026-12-28)
+See APP_GAP.md section 7 for the design and results. No line outside the JIT
+files changed. BRIMSTONE_JIT_CHAIN=0 turns it off; it is also off with
+--jit-stats, read tiers, direct links and the persistent cache.
+- jit_bridge/chain.rs owns a table with one entry per compiled function, and
+  jit/x64/chain.rs emits the call, the frame push and the return.
+- Removed bodies are kept until no native code runs (CodeCache::retired),
+  because the segment only pins the body it started in.
+- A call site that waits for an inline plan misses until the plan is ruled out;
+  settle_chain_site then patches the site.
+- record_inline_site analysed the callee again on every call at a site with
+  changing targets (manyTargets 325ms, interpreter 29ms). It gives up after 16
+  changes.
+- Found while testing: the depth limit was per segment, so natives such as
+  Function.prototype.call multiplied it and overflowed a 1000KB native stack.
+  All segments share one limit now.
+Tests: core 38/38, integration 163/163 in debug and release; chain_correct.js
+and all other *_correct micros under GC stress, tiny caches, threshold 1 and a
+2MB heap. test262 with the JIT on (thresholds 1 and 64) fails the same tests as
+before.

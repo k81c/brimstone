@@ -438,6 +438,8 @@ pub(super) fn publish_with_frame(
         accepts_links: false,
         relocations: Vec::new(),
         seeds: Vec::new(),
+        chain_entry: None,
+        chain_sites: Vec::new(),
         patch_sites: Vec::new(),
     })
 }

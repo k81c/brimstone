@@ -51,9 +51,10 @@ impl Dispatch {
     pub(super) fn new(vm: &VM) -> Self {
         let allow_calls = vm.cx().options.jit
             && vm.cx().options.jit_read_tier.is_none()
-            && vm.jit.effectful_depth == 0
-            && vm.jit.named_store_helper_depth == 0
-            && vm.jit.method_call_depth == 0;
+            && (vm.jit.chain_enabled
+                || (vm.jit.effectful_depth == 0
+                    && vm.jit.named_store_helper_depth == 0
+                    && vm.jit.method_call_depth == 0));
         Self {
             candidate: None,
             allow_calls,

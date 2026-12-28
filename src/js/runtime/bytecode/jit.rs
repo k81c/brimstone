@@ -10,6 +10,8 @@ pub struct JitStats {
     pub function_entries: u64,
     pub function_compilations: u64,
     pub rejected_functions: u64,
+    /// Calls from one compiled function to another without leaving native code.
+    pub chain_calls: u64,
     /// OSR activations using a body first compiled for a different entry.
     pub shared_osr_entries: u64,
     pub guard_exits: u64,
@@ -704,6 +706,11 @@ mod x64 {
         /// JIT inline cache can be seeded from the interpreter's
         /// cache at compile time (IC-seeded versioning).
         pub seeds: Vec<(usize, usize, bool)>,
+        /// Offset of the entry for calls from other compiled functions.
+        chain_entry: Option<usize>,
+        /// Call sites (pc, offset of the packed argument count) that miss while
+        /// the callee may still be inlined.
+        chain_sites: Vec<(usize, usize)>,
         /// In-place repatchable guard sites (pc, shape imm64
         /// offset, value disp32 offset) for GetNamedProperty
         /// own-inline reads. The dual-mapped arena's RW alias
@@ -723,6 +730,21 @@ mod x64 {
 
         pub fn patch_guard(&self, pc: usize, shape: usize, disp: i32) {
             self.patch_guard_key(pc, shape, disp);
+        }
+
+        /// The call at `pc` will not be inlined: let it enter compiled functions.
+        pub fn settle_chain_site(&self, pc: usize) {
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            if let CodeBuffer::Arena { chunk, offset, .. } = &self.buffer
+                && let Ok(index) = self.chain_sites.binary_search_by_key(&pc, |site| site.0)
+            {
+                let packed = offset + self.chain_sites[index].1;
+                unsafe {
+                    let packed = chunk.rw.add(packed).cast::<i32>();
+                    packed.write_unaligned(packed.read_unaligned() | chain::SETTLED);
+                }
+            }
+            let _ = pc;
         }
 
         /// Patch every guard site recorded under `key` (arg-prop
@@ -815,6 +837,10 @@ mod x64 {
                 .binary_search_by_key(&pc, |&(pc, _)| pc)
                 .ok()?;
             self.target_at_offset(self.direct_continuations[index].1)
+        }
+
+        pub fn chain_target(&self) -> Option<*const u8> {
+            self.target_at_offset(self.chain_entry?)
         }
 
         pub fn target_at_offset(&self, offset: usize) -> Option<*const u8> {
@@ -1746,6 +1772,7 @@ mod x64 {
     // calls and described by the registered unwind record. Leaf tiers do not
     // adjust RSP. Emitter branches must preserve this contract across exits.
 
+    mod chain;
     mod persistent_cache;
     mod regexp;
     pub use regexp::{BAIL, MATCH, RegExpCode, RegExpContext, RegExpEntry, compile_regexp};
@@ -5745,6 +5772,9 @@ mod x64 {
         link_short_functions: bool,
         inline_plans: &[(usize, std::rc::Rc<InlinePlan>)],
         fusion_plans: &[(usize, std::rc::Rc<FusionPlan>)],
+        // Whether the call site at a PC has decided for or against inlining.
+        // None disables calls between compiled functions.
+        chain_settled: Option<&dyn Fn(usize) -> bool>,
     ) -> Option<Code> {
         // Environment switches are read once; checking them per
         // compile would tax the startup path they measure.
@@ -5901,8 +5931,17 @@ mod x64 {
                 Prefix::Linkable => (direct_link && link_short_functions) || recursive_shape,
                 Prefix::Reject => false,
             };
+        // A cached body must not contain addresses of this process.
+        let chain_settled = chain_settled
+            .filter(|_| tier.is_none() && !collect_stats && !direct_link)
+            .filter(|_| !persistent_cache::enabled());
+        // Too short to enter from the VM can still be worth calling.
+        let chain_entry = chain_settled.is_some()
+            && instructions
+                .first()
+                .is_some_and(|(_, pc, route)| *pc == 0 && *route != Route::Vm);
         let eligible = if is_function {
-            entry == 0 && function_entry
+            entry == 0 && (function_entry || chain_entry)
         } else {
             osr_entries.binary_search(&entry).is_ok()
         };
@@ -5923,7 +5962,7 @@ mod x64 {
         // no relocation depends on the eventual mapped address. This permits
         // resolving into a Vec at base zero before allocating executable memory.
         let has_helper = instructions.iter().any(|(_, _, route)| route.uses_helper());
-        let nonleaf = direct_gc || has_helper || collect_stats || direct_link;
+        let nonleaf = direct_gc || has_helper || collect_stats || direct_link || chain_entry;
         // No key construction or executable metadata lookup on the default path.
         // Inline and fusion plans embed process-local addresses.
         let cache_key = if inline_plans.is_empty()
@@ -6047,6 +6086,8 @@ mod x64 {
             }};
         }
         let direct_link_stub = ops.new_dynamic_label();
+        let mut chain_stub: Option<dynasmrt::DynamicLabel> = None;
+        let mut chain_sites = Vec::new();
         let labels: HashMap<usize, _> = instructions
             .iter()
             .map(|(_, p, _)| (*p, ops.new_dynamic_label()))
@@ -6054,6 +6095,8 @@ mod x64 {
         let can_resume_at = |instr: &dyn Instruction, pc: usize, route: Route| {
             route.falls_through()
                 || route == Route::Suspend
+                // The return may go to a caller in native code.
+                || (route == Route::Return && chain_entry)
                 || (route == Route::Jump
                     && get_jump_offset(function, instr)
                         .and_then(|delta| pc.checked_add_signed(delta))
@@ -7768,6 +7811,9 @@ mod x64 {
                         Route::Suspend => JitExitKind::Suspend,
                         _ => unreachable!(),
                     };
+                    if route == Route::Return && chain_entry {
+                        chain::emit_return(&mut ops, reg(0)?);
+                    }
                     let result = ((kind as u64) << 32 | pc as u64) as i64;
                     dynasm!(ops ; mov rax, QWORD result);
                     if direct_link && route == Route::Return {
@@ -8411,6 +8457,36 @@ mod x64 {
                         Route::GeneralCall => jit_bridge::jit_call_bytecode as *const () as i64,
                         _ => jit_bridge::jit_effectful_bytecode as *const () as i64,
                     };
+                    if let Some(settled) = chain_settled
+                        && successor.is_some()
+                        && let OpCode::Call | OpCode::CallWithReceiver = instr.opcode()
+                    {
+                        // Operands: dest, function, receiver if any, argv, argc.
+                        let with_receiver = instr.opcode() == OpCode::CallWithReceiver;
+                        let argv = 2 + usize::from(with_receiver);
+                        let argc = instr.get_raw_operand_unsigned(argv + 1);
+                        if argc <= 255 {
+                            let site = chain::Site {
+                                dest: reg(0)?,
+                                function: reg(1)?,
+                                receiver: if with_receiver { Some(reg(2)?) } else { None },
+                                argv: reg(argv)?,
+                                argc: argc as i32,
+                                settled: settled(pc),
+                                return_pc: bytes.as_ptr().addr() + successor_pc,
+                                successor: labels[&successor_pc],
+                            };
+                            let stub = *chain_stub.get_or_insert_with(|| ops.new_dynamic_label());
+                            let packed = chain::emit_call(
+                                &mut ops,
+                                stub,
+                                &site,
+                                id,
+                                function.num_registers(),
+                            );
+                            chain_sites.push((pc, packed));
+                        }
+                    }
                     dynasm!(ops ; mov QWORD [rsp+40], rcx ; mov DWORD [rsp+48], edx);
                     if can_resume {
                         dynasm!(ops ; mov r9d, JitNamedStoreResume::Eligible as i32
@@ -10212,7 +10288,7 @@ mod x64 {
                         call_helper!(helper);
                         dynasm!(ops
                             ; mov rax, QWORD ((2u64 << 32) | pc as u64) as i64
-                            ; add rsp, BYTE 72 ; ret);
+                            ; xor edx, edx ; jmp >exit);
                     } else {
                         // The head check charged EDX below zero. Refund
                         // a strip-mined run so the packed remaining
@@ -10488,6 +10564,9 @@ mod x64 {
         // The one shared exit sequence: pack the remaining budget above
         // the kind/offset in RAX and return to the bridge.
         dynasm!(ops ; exit: ; shl rdx, BYTE 40 ; or rax, rdx);
+        if chain_entry || chain_stub.is_some() {
+            chain::emit_unwind(&mut ops);
+        }
         if nonleaf {
             dynasm!(ops ; add rsp, BYTE 72);
         }
@@ -10509,6 +10588,10 @@ mod x64 {
                 ; mov r9, QWORD [rsp+56] ; jmp QWORD [r9+target]
                 ; direct_link_exit: ; mov rax, QWORD [rsp+64] ; add rsp, BYTE 72 ; ret);
         }
+        if let Some(stub) = chain_stub {
+            chain::emit_stub(&mut ops, stub);
+        }
+        let chain_entry = chain_entry.then(|| chain::emit_entry(&mut ops, labels[&0]));
         let mut code = ops.finalize().ok()?;
         if !pool.is_empty() {
             while !code.len().is_multiple_of(8) {
@@ -10578,6 +10661,8 @@ mod x64 {
                 code.relocations = relocations;
                 code.seeds = seeds;
                 code.patch_sites = patch_sites;
+                code.chain_entry = chain_entry;
+                code.chain_sites = chain_sites;
                 code
             });
         if result.is_some()
@@ -10624,14 +10709,15 @@ mod x64 {
             assert!(cache.contains_key(&hot));
             assert!(cache.contains_key(&newest_cold));
             assert!(!cache.contains_key(&oldest_cold));
+            cache.drop_retired();
             assert_eq!(std::rc::Rc::strong_count(&active), 1);
             assert_eq!(active.id, 2);
             assert_eq!(stats.cache_peak_entries, 3);
             assert_eq!(stats.cache_peak_code_bytes, 3);
             assert_eq!(stats.cache_evictions, 1);
             assert_eq!(stats.cache_invalidations, 0);
-            cache.clear(&mut stats);
-            cache.clear(&mut stats);
+            cache.clear(&mut stats, false);
+            cache.clear(&mut stats, false);
             assert!(!cache.contains_key(&hot));
             assert_eq!(stats.cache_invalidations, 1);
         }
@@ -10815,10 +10901,11 @@ mod x64 {
             assert_eq!(cache.insert(0x4000, return_code(2, pc), &mut stats), [base]);
             assert!(cache.enter_return(base, pc).is_none());
             assert!(cache.link_return(base, pc).is_none());
+            cache.drop_retired();
             assert_eq!(std::rc::Rc::strong_count(&code), 1);
             assert_eq!(code.id, 1);
             assert!(cache.link_return(0x4000, pc).is_some());
-            cache.clear(&mut stats);
+            cache.clear(&mut stats, false);
             assert!(cache.link_return(0x4000, pc).is_none());
             assert!(!cache.may_resume_at(0x4000 + pc));
             assert!(cache.enter_return(0x4000, pc).is_none());

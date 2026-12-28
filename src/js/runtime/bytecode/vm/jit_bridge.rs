@@ -6,6 +6,8 @@ use super::*;
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 mod builtin_op;
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) mod chain;
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 mod direct_link;
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 mod map_set;
@@ -2090,6 +2092,9 @@ pub(in crate::runtime::bytecode) struct JitHelperResult {
     error: Option<EvalError>,
     pub(in crate::runtime::bytecode) helper_remaining: u32,
     accounted: u32,
+    /// Calls between compiled functions that have not returned.
+    chain_depth: u32,
+    chain_limit: u32,
     segment: NativeSegment,
 }
 
@@ -2122,6 +2127,8 @@ impl NativeSegment {
             error: None,
             helper_remaining: 0,
             accounted: 0,
+            chain_depth: 0,
+            chain_limit: 0,
             segment: self,
         }
     }
@@ -2346,7 +2353,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_effectful_bytecode
     };
     let vm_ref = unsafe { &mut *vm };
     let _scope = JitHelperHandleScope::new(vm_ref.cx(), result);
-    if vm_ref.jit.effectful_depth != 0
+    if (vm_ref.jit.effectful_depth != 0 && !vm_ref.jit.chain_enabled)
         || vm_ref.nested_dispatch_depth + 1 >= vm_ref.cx().options.stack.max_dispatch_depth as usize
     {
         return JitExitKind::PreflightMiss as u32;
@@ -3240,7 +3247,7 @@ fn record_inline_site(
     args_rev: &[Value],
     via: PlanVia,
 ) {
-    use super::jit_state::{PLAN_RECOMPILE_LIMIT, PLAN_SITE_LIMIT};
+    use super::jit_state::{PLAN_RECOMPILE_LIMIT, PLAN_SITE_LIMIT, PLAN_TARGET_CHANGES};
     let base = vm
         .stack_frame()
         .closure()
@@ -3301,7 +3308,8 @@ fn record_inline_site(
                         }
                     }
                     Some(site) => {
-                        if !site.mature {
+                        if !site.mature && site.target_changes < PLAN_TARGET_CHANGES {
+                            site.target_changes += 1;
                             site.method = method;
                             site.callback = callback_addr;
                             site.count = 1;
@@ -3319,6 +3327,7 @@ fn record_inline_site(
                                     count: 1,
                                     plan,
                                     mature: false,
+                                    target_changes: 0,
                                 },
                             );
                         }
@@ -3372,9 +3381,15 @@ fn record_inline_site(
             }
         }
         Some(site) => {
-            if site.mature {
+            if site.mature || site.target_changes >= PLAN_TARGET_CHANGES {
                 // Polymorphic site: keep the existing plan; its
                 // identity guard misses to this helper.
+                return;
+            }
+            site.target_changes += 1;
+            if site.target_changes == PLAN_TARGET_CHANGES {
+                site.plan = None;
+                vm.jit.code.settle_chain_site(code_id, offset as usize);
                 return;
             }
             site.closure = closure_addr;
@@ -3384,6 +3399,7 @@ fn record_inline_site(
         }
         None => {
             if vm.jit.inline_sites.len() >= PLAN_SITE_LIMIT {
+                vm.jit.code.settle_chain_site(code_id, offset as usize);
                 return;
             }
             let plan = analyze();
@@ -3395,6 +3411,7 @@ fn record_inline_site(
                     plan,
                     mature: false,
                     guard_misses: 0,
+                    target_changes: 0,
                 },
             );
         }
@@ -3406,6 +3423,7 @@ fn record_inline_site(
         .is_some_and(|site| site.plan.is_none())
     {
         vm.jit.last_planless_inline_site = Some((base, offset as usize, closure_addr));
+        vm.jit.code.settle_chain_site(code_id, offset as usize);
     }
     if just_matured {
         vm.jit.evict_caller_for_plan(base);
@@ -5391,7 +5409,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_call_bytecode(
     };
     let vm_ref = unsafe { &mut *vm };
     let _scope = JitHelperHandleScope::new(vm_ref.cx(), result);
-    if vm_ref.jit.effectful_depth != 0
+    if (vm_ref.jit.effectful_depth != 0 && !vm_ref.jit.chain_enabled)
         || vm_ref.nested_dispatch_depth + 1 >= vm_ref.cx().options.stack.max_dispatch_depth as usize
     {
         return JitExitKind::PreflightMiss as u32;
@@ -5435,6 +5453,9 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_call_bytecode(
             {
                 jit_profile_call_frame(vm, resume, result.code_epoch);
             }
+            // Another function may have taken the callee's slot.
+            let callee = vm.stack_frame().closure();
+            vm.publish_chain_target(callee);
             vm.publish_pc(after_pc);
             result.instruction_offset = Some(offset);
             result.instruction_opcode = Some(decoded.opcode);
@@ -6004,7 +6025,16 @@ impl VM {
 impl VM {
     /// Counters for the experimental JIT, including actual native entries.
     pub fn jit_stats(&self) -> super::super::jit::JitStats {
-        self.jit.stats
+        #[cfg_attr(
+            not(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64")),
+            allow(unused_mut)
+        )]
+        let mut stats = self.jit.stats;
+        #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+        {
+            stats.chain_calls = self.jit.chain.calls();
+        }
+        stats
     }
 
     pub fn jit_backoff_stats(&self) -> super::super::jit::JitBackoffStats {
@@ -6440,6 +6470,9 @@ impl VM {
                                 site.plan.clone().map(|plan| (*site_pc, plan))
                             })
                             .collect::<Vec<_>>(),
+                        self.jit
+                            .chain_enabled
+                            .then_some(&|pc| self.jit.plan_site_settled(base, pc)),
                     ) else {
                         // Retry once if a later compiled caller demonstrates a
                         // repeated opportunity for a short function entry.
@@ -6468,6 +6501,8 @@ impl VM {
                         seed_ic_from_caches(self, function, code.id, &code.seeds);
                     }
                     let evicted = self.jit.code.insert(base, code, &mut self.jit.stats);
+                    let closure = self.stack_frame().closure();
+                    self.publish_chain_target(closure);
                     if !evicted.is_empty() {
                         // A discarded entry must warm up again. An active caller
                         // retains its Rc and will check the epoch before resuming.
@@ -6475,6 +6510,7 @@ impl VM {
                             self.jit.hot.retain(|(base, _), _| *base != old);
                             self.jit.function_hot.remove(&old);
                             self.jit.admission_clear_base(old);
+                            self.jit.chain.forget(old);
                         }
                         self.jit.code_epoch = self.jit.code_epoch.wrapping_add(1);
                     }
@@ -6515,7 +6551,12 @@ impl VM {
         let first_entry_setup = first_entry_start.map(|start| start.elapsed());
         let first_entry_run = first_entry_start.map(|_| std::time::Instant::now());
         let vm = self as *mut VM;
+        let outer = self.jit.chain.enter_segment(&mut helper_result);
         let result = unsafe { run(fp, budget, vm, &raw mut helper_result) };
+        self.jit.chain.leave_segment(outer);
+        if !self.jit.chain.is_active() {
+            self.jit.code.drop_retired();
+        }
         if new_osr && helper_result.code_epoch == current_epoch(self) {
             let exit = super::super::jit::decode_jit_exit(result, helper_result.segment.budget);
             self.jit.observe_osr_start(
@@ -6792,6 +6833,14 @@ impl VM {
             }
         }
         record_activation(self, decoded.completed);
+        if helper_result.chain_depth > 0
+            && matches!(
+                decoded.kind,
+                JitExitKind::Guard | JitExitKind::Unsupported | JitExitKind::PropertyCacheMiss
+            )
+        {
+            self.record_chain_exit();
+        }
         if !is_entry && let Some(completed) = decoded.completed {
             self.jit.backoff_stats.return_native_instructions += u64::from(completed);
             self.jit.backoff_stats.return_short_exits += u64::from(completed <= 8);
