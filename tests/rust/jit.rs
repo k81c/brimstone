@@ -7803,6 +7803,18 @@ fn check_chained_calls(direct_gc_stress: bool) {
 }
 
 #[test]
+fn missed_fast_paths_finish_in_native_code() {
+    for direct_gc_stress in [false, true] {
+        with_test_context(
+            OptionsBuilder::new()
+                .jit(true)
+                .jit_direct_gc_stress(direct_gc_stress),
+            |cx| eval_checked(cx, include_str!("../../jit-bench/micro/exits_correct.js")),
+        );
+    }
+}
+
+#[test]
 fn call_sites_with_changing_targets_stay_in_native_code() {
     with_test_context(OptionsBuilder::new().jit(true), |mut cx| {
         eval_checked(

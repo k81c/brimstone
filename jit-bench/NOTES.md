@@ -1556,3 +1556,20 @@ Tests: core 38/38, integration 163/163 in debug and release; chain_correct.js
 and all other *_correct micros under GC stress, tiny caches, threshold 1 and a
 2MB heap. test262 with the JIT on (thresholds 1 and 64) fails the same tests as
 before.
+
+## Smaller generated code (2026-12-28)
+See APP_GAP.md section 8 for results and TRIALS.md for what did not work.
+- SharedCode (jit.rs) holds one process-wide copy of the chained call, the chained
+  return, the inline cache walk (get_named) and the code around effectful
+  helpers. It runs in the 72-byte frame of its caller; before a helper call it
+  moves its return address to [rsp+64], which direct links also use, so bodies
+  with direct links keep their own helper calls.
+- A GetNamedProperty site has a 40-byte descriptor in its cold code. The offset
+  from the return address to it is asserted at compile time.
+- known_reads embeds shapes from the interpreter's cache. It is off with the
+  persistent cache. The collector discards the code with the pointers in it.
+- fill_ic only patches a guard while its site has seen one shape.
+- Compare, StrictCompare and GetNamedProperty misses use ColdBlock::NumericMiss.
+  Statistics mode keeps the old guard exits, which the read tier tests rely on.
+Tests: core 38/38, integration 164/164 in debug and release; exits_correct.js is
+new. test262 with the JIT on (thresholds 1 and 64) fails the same tests as before.

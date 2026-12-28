@@ -1987,7 +1987,7 @@ unsafe extern "win64" fn jit_strict_compare(
 }
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-unsafe extern "win64" fn jit_null_compare<const STATS: bool>(
+unsafe extern "win64" fn jit_loose_compare<const STATS: bool>(
     vm: *mut VM,
     dest: i32,
     operands: u64,
@@ -1997,29 +1997,39 @@ unsafe extern "win64" fn jit_null_compare<const STATS: bool>(
     let fp = vm.fp() as *mut u8;
     let left = unsafe { *(fp.offset(operands as u32 as i32 as isize) as *const Value) };
     let right = unsafe { *(fp.offset((operands >> 32) as u32 as i32 as isize) as *const Value) };
-    let other = if left.is_null() {
-        Some(right)
-    } else if right.is_null() {
-        Some(left)
+    // The cases of IsLooselyEqual that neither convert nor allocate. The read tiers
+    // are measured with statistics, and only expect comparisons with null here.
+    let nullish = left.is_nullish() || right.is_nullish();
+    let equal = if STATS && !left.is_null() && !right.is_null() {
+        None
+    } else if nullish {
+        Some(left.is_nullish() && right.is_nullish())
+    } else if left.is_number() && right.is_number() {
+        Some(left.as_number() == right.as_number())
+    } else if (left.is_object() && right.is_object())
+        || (left.is_string()
+            && right.is_string()
+            && left.as_string().is_flat()
+            && right.as_string().is_flat())
+    {
+        Some(crate::runtime::type_utilities::same_value_non_numeric_non_allocating(
+            left, right,
+        ))
     } else {
         None
     };
     if STATS {
-        if other.is_some() {
+        if equal.is_some() {
             vm.jit.backoff_stats.native_null_compare_hits += 1;
         } else {
             vm.jit.backoff_stats.native_null_compare_misses += 1;
         }
     }
-    if let Some(other) = other {
-        let equal = other.is_null() || other.is_undefined();
-        unsafe {
-            *(fp.offset(dest as isize) as *mut Value) = Value::bool(equal ^ (negate != 0));
-        }
-        1
-    } else {
-        0
+    let Some(equal) = equal else { return 0 };
+    unsafe {
+        *(fp.offset(dest as isize) as *mut Value) = Value::bool(equal ^ (negate != 0));
     }
+    1
 }
 
 /// One generated call for either an own-cache hit or the existing effectful path.
@@ -2709,6 +2719,11 @@ unsafe fn jit_execute_effectful<W: Width>(
         // valueOf coercion, BigInt, ...). Executing the single
         // bytecode here and resuming natively avoids the guard
         // exit / segment re-entry cycle.
+        OpCode::GetNamedProperty => execute!(
+            GetNamedPropertyInstruction,
+            execute_get_named_property_fast,
+            execute_get_named_property_slow
+        ),
         OpCode::Add => execute!(AddInstruction, execute_add_fast, execute_add_slow),
         OpCode::Sub => execute!(SubInstruction, execute_sub_fast, execute_sub_slow),
         OpCode::Mul => execute!(MulInstruction, execute_mul_fast, execute_mul_slow),
@@ -2730,6 +2745,24 @@ unsafe fn jit_execute_effectful<W: Width>(
         OpCode::RemImm => {
             execute!(RemImmInstruction, execute_rem_imm_fast, execute_rem_imm_slow)
         }
+        OpCode::LooseEqual => {
+            execute_cmp!(LooseEqualInstruction, execute_loose_equal_fast, execute_loose_equal_slow)
+        }
+        OpCode::LooseNotEqual => execute_cmp!(
+            LooseNotEqualInstruction,
+            execute_loose_not_equal_fast,
+            execute_loose_not_equal_slow
+        ),
+        OpCode::StrictEqual => execute_cmp!(
+            StrictEqualInstruction,
+            execute_strict_equal_fast,
+            execute_strict_equal_slow
+        ),
+        OpCode::StrictNotEqual => execute_cmp!(
+            StrictNotEqualInstruction,
+            execute_strict_not_equal_fast,
+            execute_strict_not_equal_slow
+        ),
         OpCode::LessThan => {
             execute_cmp!(LessThanInstruction, execute_less_than_fast, execute_less_than_slow)
         }
@@ -6433,9 +6466,9 @@ impl VM {
                         jit_load_constant,
                         jit_load_global,
                         if self.jit.stats_enabled {
-                            jit_null_compare::<true>
+                            jit_loose_compare::<true>
                         } else {
-                            jit_null_compare::<false>
+                            jit_loose_compare::<false>
                         },
                         jit_strict_compare,
                         self.jit.direct_gc_stress,

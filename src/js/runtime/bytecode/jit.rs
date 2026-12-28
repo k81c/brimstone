@@ -6416,8 +6416,9 @@ mod x64 {
         // entry is rewritten with the current process's helper
         // address when cached code is loaded.
         let mut pool: Vec<i64> = Vec::new();
-        let mut patch_sites: Vec<(usize, u32, u32, u32, u32, u32)> = Vec::new();
-        let mut pool_patches: Vec<(usize, usize)> = Vec::new();
+        let mut patch_sites: Vec<(usize, u32, u32, u32, u32, u32)> =
+            Vec::with_capacity(seeds.len());
+        let mut pool_patches: Vec<(usize, usize)> = Vec::with_capacity(instructions.len());
         // Absolute helper addresses embedded by read stencils
         // (offset of the imm64, helper address).
         let mut relocations: Vec<(u32, i64)> = Vec::new();
@@ -7340,7 +7341,12 @@ mod x64 {
                 && !collect_stats
                 && matches!(
                     route,
-                    Route::AddSub | Route::Mul | Route::Relational | Route::NumberBinary
+                    Route::AddSub
+                        | Route::Mul
+                        | Route::Relational
+                        | Route::NumberBinary
+                        | Route::Compare
+                        | Route::StrictCompare
                 )
                 && !loop_contract
                     .is_some_and(|(head, backedge, _, _)| (head..=backedge).contains(&index))
@@ -7686,7 +7692,33 @@ mod x64 {
                                 ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
                                 ; test eax, eax ; jz =>read_miss);
                         }
-                        cold.push(ColdBlock::Packed { label: read_miss, kind: 4, pc, refund: 0 });
+                        // Accessors and the like. Leaving here would interpret the rest of
+                        // the function as well.
+                        match instructions.get(index + 1) {
+                            Some((successor, successor_pc, successor_route))
+                                if tier.is_none()
+                                    && !collect_stats
+                                    && can_resume_at(
+                                        *successor,
+                                        *successor_pc,
+                                        *successor_route,
+                                    ) =>
+                            {
+                                cold.push(ColdBlock::NumericMiss {
+                                    label: read_miss,
+                                    pc,
+                                    refund: 0,
+                                    successor: labels[successor_pc],
+                                    after_pc: i32::try_from(*successor_pc).ok()?,
+                                });
+                            }
+                            _ => cold.push(ColdBlock::Packed {
+                                label: read_miss,
+                                kind: 4,
+                                pc,
+                                refund: 0,
+                            }),
+                        }
                     } else if matches!(
                         instr.opcode(),
                         OpCode::LoadGlobal | OpCode::LoadGlobalOrUnresolved
@@ -8039,7 +8071,7 @@ mod x64 {
                             ; or rax, r9 ; mov QWORD [rcx+dest], rax);
                         cold.push(ColdBlock::CompareSlow {
                             label: slow,
-                            fallback,
+                            fallback: miss_target,
                             dest,
                             lhs: reg(1)?,
                             rhs: reg(2)?,
