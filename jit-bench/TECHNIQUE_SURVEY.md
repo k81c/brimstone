@@ -1,6 +1,6 @@
 # JIT 高速化手法サーベイ (2026-12-26、2026-12-28 更新)
 
-> Imported to jit/integrated 2026-12-28 from jit/perf tip 8919326f
+> Imported to jit/integrated 2026-12-28 from jit/perf tip 7bb3c23d
 > (together with ENGINE_ANALYSIS.md). Rankings below are under
 > jit/perf constraints; integrated status is in NOTES.md.
 
@@ -132,7 +132,7 @@ embed API への影響は分類とは別に見る。A でも `ExecutionControl` 
 | 3 | インラインプラン拡張: 2〜4 相、scope-store fusion、CallArg、callee 内ループ、相互再帰 (06d20a8) | A | 0 | poly4 1513→44ms、forEachAcc 494→25、callbackPipeline 23→11 | poly4 の比較元は chain call 導入後の値。jit/perf では要再計測 |
 | 4 | plan 成熟時の無効化を caller だけに限定 (6669578, 2f69ca0) | A | 0 | typescript 1.225→1.265、terser 1.36→1.46(同ラウンドの合算) | **jit/perf に移植済み**(2026-12-28、2.6 節)。resume 検査も含む |
 | 5 | code cache 拡大、バイト予算、clock eviction、再コンパイル抑制 (509b97f, ee48e22, 6b968e0) | A | 0 | Web Tooling 幾何平均 0.68→0.78、typescript のコンパイル 46,249→1,772 回 | **cache 拡大、バイト予算、clock eviction、表の拡大は jit/perf に移植済み**(2026-12-28、2.6 節)。追い出し後の再コンパイル抑制は、integrated の feedback 構造が前提のため未移植 |
-| 6 | 生成コードによる frame push(chain call)(581c6f2, 0fbcb53, a6f3a56) | **B** | +25 (`function.rs` 9, `vm.rs` 16) | realworld −13%。treeTraversal 189→77、callbackPipeline 76→23 | 2 が前提。過去に chain 由来のフラグ漏れバグがあり、検証負荷が高い |
+| 6 | 生成コードによる frame push(chain call)(581c6f2, 0fbcb53, a6f3a56) | **B** | +25 (`function.rs` 9, `vm.rs` 16) | realworld −13%。treeTraversal 189→77、callbackPipeline 76→23 | **jit/perf には別方式で実装済み**(2026-12-28、上流改変 0 行、2 も不要)。関数ごとの表を使う。APP_GAP 7 節 |
 | 7 | GC をまたぐコード・IC の維持 (828ed0e) | **B** | +55/−3 | realworld −4.3%、gc_many のコンパイル 2419→122 回 | 下の代替案なら上流改変をほぼ増やさずに済む可能性がある |
 | 8 | shape/global epoch による proto 読み取りの repatching (9caa503) | **B** | +58/−1 | bench −3.5%、protoRead 20→16 | jit/perf 単独版は単相を遅くして却下済み。epoch なしで再試行しない |
 | 9 | bump allocation の inline 化 (182f855 ほか) | **B〜C** | 約 +140(`heap.rs` 48, `vm.rs` 33 など) | bench −6.7%、realworld −8.3%、objectAlloc 33→9 | GC の割り当て規約に触れる。integrated に残すのが無難 |
@@ -197,7 +197,7 @@ RegExp JIT の補足: 既存 matcher には memchr による開始位置フィ�
 3. (完了)2.1-4 と 2.1-5(無効化の限定、cache の拡張)。効果は 2.6 節。
 4. **機械語にとどまる範囲の拡張を最優先にする**(2026-12-28 の診断、[`APP_GAP.md`](APP_GAP.md))。実ライブラリでは、
    呼び出しごとの出入りの費用が JIT の利得を打ち消している。2.1-2 → 2.1-6(pinning → chain call)と 2.1-3(plan 拡張)が該当する。
-   chain call は B 分類(+25 行)なので、採否の判断が要る。
+   chain call は上流改変 0 行の別方式で実装した(APP_GAP 7 節)。次は**生成コードの縮小**とコンパイル費用の削減。
 5. 2.1-1(レジスタキャッシュ)と 2.1-7(GC をまたぐ維持)はその後。前者の効果は長いループに限られる。
    2.2-13〜15 の読み取り再利用は、2.5 節の計測により見送る。
 
