@@ -1527,8 +1527,8 @@ table part of 8c718d0), in JIT files only.
   every VM.
 - A matured plan evicts only its caller (plan_invalidated stops a running
   segment from resuming), so 1024 call sites and 512 recompiles are allowed.
-Not ported: the re-admission price after an eviction (509b97f) and the higher
-threshold for large programs (18ef359, 1bb2ba6), which need its feedback words.
+Not ported: the re-admission price after an eviction (509b97f), which needs its
+feedback words, and the higher threshold for large programs (18ef359, 1bb2ba6).
 typescript.js transpile x6: 2280 -> 1711 ms (interpreter 1234), evictions
 6811 -> 0. Instructions: typescript -12%, acorn -13%, prettier -10%, uglify
 -8%, marked -3%. bench.js and realworld.js unchanged. Startup with the JIT on
