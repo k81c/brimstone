@@ -7803,6 +7803,74 @@ fn check_chained_calls(direct_gc_stress: bool) {
 }
 
 #[test]
+fn getters_and_reflective_calls_match_the_interpreter() {
+    // Debug builds need more than the default stack for its deep recursion, even
+    // interpreted.
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            for direct_gc_stress in [false, true] {
+                with_test_context(
+                    OptionsBuilder::new()
+                        .jit(true)
+                        .jit_direct_gc_stress(direct_gc_stress),
+                    |cx| {
+                        eval_checked(
+                            cx,
+                            include_str!("../../jit-bench/micro/reflective_chain_correct.js"),
+                        )
+                    },
+                );
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// A script or function compiled as a whole may end in an instruction without
+/// operands, which the analysis for inlining has to expect.
+#[test]
+fn inline_analysis_accepts_instructions_without_operands() {
+    let script = r#"
+        const body = "if (false) { with ({}) name }";
+        function run(f) { let r = 0; for (let i = 0; i < 3; i++) r += f() === undefined ? 1 : 0; return r; }
+        const f = new Function(body);
+        for (let i = 0; i < 2000; i++) if (run(f) !== 3) throw Error('with');
+        const direct = { get g() { if (false) { with ({}) name } } };
+        for (let i = 0; i < 2000; i++) if (direct.g !== undefined) throw Error('getter');
+    "#;
+    with_test_context(OptionsBuilder::new().jit(true), |cx| eval_checked(cx, script));
+}
+
+#[test]
+fn compiled_getters_are_called_in_native_code() {
+    with_test_context(OptionsBuilder::new().jit(true), |mut cx| {
+        eval_checked(
+            cx,
+            r#"
+            class Box {
+                constructor(v) { this.v = v; }
+                get value() { let s = 0; for (let i = 0; i < 3; i++) s += this.v; return s; }
+                get trace() { return new Error().stack; }
+            }
+            const box = new Box(2);
+            function read(o) { return o.value; }
+            let sum = 0;
+            for (let i = 0; i < 30000; i++) sum += read(box);
+            if (sum !== 180000) throw Error(String(sum));
+            // The frames look the same as those of the interpreter.
+            const traces = new Set();
+            for (let i = 0; i < 2000; i++) traces.add(box.trace);
+            if (traces.size !== 1) throw Error([...traces].join('\n'));
+        "#,
+        );
+        let stats = cx.vm().jit_stats();
+        assert!(stats.chain_calls > 25_000, "{stats:?}");
+    });
+}
+
+#[test]
 fn missed_fast_paths_finish_in_native_code() {
     for direct_gc_stress in [false, true] {
         with_test_context(

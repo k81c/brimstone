@@ -55,14 +55,26 @@ impl Dispatch {
                 || (vm.jit.effectful_depth == 0
                     && vm.jit.named_store_helper_depth == 0
                     && vm.jit.method_call_depth == 0));
-        Self {
+        let mut dispatch = Self {
             candidate: None,
             allow_calls,
             enabled: vm.cx().options.jit,
             last_callee: [(0, 0, 0, 0); 2],
             last_branch: (0, 0, 0, 0),
             last_closure: (0, 0, 0, 0),
+        };
+        // Natives call functions through a dispatch loop of their own: callbacks,
+        // getters, `Function.prototype.call`. A generator resumes elsewhere. The modes
+        // without chained calls are measured as they were.
+        if allow_calls
+            && vm.jit.chain_enabled
+            && !vm.jit.stats_enabled
+            && !vm.jit.direct_link
+            && vm.published_pc().addr() == dispatch.closure_base(vm).0
+        {
+            dispatch.on_call(vm);
         }
+        dispatch
     }
 
     #[inline(always)]

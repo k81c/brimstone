@@ -1587,3 +1587,18 @@ See APP_GAP.md section 9 for results.
   fixed threshold of 32 made methodCall three times slower.
 Tests: as before (38/38, 164/164, test262 unchanged at thresholds 1 and 64).
 exits_correct.js also covers stores, arithmetic and builtin calls.
+
+## Direct getter calls, call and apply (2026-12-28)
+See APP_GAP.md section 10.
+- known_getters gives the accessors in the cache of a read; its cold code loads the
+  getter and uses the chained call with no arguments. The frames are the same as
+  the interpreter's.
+- Dispatch::new checks admission for functions that natives call. It is off with
+  statistics and direct links, whose tests count entries.
+- BRIMSTONE_JIT_CHAIN_CALL=1 publishes Function.prototype.call and apply in the
+  chain table (CHAIN_CALL, CHAIN_APPLY). Off by default: traces lose their lines.
+- analyze_inline read operand 0 of instructions without operands (PopScope at
+  the end of a script) and panicked. test262 at threshold 1 found it once whole
+  scripts could be compiled.
+Tests: core 38/38, integration 167/167 in debug and release, test262 unchanged at
+thresholds 1 and 64, micros in all modes, each with and without CHAIN_CALL.

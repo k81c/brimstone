@@ -25,6 +25,11 @@ pub(in crate::runtime::bytecode) const CHAIN_STRICT: u16 = 1;
 /// The callee is small enough to inline. A site that has not settled whether to
 /// do so must miss, because only the call helper records inline plans.
 pub(in crate::runtime::bytecode) const CHAIN_INLINABLE: u16 = 2;
+/// `Function.prototype.call`, whose receiver is the function to enter. Only the
+/// function and the flags of such an entry are set.
+pub(in crate::runtime::bytecode) const CHAIN_CALL: u16 = 4;
+/// The same for `Function.prototype.apply`.
+pub(in crate::runtime::bytecode) const CHAIN_APPLY: u16 = 8;
 
 /// What the generated stub needs to know to call a compiled function. All
 /// addresses are raw, so the table is cleared along with the code cache before
@@ -161,6 +166,33 @@ impl ChainState {
 }
 
 impl VM {
+    /// Let native code see through `Function.prototype.call` or `apply`. Off unless
+    /// asked for, because stack traces then lack the lines of these two.
+    pub(super) fn publish_reflective_call(&mut self, builtin: Value, is_call: bool) {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ENABLED.get_or_init(|| {
+            std::env::var("BRIMSTONE_JIT_CHAIN_CALL").is_ok_and(|value| value == "1")
+        }) {
+            return;
+        }
+        let address = builtin
+            .as_object()
+            .cast::<ClosureObject>()
+            .function_ptr()
+            .as_ptr()
+            .addr();
+        let slot = ChainState::slot(address);
+        if self.jit.chain.table.is_empty() || self.jit.chain.table[slot].function == address {
+            return;
+        }
+        self.jit.chain.past_calls += u64::from(self.jit.chain.table[slot].calls);
+        self.jit.chain.table[slot] = ChainEntry {
+            function: address,
+            flags: if is_call { CHAIN_CALL } else { CHAIN_APPLY },
+            ..ChainEntry::default()
+        };
+    }
+
     /// Make a resident function callable from native code.
     pub(super) fn publish_chain_target(&mut self, closure: HeapPtr<ClosureObject>) {
         let function = closure.function_ptr();

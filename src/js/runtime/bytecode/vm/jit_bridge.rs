@@ -3234,6 +3234,9 @@ fn record_reflective_call<W: Width>(
     let GenericCallArgs::Stack { argv, argc } = instr.args() else {
         return;
     };
+    let is_call =
+        is_builtin_function(callee, RuntimeFunction::FunctionPrototype_call_intrinsic, None);
+    vm.publish_reflective_call(callee, is_call);
     let argc_value = argc.value().to_usize();
     if vm.jit.stats_enabled
         || vm.cx().options.jit_read_tier.is_some()
@@ -3251,7 +3254,7 @@ fn record_reflective_call<W: Width>(
     let args_rev = vm.get_args_rev_slice(argv, argc);
     // Arguments are stored last to first.
     let (rest_rev, this) = (&args_rev[..argc_value - 1], args_rev[argc_value - 1]);
-    if is_builtin_function(callee, RuntimeFunction::FunctionPrototype_call_intrinsic, None) {
+    if is_call {
         let via = PlanVia::Call(callee.as_raw_bits());
         record_inline_site(vm, offset, code_id, target, Some(this), rest_rev, via);
     } else if let [array] = rest_rev

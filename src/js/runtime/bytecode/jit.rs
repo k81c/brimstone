@@ -1889,6 +1889,32 @@ mod x64 {
         }
     }
 
+    /// The accessors among the properties the interpreter saw.
+    fn known_getters(
+        function: HeapPtr<BytecodeFunction>,
+        cache_index: usize,
+    ) -> Vec<GetNamedPropertyCache> {
+        let Some(caches) = function
+            .caches_ptr()
+            .filter(|caches| cache_index < caches.len())
+        else {
+            return vec![];
+        };
+        let cache = caches.get(cache_index);
+        let entries = match &cache {
+            Cache::Polymorphic(caches) => caches.as_slice(),
+            cache => std::slice::from_ref(cache),
+        };
+        let getter = |entry: &Cache| match entry {
+            Cache::GetNamedProperty(
+                read @ (GetNamedPropertyCache::Proto { is_accessor: true, .. }
+                | GetNamedPropertyCache::Own { is_accessor: true, .. }),
+            ) => Some(*read),
+            _ => None,
+        };
+        entries.iter().filter_map(getter).collect()
+    }
+
     /// RAX is the receiver, a pointer, and stays that until nothing can miss any
     /// more. Leaves the value in RAX.
     fn emit_known_read(
@@ -1922,7 +1948,7 @@ mod x64 {
                     ; mov r8, QWORD smi_bits ; or rax, r8);
                 return;
             }
-            GetNamedPropertyCache::NotFound { .. } => unreachable!("excluded by known_reads"),
+            GetNamedPropertyCache::NotFound { .. } => unreachable!("excluded by the callers"),
         };
         dynasm!(ops
             ; mov r10, QWORD shape.as_ptr().addr() as i64
@@ -2807,6 +2833,7 @@ mod x64 {
                     && pending_builtin
                         .as_ref()
                         .is_some_and(|pending| pending.call_index == index))
+                && instr.num_operands() > 0
                 && !matches!(
                     op,
                     OpCode::CheckTdz
@@ -7043,6 +7070,9 @@ mod x64 {
             GetNamed {
                 slow: dynasmrt::DynamicLabel,
                 others: Vec<GetNamedPropertyCache>,
+                /// With what a call needs: whether the site is settled, the address of
+                /// the next instruction, and its code.
+                getters: Vec<(GetNamedPropertyCache, bool, usize, dynasmrt::DynamicLabel)>,
                 table: dynasmrt::DynamicLabel,
                 miss: dynasmrt::DynamicLabel,
                 collected: dynasmrt::DynamicLabel,
@@ -8237,6 +8267,25 @@ mod x64 {
                             cold.push(ColdBlock::GetNamed {
                                 slow,
                                 others: known.collect(),
+                                getters: match (chain_settled, instructions.get(index + 1)) {
+                                    (Some(settled), Some((_, successor_pc, _)))
+                                        if !persistent_cache::enabled() =>
+                                    {
+                                        has_chain_sites = true;
+                                        known_getters(function, cache_index)
+                                            .into_iter()
+                                            .map(|read| {
+                                                (
+                                                    read,
+                                                    settled(pc),
+                                                    bytes.as_ptr().addr() + successor_pc,
+                                                    labels[successor_pc],
+                                                )
+                                            })
+                                            .collect()
+                                    }
+                                    _ => vec![],
+                                },
                                 table,
                                 miss: read_miss,
                                 collected,
@@ -9049,7 +9098,12 @@ mod x64 {
                             has_chain_sites = true;
                             let packed = chain::emit_call(&mut ops, &site);
                             call_helper!(shared.chain_call);
-                            chain::emit_after_call(&mut ops, &site, id, function.num_registers());
+                            chain::emit_after_call(
+                                &mut ops,
+                                site.successor,
+                                id,
+                                function.num_registers(),
+                            );
                             chain_sites.push((pc, packed));
                         }
                     }
@@ -10831,16 +10885,44 @@ mod x64 {
                     assert_eq!(ops.offset().0 - returned, SET_NAMED_SITE_OFFSET as usize);
                     ops.extend(site.encode());
                 }
-                ColdBlock::GetNamed { slow, others, table, miss, collected, done, patch, site } => {
+                ColdBlock::GetNamed {
+                    slow,
+                    others,
+                    getters,
+                    table,
+                    miss,
+                    collected,
+                    done,
+                    patch,
+                    site,
+                } => {
                     if let Some((pc, shape_off, disp_off, jne1, jne2)) = patch {
                         let ic_entry = ops.offset().0 as u32;
                         patch_sites.push((pc, shape_off, disp_off, jne1, jne2, ic_entry));
                     }
+                    let patch_pc = (site.mega & 0xf_ffff) as usize;
                     dynasm!(ops ; =>slow);
                     for read in others {
                         let next = ops.new_dynamic_label();
                         emit_known_read(&mut ops, read, next);
                         dynasm!(ops ; mov QWORD [rcx+site.first], rax ; jmp =>done ; =>next);
+                    }
+                    for (read, settled, return_pc, successor) in getters {
+                        // Call the getter like any other function. The first register
+                        // is dead now, or the receiver, which R11 keeps.
+                        let next = ops.new_dynamic_label();
+                        let getter = std::mem::offset_of!(crate::runtime::accessor::Accessor, get);
+                        dynasm!(ops ; mov r11, rax);
+                        emit_known_read(&mut ops, read, next);
+                        dynasm!(ops
+                            ; mov r10, QWORD [rax+getter as i32]
+                            ; test r10, r10 ; jz =>miss);
+                        let packed =
+                            chain::emit_getter_call(&mut ops, site.first, settled, return_pc);
+                        call_helper!(shared.chain_call);
+                        chain::emit_after_call(&mut ops, successor, id, function.num_registers());
+                        chain_sites.push((patch_pc, packed));
+                        dynasm!(ops ; jmp =>miss ; =>next);
                     }
                     dynasm!(ops ; =>table ; lea r11, [>site]);
                     call_helper!(shared.get_named);

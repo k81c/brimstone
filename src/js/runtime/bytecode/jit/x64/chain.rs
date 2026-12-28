@@ -10,7 +10,7 @@ use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, VecAssembler, dynasm, x6
 use crate::runtime::{
     HeapItemKind, Value,
     bytecode::vm::jit_bridge::chain::{
-        self, CHAIN_INLINABLE, CHAIN_SLOTS, CHAIN_STRICT, ChainEntry,
+        self, CHAIN_APPLY, CHAIN_CALL, CHAIN_INLINABLE, CHAIN_SLOTS, CHAIN_STRICT, ChainEntry,
     },
 };
 
@@ -22,6 +22,10 @@ const LEVEL: i32 = 80;
 /// Set in the packed argument count if the site no longer needs to record calls
 /// for an inline plan.
 pub(super) const SETTLED: i32 = 1 << 16;
+
+/// Set there by the shared code while the arguments are the elements of an array,
+/// which unlike registers are in ascending order.
+const ASCENDING: i32 = 1 << 17;
 
 macro_rules! entry {
     ($field:ident) => {
@@ -54,19 +58,39 @@ pub(super) fn emit_call(ops: &mut Assembler, site: &Site) -> usize {
         None => dynasm!(ops ; mov r11, QWORD undefined),
     }
     dynasm!(ops
-        ; lea r8, [rcx+argv]
-        // The shadow space of this frame is free between helper calls.
-        ; mov DWORD [rsp+8], packed);
+        ; lea r8, [rcx+argv]);
+    emit_site(ops, packed, dest, site.return_pc)
+}
+
+/// Set up a call of the function in R10 on the receiver in R11, without arguments.
+/// The same as `emit_call` otherwise.
+pub(super) fn emit_getter_call(
+    ops: &mut Assembler,
+    dest: i32,
+    settled: bool,
+    return_pc: usize,
+) -> usize {
+    emit_site(ops, if settled { SETTLED } else { 0 }, dest, return_pc)
+}
+
+fn emit_site(ops: &mut Assembler, packed: i32, dest: i32, return_pc: usize) -> usize {
+    // The shadow space of this frame is free between helper calls.
+    dynasm!(ops ; .arch x64 ; mov DWORD [rsp+8], packed);
     let packed_offset = ops.offset().0 - 4;
     dynasm!(ops
         ; mov DWORD [rsp+16], dest
-        ; mov rax, QWORD site.return_pc as i64);
+        ; mov rax, QWORD return_pc as i64);
     packed_offset
 }
 
 /// Continue at the successor of the call if the callee ran. Falls through with
 /// nothing changed otherwise.
-pub(super) fn emit_after_call(ops: &mut Assembler, site: &Site, id: u64, num_registers: u32) {
+pub(super) fn emit_after_call(
+    ops: &mut Assembler,
+    successor: DynamicLabel,
+    id: u64,
+    num_registers: u32,
+) {
     let miss = ops.new_dynamic_label();
     let registers = num_registers as i32 * -8;
     dynasm!(ops
@@ -78,7 +102,7 @@ pub(super) fn emit_after_call(ops: &mut Assembler, site: &Site, id: u64, num_reg
         ; mov QWORD [r8+chain::sp_offset()], rax
         ; mov r8, QWORD [rsp+56]
         ; mov QWORD [r8+chain::code_id_offset()], id as i32
-        ; jmp =>site.successor
+        ; jmp =>successor
         ; =>miss);
 }
 
@@ -100,11 +124,15 @@ pub(super) fn emit_stub(ops: &mut Assembler) {
     let shape_kind = HeapItemKind::Shape as i8;
     let undefined = Value::undefined().as_raw_bits() as i64;
     let null = Value::null().as_raw_bits() as i64;
+    let empty = Value::empty().as_raw_bits() as i64;
+    let array_kind = HeapItemKind::ArrayObject as i8;
+    let dense_kind = HeapItemKind::DenseArrayProperties as i8;
     let mask = CHAIN_SLOTS as i32 - 1;
     dynasm!(ops
         ; .arch x64
         ; mov QWORD [rsp+RETURN_PC], rax
         ; mov DWORD [rsp+BUDGET], edx
+        ; look_up:
         ; mov rax, r10 ; shr rax, BYTE 48 ; test eax, eax ; jnz >miss
         ; mov rax, QWORD [r10]
         ; cmp BYTE [rax+16], closure_kind ; jne >miss
@@ -114,6 +142,7 @@ pub(super) fn emit_stub(ops: &mut Assembler) {
         ; add r9, QWORD [rdx+chain::table_offset()]
         ; cmp QWORD [r9+entry!(function)], rax ; jne >miss
         ; movzx eax, WORD [r9+entry!(flags)]
+        ; test al, (CHAIN_CALL | CHAIN_APPLY) as i8 ; jnz >reflective
         ; test al, BYTE CHAIN_INLINABLE as i8 ; jz >settled
         ; test DWORD [rsp+ARGC], SETTLED ; jz >miss
         ; settled:
@@ -174,6 +203,7 @@ pub(super) fn emit_stub(ops: &mut Assembler) {
         ; mov QWORD [rax+64], r11
         ; lea r10, [rax+72]
         ; test edx, edx ; jz >arguments_done
+        ; test DWORD [rsp+ARGC], ASCENDING ; jnz >elements
         ; arguments:
         ; mov r11, QWORD [r8] ; mov QWORD [r10], r11
         ; sub r8, BYTE 8 ; add r10, BYTE 8
@@ -200,6 +230,42 @@ pub(super) fn emit_stub(ops: &mut Assembler) {
         ; mov rax, QWORD [r9+entry!(target)]
         ; mov r9, r10
         ; jmp rax
+        ; elements:
+        ; mov r11, QWORD [r8] ; mov QWORD [r10], r11
+        ; add r8, BYTE 8 ; add r10, BYTE 8
+        ; dec edx ; jnz <elements
+        ; jmp <arguments_done
+        // The function is `call` or `apply`: go on with its receiver as the function
+        // and its first argument as the receiver.
+        ; reflective:
+        ; test DWORD [rsp+ARGC], ASCENDING ; jnz <miss
+        ; movzx edx, WORD [rsp+ARGC]
+        ; test edx, edx ; jz <miss
+        ; mov r10, r11
+        ; mov r11, QWORD [r8]
+        ; dec edx
+        ; mov WORD [rsp+ARGC], dx
+        ; jz <look_up
+        ; sub r8, BYTE 8
+        ; test al, BYTE CHAIN_APPLY as i8 ; jz <look_up
+        // The arguments are the elements of a dense array without holes.
+        ; mov r8, QWORD [r8]
+        ; mov rax, r8 ; shr rax, BYTE 48 ; jnz <miss
+        ; mov rax, QWORD [r8]
+        ; cmp BYTE [rax+16], array_kind ; jne <miss
+        ; mov r8, QWORD [r8+16]
+        ; mov rax, QWORD [r8]
+        ; cmp BYTE [rax+16], dense_kind ; jne <miss
+        ; mov edx, DWORD [r8+8]
+        ; cmp edx, 255 ; ja <miss
+        ; add r8, BYTE 24
+        ; mov WORD [rsp+ARGC], dx
+        ; or DWORD [rsp+ARGC], ASCENDING
+        ; mov rax, QWORD empty
+        ; hole:
+        ; dec edx ; js <look_up
+        ; cmp QWORD [r8+rdx*8], rax ; jne <hole
+        ; jmp <miss
         ; .align 8
         ; undefined:
         ; .i64 undefined);
