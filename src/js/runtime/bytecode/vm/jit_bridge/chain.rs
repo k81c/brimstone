@@ -66,7 +66,7 @@ pub(in crate::runtime::bytecode) struct ChainState {
     /// Distance from a function to its inline bytecode, once one is published.
     bytecode_offset: usize,
     /// The innermost native segment, or null. It lives in a frame of `try_jit`.
-    segment: *const JitHelperResult,
+    segment: *mut JitHelperResult,
 }
 
 macro_rules! offsets {
@@ -105,7 +105,7 @@ impl ChainState {
             past_calls: 0,
             exits: Default::default(),
             bytecode_offset: 0,
-            segment: std::ptr::null(),
+            segment: std::ptr::null_mut(),
         }
     }
 
@@ -211,23 +211,36 @@ impl ChainState {
 
     /// Start a segment inside the current one, and return the latter for
     /// `leave_segment`. The new one gets the native stack that is left.
-    pub(super) fn enter_segment(
-        &mut self,
-        segment: &mut JitHelperResult,
-    ) -> *const JitHelperResult {
-        segment.chain_limit = if self.segment.is_null() {
+    pub(super) fn enter_segment(&mut self, segment: &mut JitHelperResult) -> *mut JitHelperResult {
+        segment.chain_room = if self.segment.is_null() {
             MAX_CHAIN_DEPTH
         } else {
             // Generated code changes the depth.
             unsafe {
-                (&raw const (*self.segment).chain_limit).read_volatile()
+                (&raw const (*self.segment).chain_room).read_volatile()
                     - (&raw const (*self.segment).chain_depth).read_volatile()
             }
         };
+        segment.chain_limit = segment.chain_room;
+        segment.outer = self.segment;
         std::mem::replace(&mut self.segment, segment)
     }
 
-    pub(super) fn leave_segment(&mut self, outer: *const JitHelperResult) {
+    /// Let the running segments make no more calls, because a collection has made
+    /// their code out of date. They leave it soon, but an inlined builtin that
+    /// collected first leaves its call to the ordinary path.
+    pub(in crate::runtime::bytecode) fn stop_segments(&mut self) {
+        let mut segment = self.segment;
+        while !segment.is_null() {
+            unsafe {
+                // Only generated code reads the limit.
+                (&raw mut (*segment).chain_limit).write_volatile(0);
+                segment = (&raw const (*segment).outer).read_volatile();
+            }
+        }
+    }
+
+    pub(super) fn leave_segment(&mut self, outer: *mut JitHelperResult) {
         self.segment = outer;
     }
 

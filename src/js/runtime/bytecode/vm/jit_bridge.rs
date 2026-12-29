@@ -104,7 +104,8 @@ impl Drop for JitHelperHandleScope {
 /// global property addresses are never updated again and point into the old
 /// semispace, so generated code must leave at the next instruction.
 /// A helper that returns 0 needs no check: every such path ends in an exit or
-/// in an effectful helper, which compares the epoch of the whole segment.
+/// in an effectful helper, which compares the epoch of the whole segment. A chained
+/// call may come before that helper, but misses (see `stop_segments`).
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 #[inline(always)]
 fn jit_done_status(vm: &VM, epoch: u64) -> u32 {
@@ -2107,6 +2108,10 @@ pub(in crate::runtime::bytecode) struct JitHelperResult {
     /// Calls between compiled functions that have not returned.
     chain_depth: u32,
     chain_limit: u32,
+    /// The limit unless a collection lowered it.
+    chain_room: u32,
+    /// The segment that this one runs inside, or null.
+    outer: *mut JitHelperResult,
     /// PCs of the instruction that called an effectful helper, for generated code.
     pub(in crate::runtime::bytecode) pcs: u64,
     segment: NativeSegment,
@@ -2143,6 +2148,8 @@ impl NativeSegment {
             accounted: 0,
             chain_depth: 0,
             chain_limit: 0,
+            chain_room: 0,
+            outer: std::ptr::null_mut(),
             pcs: 0,
             segment: self,
         }

@@ -8675,3 +8675,12 @@ fn inline_plans_and_loops_keep_values_and_effects() {
         );
     }
 }
+
+#[test]
+fn calls_after_an_inlined_builtin_collects_return_to_moved_code() {
+    // The heap has to be free to grow.
+    let options = OptionsBuilder::new().jit(true).min_heap_size(4 << 20);
+    with_test_context(options, |cx| {
+        eval_checked(cx, include_str!("../../jit-bench/micro/gc_plan_then_call_correct.js"));
+    });
+}

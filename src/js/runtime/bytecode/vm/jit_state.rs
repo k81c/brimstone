@@ -710,6 +710,7 @@ impl JitState {
     /// with addresses.
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) fn visit_roots(&mut self, visitor: &mut impl HeapVisitor) {
+        self.chain.stop_segments();
         let is_movable = self.chain_enabled
             && !self.stats_enabled
             && !self.direct_link

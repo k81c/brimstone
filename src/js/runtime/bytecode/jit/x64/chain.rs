@@ -40,8 +40,8 @@ pub(super) struct Site {
     pub argv: i32,
     pub argc: i32,
     pub settled: bool,
-    /// Address of the bytecode instruction after the call. Bytecode only moves
-    /// in a collection, which also discards this code.
+    /// Address of the bytecode instruction after the call. A collection updates it
+    /// or discards this code.
     pub return_pc: usize,
     pub successor: DynamicLabel,
 }
