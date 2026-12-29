@@ -3663,3 +3663,21 @@ marked against the interpreter: single run +62% to +18%, ten runs +18% to -17%. 
 left is mostly compile time (39M instructions for 50 bodies, 30M for 80 RegExps).
 Tests: core 47/47, integration 184/184 in debug and release, all micros in all modes
 at thresholds 2, 8 and the default, test262 with the JIT on unchanged.
+
+## Why real programs stay slower than the interpreter (2026-12-29)
+Measured with uglify and TypeScript, single runs. No code change came out of it.
+- Compiled functions are hardly used: of 0.77M interpreted calls in uglify, 0.7M are
+  refused because the profitability trial demoted the callee (112 of 125 trials).
+- Lifting that and the gate on nested dispatch runs 6 times as many bytecodes in
+  native code and saves 16% (uglify) and 20% (esprima) of the instructions, but hardly
+  any time, and acorn and prettier get slower. The trials are right.
+- The cause is the work per native entry: 541 instructions in uglify, 1,045 in
+  esprima and 826 in TypeScript, against 3,353, 12,685 and 3,751 on jit/perf. In
+  uglify 76% of the exits are returns from the function that was entered, so
+  most functions are entered one by one. L1 instruction misses eat the savings.
+- Chained calls need an entry per call site here (call_table), filled by a helper
+  after the callee is resident. On jit/perf any site finds any compiled function by its
+  address (chain.rs), callees too short to enter from the interpreter are still
+  compiled for callers, and guards that miss stay in native code.
+- Pricing admission only on every eighth call saved 2% in TypeScript, but made acorn
+  slower.
