@@ -3633,3 +3633,19 @@ start (typeof) had key 0 and kept the address of a string in the old heap: a cra
 once the heap grew. typedarray_sort_correct.js with --min-heap-size 2MB showed it.
 Tests: core 45/45, integration 182/182 in debug and release, all micros in all
 modes, test262 with the JIT on unchanged.
+
+## Cheaper compilation (2026-12-29)
+Port of jit/perf 1754ef0 (APP_GAP.md section 12, whose timings are those of jit/perf).
+- jit/x64/assembler.rs replaces dynasm's VecAssembler. It keeps its buffers per
+  thread, resolves backward references at once and supports only relative
+  references of 1 and 4 bytes. A test compares it with dynasm's.
+- Exits are emitted only if something refers to them (is_wanted), after all cold
+  blocks and reload stubs. Code that refers to an exit must come before that.
+- Tables of the JIT state use zeroed_table: types there need a default value of
+  all zero bytes (ZeroDefault). A VM without the JIT no longer pays for them.
+- Single runs of the six libraries take 2-10% less time. They are still 2-67%
+  slower than in this branch's interpreter; marked is the worst (43 against 71ms).
+The crash after a collection that jit/perf fixed in acceeeb does not happen here;
+its test is included.
+Tests: core 47/47, integration 183/183 in debug and release, all micros in all modes
+at thresholds 2, 8 and the default, test262 with the JIT on unchanged.

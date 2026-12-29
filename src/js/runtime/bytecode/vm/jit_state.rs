@@ -367,6 +367,33 @@ pub(super) struct ShortStringEntry {
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) const SHORT_STRING_SLOTS: usize = 4096;
 
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+/// Types whose default value is all zero bytes.
+///
+/// # Safety
+/// Zero bytes must be a valid value that equals the default.
+unsafe trait ZeroDefault {}
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+unsafe impl ZeroDefault for std::cell::Cell<AdmissionSlot> {}
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+unsafe impl ZeroDefault for IcEntry {}
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+unsafe impl ZeroDefault for AllocEntry {}
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+unsafe impl ZeroDefault for StrKeyEntry {}
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+unsafe impl ZeroDefault for ShortStringEntry {}
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+// None is zero for an Rc, which is never null.
+unsafe impl ZeroDefault for CallEntry {}
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+/// A table of default entries that takes no memory until it is written to. Most
+/// programs only use a small part of these tables, and few of the pages.
+fn zeroed_table<T: ZeroDefault>(len: usize) -> Box<[T]> {
+    unsafe { Box::new_zeroed_slice(len).assume_init() }
+}
+
 pub(super) struct JitState {
     /// Snapshot of options.jit_stats at VM creation (the opcode-stats
     /// allocation already depends on it); kept here so entry/exit paths
@@ -640,18 +667,15 @@ impl JitState {
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             auto_link: link == "auto",
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-            // Tables are heap-allocated slices, not Box::new([..; N]):
-            // at bundle scale the array literal would be built on
-            // the stack (~1MB) and overflow small test threads.
-            admission: (0..ADMISSION_SLOTS).map(|_| std::cell::Cell::default()).collect::<Vec<_>>().into_boxed_slice(),
+            admission: zeroed_table(ADMISSION_SLOTS),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-            ic_table: vec![IcEntry::default(); IC_SLOTS].into_boxed_slice(),
+            ic_table: zeroed_table(IC_SLOTS),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             regexp_programs: Default::default(),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-            alloc_table: vec![AllocEntry::default(); ALLOC_SLOTS].into_boxed_slice(),
+            alloc_table: zeroed_table(ALLOC_SLOTS),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-            call_table: (0..CALL_SLOTS).map(|_| CallEntry::default()).collect::<Vec<_>>().into_boxed_slice(),
+            call_table: zeroed_table(CALL_SLOTS),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             call_graveyard: Vec::new(),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -680,13 +704,13 @@ impl JitState {
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             typed_array_loops: rustc_hash::FxHashSet::default(),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-            strkey_table: vec![StrKeyEntry::default(); STRKEY_SLOTS].into_boxed_slice(),
+            strkey_table: zeroed_table(STRKEY_SLOTS),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             plan_builtin_cache: [PlanBuiltinCacheEntry::default(); 32],
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             regexp_flag_getters: None,
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-            short_strings: vec![ShortStringEntry::default(); SHORT_STRING_SLOTS].into_boxed_slice(),
+            short_strings: zeroed_table(SHORT_STRING_SLOTS),
         }
     }
 
