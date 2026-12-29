@@ -220,6 +220,9 @@ pub(super) struct CodeCache {
     /// Code id -> key, so guard patching is O(1) instead of a
     /// scan over thousands of resident bodies per IC fill.
     by_id: FxHashMap<u64, Key>,
+    /// Removed bodies that a chained call may still be running. The active
+    /// segment only pins the body it started in.
+    retired: Vec<Rc<CachedBody>>,
     /// Insertion-order clock queue for eviction: (key, code id)
     /// pairs, stale ones skipped by id mismatch. Eviction pops
     /// from the front and gives recently-hot bodies a second
@@ -284,6 +287,7 @@ impl CodeCache {
         assert!((1..=MAX_LIMIT).contains(&limit));
         Self {
             entries: FxHashMap::default(),
+            retired: Vec::new(),
             by_id: FxHashMap::default(),
             clock_queue: VecDeque::new(),
             last_entries: [None, None, None, None],
@@ -323,9 +327,15 @@ impl CodeCache {
 
     /// Rewrite a read prelude to an epoch variant; false when the
     /// body has no epoch site at `pc`.
-    pub fn patch_epoch_variant(&self, id: u64, pc: usize, variant: EpochVariant) -> bool {
+    pub fn patch_epoch_variant(
+        &self,
+        id: u64,
+        pc: usize,
+        variant: EpochVariant,
+        polymorphic: bool,
+    ) -> bool {
         self.body_by_id(id)
-            .is_some_and(|body| body.code.patch_epoch_variant(pc, variant))
+            .is_some_and(|body| body.code.patch_epoch_variant(pc, variant, polymorphic))
     }
 
     pub fn flip_guard_to_ic(&self, id: u64, pc: usize) {
@@ -367,6 +377,7 @@ impl CodeCache {
             }
         }
         self.bytes -= removed.code.size();
+        self.retired.push(removed);
         for last in &mut self.last_entries {
             if last.as_ref().is_some_and(|last| last.base == key) {
                 *last = None;
@@ -619,6 +630,24 @@ impl CodeCache {
             .is_some_and(|(site, _)| site.active())
     }
 
+    /// No native code is running, so nothing can return into a removed body.
+    pub fn drop_retired(&mut self) {
+        self.retired.clear();
+    }
+
+    /// Code of the function whose bytecode is at `base`, and where chained calls
+    /// enter it.
+    pub fn chain_target(&self, base: usize) -> Option<(Rc<Code>, *const u8)> {
+        let body = self.entries.get(&base)?;
+        Some((body.code.clone(), body.function_entry?.1))
+    }
+
+    pub fn settle_chain_site(&self, id: u64, pc: usize) {
+        if let Some(body) = self.by_id.get(&id).and_then(|key| self.entries.get(key)) {
+            body.code.settle_chain_site(pc);
+        }
+    }
+
     /// Pin a resident body's function-entry target for a chain-call
     /// table entry: (code, target, code id, site cooling). The Rc
     /// keeps the executable alive while generated code may jump to
@@ -806,10 +835,10 @@ impl CodeCache {
     /// Moving-GC weak repair. `resolve_base` maps a bytecode base
     /// to its post-GC base (`None` = function collected);
     /// `resolve_addr` maps any heap-item start (patched guard
-    /// immediates). Planless bodies of live functions survive with
+    /// immediates). Movable bodies of live functions survive with
     /// rekeyed entries/return sites and repaired guard immediates;
-    /// plan-bearing bodies (embedded heap addresses at unrecorded
-    /// sites) and dead functions are evicted. Link hints and
+    /// others (embedded heap addresses at unrecorded sites) and
+    /// dead functions are evicted. Link hints and
     /// opportunities are dropped (epoch-validated anyway); return
     /// cooldown state is preserved for survivors. Returns
     /// (survived, evicted).
@@ -817,6 +846,7 @@ impl CodeCache {
         &mut self,
         resolve_base: &dyn Fn(usize) -> Option<usize>,
         resolve_addr: &dyn Fn(usize) -> Option<usize>,
+        is_heap: &dyn Fn(usize) -> bool,
     ) -> (u64, u64) {
         let mut survived = 0u64;
         let mut evicted = 0u64;
@@ -824,10 +854,10 @@ impl CodeCache {
         let entries: Vec<(Key, Rc<CachedBody>)> = self.entries.drain().collect();
         self.bytes = 0;
         for (key, body) in entries {
-            let new_key = if body.code.has_plans {
-                None
-            } else {
+            let new_key = if body.code.is_movable(is_heap) {
                 resolve_base(key)
+            } else {
+                None
             };
             match new_key {
                 Some(new_key) => {
@@ -840,7 +870,10 @@ impl CodeCache {
                     self.entries.insert(new_key, body);
                     survived += 1;
                 }
-                None => evicted += 1,
+                None => {
+                    self.retired.push(body);
+                    evicted += 1;
+                }
             }
         }
         // Rebuild the id index and clock queue from survivors
@@ -900,7 +933,8 @@ impl CodeCache {
         if !self.entries.is_empty() {
             stats.cache_invalidations += 1;
         }
-        self.entries.clear();
+        self.retired
+            .extend(self.entries.drain().map(|(_, body)| body));
         self.by_id.clear();
         self.clock_queue.clear();
         self.last_entries = [None, None, None, None];

@@ -243,3 +243,20 @@ fn promise_then_handler_enters_native_code() {
         assert!(stats.function_entries > 0, "no function entries: {stats:?}");
     });
 }
+
+/// The micro tests about calls that stay in native code, and about the state of an
+/// inlined array builtin when a collection runs in its callback.
+#[test]
+fn native_calls_and_inlined_builtins_survive_collections() {
+    let scripts = [
+        include_str!("../../../jit-bench/micro/chain_table_correct.js"),
+        include_str!("../../../jit-bench/micro/driver_refill_gc_correct.js"),
+    ];
+    for script in scripts {
+        for stress in [false, true] {
+            with_test_context(OptionsBuilder::new().jit(true).jit_direct_gc_stress(stress), |cx| {
+                eval_checked(cx, script);
+            });
+        }
+    }
+}

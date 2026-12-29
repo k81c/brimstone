@@ -98,7 +98,7 @@ pub(super) struct Dispatch {
 
 impl Dispatch {
     pub(super) fn new(vm: &VM) -> Self {
-        // Call/return candidates stay gated on helper depth: a
+        // Without chained calls, call/return candidates are gated on helper depth: a
         // nested dispatch (builtin invoking a JS callback from a JIT
         // helper) running on_call/on_return admission per bytecode
         // cost more than it saved on per-element callbacks and
@@ -111,9 +111,10 @@ impl Dispatch {
         // code through OSR backedges and chain calls.
         let jit_enabled = vm.cx().options.jit && vm.cx().options.jit_read_tier.is_none();
         let allow_calls = jit_enabled
-            && vm.jit.effectful_depth == 0
-            && vm.jit.named_store_helper_depth == 0
-            && vm.jit.method_call_depth == 0;
+            && (super::super::jit::chain_enabled()
+                || (vm.jit.effectful_depth == 0
+                    && vm.jit.named_store_helper_depth == 0
+                    && vm.jit.method_call_depth == 0));
         // Builtin callback entry: the frame this dispatch was entered
         // for (call_from_rust / construct_from_rust) never passed an
         // on_call hook, so without an initial candidate it could only

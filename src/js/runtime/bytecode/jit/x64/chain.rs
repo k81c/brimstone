@@ -1,0 +1,225 @@
+//! Generated code for calls between compiled functions. `jit_bridge/chain.rs`
+//! describes the protocol and owns the table of callees.
+
+use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, dynasm, x64::X64Relocation};
+
+use super::{Prologue, assembler::VecAssembler, publish_with_frame};
+use crate::runtime::{
+    HeapItemKind, Value,
+    bytecode::{
+        function::{
+            BytecodeFunction, CLOSURE_FUNCTION_OFFSET, CLOSURE_SCOPE_OFFSET,
+            FUNCTION_CACHES_OFFSET, FUNCTION_CONSTANT_TABLE_OFFSET,
+        },
+        vm::jit_bridge::{
+            self,
+            chain::{self, CHAIN_INLINABLE, CHAIN_SLOTS, CHAIN_STRICT, ChainEntry, NO_SLOT},
+        },
+    },
+};
+
+type Assembler = VecAssembler<X64Relocation>;
+
+/// Set in the packed argument count if the site no longer needs to record calls
+/// for an inline plan.
+pub(super) const SETTLED: i32 = 1 << 16;
+
+macro_rules! entry {
+    ($field:ident) => {
+        std::mem::offset_of!(ChainEntry, $field) as i32
+    };
+}
+
+pub(super) struct Site {
+    pub dest: i32,
+    pub function: i32,
+    pub receiver: Option<i32>,
+    pub argv: i32,
+    pub argc: i32,
+    pub settled: bool,
+    /// Offset in the bytecode of the instruction after the call.
+    pub successor_pc: usize,
+    pub successor: DynamicLabel,
+}
+
+/// Bytes of the jump to the successor. The code for a miss follows it.
+const SUCCESS_JUMP: i32 = 5;
+
+/// Call the function in a register if it is compiled, and go on at the successor
+/// when it has returned. Falls through with nothing changed otherwise. `jump`
+/// emits a jump to the shared routine. Returns the offset of the packed argument
+/// count, for `SETTLED` to be set later.
+pub(super) fn emit_call(
+    ops: &mut Assembler,
+    site: &Site,
+    jump: impl FnOnce(&mut Assembler),
+) -> usize {
+    let Site { dest, function, argv, .. } = *site;
+    let undefined = Value::undefined().as_raw_bits() as i64;
+    let return_pc = (BytecodeFunction::BYTECODE_DATA_OFFSET + site.successor_pc) as i32;
+    let packed = site.argc | if site.settled { SETTLED } else { 0 };
+    dynasm!(ops ; .arch x64 ; mov r10, QWORD [rcx+function]);
+    match site.receiver {
+        Some(receiver) => dynasm!(ops ; mov r11, QWORD [rcx+receiver]),
+        None => dynasm!(ops ; mov r11, QWORD undefined),
+    }
+    dynasm!(ops
+        ; lea r8, [rcx+argv]
+        ; mov DWORD [r13+chain::argc_offset()], packed);
+    let packed_offset = ops.offset().0 - 4;
+    dynasm!(ops
+        ; mov DWORD [r13+chain::dest_offset()], dest
+        ; mov DWORD [r13+chain::return_pc_offset()], return_pc
+        ; lea rax, [>returned]);
+    jump(ops);
+    let start = ops.offset().0;
+    let successor = site.successor;
+    dynasm!(ops ; returned: ; jmp =>successor);
+    assert_eq!(ops.offset().0 - start, SUCCESS_JUMP as usize);
+    packed_offset
+}
+
+/// Address of the part of a call that does not depend on the site. There is one for
+/// the whole process.
+///
+/// In: RCX frame, EDX budget, R10 callee, R11 receiver, R8 address of the first
+/// argument (the others are below it), RAX where the callee returns to, and the
+/// scratch fields of the helper result in R13. Jumps `SUCCESS_JUMP` bytes behind RAX
+/// if the call has to go through the helper. RBX is a copy of RCX between
+/// instructions, and R14 is free.
+pub(super) fn call_routine() -> Option<i64> {
+    static ROUTINE: std::sync::OnceLock<Option<i64>> = std::sync::OnceLock::new();
+    *ROUTINE.get_or_init(|| {
+        let mut ops = Assembler::with_capacity(1024);
+        emit_call_routine(&mut ops);
+        let code = publish_with_frame(ops.finalize().ok()?, Prologue::Leaf, 0, 0)?;
+        let address = code.stub_entry() as i64;
+        // Bodies of all threads refer to it.
+        std::mem::forget(code);
+        Some(address)
+    })
+}
+
+fn emit_call_routine(ops: &mut Assembler) {
+    let closure_kind = HeapItemKind::ClosureObject as i8;
+    let shape_kind = HeapItemKind::Shape as i8;
+    let undefined = Value::undefined().as_raw_bits() as i64;
+    let null = Value::null().as_raw_bits() as i64;
+    let mask = CHAIN_SLOTS as i32 - 1;
+    let function_offset = CLOSURE_FUNCTION_OFFSET as i32;
+    let scope_offset = CLOSURE_SCOPE_OFFSET as i32;
+    let constants_offset = FUNCTION_CONSTANT_TABLE_OFFSET as i32;
+    let caches_offset = FUNCTION_CACHES_OFFSET as i32;
+    let bytecode_offset = BytecodeFunction::BYTECODE_DATA_OFFSET as i32;
+    let sp_offset = jit_bridge::vm_sp_offset();
+    dynasm!(ops
+        ; .arch x64
+        ; mov r14d, edx
+        ; mov r9, r10 ; shr r9, BYTE 48 ; test r9d, r9d ; jnz >miss
+        ; mov r9, QWORD [r10]
+        ; cmp BYTE [r9+16], closure_kind ; jne >miss
+        ; mov r9, QWORD [r10+function_offset]
+        ; mov rdx, r9 ; shr rdx, BYTE 4 ; and edx, mask ; shl edx, BYTE 6
+        ; mov rbx, QWORD [r12+chain::table_offset()]
+        ; cmp QWORD [rbx+rdx+entry!(function)], r9 ; je >found
+        // Its other place.
+        ; xor edx, BYTE 64
+        ; cmp QWORD [rbx+rdx+entry!(function)], r9 ; jne >miss
+        ; found:
+        ; add rdx, rbx
+        ; mov ebx, DWORD [r13+chain::depth_offset()]
+        ; cmp ebx, DWORD [r13+chain::limit_offset()] ; jae >miss
+        ; movzx ebx, WORD [rdx+entry!(flags)]
+        ; test bl, BYTE CHAIN_INLINABLE as i8 ; jz >settled
+        ; test DWORD [r13+chain::argc_offset()], SETTLED ; jz >miss
+        ; settled:
+        // A sloppy function needs an object receiver.
+        ; test bl, BYTE CHAIN_STRICT as i8 ; jnz >receiver
+        ; mov rbx, r11 ; shr rbx, BYTE 48 ; test ebx, ebx ; jnz >not_pointer
+        ; mov rbx, QWORD [r11]
+        ; cmp BYTE [rbx+16], shape_kind ; jb >receiver
+        ; miss:
+        ; mov rbx, rcx
+        ; mov edx, r14d
+        ; add rax, BYTE SUCCESS_JUMP as i8
+        ; jmp rax
+        ; not_pointer:
+        ; mov rbx, QWORD undefined ; cmp r11, rbx ; je >global
+        ; mov rbx, QWORD null ; cmp r11, rbx ; jne <miss
+        ; global:
+        ; mov r11, QWORD [rdx+entry!(global_object)]
+        ; receiver:
+        // Reserve the frame.
+        ; movzx ebx, WORD [r13+chain::argc_offset()]
+        ; movzx r9d, WORD [rdx+entry!(num_parameters)]
+        ; cmp ebx, r9d ; cmovb ebx, r9d
+        ; mov r9d, DWORD [rdx+entry!(num_registers)]
+        ; lea rbx, [rbx+r9+9]
+        ; neg rbx
+        ; mov r9, QWORD [r12+sp_offset]
+        ; lea r9, [r9+rbx*8]
+        ; cmp r9, QWORD [r12+jit_bridge::vm_stack_limit_offset()] ; jb <miss
+        // Nothing can fail from here on. R9 is the new stack pointer.
+        ; mov QWORD [r12+sp_offset], r9
+        ; inc DWORD [rdx+entry!(calls)]
+        // What the return restores: the code of the caller and its slot.
+        ; mov ebx, DWORD [r13+chain::last_slot_offset()]
+        ; shl rbx, BYTE 32
+        ; or rbx, QWORD [r13+chain::code_id_offset()]
+        ; push rbx
+        ; push rax
+        ; inc DWORD [r13+chain::depth_offset()]
+        ; mov DWORD [r13+chain::last_slot_offset()], NO_SLOT as i32
+        ; mov ebx, DWORD [rdx+entry!(num_registers)]
+        ; lea rax, [r9+rbx*8]
+        ; mov rbx, QWORD undefined
+        ; movq xmm0, rbx
+        ; punpcklqdq xmm0, xmm0
+        // An odd count also writes the saved frame pointer, which comes next.
+        ; cmp r9, rax ; jae >registers_done
+        ; registers:
+        ; movups [r9], xmm0
+        ; add r9, BYTE 16
+        ; cmp r9, rax ; jb <registers
+        ; registers_done:
+        ; mov QWORD [rax], rcx
+        ; mov rbx, QWORD [rcx+48]
+        ; mov rbx, QWORD [rbx+function_offset]
+        ; movsxd r9, DWORD [r13+chain::return_pc_offset()] ; add rbx, r9
+        ; mov QWORD [rax+8], rbx
+        ; movsxd rbx, DWORD [r13+chain::dest_offset()] ; add rbx, rcx
+        ; mov QWORD [rax+16], rbx
+        ; mov rbx, QWORD [r10+scope_offset] ; mov QWORD [rax+24], rbx
+        ; mov rbx, QWORD [r10+function_offset]
+        ; mov r9, QWORD [rbx+constants_offset] ; mov QWORD [rax+32], r9
+        ; mov r9, QWORD [rbx+caches_offset] ; mov QWORD [rax+40], r9
+        ; mov QWORD [rax+48], r10
+        ; add rbx, bytecode_offset
+        ; mov QWORD [r12+jit_bridge::vm_published_pc_offset()], rbx
+        ; movzx ebx, WORD [r13+chain::argc_offset()] ; mov QWORD [rax+56], rbx
+        ; mov QWORD [rax+64], r11
+        ; movzx r11d, WORD [rdx+entry!(num_parameters)]
+        ; sub r11d, ebx
+        ; lea r9, [rax+72]
+        ; test ebx, ebx ; jz >arguments_done
+        ; arguments:
+        ; mov r10, QWORD [r8] ; mov QWORD [r9], r10
+        ; sub r8, BYTE 8 ; add r9, BYTE 8
+        ; dec ebx ; jnz <arguments
+        ; arguments_done:
+        ; test r11d, r11d ; jle >missing_done
+        ; missing:
+        ; movq QWORD [r9], xmm0
+        ; add r9, BYTE 8
+        ; dec r11d ; jnz <missing
+        ; missing_done:
+        // Enter it.
+        ; mov QWORD [r12+jit_bridge::vm_fp_offset()], rax
+        ; mov ebx, DWORD [rdx+entry!(code_id)]
+        ; mov QWORD [r13+chain::code_id_offset()], rbx
+        ; mov rcx, rax
+        ; mov rbx, rax
+        ; mov rax, QWORD [rdx+entry!(target)]
+        ; mov edx, r14d
+        ; jmp rax);
+}

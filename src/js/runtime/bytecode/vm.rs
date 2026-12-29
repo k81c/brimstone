@@ -7611,7 +7611,7 @@ impl VM {
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub fn fix_jit_weak_tables(&mut self, gc: &crate::runtime::gc::GarbageCollector) {
         self.jit
-            .repair_for_gc(&|addr| gc.resolve_weak_address(addr));
+            .repair_for_gc(&|addr| gc.resolve_weak_address(addr), &|addr| gc.is_heap_address(addr));
     }
 
     /// Visit all heap roots in the VM during GC root collection. Rewrites the stack in place,

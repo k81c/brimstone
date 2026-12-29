@@ -6,6 +6,8 @@ use super::*;
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 mod builtin_op;
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) mod chain;
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 mod direct_link;
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(in crate::runtime::bytecode) mod object_op;
@@ -354,7 +356,11 @@ fn fill_ic(
         None
     };
     let patched = variant
-        .map(|variant| vm.jit.code.patch_epoch_variant(code_id, pc, variant))
+        .map(|variant| {
+            vm.jit
+                .code
+                .patch_epoch_variant(code_id, pc, variant, polymorphic)
+        })
         .unwrap_or(false);
     if polymorphic
         || (!patched && (entry.proto != 0 || entry.guard != 0 || entry.location >= (1 << 16)))
@@ -363,7 +369,12 @@ fn fill_ic(
     }
     // In-place guard repatching for own-inline stores (read
     // sites took the epoch prelude above).
-    if !patched && entry.proto == 0 && entry.guard == 0 && entry.location < (1 << 16) {
+    if !patched
+        && !polymorphic
+        && entry.proto == 0
+        && entry.guard == 0
+        && entry.location < (1 << 16)
+    {
         vm.jit
             .code
             .patch_guard(code_id, pc, entry.shape, entry.location as i32);
@@ -1305,6 +1316,7 @@ unsafe extern "win64" fn jit_load_global(vm: *mut VM, dest: i32, packed: u64, _:
                         property: property.as_ptr().addr(),
                         epoch: property.validity_epoch(),
                     },
+                    false,
                 );
             }
             unsafe {
@@ -2240,7 +2252,7 @@ unsafe extern "win64" fn jit_strict_compare(
 }
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-unsafe extern "win64" fn jit_null_compare<const STATS: bool>(
+unsafe extern "win64" fn jit_loose_compare<const STATS: bool>(
     vm: *mut VM,
     dest: i32,
     operands: u64,
@@ -2251,29 +2263,34 @@ unsafe extern "win64" fn jit_null_compare<const STATS: bool>(
     let fp = vm.fp() as *mut u8;
     let left = unsafe { *(fp.offset(operands as u32 as i32 as isize) as *const Value) };
     let right = unsafe { *(fp.offset((operands >> 32) as u32 as i32 as isize) as *const Value) };
-    let other = if left.is_null() {
-        Some(right)
-    } else if right.is_null() {
-        Some(left)
+    // The cases of IsLooselyEqual that neither convert nor allocate. The read tiers
+    // are measured with statistics, and only expect comparisons with null here.
+    let nullish = left.is_nullish() || right.is_nullish();
+    let equal = if STATS && !left.is_null() && !right.is_null() {
+        None
+    } else if nullish {
+        Some(left.is_nullish() && right.is_nullish())
+    } else if left.is_number() && right.is_number() {
+        Some(left.as_number() == right.as_number())
+    } else if (left.is_object() && right.is_object()) || (left.is_string() && right.is_string()) {
+        Some(crate::runtime::type_utilities::same_value_non_numeric_non_allocating(
+            left, right,
+        ))
     } else {
         None
     };
     if STATS {
-        if other.is_some() {
+        if equal.is_some() {
             vm.jit.backoff_stats.native_null_compare_hits += 1;
         } else {
             vm.jit.backoff_stats.native_null_compare_misses += 1;
         }
     }
-    if let Some(other) = other {
-        let equal = other.is_null() || other.is_undefined();
-        unsafe {
-            *(fp.offset(dest as isize) as *mut Value) = Value::bool(equal ^ (negate != 0));
-        }
-        1
-    } else {
-        0
+    let Some(equal) = equal else { return 0 };
+    unsafe {
+        *(fp.offset(dest as isize) as *mut Value) = Value::bool(equal ^ (negate != 0));
     }
+    1
 }
 
 /// One generated call for either an own-cache hit or the existing effectful path.
@@ -2357,6 +2374,15 @@ pub(in crate::runtime::bytecode) struct JitHelperResult {
     /// innermost chained callee, for guard-exit clearing.
     pub(in crate::runtime::bytecode) chain_depth: u32,
     pub(in crate::runtime::bytecode) chain_last_slot: u32,
+    chain_limit: u32,
+    /// The limit unless a collection lowered it.
+    chain_room: u32,
+    /// Operands of the call that generated code is about to make.
+    chain_argc: u32,
+    chain_dest: i32,
+    chain_return_pc: u32,
+    /// The segment that this one runs inside, or null.
+    outer: *mut JitHelperResult,
     segment: NativeSegment,
     /// Profitability-trial segment timing in TSC ticks; zero
     /// when this segment was not sampled.
@@ -2394,6 +2420,12 @@ impl NativeSegment {
             accounted: 0,
             chain_depth: 0,
             chain_last_slot: 0,
+            chain_limit: 0,
+            chain_room: 0,
+            chain_argc: 0,
+            chain_dest: 0,
+            chain_return_pc: 0,
+            outer: std::ptr::null_mut(),
             segment: self,
             trial_ticks: 0,
         }
@@ -2621,7 +2653,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_effectful_bytecode
     };
     let vm_ref = unsafe { &mut *vm };
     let _scope = JitHelperHandleScope::new(vm_ref.cx(), result);
-    if vm_ref.jit.effectful_depth != 0
+    if (vm_ref.jit.effectful_depth != 0 && !super::super::jit::chain_enabled())
         || vm_ref.nested_dispatch_depth + 1 >= vm_ref.cx().options.stack.max_dispatch_depth as usize
     {
         return JitExitKind::PreflightMiss as u32;
@@ -2913,7 +2945,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_alloc_bytecode(
     let code_id = packed >> 32;
     let vm_ref = unsafe { &mut *vm };
     let _scope = JitHelperHandleScope::new(vm_ref.cx(), result);
-    if vm_ref.jit.effectful_depth != 0
+    if (vm_ref.jit.effectful_depth != 0 && !super::super::jit::chain_enabled())
         || vm_ref.nested_dispatch_depth + 1 >= vm_ref.cx().options.stack.max_dispatch_depth as usize
     {
         return JitExitKind::PreflightMiss as u32;
@@ -3295,6 +3327,11 @@ unsafe fn jit_execute_effectful<W: Width>(
         // valueOf coercion, BigInt, ...). Executing the single
         // bytecode here and resuming natively avoids the guard
         // exit / segment re-entry cycle.
+        OpCode::GetNamedProperty => execute!(
+            GetNamedPropertyInstruction,
+            execute_get_named_property_fast,
+            execute_get_named_property_slow
+        ),
         OpCode::Add => execute!(AddInstruction, execute_add_fast, execute_add_slow),
         OpCode::Sub => execute!(SubInstruction, execute_sub_fast, execute_sub_slow),
         OpCode::Mul => execute!(MulInstruction, execute_mul_fast, execute_mul_slow),
@@ -4126,6 +4163,7 @@ fn record_inline_target(
         if !vm.jit.inline_sites.contains_key(&key) {
             if vm.jit.inline_sites.len() >= 1024 {
                 super::super::p1::record_site_reject(base, offset as usize, "inline_site_cap");
+                vm.jit.code.settle_chain_site(code_id, offset as usize);
                 return;
             }
             vm.jit.inline_sites.insert(
@@ -4196,6 +4234,7 @@ fn record_inline_target(
             return;
         } else if site.entries.len() >= 4 {
             site.megamorphic = true;
+            vm.jit.code.settle_chain_site(code_id, offset as usize);
             super::super::p1::record_site_reject(base, offset as usize, "megamorphic");
             return;
         } else {
@@ -4259,6 +4298,9 @@ fn record_inline_target(
             .is_some_and(|entry| entry.plan.is_none())
     }) {
         vm.jit.last_planless_inline_site = Some((base, offset as usize, closure_addr));
+        if vm.jit.plan_site_settled(base, offset as usize) {
+            vm.jit.code.settle_chain_site(code_id, offset as usize);
+        }
     }
     if just_matured {
         vm.jit.evict_caller_for_plan(base);
@@ -4775,9 +4817,8 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_builtin_call(
     // The driver has a fixed set of GC roots. Keep their handles
     // on the stack (perf 75909023) and skip zero (uninitialized)
     // slots: zero is not a Value, never root it.
-    const ROOT_SLOTS: [usize; 6] = [0, 3, 4, 5, 6, 7];
     let rooted_state = (!state.is_null()).then(|| {
-        ROOT_SLOTS.map(|i| {
+        DRIVER_ROOTS.map(|i| {
             let bits = unsafe { *state.add(i) };
             (bits != 0).then(|| Value::from_raw_bits(bits).to_handle(cx))
         })
@@ -5201,7 +5242,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_builtin_call(
         _ => None,
     };
     if let Some(roots) = rooted_state {
-        for (i, value) in ROOT_SLOTS.into_iter().zip(roots) {
+        for (i, value) in DRIVER_ROOTS.into_iter().zip(roots) {
             if let Some(value) = value {
                 unsafe { *state.add(i) = value.as_raw_bits() };
             }
@@ -5598,19 +5639,25 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_load_global(
     0
 }
 
+/// Slots of the state of a fusion driver that hold values. Zero is not one.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+const DRIVER_ROOTS: [usize; 6] = [0, 3, 4, 5, 6, 7];
+
 /// Recursive-plan budget refill: like the fusion refill, but
 /// the native stack holds unrooted spill copies, so any
 /// collection (GC stress, or an epoch change across the poll)
 /// returns 0 and the pure plan miss-unwinds to re-execute the
 /// whole call generically. Termination also returns 0: the
-/// interpreter re-execution polls and throws. Returns the new
+/// interpreter re-execution polls and throws. `state` is that of the
+/// fusion driver around the plan, or null: it outlives the miss, so a
+/// collection has to update it. Returns the new
 /// remaining budget (> 0) or 0 to miss.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_recursive_refill(
     vm: *mut VM,
     offset: u32,
     result: *mut JitHelperResult,
-    _remaining: u32,
+    state: *mut u64,
 ) -> i32 {
     super::super::p1::helper(30);
     let _scope = JitHelperHandleScope::new(unsafe { &*vm }.cx(), result);
@@ -5634,7 +5681,18 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_recursive_refill(
         let cx = vm.cx();
         let function = vm.stack_frame().closure().function_ptr();
         vm.publish_pc(unsafe { function.bytecode().as_ptr().add(offset as usize) });
+        let roots = (!state.is_null()).then(|| {
+            DRIVER_ROOTS.map(|slot| {
+                let bits = unsafe { *state.add(slot) };
+                (bits != 0).then(|| Value::from_raw_bits(bits).to_handle(cx))
+            })
+        });
         crate::runtime::gc::Heap::run_gc(cx, crate::runtime::gc::GcType::Normal);
+        for (slot, value) in DRIVER_ROOTS.into_iter().zip(roots.into_iter().flatten()) {
+            if let Some(value) = value {
+                unsafe { *state.add(slot) = value.as_raw_bits() };
+            }
+        }
         vm.jit.stats.gc_safepoints += 1;
         return 0;
     }
@@ -6460,91 +6518,6 @@ fn jit_pick_chain_slot(
     }
 }
 
-#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-/// Fill the chain-call entry for a call site whose callee frame the
-/// helper just pushed, when the callee body is resident with a
-/// function entry. The next execution of the site in generated
-/// code then pushes the frame inline and jumps to the callee body
-/// instead of exiting through this helper and dispatch. A fresh
-/// entry for a different callee function is kept (first callee
-/// wins) so a polymorphic site does not churn fills; the other
-/// callees keep taking the helper path.
-#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-fn jit_fill_chain_entry(vm: &mut VM, offset: u32, opcode: OpCode, caller_code_id: u64) {
-    use super::jit_state::CallEntry;
-    if vm.jit.stats_enabled
-        || vm.jit.direct_link
-        || !super::super::jit::chain_enabled()
-        || caller_code_id >= 0xff_ffff
-    {
-        return;
-    }
-    let frame = vm.stack_frame();
-    if frame.argc() > 64 {
-        return;
-    }
-    let function = frame.closure().function_ptr();
-    if function.is_generator()
-        || function.is_async()
-        || function.is_class_constructor()
-        || function.runtime_function_id().is_some()
-    {
-        return;
-    }
-    let num_registers = function.num_registers();
-    let num_parameters = function.num_parameters();
-    if num_registers > 4096 || num_parameters > 4096 {
-        return;
-    }
-    let base = function.bytecode().as_ptr().addr();
-    let Some((code, target, callee_code_id, cooling)) = vm.jit.code.function_entry_pin(base) else {
-        return;
-    };
-    if cooling || callee_code_id > u64::from(u32::MAX) {
-        return;
-    }
-    let key = (caller_code_id << 32) | u64::from(offset);
-    let Some(slot) = jit_pick_chain_slot(vm, caller_code_id, offset, key, function.as_ptr().addr())
-    else {
-        return;
-    };
-    let receiver_bits = if opcode == OpCode::Call {
-        // The exact receiver generate_receiver produced for this
-        // callee function (undefined strict, realm global sloppy);
-        // the function identity guard makes it exact for repeats.
-        frame.receiver().as_raw_bits()
-    } else if function.is_strict() {
-        0
-    } else {
-        // Sloppy CallWithReceiver: replacement for a nullish
-        // receiver; object receivers pass through in generated
-        // code and other primitives miss to the helper for boxing.
-        function
-            .realm_ptr()
-            .global_object_ptr()
-            .as_value()
-            .as_raw_bits()
-    };
-    let meta = callee_code_id
-        | (u64::from(num_registers) << 32)
-        | (u64::from(num_parameters) << 45)
-        | (u64::from(function.is_strict()) << 58)
-        | (((slot & 1) as u64) << 59);
-    vm.jit.retire_call_entry(slot);
-    vm.jit.call_table[slot] = CallEntry {
-        key,
-        function: function.as_ptr().addr(),
-        target: target.addr(),
-        receiver_bits,
-        epoch: current_epoch(vm),
-        bytecode_base: base,
-        meta,
-        code: Some(code),
-        ..CallEntry::default()
-    };
-    vm.jit.backoff_stats.chain_fills += 1;
-}
-
 /// Fill the chain-construct entry for a Construct site whose
 /// nested dispatch just completed (round E2). Admits only base
 /// constructors (ordinary functions and base classes) whose
@@ -6693,7 +6666,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_call_bytecode(
     };
     let vm_ref = unsafe { &mut *vm };
     let _scope = JitHelperHandleScope::new(vm_ref.cx(), result);
-    if vm_ref.jit.effectful_depth != 0
+    if (vm_ref.jit.effectful_depth != 0 && !super::super::jit::chain_enabled())
         || vm_ref.nested_dispatch_depth + 1 >= vm_ref.cx().options.stack.max_dispatch_depth as usize
     {
         return JitExitKind::PreflightMiss as u32;
@@ -6816,7 +6789,9 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_call_bytecode(
             }
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             if matches!(decoded.opcode, OpCode::Call | OpCode::CallWithReceiver) {
-                jit_fill_chain_entry(vm, offset, decoded.opcode, result.code_id);
+                // Another function may have taken the callee's place in the table.
+                let callee = vm.stack_frame().closure();
+                vm.publish_chain_target(callee);
             }
             vm.publish_pc(after_pc);
             result.instruction_offset = Some(offset);
@@ -10312,7 +10287,7 @@ impl VM {
         {
             stats.suppressed_entries += self.jit.suppressed_pending.get();
             stats.native_entry_hits += self.jit.native_entry_hits_pending.get();
-            stats.chain_calls += self.jit.chain_calls;
+            stats.chain_calls += self.jit.chain_calls + self.jit.chain.calls();
             let trial = self.jit.code.trial_stats();
             stats.trial_windows += trial.0;
             stats.trial_demotions += trial.1;
@@ -10674,7 +10649,10 @@ impl VM {
                     // admission cooldown until the feedback call
                     // count proves the body hot enough to fund a
                     // trial; OSR loops still compile.
-                    if is_function && self.jit.stats.compilations >= 128 {
+                    if is_function
+                        && self.jit.stats.compilations >= 128
+                        && !super::super::jit::chain_enabled()
+                    {
                         use super::super::instruction::InstructionIterator;
                         let mut total = 0usize;
                         let mut boundary = 0usize;
@@ -10821,9 +10799,9 @@ impl VM {
                         jit_load_constant,
                         jit_load_global,
                         if self.jit.stats_enabled {
-                            jit_null_compare::<true>
+                            jit_loose_compare::<true>
                         } else {
-                            jit_null_compare::<false>
+                            jit_loose_compare::<false>
                         },
                         jit_strict_compare,
                         self.jit.direct_gc_stress,
@@ -10886,6 +10864,7 @@ impl VM {
                             })
                             .collect::<Vec<_>>(),
                         !self.jit.typed_array_loops.contains(&base),
+                        &|pc| self.jit.plan_site_settled(base, pc),
                     ) else {
                         // Retry once if a later compiled caller demonstrates a
                         // repeated opportunity for a short function entry.
@@ -10914,6 +10893,8 @@ impl VM {
                         seed_ic_from_caches(self, function, code.id, &code.seeds);
                     }
                     let victims = self.jit.code.insert(base, code, &mut self.jit.stats);
+                    let closure = self.stack_frame().closure();
+                    self.publish_chain_target(closure);
                     if !victims.is_empty() {
                         // Discarded entries must warm up again (at
                         // the steep re-earn price). An active caller
@@ -10923,6 +10904,7 @@ impl VM {
                             self.jit.hot.retain(|(base, _), _| *base != old);
                             self.jit.function_hot.remove(&old);
                             self.jit.admission_clear_base(old);
+                            self.jit.chain.forget(old);
                         }
                         self.jit.code_epoch = self.jit.code_epoch.wrapping_add(1);
                     }
@@ -11020,17 +11002,20 @@ impl VM {
         let first_entry_run = first_entry_start.map(|_| std::time::Instant::now());
         let vm = self as *mut VM;
         self.jit.active_segments += 1;
+        let outer = self.jit.chain.enter_segment(&mut helper_result);
         let result = unsafe { run(fp, budget, vm, &raw mut helper_result) };
         if let Some(start) = trial_start {
             helper_result.trial_ticks = unsafe { core::arch::x86_64::_rdtsc() }
                 .wrapping_sub(start)
                 .max(1);
         }
+        self.jit.chain.leave_segment(outer);
         self.jit.active_segments -= 1;
         if self.jit.active_segments == 0 {
             // No chained activation can still execute or return
             // into a retired callee body.
             self.jit.call_graveyard.clear();
+            self.jit.code.drop_retired();
         }
         if new_osr && helper_result.code_epoch == self.jit.code_epoch {
             let exit = super::super::jit::decode_jit_exit(result, helper_result.segment.budget);
@@ -11311,6 +11296,14 @@ impl VM {
         }
         record_activation(self, decoded.completed);
         if helper_result.chain_depth > 0
+            && helper_result.chain_last_slot == chain::NO_SLOT
+            && matches!(
+                decoded.kind,
+                JitExitKind::Guard | JitExitKind::Unsupported | JitExitKind::PropertyCacheMiss
+            )
+        {
+            self.record_chain_exit();
+        } else if helper_result.chain_depth > 0
             && matches!(decoded.kind, JitExitKind::Guard | JitExitKind::Unsupported)
         {
             // The chained callee guard-exited the whole segment.

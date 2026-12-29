@@ -495,6 +495,13 @@ impl GarbageCollector {
         }
     }
 
+    /// Whether an address was in the heap when the collection started.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub fn is_heap_address(&self, addr: usize) -> bool {
+        let ptr = addr as *const u8;
+        self.is_in_from_space(ptr) || self.is_in_old_permanent_space(ptr)
+    }
+
     // Visit live weak refs and check if their targets are still live. Should only be called after
     // liveness of all items has been determined.
     fn fix_weak_refs(&mut self) {

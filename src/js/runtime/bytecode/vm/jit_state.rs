@@ -156,8 +156,7 @@ pub(super) fn alloc_slot(code_id: u64, pc: usize) -> usize {
     (mixed ^ (mixed >> 29)) as usize & (ALLOC_SLOTS - 1)
 }
 
-/// One chain-call cache entry for a Call/CallWithReceiver site
-/// (or a Construct site, see the construct fields below), keyed
+/// Chained-call cache for one Construct site, keyed
 /// by (caller code id, bytecode pc) packed into `key` like
 /// `IcEntry`. Generated code reads the entry directly at a
 /// 96-byte stride; keep field offsets stable. On a hit (key,
@@ -182,8 +181,9 @@ pub(super) fn alloc_slot(code_id: u64, pc: usize) -> usize {
 /// `epoch`: every eviction/GC-repair path bumps the code epoch,
 /// and repair/invalidate clear the table outright.
 ///
-/// Construct entries (round E2) reuse the same table at Construct
-/// sites: generated code additionally guards new.target identity
+/// The table is used at Construct sites only; other calls find
+/// their callee by function, see `jit_bridge/chain.rs`.
+/// Generated code additionally guards new.target identity
 /// with the constructor closure, the closure shape
 /// (`ctor_shape`), and the prototype value at the cached location
 /// (`proto_bits`), then bump-allocates the receiver with
@@ -193,7 +193,7 @@ pub(super) fn alloc_slot(code_id: u64, pc: usize) -> usize {
 /// prototype-location external flag (bit 25), the prototype byte
 /// offset (bits 32..48), and the new.target local register index
 /// plus one (bits 48..64; zero means the callee never reads
-/// new.target). It is zero for plain call entries.
+/// new.target).
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 #[repr(C)]
 #[derive(Default)]
@@ -372,7 +372,7 @@ pub(super) const SHORT_STRING_SLOTS: usize = 4096;
 ///
 /// # Safety
 /// Zero bytes must be a valid value that equals the default.
-unsafe trait ZeroDefault {}
+pub(super) unsafe trait ZeroDefault {}
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 unsafe impl ZeroDefault for std::cell::Cell<AdmissionSlot> {}
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -390,7 +390,7 @@ unsafe impl ZeroDefault for CallEntry {}
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 /// A table of default entries that takes no memory until it is written to. Most
 /// programs only use a small part of these tables, and few of the pages.
-fn zeroed_table<T: ZeroDefault>(len: usize) -> Box<[T]> {
+pub(super) fn zeroed_table<T: ZeroDefault>(len: usize) -> Box<[T]> {
     unsafe { Box::new_zeroed_slice(len).assume_init() }
 }
 
@@ -514,6 +514,8 @@ pub(super) struct JitState {
     pub(super) alloc_table: Box<[AllocEntry]>,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) call_table: Box<[CallEntry]>,
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) chain: super::jit_bridge::chain::ChainState,
     /// Callee bodies unpinned from the call table while a segment
     /// was active: a chained activation may still be executing (or
     /// returning into) one, so the Rc is only dropped when the
@@ -652,7 +654,15 @@ impl JitState {
             native_work_since_credit: 0,
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             // Zero means that trials are not judged, see Backoff::enter.
-            interp_ticks_per_instr: if options.jit_profitability_trials { 32 } else { 0 },
+            // Chained calls make the cost of an entry depend on the state of the callees,
+            // which are mostly not compiled yet when an entry is tried.
+            interp_ticks_per_instr: if options.jit_profitability_trials
+                && !super::super::jit::chain_enabled()
+            {
+                32
+            } else {
+                0
+            },
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             interp_tick_last: 0,
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -676,6 +686,8 @@ impl JitState {
             alloc_table: zeroed_table(ALLOC_SLOTS),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             call_table: zeroed_table(CALL_SLOTS),
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+            chain: super::jit_bridge::chain::ChainState::new(options.jit),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             call_graveyard: Vec::new(),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -877,6 +889,48 @@ impl JitState {
         if self.function_threshold != u32::MAX {
             return self.function_threshold;
         }
+        let mut threshold = if super::super::jit::chain_enabled() {
+            // With chained calls, any compiled function is worth more the more others
+            // are, so only the cost of compiling counts. A large program has many
+            // functions that are never called again.
+            if self.stats.compilations >= 128 {
+                256
+            } else {
+                64
+            }
+        } else {
+            self.estimated_admission_threshold(feedback, bytecode_len)
+        };
+        // Re-earn funding only when the compiled body is gone
+        // (evicted); a resident body that survived GC must not
+        // re-warmup just because the admission slot was cleared.
+        // With chained calls, a body that a collection evicted is
+        // missed by all its callers, so only a full cache counts.
+        if feedback.compiles() > 0
+            && !resident
+            && (self.stats.cache_evictions > 0 || !super::super::jit::chain_enabled())
+        {
+            let first = if super::super::jit::chain_enabled() {
+                1
+            } else {
+                3
+            };
+            let shift = (feedback.compiles() + first).min(10);
+            let reearn = feedback
+                .calls_at_compile()
+                .saturating_add(threshold << shift);
+            threshold = threshold.max(reearn);
+        }
+        threshold
+    }
+
+    /// Calls after which the expected native work pays for compiling a function.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    fn estimated_admission_threshold(
+        &self,
+        feedback: super::super::function::FunctionFeedback,
+        bytecode_len: usize,
+    ) -> u32 {
         // Estimated instructions executed per call: bytecode is
         // roughly five bytes per instruction and a straight-line
         // body executes most of them; branches execute a subset,
@@ -911,16 +965,6 @@ impl JitState {
         // doubling alone let cold phases keep compiling.
         if self.compile_credit == 0 && feedback.compiles() == 0 {
             threshold *= 8;
-        }
-        // Re-earn funding only when the compiled body is gone
-        // (evicted); a resident body that survived GC must not
-        // re-warmup just because the admission slot was cleared.
-        if feedback.compiles() > 0 && !resident {
-            let shift = (feedback.compiles() + 3).min(10);
-            let reearn = feedback
-                .calls_at_compile()
-                .saturating_add(threshold << shift);
-            threshold = threshold.max(reearn);
         }
         threshold
     }
@@ -1031,6 +1075,27 @@ impl JitState {
         self.inline_invalidations += 1;
     }
 
+    /// Whether the call site at `pc` in the function at `base` no longer waits for
+    /// an inline plan.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) fn plan_site_settled(&self, base: usize, pc: usize) -> bool {
+        if self.inline_invalidations >= 512 {
+            return true;
+        }
+        match self.inline_sites.get(&(base, pc)) {
+            Some(site) => {
+                site.mature
+                    || site.megamorphic
+                    || !site.entries.is_empty()
+                        && site
+                            .entries
+                            .iter()
+                            .all(|entry| entry.plan.is_none() && !entry.stale_plan)
+            }
+            None => self.inline_sites.len() >= 1024,
+        }
+    }
+
     /// Evict one body whose assumptions changed, so that its next entry
     /// recompiles.
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -1039,6 +1104,7 @@ impl JitState {
             self.plan_invalidated.insert(id);
         }
         self.code.evict(base);
+        self.chain.forget(base);
         // Localized invalidation (validity-cell style): no epoch
         // bump, no whole-table clear. An in-flight segment holds
         // its Rc<Code>, so finishing in the evicted body is
@@ -1073,16 +1139,19 @@ impl JitState {
     /// pointer in the same collection that moved it, and entries
     /// whose target died are dropped -- so no stale address can
     /// survive into the next epoch and address reuse cannot
-    /// false-hit. Planless compiled bodies survive (their only
-    /// heap addresses are the recorded patch-site guard
-    /// immediates, repaired in place); plan-bearing bodies are
+    /// false-hit. Compiled bodies survive if all their heap
+    /// addresses are recorded, and are repaired in place; others are
     /// evicted and recompile on next entry from repaired plans
     /// with admission intact, so neither re-warmup nor plan
     /// re-recording is paid after a GC. The code/admission epochs
     /// still bump: in-flight segments must not resume on pre-GC
     /// assumptions, and dispatch verdict caches revalidate.
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-    pub(super) fn repair_for_gc(&mut self, resolve: &dyn Fn(usize) -> Option<usize>) {
+    pub(super) fn repair_for_gc(
+        &mut self,
+        resolve: &dyn Fn(usize) -> Option<usize>,
+        is_heap: &dyn Fn(usize) -> bool,
+    ) {
         if !self.enabled {
             return;
         }
@@ -1099,9 +1168,12 @@ impl JitState {
                 .map(|addr| addr + base_offset)
         };
 
-        let (survived, evicted) = self.code.repair_for_gc(&resolve_base, resolve);
+        let (survived, evicted) = self.code.repair_for_gc(&resolve_base, resolve, is_heap);
         self.stats.gc_bodies_survived += survived;
         self.stats.gc_bodies_evicted += evicted;
+        self.chain.stop_segments();
+        self.chain
+            .repair_for_gc(resolve, |base| self.code.contains_key(&base));
 
         // Warmup/admission: rekey by forwarded function, drop dead.
         self.hot = std::mem::take(&mut self.hot)
@@ -1311,6 +1383,8 @@ impl JitState {
     fn invalidate_for_gc(&mut self) {
         self.short_osr_streak = 0;
         self.code.clear(&mut self.stats);
+        self.chain.stop_segments();
+        self.chain.clear();
         self.hot.clear();
         self.function_hot.clear();
         for slot in self.admission.iter() {

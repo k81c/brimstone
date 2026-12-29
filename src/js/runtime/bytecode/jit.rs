@@ -839,6 +839,7 @@ mod x64 {
 
     use super::super::vm::jit_bridge::object_op::{PRIVATE_WAYS, PrivateOp};
     mod assembler;
+    mod chain;
     mod regexp;
     pub use regexp::{BAIL, MATCH, RegExpCode, RegExpContext, RegExpEntry, compile_regexp};
 
@@ -1413,6 +1414,8 @@ mod x64 {
         pub kind: std::cell::Cell<u8>,
         /// Miss jumps have been redirected to the IC walk.
         pub flipped: std::cell::Cell<bool>,
+        /// Times that another shape took the place of the first.
+        pub repatches: std::cell::Cell<u8>,
     }
 
     pub const EPOCH_KIND_NONE: u8 = 0;
@@ -1661,12 +1664,33 @@ mod x64 {
         /// bridge recompiles without that assumption when the loop fails its
         /// guard on a typed array. Not kept in the persistent cache.
         pub dense_loop: Option<(usize, i32)>,
+        /// PC of each chained call and the offset of its packed argument count.
+        chain_sites: Vec<(usize, usize)>,
+        /// Whether `is_movable`, once known.
+        movable: std::cell::Cell<Option<bool>>,
+        /// Whether some call of the function could be inlined, once known.
+        pub inlinable: std::cell::OnceCell<bool>,
     }
 
     impl Code {
         /// Entry address of a comparator stub body (offset 0).
         pub fn stub_entry(&self) -> *const u8 {
             self.buffer.ptr(dynasmrt::AssemblyOffset(0))
+        }
+
+        /// The call at `pc` will not be inlined: let it enter compiled functions.
+        pub fn settle_chain_site(&self, pc: usize) {
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            if let CodeBuffer::Arena { chunk, offset, .. } = &self.buffer
+                && let Ok(index) = self.chain_sites.binary_search_by_key(&pc, |site| site.0)
+            {
+                let packed = offset + self.chain_sites[index].1;
+                unsafe {
+                    let packed = chunk.rw.add(packed).cast::<i32>();
+                    packed.write_unaligned(packed.read_unaligned() | chain::SETTLED);
+                }
+            }
+            let _ = pc;
         }
 
         pub fn patch_guard(&self, pc: usize, shape: usize, disp: i32) {
@@ -1719,10 +1743,25 @@ mod x64 {
         /// keep the patch-site path) or the buffer is not
         /// arena-backed (preludes then keep their initial
         /// always-miss form and the IC walk serves the site).
-        pub fn patch_epoch_variant(&self, pc: usize, variant: EpochVariant) -> bool {
+        ///
+        /// A site that keeps seeing new shapes is left as it is after a few of them:
+        /// writing to running code stalls the processor, and no shape would last.
+        pub fn patch_epoch_variant(
+            &self,
+            pc: usize,
+            variant: EpochVariant,
+            polymorphic: bool,
+        ) -> bool {
             let Some(site) = self.epoch_sites.iter().find(|site| site.pc == pc) else {
                 return false;
             };
+            if polymorphic && site.kind.get() != EPOCH_KIND_NONE {
+                const MAX_REPATCHES: u8 = 8;
+                if site.repatches.get() >= MAX_REPATCHES {
+                    return true;
+                }
+                site.repatches.set(site.repatches.get() + 1);
+            }
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             if let CodeBuffer::Arena { chunk, offset, .. } = &self.buffer {
                 let miss = if site.flipped.get() {
@@ -1753,7 +1792,9 @@ mod x64 {
         pub fn flip_guard_to_ic(&self, pc: usize) {
             if let Some(site) = self.epoch_sites.iter().find(|site| site.pc == pc) {
                 #[cfg(any(target_os = "linux", target_os = "windows"))]
-                if let CodeBuffer::Arena { chunk, offset, .. } = &self.buffer {
+                if let CodeBuffer::Arena { chunk, offset, .. } = &self.buffer
+                    && !site.flipped.get()
+                {
                     let kind = site.kind.get();
                     let rels: &[u32] = if kind == EPOCH_KIND_NONE {
                         &site.initial_jne
@@ -1792,11 +1833,45 @@ mod x64 {
                     let base = chunk.rw.add(*offset);
                     for jne in [jne1, jne2] {
                         let rel = ic_entry as i32 - (jne as i32 + 4);
-                        base.add(jne as usize).cast::<i32>().write_unaligned(rel);
+                        let at = base.add(jne as usize).cast::<i32>();
+                        if at.read_unaligned() != rel {
+                            at.write_unaligned(rel);
+                        }
                     }
                 }
             }
             let _ = (jne1, jne2, ic_entry);
+        }
+
+        /// Whether a moving collection can keep the code: every pointer to the heap
+        /// is at a recorded place. A forgotten one is found here, which costs the
+        /// body but is safe. `is_heap` tells whether an address is in the heap that
+        /// is being collected.
+        pub fn is_movable(&self, is_heap: &dyn Fn(usize) -> bool) -> bool {
+            if let Some(movable) = self.movable.get() {
+                return movable;
+            }
+            let movable = !self.has_plans || self.has_only_known_refs(is_heap);
+            self.movable.set(Some(movable));
+            movable
+        }
+
+        fn has_only_known_refs(&self, is_heap: &dyn Fn(usize) -> bool) -> bool {
+            let CodeBuffer::Arena { .. } = &self.buffer else {
+                return false;
+            };
+            let code = unsafe { std::slice::from_raw_parts(self.buffer.as_ptr(), self.size()) };
+            let mut known: Vec<u32> = self.patch_sites.iter().map(|site| site.1).collect();
+            known.sort_unstable();
+            code.windows(8).enumerate().all(|(at, bytes)| {
+                let at = at as u32;
+                !is_heap(usize::from_le_bytes(bytes.try_into().unwrap()))
+                    || known.binary_search(&at).is_ok()
+                    || self
+                        .epoch_sites
+                        .iter()
+                        .any(|site| (site.region..site.region + site.len).contains(&at))
+            })
         }
 
         /// Moving-GC repair of patched guard immediates: each
@@ -3642,6 +3717,7 @@ mod x64 {
                         initial_jne: [jne1, jne2],
                         kind: std::cell::Cell::new(0),
                         flipped: std::cell::Cell::new(false),
+                        repatches: std::cell::Cell::new(0),
                     });
                 }
             }
@@ -6334,6 +6410,30 @@ mod x64 {
         })
     }
 
+    /// Key in `patch_sites` of a pointer to a heap item that is part of the code, not
+    /// of a guard that is patched later.
+    const HEAP_REF: usize = usize::MAX;
+
+    /// Record the 64-bit immediate that ends the code so far as a pointer to a heap
+    /// item, for collections to update.
+    fn mark_heap_ref(
+        ops: &VecAssembler<dynasmrt::x64::X64Relocation>,
+        patch_sites: &mut Vec<(usize, u32, u32, u32, u32, u32)>,
+    ) {
+        patch_sites.push((HEAP_REF, ops.offset().0 as u32 - 8, 0, 0, 0, 0));
+    }
+
+    /// The same for the bits of a value, which may be a pointer.
+    fn mark_value(
+        ops: &VecAssembler<dynasmrt::x64::X64Relocation>,
+        patch_sites: &mut Vec<(usize, u32, u32, u32, u32, u32)>,
+        bits: u64,
+    ) {
+        if bits != 0 && Value::from_raw_bits(bits).is_pointer() {
+            mark_heap_ref(ops, patch_sites);
+        }
+    }
+
     /// Emit an inline plan at a call site. Falls through to the
     /// ordinary call emission on any guard miss (the miss label is
     /// at the end, with the spill frame already released); on
@@ -6512,8 +6612,9 @@ mod x64 {
         dynasm!(ops
             ; mov r9, rax ; shr r9, BYTE 48 ; test r9d, r9d ; jnz =>miss
             ; mov r9, QWORD [rax+32]
-            ; mov r10, QWORD function
-            ; cmp r9, r10 ; jne =>miss);
+            ; mov r10, QWORD function);
+        mark_heap_ref(ops, patch_sites);
+        dynasm!(ops ; cmp r9, r10 ; jne =>miss);
         // A sloppy function sees a primitive receiver converted to an object
         // and a nullish one replaced, which only the ordinary call does. Plans
         // with this-props check the shape of an object below.
@@ -6648,6 +6749,7 @@ mod x64 {
                     }
                     InlineLoc::Const(bits) => {
                         dynasm!(ops ; mov $reg, QWORD bits);
+                        mark_value(ops, patch_sites, bits as u64);
                     }
                 }
             };
@@ -6855,8 +6957,15 @@ mod x64 {
                         ; mov rcx, r12
                         ; mov edx, pc as i32
                         ; mov r8, r13
-                        ; mov DWORD [r8+helper_remaining], eax
-                        ; mov r9d, eax
+                        ; mov DWORD [r8+helper_remaining], eax);
+                    // What a fusion driver keeps on the native stack.
+                    if let Some(off) = state_off {
+                        let state_slot = off + spill + 64;
+                        dynasm!(ops ; lea r9, [rsp+state_slot]);
+                    } else {
+                        dynasm!(ops ; xor r9d, r9d);
+                    }
+                    dynasm!(ops
                         ; mov rax, QWORD refill_helper
                         ; call rax
                         ; mov rcx, QWORD [rsp+32]
@@ -7744,8 +7853,9 @@ mod x64 {
                         dynasm!(ops ; mov rax, QWORD [rax+parent_off]);
                     }
                     dynasm!(ops ; mov rax, QWORD [rax+slot_off]
-                        ; mov r9, QWORD bits as i64
-                        ; cmp rax, r9 ; jne =>miss);
+                        ; mov r9, QWORD bits as i64);
+                    mark_value(ops, patch_sites, bits);
+                    dynasm!(ops ; cmp rax, r9 ; jne =>miss);
                     store_loc!(dest, rax);
                 }
                 InlineInstr::StoreScope { src, index, depth } => {
@@ -7869,8 +7979,9 @@ mod x64 {
                         dynasm!(ops ; add rsp, 64 ; jmp =>miss);
                         continue;
                     }
+                    dynasm!(ops ; mov rdx, QWORD function);
+                    mark_heap_ref(ops, patch_sites);
                     dynasm!(ops
-                        ; mov rdx, QWORD function
                         ; mov r8d, cache_index as i32
                         ; mov rax, QWORD helper
                         ; call rax
@@ -7941,7 +8052,9 @@ mod x64 {
                         ; mov r9, rax ; shr r9, BYTE 48
                         ; test r9d, r9d ; jnz =>miss
                         ; mov r9, QWORD [rax+32]
-                        ; mov r10, QWORD target_function
+                        ; mov r10, QWORD target_function);
+                    mark_heap_ref(ops, patch_sites);
+                    dynasm!(ops
                         ; cmp r9, r10 ; jne =>miss
                         ; mov QWORD [rsp+receiver_slot], rax);
                     load_loc!(arg0, r9);
@@ -8012,7 +8125,7 @@ mod x64 {
                         ; mov edx, pc as i32
                         ; mov r8, r13
                         ; mov DWORD [r8+helper_remaining], eax
-                        ; mov r9d, eax
+                        ; xor r9d, r9d
                         ; mov rax, QWORD refill_helper
                         ; call rax
                         ; mov rcx, QWORD [rsp+32]
@@ -8169,9 +8282,9 @@ mod x64 {
             PlanVia::Getter => return,
         };
         if let Some(bits) = guard_bits {
-            dynasm!(ops
-                ; mov r10, QWORD bits
-                ; cmp QWORD [rcx+function], r10 ; jne =>after);
+            dynasm!(ops ; mov r10, QWORD bits);
+            mark_value(ops, patch_sites, bits as u64);
+            dynasm!(ops ; cmp QWORD [rcx+function], r10 ; jne =>after);
         }
         let frame = InlineAddr::Frame;
         match (plan.via, receiver) {
@@ -8925,7 +9038,8 @@ mod x64 {
         })
     }
 
-    /// Emit a chain call at a Call/CallWithReceiver site: on a
+    /// Emit a chained call at a Construct site (other calls use
+    /// `chain::emit_call`): on a
     /// call-table hit, push the callee frame inline (arguments,
     /// receiver, scope, constant table, caches, return address and
     /// destination) and jump to the callee body's function entry
@@ -8943,9 +9057,7 @@ mod x64 {
     /// across the chain; the successor label charges its own
     /// instruction on return.
     ///
-    /// With `construct_new_target_off` set this is a chain
-    /// construct at a Construct site (round E2): the entry must be
-    /// a construct entry (see CallEntry), new.target must be the
+    /// The entry must match (see CallEntry), new.target must be the
     /// constructor closure itself, the closure shape and its
     /// prototype value must match the entry, and the receiver is
     /// bump-allocated inline with the cached receiver shape
@@ -8960,14 +9072,13 @@ mod x64 {
     /// a stash in R14 (budget spill, restored from EDX before the
     /// jump, so no miss path can observe the clobber).
     #[allow(clippy::too_many_arguments)]
-    fn emit_chain_call(
+    fn emit_chain_construct(
         ops: &mut VecAssembler<dynasmrt::x64::X64Relocation>,
         id: u64,
         pc: usize,
         dest_off: i32,
         function_off: i32,
-        receiver_off: Option<i32>,
-        construct_new_target_off: Option<i32>,
+        new_target_off: i32,
         argv_off: i32,
         argc: i32,
         successor: dynasmrt::DynamicLabel,
@@ -8995,18 +9106,17 @@ mod x64 {
         let code_id_off = std::mem::offset_of!(JitHelperResult, code_id) as i32;
         let key = ((id << 32) | pc as u64) as i64;
         let closure_kind = crate::runtime::HeapItemKind::ClosureObject as i8;
-        let shape_kind = crate::runtime::HeapItemKind::Shape as i8;
         let closure_function_off = CLOSURE_FUNCTION_OFFSET as i32;
         let closure_scope_off = CLOSURE_SCOPE_OFFSET as i32;
         let const_off = FUNCTION_CONSTANT_TABLE_OFFSET as i32;
         let caches_off = FUNCTION_CACHES_OFFSET as i32;
         let return_pc_disp = (BytecodeFunction::BYTECODE_DATA_OFFSET + successor_pc) as i32;
         let undefined_bits = Value::undefined().as_raw_bits() as i64;
-        let null_bits = Value::null().as_raw_bits() as i64;
         let way1 = ops.new_dynamic_label();
         let matched = ops.new_dynamic_label();
         dynasm!(ops
-            ; cmp DWORD [r13+depth_off], 512 ; jae =>miss
+            ; mov eax, DWORD [r13+depth_off]
+            ; cmp eax, DWORD [r13+jit_bridge::chain::limit_offset()] ; jae =>miss
             ; mov rax, QWORD [rcx+function_off]
             ; mov r8, rax ; shr r8, BYTE 48
             ; test r8d, r8d ; jnz =>miss
@@ -9030,7 +9140,7 @@ mod x64 {
             ; =>matched);
         // Receiver into R11. A construct receiver is allocated
         // after the stack check below; here only its guards run.
-        if let Some(new_target_off) = construct_new_target_off {
+        {
             let named_field = crate::runtime::object_value::OBJECT_NAMED_PROPERTIES_OFFSET as i32;
             let cx_off = jit_bridge::cx_offset();
             let gc_epoch_off = jit_bridge::gc_epoch_offset();
@@ -9055,36 +9165,6 @@ mod x64 {
                 ; mov rax, QWORD [r12+cx_off]
                 ; mov rax, QWORD [rax+gc_epoch_off]
                 ; cmp QWORD [r12+alloc_epoch_off], rax ; jne =>miss);
-        } else {
-            match receiver_off {
-                None => {
-                    dynasm!(ops ; mov r11, QWORD [r9+24]);
-                }
-                Some(receiver_off) => {
-                    let receiver_ok = ops.new_dynamic_label();
-                    let receiver_global = ops.new_dynamic_label();
-                    let receiver_nullish = ops.new_dynamic_label();
-                    dynasm!(ops
-                    ; mov r11, QWORD [rcx+receiver_off]
-                    ; mov rax, QWORD [r9+48]
-                    ; shr rax, BYTE 58
-                    ; test eax, 1 ; jnz =>receiver_ok
-                    ; mov rax, r11 ; shr rax, BYTE 48
-                    ; test eax, eax ; jnz =>receiver_nullish
-                    ; mov rax, QWORD [r11]
-                    ; cmp BYTE [rax+16], shape_kind ; jb =>receiver_ok
-                    ; jmp =>miss
-                    ; =>receiver_nullish
-                    ; mov rax, QWORD undefined_bits
-                    ; cmp r11, rax ; je =>receiver_global
-                    ; mov rax, QWORD null_bits
-                    ; cmp r11, rax ; je =>receiver_global
-                    ; jmp =>miss
-                    ; =>receiver_global
-                    ; mov r11, QWORD [r9+24]
-                    ; =>receiver_ok);
-                }
-            }
         }
         // Frame size and stack-overflow check. R10 = new frame
         // pointer, R8 = new stack pointer; nothing is written
@@ -9104,7 +9184,7 @@ mod x64 {
             ; cmp r8, QWORD [r12+limit_off] ; jb =>miss
             ; mov rax, r10 ; shr rax, BYTE 32 ; and eax, 0x1fff
             ; lea r10, [r8+rax*8]);
-        if construct_new_target_off.is_some() {
+        {
             // Bump-allocate and initialize the receiver (shape
             // first, then header defaults and undefined inline
             // slots, exactly init_object_fields for the cached
@@ -9164,7 +9244,7 @@ mod x64 {
             ; lea rax, [rax+return_pc_disp]
             ; mov QWORD [r10+8], rax
             ; lea rax, [rcx+dest_off]);
-        if construct_new_target_off.is_some() {
+        {
             dynasm!(ops ; or rax, BYTE 1);
         }
         dynasm!(ops
@@ -9236,7 +9316,7 @@ mod x64 {
             ; add r8, BYTE 8
             ; dec ecx ; jnz =>regs_loop
             ; =>regs_done);
-        if construct_new_target_off.is_some() {
+        {
             // Write the new.target local (index + 1 in the entry
             // meta, zero when unread) after the undefined fill.
             let no_new_target = ops.new_dynamic_label();
@@ -9261,7 +9341,7 @@ mod x64 {
             ; mov r8d, DWORD [r13+last_slot_off]
             ; shl r8, BYTE 32
             ; or rax, r8);
-        if construct_new_target_off.is_some() {
+        {
             // Construct flag for the chained Ret (bit 63 of the
             // pushed chain word; code id and slot stay below it).
             dynasm!(ops ; bts rax, 63);
@@ -9406,6 +9486,7 @@ mod x64 {
         inline_plans: &[(usize, usize, std::rc::Rc<InlinePlan>)],
         fusion_plans: &[(usize, std::rc::Rc<FusionPlan>)],
         dense_loops: bool,
+        chain_settled: &dyn Fn(usize) -> bool,
     ) -> Option<Code> {
         // Environment switches are read once; checking them per
         // compile would tax the startup path they measure.
@@ -9597,7 +9678,13 @@ mod x64 {
         // list, constructed identically on store and load.
         // Helper identities are indices into this list on both
         // store and load; build it only on cache paths.
-        let helper_identities = || -> [i64; 31] {
+        let chain_call =
+            if super::chain_enabled() && tier.is_none() && !collect_stats && !direct_link {
+                chain::call_routine()
+            } else {
+                None
+            };
+        let helper_identities = || -> [i64; 32] {
             [
                 read_helper as *const () as i64,
                 index_helper as *const () as i64,
@@ -9630,6 +9717,7 @@ mod x64 {
                 jit_bridge::jit_string_add as *const () as i64,
                 jit_bridge::jit_string_add_chain as *const () as i64,
                 jit_bridge::jit_alloc_bytecode as *const () as i64,
+                chain_call.unwrap_or(0),
             ]
         };
         let regcache_enabled = {
@@ -9662,8 +9750,9 @@ mod x64 {
                 u64::from(regcache_enabled),
                 u64::from(dense_loops),
                 // Generated-code ABI version (see history): 10 =
-                // helper status 2 (done, but a collection ran).
-                10,
+                // helper status 2 (done, but a collection ran), 11 =
+                // shared routine for chained calls.
+                11,
             ];
             persistent_cache::key(function, &instructions, &flags)
         } else {
@@ -9723,20 +9812,26 @@ mod x64 {
         let mut patch_sites: Vec<(usize, u32, u32, u32, u32, u32)> =
             Vec::with_capacity(instructions.len());
         let mut epoch_sites: Vec<EpochSite> = Vec::new();
+        let mut chain_sites = Vec::new();
         let mut pool_patches: Vec<(usize, usize)> = Vec::with_capacity(instructions.len());
         // Absolute helper addresses embedded by read stencils
         // (offset of the imm64, helper address).
         let mut relocations: Vec<(u32, i64)> = Vec::new();
-        macro_rules! call_helper {
+        macro_rules! pool_index {
             ($addr:expr) => {{
                 let addr = $addr;
-                let index = match pool.iter().position(|&entry| entry == addr) {
+                match pool.iter().position(|&entry| entry == addr) {
                     Some(index) => index,
                     None => {
                         pool.push(addr);
                         pool.len() - 1
                     }
-                };
+                }
+            }};
+        }
+        macro_rules! call_helper {
+            ($addr:expr) => {{
+                let index = pool_index!($addr);
                 pool_patches.push((ops.offset().0 + 2, index));
                 ops.extend([0xff, 0x15, 0, 0, 0, 0]);
             }};
@@ -9775,6 +9870,8 @@ mod x64 {
         let can_resume_at = |instr: &dyn Instruction, pc: usize, route: Route| {
             route.falls_through()
                 || route == Route::Suspend
+                // The return may go to a caller in native code.
+                || (route == Route::Return && function_entry && chain_call.is_some())
                 || (route == Route::Jump
                     && get_jump_offset(function, instr)
                         .and_then(|delta| pc.checked_add_signed(delta))
@@ -11920,6 +12017,7 @@ mod x64 {
                                         initial_jne: [jne1, jne2],
                                         kind: std::cell::Cell::new(EPOCH_KIND_NONE),
                                         flipped: std::cell::Cell::new(false),
+                                        repatches: std::cell::Cell::new(0),
                                     });
                                 }
                                 dynasm!(ops
@@ -12063,7 +12161,34 @@ mod x64 {
                                 ; mov rcx, rbx ; mov edx, r14d
                                 ; test eax, eax ; jz =>read_miss);
                             }
-                            exits.push(Exit { label: read_miss, kind: 4, pc, refund: 0 });
+                            // Accessors and the like. Leaving here would interpret the
+                            // rest of the function as well.
+                            match instructions.get(index + 1) {
+                                Some((successor, successor_pc, successor_route))
+                                    if tier.is_none()
+                                        && !collect_stats
+                                        && !in_cache
+                                        && !double_loop.as_ref().is_some_and(
+                                            |(head, backedge, _, _)| {
+                                                (*head..=*backedge).contains(&index)
+                                            },
+                                        )
+                                        && can_resume_at(
+                                            *successor,
+                                            *successor_pc,
+                                            *successor_route,
+                                        ) =>
+                                {
+                                    cold.push(ColdBlock::NumericMiss {
+                                        label: read_miss,
+                                        pc,
+                                        refund,
+                                        successor: labels[successor_pc],
+                                        after_pc: i32::try_from(*successor_pc).ok()?,
+                                    });
+                                }
+                                _ => exits.push(Exit { label: read_miss, kind: 4, pc, refund: 0 }),
+                            }
                         } else if matches!(
                             instr.opcode(),
                             OpCode::LoadGlobal | OpCode::LoadGlobalOrUnresolved
@@ -12128,6 +12253,7 @@ mod x64 {
                                         initial_jne: [0, 0],
                                         kind: std::cell::Cell::new(EPOCH_KIND_NONE),
                                         flipped: std::cell::Cell::new(false),
+                                        repatches: std::cell::Cell::new(0),
                                     });
                                 }
                                 dynasm!(ops
@@ -13592,35 +13718,48 @@ mod x64 {
                         && let Some((_, successor_pc, _)) = instructions.get(index + 1)
                         && let Some(successor) = labels.get(successor_pc)
                     {
-                        // Chain call/construct: inline frame push +
-                        // native jump to the resident callee body on
-                        // a call-table hit; miss falls through to
-                        // the helper call below, which fills the
-                        // entry (for construct, after the nested
-                        // dispatch completes). Construct operands:
-                        // dest, function, new_target, argv, argc.
-                        let with_receiver = instr.opcode() == OpCode::CallWithReceiver;
+                        // Enter a compiled callee without leaving native code. A miss
+                        // falls through to the helper call below, which for `new` fills
+                        // the entry of the site after the nested dispatch completes.
+                        // Operands: dest, function, receiver or new.target if any, argv,
+                        // argc.
                         let is_construct = instr.opcode() == OpCode::Construct;
-                        let argc =
-                            instr.get_raw_operand_unsigned(if with_receiver || is_construct {
-                                4
-                            } else {
-                                3
+                        let argv = 2 + usize::from(instr.opcode() != OpCode::Call);
+                        let argc = instr.get_raw_operand_unsigned(argv + 1);
+                        if is_construct {
+                            if argc <= 64 {
+                                emit_chain_construct(
+                                    &mut ops,
+                                    id,
+                                    pc,
+                                    reg(0)?,
+                                    reg(1)?,
+                                    reg(2)?,
+                                    reg(argv)?,
+                                    argc as i32,
+                                    *successor,
+                                    *successor_pc,
+                                );
+                            }
+                        } else if argc <= 255
+                            && let Some(routine) = chain_call
+                        {
+                            let site = chain::Site {
+                                dest: reg(0)?,
+                                function: reg(1)?,
+                                receiver: if argv == 3 { Some(reg(2)?) } else { None },
+                                argv: reg(argv)?,
+                                argc: argc as i32,
+                                settled: chain_settled(pc),
+                                successor_pc: *successor_pc,
+                                successor: *successor,
+                            };
+                            let packed = chain::emit_call(&mut ops, &site, |ops| {
+                                // jmp QWORD [rip+disp32]
+                                pool_patches.push((ops.offset().0 + 2, pool_index!(routine)));
+                                ops.extend([0xff, 0x25, 0, 0, 0, 0]);
                             });
-                        if argc <= 64 {
-                            emit_chain_call(
-                                &mut ops,
-                                id,
-                                pc,
-                                reg(0)?,
-                                reg(1)?,
-                                if with_receiver { Some(reg(2)?) } else { None },
-                                if is_construct { Some(reg(2)?) } else { None },
-                                reg(if with_receiver || is_construct { 3 } else { 2 })?,
-                                argc as i32,
-                                *successor,
-                                *successor_pc,
-                            );
+                            chain_sites.push((pc, packed));
                         }
                     }
                     let successor = instructions.get(index + 1).copied();
@@ -16330,7 +16469,16 @@ mod x64 {
             code.seeds = seeds;
             code.patch_sites = patch_sites;
             code.epoch_sites = epoch_sites;
+            code.chain_sites = chain_sites;
             code.has_plans = !inline_plans.is_empty() || !fusion_plans.is_empty();
+            // These refer to other code or data that a collection discards.
+            if !fusion_plans.is_empty()
+                || inline_plans
+                    .iter()
+                    .any(|(_, _, plan)| plan.has_builtin_call || plan.string_methods != 0)
+            {
+                code.movable.set(Some(false));
+            }
             code.dense_loop = loop_cache.as_ref().and_then(|cache| {
                 cache
                     .dense
@@ -16492,6 +16640,9 @@ mod x64 {
             epoch_sites: Vec::new(),
             has_plans: false,
             dense_loop: None,
+            chain_sites: Vec::new(),
+            movable: Default::default(),
+            inlinable: Default::default(),
         })
     }
 
@@ -16513,6 +16664,7 @@ mod x64 {
                 initial_jne: [0, 0],
                 kind: std::cell::Cell::new(0),
                 flipped: std::cell::Cell::new(false),
+                repatches: std::cell::Cell::new(0),
             };
             let own = epoch_template(
                 &site,
@@ -16594,6 +16746,7 @@ mod x64 {
             assert!(cache.contains_key(&hot));
             assert!(cache.contains_key(&newest_cold));
             assert!(!cache.contains_key(&oldest_cold));
+            cache.drop_retired();
             assert_eq!(std::rc::Rc::strong_count(&active), 1);
             assert_eq!(active.id, 2);
             assert_eq!(stats.cache_peak_entries, 3);
@@ -16751,6 +16904,7 @@ mod x64 {
             assert_eq!(cache.insert(0x4000, return_code(2, pc), &mut stats), vec![base]);
             assert!(cache.enter_return(base, pc).is_none());
             assert!(cache.link_return(base, pc).is_none());
+            cache.drop_retired();
             assert_eq!(std::rc::Rc::strong_count(&code), 1);
             assert_eq!(code.id, 1);
             assert!(cache.link_return(0x4000, pc).is_some());

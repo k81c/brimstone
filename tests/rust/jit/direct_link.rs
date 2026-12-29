@@ -380,7 +380,8 @@ fn direct_link_return_falls_back_after_callee_cache_eviction() {
             .env("BRIMSTONE_JIT_DIRECT_LINK", "1")
             .env("BRIMSTONE_JIT_FUNCTION_THRESHOLD", "3")
             .env("BRIMSTONE_JIT_FUNCTION_CACHED_ONLY", "0")
-            .env("BRIMSTONE_JIT_CACHE_LIMIT", "2")
+            // Room for `drive`, `write` and the setter, but not the workers.
+            .env("BRIMSTONE_JIT_CACHE_LIMIT", "3")
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);

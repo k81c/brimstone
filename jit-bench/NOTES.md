@@ -3681,3 +3681,26 @@ Measured with uglify and TypeScript, single runs. No code change came out of it.
   compiled for callers, and guards that miss stay in native code.
 - Pricing admission only on every eighth call saved 2% in TypeScript, but made acorn
   slower.
+
+## Direct calls (2026-12-29)
+Port of the direct calls of jit/perf (APP_GAP.md sections 7 and 13).
+- vm/jit_bridge/chain.rs has the table, indexed by the address of the function, and
+  jit/x64/chain.rs the code of a call site and of the routine that all sites share.
+  Constructors still use call_table, by site (emit_chain_construct).
+- A site whose callee is small enough to inline misses until it has settled
+  (plan_site_settled), because only the call helper records inline plans.
+- With chains, nested dispatch enters native code too, the profitability trials are off,
+  and the admission threshold is fixed: 64 calls, and 256 after 128 compilations.
+  BRIMSTONE_JIT_CHAIN=0 restores the old policy.
+- Bodies with inline plans survive collections. mark_heap_ref records each heap address in
+  the code; a body with one that is not recorded is evicted (Code::is_movable).
+- A property site takes at most 8 new shapes. Writing to running code is very slow.
+- Fixed: a collection in the loop of a callback that is inlined into an array builtin
+  left the builtin with the old address of its result. Only the stress modes collect there.
+Six libraries against the interpreter, ten runs: -18% to -36%, except prettier (+15%).
+There the code is larger than the instruction cache can hold: 7.5% fewer instructions,
+but 1.7 times the misses.
+Tests: core 47/47, integration 185/185 in debug and release, all micros in all modes
+at thresholds 2, 8 and the default, and with the chains, the survival of collections or most
+of the cache off. test262 with the JIT on has no new failures at thresholds 1, 64 and the
+default.

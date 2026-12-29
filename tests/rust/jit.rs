@@ -3176,8 +3176,15 @@ fn named_store_resume_accounts_for_last_budget_slot_and_backoff() {
                     assert!(backoff.set_named_property_resume_budget_exits > 0, "{backoff:?}");
                     assert!(backoff.set_named_property_resumes > 1000, "{backoff:?}");
                     assert!(jit.native_instructions > 9000, "{jit:?}");
-                    assert_eq!(backoff.suppressed_entries, 0, "{backoff:?}");
-                    assert_eq!(backoff.retries, 0, "{backoff:?}");
+                    // Every store in native code goes on in the loop, unless the
+                    // budget is used up. The setter is compiled as well, and has
+                    // entries of its own that may be suppressed.
+                    assert_eq!(
+                        backoff.set_named_property_resumes
+                            + backoff.set_named_property_resume_budget_exits,
+                        backoff.set_named_property_generic_calls,
+                        "{backoff:?}"
+                    );
                     let exits = cx.vm().jit_exit_profiles();
                     assert!(
                         exits.iter().any(|row| {
