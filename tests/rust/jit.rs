@@ -9359,3 +9359,12 @@ fn calls_after_an_inlined_builtin_collects_return_to_moved_code() {
         eval_checked(cx, include_str!("../../jit-bench/micro/gc_plan_then_call_correct.js"));
     });
 }
+
+#[test]
+fn matching_reads_slices_in_place() {
+    for gc_stress in [false, true] {
+        with_test_context(OptionsBuilder::new().jit(true).jit_gc_stress(gc_stress), |cx| {
+            eval_checked(cx, include_str!("../../jit-bench/micro/slice_match_correct.js"));
+        });
+    }
+}

@@ -7837,6 +7837,53 @@ fn jit_string_literal_compiled_op(
 }
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+/// The code units of a string without copying a slice, which programs that match
+/// at the start of the rest of their input make for every match.
+struct TextUnits {
+    /// The string itself, or that which it is a slice of.
+    storage: Handle<crate::runtime::string_value::FlatString>,
+    offset: u32,
+    len: u32,
+}
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+impl TextUnits {
+    /// Flattens a rope, which may allocate.
+    fn new(text: Handle<crate::runtime::string_value::StringValue>) -> Option<Self> {
+        let len = text.len();
+        Some(match text.contiguous_range() {
+            Some((storage, offset, _)) => Self { storage: storage.to_handle(), offset, len },
+            None => Self { storage: text.flatten_to_handle().ok()?, offset: 0, len },
+        })
+    }
+
+    fn len(&self) -> u32 {
+        self.len
+    }
+
+    fn width(&self) -> crate::common::string::StringWidth {
+        self.storage.width()
+    }
+
+    fn range(&self) -> std::ops::Range<usize> {
+        self.offset as usize..(self.offset + self.len) as usize
+    }
+
+    fn as_one_byte_slice(&self) -> &[u8] {
+        &self.storage.as_one_byte_slice()[self.range()]
+    }
+
+    fn as_two_byte_slice(&self) -> &[u16] {
+        &self.storage.as_two_byte_slice()[self.range()]
+    }
+
+    fn code_unit_at(&self, index: u32) -> u16 {
+        debug_assert!(index < self.len);
+        self.storage.code_unit_at(self.offset + index)
+    }
+}
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 #[allow(clippy::too_many_arguments)]
 fn jit_string_literal_execute(
     vm: &mut VM,
@@ -7878,7 +7925,7 @@ fn jit_string_literal_execute(
     } else {
         None
     };
-    let text_flat = text_handle.as_string().flatten_to_handle().ok()?;
+    let text_flat = TextUnits::new(text_handle.as_string())?;
     let text_len = text_flat.len() as usize;
     // Case-insensitive matching is only handled for an ASCII
     // pattern over one-byte text, where ASCII folding is exact:
@@ -8010,7 +8057,7 @@ fn jit_string_literal_execute(
             let replacement_flat = replacement_flat?;
             if positions.is_empty() {
                 // No match: the target string itself.
-                *text_flat.as_value()
+                *text_handle
             } else if text_flat.width() == StringWidth::OneByte
                 && replacement_flat.width() == StringWidth::OneByte
             {
@@ -8285,7 +8332,7 @@ fn jit_regexp_op_inner(
     let text = text_handle.as_string();
     // Handle, not raw HeapPtr: matcher/substring allocations
     // below may GC and move the flat text.
-    let text_flat = text.flatten_to_handle().ok()?;
+    let text_flat = TextUnits::new(text)?;
     let text_len = text_flat.len();
     // Irrelevant unless global or sticky, except that global
     // match/replace reset it to 0.
@@ -8358,9 +8405,7 @@ fn jit_regexp_op_inner(
                 )),
                 _ => match matched {
                     None => Some(Value::null()),
-                    Some(match_) => {
-                        jit_build_match_object(cx, compiled, raw_flags, text, text_flat, &match_)
-                    }
+                    Some(match_) => jit_build_match_object(cx, compiled, raw_flags, text, &match_),
                 },
             }
         }
@@ -8400,9 +8445,7 @@ fn jit_regexp_op_inner(
                 let piece: Value = if start == end {
                     *cx.names.empty_string().as_string().as_value()
                 } else {
-                    // text_flat is behind a handle, so it stays
-                    // valid across the substring allocation.
-                    *text_flat.substring_string(cx, start, end).ok()?.as_value()
+                    *text.substring(cx, start, end).ok()?.as_value()
                 };
                 let mut dense = array.array_properties().as_dense_opt()?;
                 dense.set_unchecked(index as u32, piece);
@@ -8524,7 +8567,6 @@ fn jit_build_match_object(
     compiled: Handle<crate::runtime::regexp::compiled_regexp::CompiledRegExp>,
     flags: crate::parser::regexp::RegExpFlags,
     text: Handle<crate::runtime::string_value::StringValue>,
-    text_flat: Handle<crate::runtime::string_value::FlatString>,
     match_: &crate::runtime::regexp::matcher::Match,
 ) -> Option<Value> {
     use crate::runtime::{
@@ -8580,12 +8622,7 @@ fn jit_build_match_object(
             if capture.start == capture.end {
                 cx.names.empty_string().as_string().into()
             } else {
-                // text_flat is behind a handle, so it stays valid
-                // across the substring allocation.
-                text_flat
-                    .substring_string(cx, capture.start, capture.end)
-                    .ok()?
-                    .into()
+                text.substring(cx, capture.start, capture.end).ok()?.into()
             }
         } else {
             cx.undefined()
@@ -9363,11 +9400,8 @@ fn jit_split_op(
     // move it. Root the separator before flattening the text: that
     // allocation may GC and move the separator string.
     let separator_handle = separator.to_handle(cx);
-    let text = receiver
-        .to_handle(cx)
-        .as_string()
-        .flatten_to_handle()
-        .ok()?;
+    let string = receiver.to_handle(cx).as_string();
+    let text = TextUnits::new(string)?;
     let text_len = text.len();
     let sep_flat = separator_handle.as_string().flatten_to_handle().ok()?;
     let sep_len = sep_flat.len();
@@ -9412,17 +9446,10 @@ fn jit_split_op(
         let value = if start == end {
             *cx.names.empty_string().as_string().as_value()
         } else if start == 0 && end == text_len {
-            *text.as_value()
+            *string.as_value()
         } else {
-            // Sliced-string policy applies (long pieces share the
-            // text storage); short pieces copy directly. The
-            // rooted text handle keeps the parent valid across
-            // the allocation.
-            if end - start < 16 {
-                *text.substring(cx, start, end).ok()?.as_value()
-            } else {
-                *text.substring_string(cx, start, end).ok()?.as_value()
-            }
+            // Long pieces share the storage of the text.
+            *string.substring(cx, start, end).ok()?.as_value()
         };
         // Substring allocation may GC; re-fetch dense storage
         // through the rooted array handle each iteration.

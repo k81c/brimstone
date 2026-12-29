@@ -809,10 +809,10 @@ pub(super) enum JitNamedStoreResume {
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 mod x64 {
-    use std::collections::HashMap;
-
+    // Keys are offsets and slots of trusted bytecode.
     use assembler::VecAssembler;
     use dynasmrt::{DynasmApi, DynasmLabelApi, ExecutableBuffer, dynasm, mmap::MutableBuffer};
+    use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
     include!(concat!(env!("OUT_DIR"), "/jit_stencils.rs"));
 
     #[derive(Clone, Copy, PartialEq)]
@@ -4596,7 +4596,7 @@ mod x64 {
         // (num_locals+8..+16), receiver (num_locals+16),
         // deferred snapshots (num_locals+17..+21), recursive
         // VM/result/depth (num_locals+21..+24).
-        let written_args: std::cell::RefCell<std::collections::HashSet<u32>> = Default::default();
+        let written_args: std::cell::RefCell<HashSet<u32>> = Default::default();
         // Pre-scan written arguments so that every read of an
         // argument the body writes anywhere goes through its
         // shadow slot, including reads scanned before the first
@@ -4690,7 +4690,7 @@ mod x64 {
         // (num_locals + 17 + prop; num_locals + 16 holds the
         // receiver for multi-this-prop plans).
         // Registers holding a private name, with its value bits.
-        let mut private_names: HashMap<isize, u64> = HashMap::new();
+        let mut private_names: HashMap<isize, u64> = HashMap::default();
         let mut deferred_snapshot = [false; 4];
         let mut arg_prop_names: Vec<u64> = Vec::new();
         let mut uses_scope = false;
@@ -4702,7 +4702,7 @@ mod x64 {
         // Scope slots stored earlier in the body: a later TDZ check
         // on a value loaded from one cannot fail.
         let mut stored_scope: Vec<(u32, u32)> = Vec::new();
-        let mut last_scope_load: HashMap<(u8, u32), (u32, u32)> = HashMap::new();
+        let mut last_scope_load: HashMap<(u8, u32), (u32, u32)> = HashMap::default();
         // Locations proven to hold a boolean / number / SMI by
         // an earlier instruction on every path to here (facts
         // clear at jump targets and on rewrite). A proven
@@ -4710,9 +4710,9 @@ mod x64 {
         // boolean conditional jump, and SMI bitwise ops
         // miss-free, so they may follow a side effect (the
         // accumulator-callback shape: acc += x; return x + 1).
-        let mut bool_locs: std::collections::HashSet<InlineLoc> = Default::default();
-        let mut number_locs: std::collections::HashSet<InlineLoc> = Default::default();
-        let mut smi_locs: std::collections::HashSet<InlineLoc> = Default::default();
+        let mut bool_locs: HashSet<InlineLoc> = Default::default();
+        let mut number_locs: HashSet<InlineLoc> = Default::default();
+        let mut smi_locs: HashSet<InlineLoc> = Default::default();
         let mut seen_loop = false;
         let mut seen_call_arg: Option<(u32, u32)> = None;
         let mut string_methods: u32 = 0;
@@ -4740,12 +4740,12 @@ mod x64 {
         // Registers holding a CompiledRegExp constant from
         // NewRegExp, usable only as a replace/search/test
         // operand (never materialized as a JS value).
-        let mut compiled_regs: HashMap<isize, i64> = HashMap::new();
+        let mut compiled_regs: HashMap<isize, i64> = HashMap::default();
         // CallWithReceiver indices fused into a preceding
         // StringMethod; emitted as no-ops to keep jump-target
         // indices aligned.
-        let mut consumed: std::collections::HashSet<usize> = Default::default();
-        let jump_target_indices: std::collections::HashSet<usize> = raw
+        let mut consumed: HashSet<usize> = Default::default();
+        let jump_target_indices: HashSet<usize> = raw
             .iter()
             .filter_map(|(instr, pc)| {
                 if matches!(
@@ -4790,7 +4790,7 @@ mod x64 {
                 smi_locs.clear();
             }
             // Proven-operand miss freedom (see fact state above).
-            let operand_proven = |set: &std::collections::HashSet<InlineLoc>, n: usize| {
+            let operand_proven = |set: &HashSet<InlineLoc>, n: usize| {
                 reg(n, false).is_some_and(|operand| set.contains(&operand))
             };
             let proven_miss_free = match op {
@@ -6806,11 +6806,11 @@ mod x64 {
         }
         // Locs proven to hold a (possibly non-canonical) double
         // by a preceding numeric op in this straight-line stretch.
-        let mut known_double: std::collections::HashSet<InlineLoc> = Default::default();
+        let mut known_double: HashSet<InlineLoc> = Default::default();
         // Deferred this-store properties snapshotted so far in
         // emission order; written back at Ret.
         let mut deferred_props: Vec<u32> = Vec::new();
-        let jump_targets: std::collections::HashSet<usize> = plan
+        let jump_targets: HashSet<usize> = plan
             .instrs
             .iter()
             .filter_map(|instr| match instr {
@@ -9911,7 +9911,7 @@ mod x64 {
         dynasm!(ops ; .arch x64 ; mov rax, QWORD [r9+target] ; jmp rax);
         // Backward jump targets are loop headers; align them to 16 bytes
         // so the hot loop does not straddle fetch windows.
-        let backward_targets: std::collections::HashSet<usize> = instructions
+        let backward_targets: HashSet<usize> = instructions
             .iter()
             .filter_map(|(instr, pc, _)| {
                 let delta = get_jump_offset(function, *instr)?;
@@ -9925,7 +9925,7 @@ mod x64 {
         // tail so completed accounting stays exact; a budget exit at
         // the head refunds the whole run. Run length is capped well
         // below the minimum entry budget (64), so re-entry progresses.
-        let jump_targets: std::collections::HashSet<usize> = instructions
+        let jump_targets: HashSet<usize> = instructions
             .iter()
             .filter_map(|(instr, pc, _)| {
                 let delta = get_jump_offset(function, *instr)?;
@@ -9981,7 +9981,7 @@ mod x64 {
         // remains as the entry for the numeric slow path. The
         // branch's budget charge moves to the relational (refund
         // adjusted) so accounting stays exact on the fast path.
-        let mut fused_branch: std::collections::HashMap<usize, (usize, bool)> = Default::default();
+        let mut fused_branch: HashMap<usize, (usize, bool)> = Default::default();
         if !collect_stats {
             for index in 0..instructions.len().saturating_sub(2) {
                 let (instr, _, route) = instructions[index];
@@ -10018,7 +10018,7 @@ mod x64 {
         // anything less strict would be wrong. Operand values
         // that merely coincide with the register number count
         // as reads (conservative).
-        let mut dead_writes: std::collections::HashSet<usize> = Default::default();
+        let mut dead_writes: HashSet<usize> = Default::default();
         if !collect_stats {
             for index in 0..instructions.len() {
                 let (instr, _, route) = instructions[index];
@@ -10340,9 +10340,9 @@ mod x64 {
                 };
                 // Slots produced by integer-domain operations, for
                 // SMI-vs-double preference evidence.
-                let mut integer_produced: std::collections::HashSet<i32> = Default::default();
-                let mut imm_slots: std::collections::HashSet<i32> = Default::default();
-                let mut const_double_slots: std::collections::HashSet<i32> = Default::default();
+                let mut integer_produced: HashSet<i32> = Default::default();
+                let mut imm_slots: HashSet<i32> = Default::default();
+                let mut const_double_slots: HashSet<i32> = Default::default();
                 for (instr, _, route) in body {
                     let Some(dest) = slot_of(*instr, 0) else {
                         continue;
@@ -10383,7 +10383,7 @@ mod x64 {
                         imm_slots.remove(&dest);
                     }
                 }
-                let mut infos: std::collections::HashMap<i32, SlotInfo> = Default::default();
+                let mut infos: HashMap<i32, SlotInfo> = Default::default();
                 for (instr, _, route) in body {
                     // (slot, is_numeric, is_object) reads.
                     let mut reads: Vec<(i32, bool, bool)> = Vec::new();
@@ -10537,11 +10537,11 @@ mod x64 {
                 // optimistic, remove failures; the entry guard
                 // checks every cached slot, so Mov cycles are
                 // sound).
-                let mut smi_ok: std::collections::HashMap<i32, bool> = infos
+                let mut smi_ok: HashMap<i32, bool> = infos
                     .iter()
                     .map(|(slot, info)| (*slot, !info.smi_bad))
                     .collect();
-                let mut double_ok: std::collections::HashMap<i32, bool> = infos
+                let mut double_ok: HashMap<i32, bool> = infos
                     .iter()
                     .map(|(slot, info)| (*slot, !info.double_bad))
                     .collect();
@@ -10592,24 +10592,23 @@ mod x64 {
                 // Simulate emission double_known facts over the
                 // body: reset to candidates at merges, clear and
                 // restore candidates after helper routes.
-                let candidate_set: std::collections::HashSet<i32> =
-                    double_candidates.iter().copied().collect();
-                let mut sim: Vec<std::collections::HashSet<i32>> = Vec::with_capacity(body.len());
+                let candidate_set: HashSet<i32> = double_candidates.iter().copied().collect();
+                let mut sim: Vec<HashSet<i32>> = Vec::with_capacity(body.len());
                 let mut sim_known = candidate_set.clone();
                 // Slots holding a number (double path taken by the
                 // producer; the slot may hold a canonical SMI after
                 // a cold resume, so consumers classify) and slots
                 // holding a known double constant, mirroring the
                 // emission number_known / const_double_known facts.
-                let mut sim_number: std::collections::HashSet<i32> = Default::default();
-                let mut sim_const: std::collections::HashSet<i32> = Default::default();
+                let mut sim_number: HashSet<i32> = Default::default();
+                let mut sim_const: HashSet<i32> = Default::default();
                 for (instr, pc, route) in body.iter() {
                     if jump_targets.contains(pc) {
                         sim_known = candidate_set.clone();
                         sim_number.clear();
                         sim_const.clear();
                     }
-                    let snapshot: std::collections::HashSet<i32> = sim_known
+                    let snapshot: HashSet<i32> = sim_known
                         .union(&sim_number)
                         .copied()
                         .chain(sim_const.iter().copied())
@@ -10698,8 +10697,7 @@ mod x64 {
                     double_candidates.truncate(6);
                     double_candidates.sort_unstable();
                 }
-                let double_set: std::collections::HashSet<i32> =
-                    double_candidates.iter().copied().collect();
+                let double_set: HashSet<i32> = double_candidates.iter().copied().collect();
                 // SMI candidates: carried or read-only, SMI writes,
                 // no object reads, and no numeric write with a
                 // double-known operand (that write would store a
@@ -10918,8 +10916,8 @@ mod x64 {
                 // the body, written only by numeric ops (or a Mov
                 // from a numeric/double-constant slot, or a double
                 // constant load), read by a numeric/relational op.
-                let mut numeric_dests: std::collections::HashSet<i32> = Default::default();
-                let mut const_dests: std::collections::HashSet<i32> = Default::default();
+                let mut numeric_dests: HashSet<i32> = Default::default();
+                let mut const_dests: HashSet<i32> = Default::default();
                 for (instr, _, route) in body {
                     if matches!(route, Route::AddSub | Route::Mul)
                         || (matches!(route, Route::NumberBinary)
@@ -11012,7 +11010,7 @@ mod x64 {
         // routine is safe on any slot contents.
         let mut noncanonical_global: Vec<i32> = Vec::new();
         if double_delay {
-            let mut may_double: std::collections::HashSet<i32> = Default::default();
+            let mut may_double: HashSet<i32> = Default::default();
             if let Some((_, _, _, candidates)) = &double_loop {
                 may_double.extend(candidates.iter().copied());
             }
@@ -11041,7 +11039,7 @@ mod x64 {
                     break;
                 }
             }
-            let mut set: std::collections::HashSet<i32> = Default::default();
+            let mut set: HashSet<i32> = Default::default();
             if let Some((_, _, _, candidates)) = &double_loop {
                 set.extend(candidates.iter().copied());
             }
@@ -11099,7 +11097,7 @@ mod x64 {
         // (bits in R8, immediate consumer only). All discarded at
         // merges; length/elem also die on helper routes and
         // canonicalization escapes, which clobber R8/R9.
-        let mut literal_known: std::collections::HashMap<i32, i64> = Default::default();
+        let mut literal_known: HashMap<i32, i64> = Default::default();
         let mut length_fact: Option<(i32, CacheReg)> = None;
         let mut elem_fact: Option<(i32, usize)> = None;
         #[derive(Clone, Copy, PartialEq)]
@@ -11118,19 +11116,19 @@ mod x64 {
         // unproven type. Frame slots stay authoritative, so a wrong
         // fact would be a miscompile -- producers below are only
         // operations whose result type is unconditional.
-        let mut smi_known: std::collections::HashSet<i32> = Default::default();
-        let mut bool_known: std::collections::HashSet<i32> = Default::default();
+        let mut smi_known: HashSet<i32> = Default::default();
+        let mut bool_known: HashSet<i32> = Default::default();
         // Slots holding a known immediate (LoadImmediate + LessThan
         // is the most frequent pair in compiled code): consumers
         // compare/operate against the immediate directly, the
         // supernode effect without a fused stencil.
-        let mut imm_known: std::collections::HashMap<i32, i32> = Default::default();
+        let mut imm_known: HashMap<i32, i32> = Default::default();
         // Same-block property-read CSE (garuby ivar-2 analogue):
         // (object slot, cache index) -> slot holding the value.
         // Only the most recent read is kept, because a miss helper
         // (getter) could mutate other properties; any helper,
         // store, or call clears it.
-        let mut cse_reads: std::collections::HashMap<(i32, usize), i32> = Default::default();
+        let mut cse_reads: HashMap<(i32, usize), i32> = Default::default();
         let getter_plans = |pc: usize| {
             inline_plans.iter().filter(move |(plan_pc, _, plan)| {
                 *plan_pc == pc
@@ -11143,16 +11141,16 @@ mod x64 {
         // Slots proven to hold a double encoding (or canonical
         // NaN), possibly non-canonical; and slots currently holding
         // a delayed-canonicalization result in emission order.
-        let mut double_known: std::collections::HashSet<i32> = Default::default();
+        let mut double_known: HashSet<i32> = Default::default();
         // Slots holding a known number whose encoding is not
         // proven (a double-path arithmetic temp; a cold resume may
         // have stored a canonical SMI). Consumers take the double
         // path and classify the operand.
-        let mut number_known: std::collections::HashSet<i32> = Default::default();
+        let mut number_known: HashSet<i32> = Default::default();
         // Slots holding a known double constant (bits), so numeric
         // consumers load the constant into XMM directly.
-        let mut const_double_known: std::collections::HashMap<i32, i64> = Default::default();
-        let mut noncanonical: std::collections::HashSet<i32> = Default::default();
+        let mut const_double_known: HashMap<i32, i64> = Default::default();
+        let mut noncanonical: HashSet<i32> = Default::default();
         for (index, &(instr, pc, route)) in instructions.iter().enumerate() {
             let label = labels[&pc];
             let in_cache = loop_cache

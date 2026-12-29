@@ -3649,3 +3649,17 @@ The crash after a collection that jit/perf fixed in acceeeb does not happen here
 its test is included.
 Tests: core 47/47, integration 183/183 in debug and release, all micros in all modes
 at thresholds 2, 8 and the default, test262 with the JIT on unchanged.
+
+## Slices are matched in place (2026-12-29)
+Substrings can be slices of a longer string here. The JIT helpers for RegExps, literal
+search and replace, and split flattened their input first, which copies a slice.
+marked matches at the start of what is left of its input, so each step copied the rest:
+65MB instead of 15MB, and a collection. TextUnits reads the storage at an offset, and
+results come from StringValue::substring, like in the interpreter. Helpers that take a
+string must not call flatten on it unless it is a rope (jit_ascii_flat still does, for
+number parsing). slice_match_correct.js compares slices with copies.
+Also: FxHash for all maps in the code generator, and local labels without scans.
+marked against the interpreter: single run +62% to +18%, ten runs +18% to -17%. What is
+left is mostly compile time (39M instructions for 50 bodies, 30M for 80 RegExps).
+Tests: core 47/47, integration 184/184 in debug and release, all micros in all modes
+at thresholds 2, 8 and the default, test262 with the JIT on unchanged.

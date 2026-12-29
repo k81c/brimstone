@@ -12,6 +12,9 @@ use dynasmrt::{
 const UNDEFINED: u32 = u32::MAX;
 /// Not defined yet, but something refers to it.
 const WANTED: u32 = u32::MAX - 1;
+const NONE: u32 = u32::MAX;
+/// Size of the table that finds names by their address.
+const NAME_SLOTS: usize = 64;
 /// Buffers that grew beyond this many labels or references are not kept.
 const MAX_KEPT: usize = 1 << 16;
 
@@ -26,7 +29,8 @@ pub enum AssemblyError {
 /// A field that holds the distance to a label.
 #[derive(Clone, Copy)]
 struct Reference {
-    /// Index of the label, or of the name of a local label.
+    /// Index of the label. For a local label, the next reference that waits for the
+    /// same definition, or `NONE`.
     label: u32,
     at: u32,
     /// Added to the offset of the label.
@@ -34,8 +38,15 @@ struct Reference {
     size: u8,
 }
 
+struct Local {
+    name: &'static str,
+    /// Offset of the last definition.
+    offset: u32,
+    /// The last reference to the next definition, an index of `forward`.
+    waiting: u32,
+}
+
 /// What is kept for the next function.
-#[derive(Default)]
 struct Buffers {
     /// All labels handed out so far, from this registry. Every function starts
     /// again with the first.
@@ -44,12 +55,28 @@ struct Buffers {
     /// Offsets of the labels in use.
     labels: Vec<u32>,
     references: Vec<Reference>,
-    /// Names of local labels, and the offset of the last definition.
-    locals: Vec<(&'static str, u32)>,
+    locals: Vec<Local>,
+    /// Indices of `locals` by the address of the name, to be checked.
+    names: [u8; NAME_SLOTS],
     /// Global labels are dynamic labels with a name.
     globals: Vec<(&'static str, DynamicLabel)>,
-    /// References to the next definition of a local label.
+    /// References to local labels that were not defined at the time.
     forward: Vec<Reference>,
+}
+
+impl Default for Buffers {
+    fn default() -> Self {
+        Self {
+            issued: vec![],
+            registry: LabelRegistry::new(),
+            labels: vec![],
+            references: vec![],
+            locals: vec![],
+            names: [0; NAME_SLOTS],
+            globals: vec![],
+            forward: vec![],
+        }
+    }
 }
 
 thread_local! {
@@ -114,7 +141,7 @@ impl<R> VecAssembler<R> {
         }
         let mut ops = std::mem::take(&mut self.ops);
         let buffers = self.buffers();
-        if !buffers.forward.is_empty() {
+        if buffers.locals.iter().any(|local| local.waiting != NONE) {
             return Err(AssemblyError::Label);
         }
         for reference in &buffers.references {
@@ -165,15 +192,18 @@ impl<R> VecAssembler<R> {
     }
 
     fn forward(&mut self, name: &'static str, target: isize, field: u8, base: u8, size: u8) {
-        let local = self.buffers().local(name) as u32;
-        let reference = self.reference(local, target, field, base, size);
-        self.buffers().forward.push(reference);
+        let local = self.buffers().local(name);
+        let next = self.buffers().locals[local].waiting;
+        let reference = self.reference(next, target, field, base, size);
+        let buffers = self.buffers();
+        buffers.locals[local].waiting = buffers.forward.len() as u32;
+        buffers.forward.push(reference);
     }
 
     fn backward(&mut self, name: &'static str, target: isize, field: u8, base: u8, size: u8) {
         let local = self.buffers().local(name);
-        let reference = self.reference(local as u32, target, field, base, size);
-        match self.buffers().locals[local].1 {
+        let reference = self.reference(NONE, target, field, base, size);
+        match self.buffers().locals[local].offset {
             UNDEFINED => self.error = Some(AssemblyError::Label),
             offset => self.resolve(reference, offset),
         }
@@ -189,18 +219,31 @@ impl Buffers {
         label
     }
 
-    /// Index of the name of a local label. A function uses few names.
+    /// Index of a local label.
+    #[inline]
     fn local(&mut self, name: &'static str) -> usize {
         // The same name mostly comes from the same place.
-        if let Some(index) = self
-            .locals
-            .iter()
-            .position(|(known, _)| std::ptr::eq(*known, name) || *known == name)
+        let slot = (name.as_ptr().addr() ^ (name.as_ptr().addr() >> 6)) % NAME_SLOTS;
+        let index = usize::from(self.names[slot]);
+        if let Some(local) = self.locals.get(index)
+            && std::ptr::eq(local.name, name)
         {
             return index;
         }
-        self.locals.push((name, UNDEFINED));
-        self.locals.len() - 1
+        self.find_local(name, slot)
+    }
+
+    fn find_local(&mut self, name: &'static str, slot: usize) -> usize {
+        let index = match self.locals.iter().position(|local| local.name == name) {
+            Some(index) => index,
+            None => {
+                self.locals
+                    .push(Local { name, offset: UNDEFINED, waiting: NONE });
+                self.locals.len() - 1
+            }
+        };
+        self.names[slot] = index as u8;
+        index
     }
 }
 
@@ -289,15 +332,13 @@ impl<R: Relocation> DynasmLabelApi for VecAssembler<R> {
     fn local_label(&mut self, name: &'static str) {
         let offset = self.ops.len() as u32;
         let local = self.buffers().local(name);
-        self.buffers().locals[local].1 = offset;
-        let mut index = 0;
-        while let Some(&reference) = self.buffers().forward.get(index) {
-            if reference.label as usize == local {
-                self.buffers().forward.swap_remove(index);
-                self.resolve(reference, offset);
-            } else {
-                index += 1;
-            }
+        let entry = &mut self.buffers().locals[local];
+        entry.offset = offset;
+        let mut waiting = std::mem::replace(&mut entry.waiting, NONE);
+        while waiting != NONE {
+            let reference = self.buffers().forward[waiting as usize];
+            self.resolve(reference, offset);
+            waiting = reference.label;
         }
     }
 
@@ -400,6 +441,8 @@ mod tests {
                 ; cmp BYTE [=>table], 3 ; mov DWORD [=>table], 1
                 ; =>exit ; ret ; ->last: ; jz ->last ; .align 16 ; =>table ; .bytes [1u8, 2, 3]);
             dynasm!(ops ; jmp BYTE =>table ; jmp BYTE >near ; nop ; near: ; ret);
+            // References to two labels that wait at the same time, in both orders.
+            dynasm!(ops ; jz >one ; jz >two ; jnz >one ; one: ; jz >one ; jnz >two ; two: ; jz <one ; one: ; ret);
         }};
     }
 
