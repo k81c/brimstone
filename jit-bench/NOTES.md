@@ -3616,3 +3616,12 @@ workspace, as CI does. It passes now in debug and release builds.
   in native code) and now uses offset 0.
 - Adding the lengths of two strings overflowed in debug builds.
 Tests: core 45/45, integration 179/179.
+
+## Regexp literals in inlined functions (2026-12-29, from jit/perf 2083a88)
+fresh_regexp_is_ordinary checks exec, the symbol method and the flag getters of
+RegExp.prototype before a plan uses a regexp literal without its object. They used
+to be ignored, so overrides had no effect. What it found is dropped at every
+collection, on both paths (relocating and BRIMSTONE_JIT_GC_SURVIVE=0).
+analyze_inline also expects instructions without operands now.
+Tests: core 45/45, integration 181/181 in debug and release; regex_override_correct.js
+is new; test262 with the JIT on fails the same tests as before.

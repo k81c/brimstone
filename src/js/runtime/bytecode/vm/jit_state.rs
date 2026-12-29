@@ -1,6 +1,11 @@
 use super::OpCode;
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 use super::{Handle, HeapPtr, VM, Value};
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+use crate::runtime::bytecode::cache::CachedPropertyLocation;
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+type RegExpFlagGetters = (usize, Vec<(CachedPropertyLocation, u64, usize)>);
 
 /// Direct-mapped fast path in front of the warmup/rejection hash maps.
 ///
@@ -543,6 +548,10 @@ pub(super) struct JitState {
     pub(super) strkey_table: Box<[StrKeyEntry]>,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) plan_builtin_cache: [PlanBuiltinCacheEntry; 32],
+    /// Shape of RegExp.prototype when it had the builtin flag getters, with the
+    /// location, accessor and function of each. Cleared on GC.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) regexp_flag_getters: Option<RegExpFlagGetters>,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) short_strings: Box<[ShortStringEntry]>,
 }
@@ -673,6 +682,8 @@ impl JitState {
             strkey_table: vec![StrKeyEntry::default(); STRKEY_SLOTS].into_boxed_slice(),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             plan_builtin_cache: [PlanBuiltinCacheEntry::default(); 32],
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+            regexp_flag_getters: None,
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             short_strings: vec![ShortStringEntry::default(); SHORT_STRING_SLOTS].into_boxed_slice(),
         }
@@ -1143,6 +1154,7 @@ impl JitState {
                 *entry = StrKeyEntry::default();
             }
         }
+        self.regexp_flag_getters = None;
         for entry in self.plan_builtin_cache.iter_mut() {
             if entry.proto == 0 {
                 continue;
@@ -1293,6 +1305,7 @@ impl JitState {
         self.fusion_sites.clear();
         self.typed_array_loops.clear();
         self.strkey_table.fill(StrKeyEntry::default());
+        self.regexp_flag_getters = None;
         self.plan_builtin_cache
             .fill(PlanBuiltinCacheEntry::default());
         self.short_strings.fill(ShortStringEntry::default());

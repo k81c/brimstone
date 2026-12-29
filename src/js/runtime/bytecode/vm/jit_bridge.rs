@@ -4634,6 +4634,86 @@ fn plan_proto_method_intact(
     true
 }
 
+/// Whether a regexp literal that is never materialized would behave as the builtins
+/// define: `exec` is the builtin, and for the String.prototype methods also the method
+/// behind `symbol` and the flag getters it reads. The object itself is fresh.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn fresh_regexp_is_ordinary(
+    vm: &mut VM,
+    cx: Context,
+    symbol: Option<(Handle<crate::runtime::PropertyKey>, RuntimeFunction)>,
+) -> bool {
+    let exec = cx.names.exec();
+    if !plan_proto_method_intact(
+        vm,
+        cx,
+        Intrinsic::RegExpPrototype,
+        exec,
+        RuntimeFunction::RegExpPrototype_exec,
+    ) {
+        return false;
+    }
+    let Some((symbol, builtin)) = symbol else {
+        return true;
+    };
+    plan_proto_method_intact(vm, cx, Intrinsic::RegExpPrototype, symbol, builtin)
+        && regexp_flag_getters_intact(vm, cx)
+}
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn regexp_flag_getters_intact(vm: &mut VM, cx: Context) -> bool {
+    use crate::runtime::{accessor::Accessor, intrinsics::rust_runtime::is_builtin_function};
+    let prototype = cx.get_intrinsic_ptr(Intrinsic::RegExpPrototype);
+    let shape = prototype.shape_ptr();
+    // Redefining a getter may keep the shape, so compare what was found last time.
+    if let Some((known_shape, getters)) = &vm.jit.regexp_flag_getters
+        && *known_shape == shape.as_ptr().addr()
+    {
+        return getters.iter().all(|&(location, accessor, getter)| {
+            let value = prototype.lookup_cached_location_unchecked(location);
+            value.as_raw_bits() == accessor
+                && Accessor::from_value(value)
+                    .get
+                    .is_some_and(|get| get.as_ptr().addr() == getter)
+        });
+    }
+    let names = &cx.names;
+    let builtins = [
+        (names.flags(), RuntimeFunction::RegExpPrototype_flags),
+        (names.has_indices(), RuntimeFunction::RegExpPrototype_has_indices),
+        (names.global(), RuntimeFunction::RegExpPrototype_global),
+        (names.ignore_case(), RuntimeFunction::RegExpPrototype_ignore_case),
+        (names.multiline(), RuntimeFunction::RegExpPrototype_multiline),
+        (names.dot_all(), RuntimeFunction::RegExpPrototype_dot_all),
+        (names.unicode(), RuntimeFunction::RegExpPrototype_unicode),
+        (names.unicode_sets(), RuntimeFunction::RegExpPrototype_unicode_sets),
+        (names.sticky(), RuntimeFunction::RegExpPrototype_sticky),
+    ];
+    if shape.is_map_mode() {
+        return false;
+    }
+    let mut getters = Vec::with_capacity(builtins.len());
+    for (name, builtin) in builtins {
+        let Some(def) = shape.lookup_own_property(*name) else {
+            return false;
+        };
+        if !def.attributes.is_accessor() {
+            return false;
+        }
+        let location = ObjectValue::cached_location(def.location);
+        let value = prototype.lookup_cached_location_unchecked(location);
+        let Some(getter) = Accessor::from_value(value).get else {
+            return false;
+        };
+        if !is_builtin_function(getter.into(), builtin, None) {
+            return false;
+        }
+        getters.push((location, value.as_raw_bits(), getter.as_ptr().addr()));
+    }
+    vm.jit.regexp_flag_getters = Some((shape.as_ptr().addr(), getters));
+    true
+}
+
 /// Receiver's prototype is exactly the intrinsic prototype and
 /// it has no own property shadowing the method, so method
 /// resolution would find the prototype builtin validated by
@@ -4847,22 +4927,31 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_builtin_call(
             {
                 None
             } else if op >= PLAN_BUILTIN_REPLACE_COMPILED {
-                jit_string_literal_compiled_op(
-                    vm,
-                    *receiver_handle,
-                    arg0_bits,
-                    *arg1_handle,
-                    literal_op,
-                )
-                .or_else(|| {
-                    jit_regexp_compiled_op(
-                        vm,
-                        *receiver_handle,
-                        arg0_bits,
-                        *arg1_handle,
-                        [2, 3, 4][literal_op],
-                    )
-                })
+                let symbol = if literal_op == 2 {
+                    (cx.symbols.search(), RuntimeFunction::RegExpPrototype_search)
+                } else {
+                    (cx.symbols.replace(), RuntimeFunction::RegExpPrototype_replace)
+                };
+                fresh_regexp_is_ordinary(vm, cx, Some(symbol))
+                    .then(|| {
+                        jit_string_literal_compiled_op(
+                            vm,
+                            *receiver_handle,
+                            arg0_bits,
+                            *arg1_handle,
+                            literal_op,
+                        )
+                        .or_else(|| {
+                            jit_regexp_compiled_op(
+                                vm,
+                                *receiver_handle,
+                                arg0_bits,
+                                *arg1_handle,
+                                [2, 3, 4][literal_op],
+                            )
+                        })
+                    })
+                    .flatten()
             } else if literal_op == 0
                 && regexp_flags(arg0).is_some_and(|flags| flags.is_sticky() && !flags.is_global())
             {
@@ -4890,12 +4979,22 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_builtin_call(
             ) {
                 None
             } else if op == PLAN_BUILTIN_TEST_COMPILED {
-                // Receiver bits are the CompiledRegExp constant;
-                // arg0 is the text.
-                jit_string_literal_compiled_op(vm, *arg0_handle, receiver_bits, *arg1_handle, 3)
-                    .or_else(|| {
-                        jit_regexp_compiled_op(vm, *arg0_handle, receiver_bits, *arg1_handle, 5)
+                fresh_regexp_is_ordinary(vm, cx, None)
+                    .then(|| {
+                        // Receiver bits are the CompiledRegExp constant;
+                        // arg0 is the text.
+                        jit_string_literal_compiled_op(
+                            vm,
+                            *arg0_handle,
+                            receiver_bits,
+                            *arg1_handle,
+                            3,
+                        )
+                        .or_else(|| {
+                            jit_regexp_compiled_op(vm, *arg0_handle, receiver_bits, *arg1_handle, 5)
+                        })
                     })
+                    .flatten()
             } else if !plan_receiver_proto(
                 cx,
                 receiver,
@@ -4922,7 +5021,12 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_plan_builtin_call(
             {
                 None
             } else if op == PLAN_BUILTIN_MATCH_COMPILED {
-                jit_regexp_compiled_op(vm, *receiver_handle, arg0_bits, *arg1_handle, 0)
+                let symbol = (cx.symbols.match_(), RuntimeFunction::RegExpPrototype_match_);
+                fresh_regexp_is_ordinary(vm, cx, Some(symbol))
+                    .then(|| {
+                        jit_regexp_compiled_op(vm, *receiver_handle, arg0_bits, *arg1_handle, 0)
+                    })
+                    .flatten()
             } else if regexp_flags(arg0)
                 .is_some_and(|flags| flags.is_sticky() && !flags.is_global())
             {
@@ -7700,10 +7804,9 @@ fn jit_string_literal_op(
 /// materialized: the CompiledRegExp constant supplies pattern
 /// and flags, lastIndex starts at 0 on a fresh unobservable
 /// object, so sticky/global forms are exact and idempotent
-/// under epoch-miss re-execution. Symbol.replace/search and
-/// flag getters are not read by this path; the caller validated
-/// the String.prototype / RegExp.prototype method identity, and
-/// a fresh literal's prototype chain is the realm one. Any
+/// under epoch-miss re-execution. The caller validated the
+/// String.prototype / RegExp.prototype method identity, and with
+/// fresh_regexp_is_ordinary all that a fresh literal inherits. Any
 /// non-literal pattern or non-string replacement misses before
 /// side effects and the generic call materializes the RegExp.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -8541,9 +8644,8 @@ fn jit_build_match_object(
 /// constant without materializing the object or re-validating
 /// the prototype chain. `text` is the string operand; op is the
 /// jit_regexp_op op code. The caller validated the
-/// String.prototype / RegExp.prototype method identity; Symbol
-/// protocol and flag getters are not read, matching a fresh
-/// literal whose prototype chain is the realm one.
+/// String.prototype / RegExp.prototype method identity, and with
+/// fresh_regexp_is_ordinary all that a fresh literal inherits.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 fn jit_regexp_compiled_op(
     vm: &mut VM,

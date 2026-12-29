@@ -9299,3 +9299,25 @@ fn inline_plans_and_loops_keep_values_and_effects() {
         );
     }
 }
+
+#[test]
+fn inlined_regexp_literals_respect_overrides() {
+    with_test_context(OptionsBuilder::new().jit(true), |cx| {
+        eval_checked(cx, include_str!("../../jit-bench/micro/regex_override_correct.js"));
+    });
+}
+
+/// A script or function compiled as a whole may end in an instruction without
+/// operands, which the analysis for inlining has to expect.
+#[test]
+fn inline_analysis_accepts_instructions_without_operands() {
+    let script = r#"
+        const body = "if (false) { with ({}) name }";
+        function run(f) { let r = 0; for (let i = 0; i < 3; i++) r += f() === undefined ? 1 : 0; return r; }
+        const f = new Function(body);
+        for (let i = 0; i < 2000; i++) if (run(f) !== 3) throw Error('with');
+        const direct = { get g() { if (false) { with ({}) name } } };
+        for (let i = 0; i < 2000; i++) if (direct.g !== undefined) throw Error('getter');
+    "#;
+    with_test_context(OptionsBuilder::new().jit(true), |cx| eval_checked(cx, script));
+}

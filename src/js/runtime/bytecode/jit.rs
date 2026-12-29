@@ -4963,6 +4963,7 @@ mod x64 {
                     && pending_builtin
                         .as_ref()
                         .is_some_and(|pending| pending.call_index == index))
+                && instr.num_operands() > 0
                 && !matches!(
                     op,
                     OpCode::CheckTdz
