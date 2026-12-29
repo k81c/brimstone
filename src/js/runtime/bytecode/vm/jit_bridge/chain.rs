@@ -96,11 +96,13 @@ pub(in crate::runtime::bytecode) fn code_id_offset() -> i32 {
     std::mem::offset_of!(JitHelperResult, code_id) as i32
 }
 
+// All fields are integers.
+unsafe impl super::super::jit_state::ZeroDefault for ChainEntry {}
+
 impl ChainState {
     pub(in crate::runtime::bytecode) fn new(enabled: bool) -> Self {
         Self {
-            table: vec![ChainEntry::default(); if enabled { CHAIN_SLOTS } else { 0 }]
-                .into_boxed_slice(),
+            table: super::super::jit_state::zeroed_table(if enabled { CHAIN_SLOTS } else { 0 }),
             stack_limit: 0,
             past_calls: 0,
             exits: Default::default(),

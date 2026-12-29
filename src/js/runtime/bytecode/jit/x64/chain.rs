@@ -5,7 +5,7 @@
 //! of its own below its caller's. An exit from a callee therefore only has to
 //! drop 80 bytes for each level before it leaves like any other exit.
 
-use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, VecAssembler, dynasm, x64::X64Relocation};
+use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, dynasm, x64::X64Relocation};
 
 use crate::runtime::{
     HeapItemKind, Value,
@@ -14,7 +14,7 @@ use crate::runtime::{
     },
 };
 
-type Assembler = VecAssembler<X64Relocation>;
+type Assembler = super::assembler::VecAssembler<X64Relocation>;
 
 /// Bytes of native stack per chained call: the frame and the return address.
 const LEVEL: i32 = 80;

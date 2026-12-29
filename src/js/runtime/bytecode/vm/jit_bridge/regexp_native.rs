@@ -4,6 +4,8 @@
 
 use std::{collections::HashMap, rc::Rc};
 
+use rustc_hash::FxHashMap;
+
 use super::super::super::jit::{
     BAIL, MATCH, RegExpCode, RegExpContext, RegExpEntry, compile_regexp,
 };
@@ -49,7 +51,7 @@ pub(in crate::runtime::bytecode::vm) struct Programs {
     /// Bytecode and constants to program index. Survives a GC.
     by_content: HashMap<Box<[u8]>, usize>,
     /// Address of a CompiledRegExp to program index. Cleared by a GC.
-    by_address: HashMap<usize, usize>,
+    by_address: FxHashMap<usize, usize>,
     last: Option<(usize, usize)>,
     registers: Vec<u32>,
     stack: Vec<u64>,

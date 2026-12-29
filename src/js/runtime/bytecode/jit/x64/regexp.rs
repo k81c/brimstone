@@ -15,11 +15,17 @@
 //! so a match on a very long string can succeed where the interpreter's
 //! backtrack stack would overflow.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
 
-use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, VecAssembler, dynasm, x64::X64Relocation};
+use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, dynasm, x64::X64Relocation};
+// Keys are positions in trusted bytecode.
+use rustc_hash::FxHashMap as HashMap;
 
-use super::{Code, publish_with_frame};
+use super::{Code, VecAssembler, publish_with_frame};
 use crate::runtime::{
     HeapPtr,
     regexp::{
@@ -114,6 +120,11 @@ impl Set {
     }
 
     fn union(&self, other: &Set, max: u32) -> Set {
+        if self.0.is_empty() || other.0.is_empty() {
+            let set = if self.0.is_empty() { other } else { self };
+            debug_assert!(set.0.last().is_none_or(|last| last.1 <= max));
+            return set.clone();
+        }
         Set::normalized(self.0.iter().chain(&other.0).copied().collect(), max)
     }
 
@@ -194,6 +205,8 @@ struct Compiler<'a> {
     first_progress: u32,
     first_loop: u32,
     first_lookaround: u32,
+    /// The sets of bytecodes, which the search for first code units asks for often.
+    sets: RefCell<HashMap<u32, Rc<Set>>>,
 }
 
 /// Compile a pattern for strings of one width. None if it uses something
@@ -210,7 +223,7 @@ pub fn compile_regexp(regexp: HeapPtr<CompiledRegExp>, two_byte: bool) -> Option
     let first_progress = (regexp.num_capture_groups + 1) * 2;
     let first_loop = first_progress + regexp.num_progress_points;
     let first_lookaround = first_loop + regexp.num_loop_registers;
-    let mut ops = VecAssembler::<X64Relocation>::new(0);
+    let mut ops = VecAssembler::<X64Relocation>::with_capacity(1024 + words.len() * 64);
     let mut compiler = Compiler {
         backtrack: ops.new_dynamic_label(),
         refuel: ops.new_dynamic_label(),
@@ -222,10 +235,11 @@ pub fn compile_regexp(regexp: HeapPtr<CompiledRegExp>, two_byte: bool) -> Option
         two_byte,
         max_unit: if two_byte { 0xffff } else { 0xff },
         modes: BTreeMap::new(),
-        labels: HashMap::new(),
+        labels: HashMap::default(),
         lookarounds: vec![],
         handlers: vec![],
-        register_handlers: HashMap::new(),
+        register_handlers: HashMap::default(),
+        sets: Default::default(),
         tables: vec![],
         first_progress,
         first_loop,
@@ -344,11 +358,22 @@ impl Compiler<'_> {
     /// Decode an encoded set, which has a Latin1 bitset and, if flagged, a
     /// counted list of range boundaries.
     fn set_at(&self, base: *const u32, has_two_byte_ranges: bool, inverted: bool) -> Set {
-        let mut ranges = vec![];
-        for unit in 0..256u32 {
-            let word = unsafe { *base.add(unit as usize / 32) };
-            if word & (1 << (unit % 32)) != 0 {
-                ranges.push((unit, unit));
+        // Runs of set bits, which are sorted. A run may go on in the next word.
+        let mut ranges: Vec<(u32, u32)> = vec![];
+        for index in 0..8 {
+            let mut word = unsafe { *base.add(index as usize) };
+            let mut unit = index * 32;
+            while word != 0 {
+                let skipped = word.trailing_zeros();
+                word >>= skipped;
+                unit += skipped;
+                let length = word.trailing_ones();
+                match ranges.last_mut() {
+                    Some(last) if last.1 + 1 == unit => last.1 += length,
+                    _ => ranges.push((unit, unit + length - 1)),
+                }
+                word = word.checked_shr(length).unwrap_or(0);
+                unit += length;
             }
         }
         if has_two_byte_ranges {
@@ -367,9 +392,21 @@ impl Compiler<'_> {
     }
 
     /// The set of a single code unit bytecode, or None for other bytecodes.
-    fn unit_set(&self, pc: u32) -> Option<Set> {
+    fn unit_set(&self, pc: u32) -> Option<Rc<Set>> {
         let instr = self.instruction(pc);
-        Some(match instr.opcode() {
+        if !matches!(
+            instr.opcode(),
+            OpCode::CodePointLiteral
+                | OpCode::CodePointSet
+                | OpCode::Wildcard
+                | OpCode::WildcardNoNewline
+        ) {
+            return None;
+        }
+        if let Some(set) = self.sets.borrow().get(&pc) {
+            return Some(set.clone());
+        }
+        let set = Rc::new(match instr.opcode() {
             OpCode::CodePointLiteral => {
                 let unit = instr.cast::<CodePointLiteralInstruction>().code_point();
                 Set::normalized(vec![(unit, unit)], self.max_unit)
@@ -385,15 +422,25 @@ impl Compiler<'_> {
                 )
             }
             OpCode::Wildcard => Set::all(self.max_unit),
-            OpCode::WildcardNoNewline => Set::newlines(self.max_unit).inverted(self.max_unit),
-            _ => return None,
-        })
+            _ => Set::newlines(self.max_unit).inverted(self.max_unit),
+        });
+        self.sets.borrow_mut().insert(pc, set.clone());
+        Some(set)
     }
 
-    fn greedy_set(&self, pc: u32) -> Set {
+    fn greedy_set(&self, pc: u32) -> Rc<Set> {
+        if let Some(set) = self.sets.borrow().get(&pc) {
+            return set.clone();
+        }
         let instr = self.instruction(pc).cast::<GreedyLoopInstruction>();
         let set = instr.set_data(self.constants);
-        self.set_at(set.encoded_base, set.flags.has_two_byte_ranges(), set.flags.is_inverted())
+        let set = Rc::new(self.set_at(
+            set.encoded_base,
+            set.flags.has_two_byte_ranges(),
+            set.flags.is_inverted(),
+        ));
+        self.sets.borrow_mut().insert(pc, set.clone());
+        set
     }
 
     /// Code units of a string literal, or None if it cannot occur.
@@ -429,7 +476,7 @@ impl Compiler<'_> {
         }
         *budget -= 1;
         if let Some(units) = self.unit_set(pc) {
-            return First { units, at_end: false };
+            return First { units: (*units).clone(), at_end: false };
         }
         let instr = self.instruction(pc);
         let union = |a: First, b: First| First {
@@ -454,7 +501,7 @@ impl Compiler<'_> {
             }
             OpCode::GreedyLoop => {
                 let rest = self.first_within(self.next_pc(pc), forward, budget);
-                union(First { units: self.greedy_set(pc), at_end: false }, rest)
+                union(First { units: (*self.greedy_set(pc)).clone(), at_end: false }, rest)
             }
             OpCode::Fail => First { units: nothing, at_end: false },
             OpCode::AssertEnd if forward => First { units: nothing, at_end: true },
@@ -890,7 +937,7 @@ impl Compiler<'_> {
                 let head = self.ops.new_dynamic_label();
                 let done = self.ops.new_dynamic_label();
                 dynasm!(self.ops ; mov r10d, edi);
-                if set == Set::all(self.max_unit) {
+                if *set == Set::all(self.max_unit) {
                     if forward {
                         dynasm!(self.ops ; mov rdi, r12);
                     } else {

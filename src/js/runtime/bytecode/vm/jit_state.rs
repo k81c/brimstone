@@ -280,6 +280,28 @@ pub(super) struct ShortStringEntry {
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) const SHORT_STRING_SLOTS: usize = 4096;
 
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+/// Types whose default value is all zero bytes.
+///
+/// # Safety
+/// Zero bytes must be a valid value that equals the default.
+pub(super) unsafe trait ZeroDefault {}
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+unsafe impl ZeroDefault for std::cell::Cell<AdmissionSlot> {}
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+unsafe impl ZeroDefault for IcEntry {}
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+unsafe impl ZeroDefault for StrKeyEntry {}
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+unsafe impl ZeroDefault for ShortStringEntry {}
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+/// A table of default entries that takes no memory until it is written to. Most
+/// programs only use a small part of these tables, and few of the pages.
+pub(super) fn zeroed_table<T: ZeroDefault>(len: usize) -> Box<[T]> {
+    unsafe { Box::new_zeroed_slice(len).assume_init() }
+}
+
 pub(super) struct JitState {
     /// Snapshot of options.jit_stats at VM creation (the opcode-stats
     /// allocation already depends on it); kept here so entry/exit paths
@@ -470,11 +492,9 @@ impl JitState {
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             chain: super::jit_bridge::chain::ChainState::new(options.jit),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-            // Build the tables on the heap: an array literal of this size
-            // could overflow the stack of a small thread.
-            admission: vec![Default::default(); slots(ADMISSION_SLOTS)].into_boxed_slice(),
+            admission: zeroed_table(slots(ADMISSION_SLOTS)),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-            ic_table: vec![IcEntry::default(); slots(IC_SLOTS)].into_boxed_slice(),
+            ic_table: zeroed_table(slots(IC_SLOTS)),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             regexp_programs: Default::default(),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -496,13 +516,13 @@ impl JitState {
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             plan_invalidated: rustc_hash::FxHashSet::default(),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-            strkey_table: vec![StrKeyEntry::default(); slots(STRKEY_SLOTS)].into_boxed_slice(),
+            strkey_table: zeroed_table(slots(STRKEY_SLOTS)),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             plan_builtin_cache: [PlanBuiltinCacheEntry::default(); 32],
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             regexp_flag_getters: None,
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-            short_strings: vec![ShortStringEntry::default(); slots(SHORT_STRING_SLOTS)].into_boxed_slice(),
+            short_strings: zeroed_table(slots(SHORT_STRING_SLOTS)),
         }
     }
 

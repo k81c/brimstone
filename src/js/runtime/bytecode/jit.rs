@@ -498,7 +498,8 @@ pub(super) enum JitNamedStoreResume {
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 mod x64 {
     // Keys are offsets and slots of trusted bytecode.
-    use dynasmrt::{DynasmApi, DynasmLabelApi, VecAssembler, dynasm};
+    use assembler::VecAssembler;
+    use dynasmrt::{DynasmApi, DynasmLabelApi, dynasm};
     use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
     include!(concat!(env!("OUT_DIR"), "/jit_stencils.rs"));
 
@@ -618,6 +619,7 @@ mod x64 {
             )
     }
 
+    mod assembler;
     mod publication;
     #[cfg(target_os = "windows")]
     use publication::RuntimeFunction;
@@ -2571,7 +2573,7 @@ mod x64 {
     /// that one comparison. A fake frame on the stack supplies
     /// the plan's closure/argv/receiver/dest slots.
     pub fn compile_comparator_stub(plan: &InlinePlan) -> Option<Code> {
-        let mut ops = VecAssembler::<dynasmrt::x64::X64Relocation>::new(0);
+        let mut ops = VecAssembler::<dynasmrt::x64::X64Relocation>::with_capacity(4096);
         let mut patch_sites: Vec<(usize, u32, u32, u32, u32, u32)> = Vec::new();
         let success = ops.new_dynamic_label();
         let undefined_bits = Value::undefined().as_raw_bits() as i64;
@@ -2627,7 +2629,7 @@ mod x64 {
     /// that one entry). Scope load/store plans are allowed: R11
     /// is loaded from the actual closure at plan entry.
     pub fn compile_for_each_stub(plan: &InlinePlan) -> Option<Code> {
-        let mut ops = VecAssembler::<dynasmrt::x64::X64Relocation>::new(0);
+        let mut ops = VecAssembler::<dynasmrt::x64::X64Relocation>::with_capacity(4096);
         let mut patch_sites: Vec<(usize, u32, u32, u32, u32, u32)> = Vec::new();
         let success = ops.new_dynamic_label();
         // Frame layout from RCX: +0 closure, +8 arg2, +16 arg1,
@@ -6161,7 +6163,7 @@ mod x64 {
 
     fn compile_shared_code() -> Option<SharedCode> {
         type Assembler = VecAssembler<dynasmrt::x64::X64Relocation>;
-        let mut ops = Assembler::new(0);
+        let mut ops = Assembler::with_capacity(1 << 16);
         let mut offsets = vec![];
         let mut add = |emit: &dyn Fn(&mut Assembler)| {
             dynasm!(ops ; .align 16);
@@ -7109,7 +7111,8 @@ mod x64 {
                 });
             }
         }
-        let mut ops = VecAssembler::<dynasmrt::x64::X64Relocation>::new(0);
+        let mut ops =
+            VecAssembler::<dynasmrt::x64::X64Relocation>::with_capacity(4096 + bytes.len() * 48);
         // Helper calls go through a constant pool appended after the
         // code: `call QWORD [rip+disp32]` (6 bytes) instead of
         // `movabs rax, addr; call rax` (12). Pool entries are also
@@ -7118,7 +7121,7 @@ mod x64 {
         // address when cached code is loaded.
         let mut pool: Vec<i64> = Vec::new();
         let mut patch_sites: Vec<(usize, u32, u32, u32, u32, u32)> =
-            Vec::with_capacity(seeds.len());
+            Vec::with_capacity(instructions.len() * 2);
         let mut pool_patches: Vec<(usize, usize)> = Vec::with_capacity(instructions.len());
         // Absolute helper addresses embedded by read stencils
         // (offset of the imm64, helper address).
@@ -7205,17 +7208,6 @@ mod x64 {
                 done: dynasmrt::DynamicLabel,
                 patch: Option<(usize, u32, u32, u32, u32)>,
                 site: NamedSite,
-            },
-            Packed {
-                label: dynasmrt::DynamicLabel,
-                kind: u64,
-                pc: usize,
-                refund: i32,
-            },
-            Budget {
-                label: dynasmrt::DynamicLabel,
-                pc: usize,
-                refund: i32,
             },
             Numeric {
                 /// Keep the operation out of line but not shared.
@@ -7308,7 +7300,18 @@ mod x64 {
                 after_pc: i32,
             },
         }
-        let mut cold: Vec<ColdBlock> = Vec::with_capacity(instructions.len() * 2);
+        let mut cold: Vec<ColdBlock> = Vec::with_capacity(instructions.len());
+        /// Leaves the segment before the instruction at `pc`. The kind is that of
+        /// the packed exit, or `BUDGET`.
+        struct Exit {
+            label: dynasmrt::DynamicLabel,
+            kind: usize,
+            pc: usize,
+            refund: i32,
+        }
+        /// The head check charged EDX below zero.
+        const BUDGET: usize = 0;
+        let mut exits: Vec<Exit> = Vec::with_capacity(instructions.len() * 2);
         // Subroutines for typed array elements, emitted once per body when a
         // dynamic read or store needs them.
         let mut typed_get: Option<dynasmrt::DynamicLabel> = None;
@@ -8457,12 +8460,7 @@ mod x64 {
                                     after_pc: i32::try_from(*successor_pc).ok()?,
                                 });
                             }
-                            _ => cold.push(ColdBlock::Packed {
-                                label: read_miss,
-                                kind: 4,
-                                pc,
-                                refund: 0,
-                            }),
+                            _ => exits.push(Exit { label: read_miss, kind: 4, pc, refund: 0 }),
                         }
                     } else if matches!(
                         instr.opcode(),
@@ -8545,7 +8543,7 @@ mod x64 {
                                 ; mov rcx, QWORD [rsp+40] ; mov edx, DWORD [rsp+48]
                                 ; test eax, eax ; jz =>read_miss);
                         }
-                        cold.push(ColdBlock::Packed { label: read_miss, kind: 4, pc, refund: 0 });
+                        exits.push(Exit { label: read_miss, kind: 4, pc, refund: 0 });
                     } else if matches!(
                         instr.opcode(),
                         OpCode::LoadFromScope | OpCode::StoreToScope | OpCode::LoadConstant
@@ -8701,12 +8699,7 @@ mod x64 {
                                 after_pc: i32::try_from(successor_pc).ok()?,
                             });
                         } else {
-                            cold.push(ColdBlock::Packed {
-                                label: read_miss,
-                                kind: 4,
-                                pc,
-                                refund: 0,
-                            });
+                            exits.push(Exit { label: read_miss, kind: 4, pc, refund: 0 });
                         }
                     } else {
                         let (object, key, helper) = match instr.opcode() {
@@ -8772,7 +8765,7 @@ mod x64 {
                             let collected = collected!();
                             dynasm!(ops ; cmp eax, BYTE 1 ; ja =>collected);
                         }
-                        cold.push(ColdBlock::Packed { label: read_miss, kind: 4, pc, refund: 0 });
+                        exits.push(Exit { label: read_miss, kind: 4, pc, refund: 0 });
                     }
                 }
                 Route::Compare | Route::StrictCompare => {
@@ -10422,7 +10415,8 @@ mod x64 {
                             i32::try_from(branch_instr.get_raw_operand_signed(0).checked_mul(8)?)
                                 .ok()?;
                         let budget_label = ops.new_dynamic_label();
-                        cold.push(ColdBlock::Budget {
+                        exits.push(Exit {
+                            kind: BUDGET,
                             label: budget_label,
                             pc: branch_pc,
                             refund: 0,
@@ -10465,7 +10459,8 @@ mod x64 {
                         let _ = backedge;
                         let (head_charge, _) = budget_plan[head];
                         let budget_label = ops.new_dynamic_label();
-                        cold.push(ColdBlock::Budget {
+                        exits.push(Exit {
+                            kind: BUDGET,
                             label: budget_label,
                             pc: head_pc,
                             refund: if head_charge > 1 { head_charge } else { 0 },
@@ -10928,7 +10923,7 @@ mod x64 {
                 // The instruction is done, so leave between instructions
                 // like a budget exit does.
                 let successor_pc = instructions[index + 1].1;
-                cold.push(ColdBlock::Packed { label, kind: 2, pc: successor_pc, refund });
+                exits.push(Exit { label, kind: 2, pc: successor_pc, refund });
             }
             // Most of these branch to blocks of their own when they miss. Guards of
             // specialized loops are emitted at the head, whatever its route.
@@ -10953,13 +10948,14 @@ mod x64 {
                     .as_ref()
                     .is_some_and(|(head, _, _, _)| index == *head);
             if has_fallback {
-                cold.push(ColdBlock::Packed { label: fallback, kind: 1, pc, refund });
+                exits.push(Exit { label: fallback, kind: 1, pc, refund });
             }
             if route == Route::Vm {
-                cold.push(ColdBlock::Packed { label: unsupported, kind: 3, pc, refund });
+                exits.push(Exit { label: unsupported, kind: 3, pc, refund });
             }
             if charge > 0 {
-                cold.push(ColdBlock::Budget {
+                exits.push(Exit {
+                    kind: BUDGET,
                     label: budget,
                     pc,
                     refund: if charge > 1 { charge } else { 0 },
@@ -10975,10 +10971,6 @@ mod x64 {
         if let Some(entry) = typed_set {
             emit_typed_array_set(&mut ops, entry);
         }
-        // Shared exit stubs per kind: each cold block loads only
-        // its pc into EAX and jumps here to add the kind bits,
-        // instead of materializing a 64-bit packed immediate.
-        let mut shared_exits: HashMap<u64, dynasmrt::DynamicLabel> = Default::default();
         for block in cold {
             match block {
                 ColdBlock::SetNamed {
@@ -11060,47 +11052,6 @@ mod x64 {
                         ; site:);
                     assert_eq!(ops.offset().0 - returned, GET_NAMED_SITE_OFFSET as usize);
                     ops.extend(site.encode());
-                }
-                ColdBlock::Packed { label, kind, pc, refund } => {
-                    let shared = *shared_exits
-                        .entry(kind)
-                        .or_insert_with(|| ops.new_dynamic_label());
-                    dynasm!(ops ; =>label);
-                    // Segment exit: delayed canonicalization ends.
-                    emit_canonicalize_slots(&mut ops, &noncanonical_global);
-                    if refund > 0 {
-                        dynasm!(ops ; add edx, refund);
-                    }
-                    dynasm!(ops ; mov eax, pc as i32 ; jmp =>shared);
-                }
-                ColdBlock::Budget { label, pc, refund } => {
-                    if direct_gc {
-                        let helper = gc_helper as *const () as i64;
-                        dynasm!(ops ; =>label);
-                        emit_canonicalize_slots(&mut ops, &noncanonical_global);
-                        dynasm!(ops ; mov rcx, QWORD [rsp+32] ; mov edx, pc as i32
-                        );
-                        call_helper!(helper);
-                        dynasm!(ops
-                            ; mov rax, QWORD ((2u64 << 32) | pc as u64) as i64
-                            ; xor edx, edx ; jmp >exit);
-                    } else {
-                        // The head check charged EDX below zero. Refund
-                        // a strip-mined run so the packed remaining
-                        // budget is what it was before the run; a
-                        // single-instruction charge leaves exactly zero.
-                        let shared = *shared_exits
-                            .entry(2)
-                            .or_insert_with(|| ops.new_dynamic_label());
-                        dynasm!(ops ; =>label);
-                        emit_canonicalize_slots(&mut ops, &noncanonical_global);
-                        if refund > 0 {
-                            dynasm!(ops ; add edx, refund);
-                        } else {
-                            dynasm!(ops ; xor edx, edx);
-                        }
-                        dynasm!(ops ; mov eax, pc as i32 ; jmp =>shared);
-                    }
                 }
                 ColdBlock::Numeric {
                     label,
@@ -11317,10 +11268,44 @@ mod x64 {
                 }
             }
         }
+        // Shared exit stubs per kind: each exit loads only its pc into EAX and
+        // jumps here to add the kind bits, instead of materializing a 64-bit
+        // packed immediate. Many instructions turn out not to need theirs.
+        let shared_exits: [_; 5] = std::array::from_fn(|_| ops.new_dynamic_label());
+        for Exit { label, kind, pc, refund } in exits {
+            if !ops.is_wanted(label) {
+                continue;
+            }
+            dynasm!(ops ; =>label);
+            // Segment exit: delayed canonicalization ends.
+            emit_canonicalize_slots(&mut ops, &noncanonical_global);
+            if kind == BUDGET && direct_gc {
+                let helper = gc_helper as *const () as i64;
+                dynasm!(ops ; mov rcx, QWORD [rsp+32] ; mov edx, pc as i32);
+                call_helper!(helper);
+                dynasm!(ops
+                    ; mov rax, QWORD ((2u64 << 32) | pc as u64) as i64
+                    ; xor edx, edx ; jmp >exit);
+                continue;
+            }
+            // For the budget exit, refund a strip-mined run so the packed
+            // remaining budget is what it was before the run. A
+            // single-instruction charge leaves exactly zero.
+            if refund > 0 {
+                dynasm!(ops ; add edx, refund);
+            } else if kind == BUDGET {
+                dynasm!(ops ; xor edx, edx);
+            }
+            let shared = shared_exits[if kind == BUDGET { 2 } else { kind }];
+            dynasm!(ops ; mov eax, pc as i32 ; jmp =>shared);
+        }
         if has_helper {
             emit_shared_effect_exit(&mut ops);
         }
-        for (kind, shared) in shared_exits {
+        for (kind, shared) in shared_exits.into_iter().enumerate() {
+            if !ops.is_wanted(shared) {
+                continue;
+            }
             let kind_bits = (kind << 32) as i64;
             dynasm!(ops ; =>shared ; mov r8, QWORD kind_bits ; or rax, r8 ; jmp >exit);
         }

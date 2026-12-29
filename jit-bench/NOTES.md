@@ -1622,3 +1622,23 @@ See APP_GAP.md section 11. BRIMSTONE_JIT_KEEP_CODE=0 turns it off.
 Tests: core 38/38, integration 171/171 in debug and release; gc_keep_correct.js and
 regex_override_correct.js are new; test262 unchanged at thresholds 1 and 64. With
 KEEP_CODE=0 the test that counts compilations fails, as intended.
+
+## Cheaper compilation (2026-12-29)
+See APP_GAP.md section 12.
+- jit/x64/assembler.rs replaces dynasm's VecAssembler. It keeps its buffers per
+  thread, resolves backward references at once and supports only relative
+  references of 1 and 4 bytes. A test compares it with dynasm's.
+- Exits are emitted only if something refers to them (is_wanted), and after all
+  other cold blocks. Labels taken for another purpose must be referred to before.
+- Tables of the JIT state use zeroed_table: types there need a default value of
+  all zero bytes (ZeroDefault).
+- Do not make the first code chunk smaller: splitting the code cost esprima 2-3%.
+
+## Chained calls after a collection (2026-12-29)
+A miss in an inline plan falls through to a chained call before any helper compares
+the code epoch. If the miss was due to a collection, the running body is out of date.
+ChainState::stop_segments sets chain_limit to 0 for all running segments, so the stub
+misses. chain_room keeps the real limit for segments started later inside them.
+gc_plan_then_call_correct.js crashed at default settings before.
+Tests: core 40/40, integration 172/172 in debug and release; all micros in all modes
+at thresholds 2, 4, 8 and the default; test262 unchanged at thresholds 1 and 64.
