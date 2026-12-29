@@ -3704,3 +3704,22 @@ Tests: core 47/47, integration 185/185 in debug and release, all micros in all m
 at thresholds 2, 8 and the default, and with the chains, the survival of collections or most
 of the cache off. test262 with the JIT on has no new failures at thresholds 1, 64 and the
 default.
+
+## Smaller code (2026-12-29)
+See APP_GAP.md section 14 for sizes and timings.
+- jit/x64/shared.rs has the code that all functions share. A routine runs in the frame of
+  its caller, and allocates its own home area: the stack above the return address may
+  belong to chained calls. A new routine must be in SharedCode::addresses, for the
+  persistent cache.
+- Data of a named property site (NamedSite) follows the call. The code between the return
+  address and the data has a fixed size, which is asserted.
+- Reads and stores have one inline cache in the code (EpochSite), with forms for lengths
+  and for new inline properties too. It is patched after the code is inserted, and a miss
+  goes to the shared walk. Flipping its jumps is gone, and so are the jump fields of
+  patch_sites. epoch_imm_offsets must list each address in a form.
+- What a call does after a miss is in a cold block. Arithmetic in a loop keeps its own
+  slow path.
+- realworld.js is 3% slower (mapSetOps and templateLiteral).
+Tests: core 48/48, integration 185/185 in debug and release, all micros in all modes at
+thresholds 2, 8 and the default, the persistent cache, test262 with the JIT on without new
+failures at thresholds 1, 64 and the default. shared_code_correct.js is new.

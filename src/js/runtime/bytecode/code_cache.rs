@@ -338,12 +338,6 @@ impl CodeCache {
             .is_some_and(|body| body.code.patch_epoch_variant(pc, variant, polymorphic))
     }
 
-    pub fn flip_guard_to_ic(&self, id: u64, pc: usize) {
-        if let Some(body) = self.body_by_id(id) {
-            body.code.flip_guard_to_ic(pc);
-        }
-    }
-
     pub fn code_id_of(&self, key: &Key) -> Option<u64> {
         self.entries.get(key).map(|body| body.code.id)
     }

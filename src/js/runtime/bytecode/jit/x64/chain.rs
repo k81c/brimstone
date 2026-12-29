@@ -3,13 +3,13 @@
 
 use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, dynasm, x64::X64Relocation};
 
-use super::{Prologue, assembler::VecAssembler, publish_with_frame};
+use super::{JitHelperResult, assembler::VecAssembler};
 use crate::runtime::{
     HeapItemKind, Value,
     bytecode::{
         function::{
             BytecodeFunction, CLOSURE_FUNCTION_OFFSET, CLOSURE_SCOPE_OFFSET,
-            FUNCTION_CACHES_OFFSET, FUNCTION_CONSTANT_TABLE_OFFSET,
+            FUNCTION_CACHES_OFFSET, FUNCTION_CONSTANT_TABLE_OFFSET, FUNCTION_NUM_REGISTERS_OFFSET,
         },
         vm::jit_bridge::{
             self,
@@ -79,28 +79,15 @@ pub(super) fn emit_call(
     packed_offset
 }
 
-/// Address of the part of a call that does not depend on the site. There is one for
-/// the whole process.
+/// The part of a call that does not depend on the site, in the code that all functions
+/// share.
 ///
 /// In: RCX frame, EDX budget, R10 callee, R11 receiver, R8 address of the first
 /// argument (the others are below it), RAX where the callee returns to, and the
 /// scratch fields of the helper result in R13. Jumps `SUCCESS_JUMP` bytes behind RAX
 /// if the call has to go through the helper. RBX is a copy of RCX between
 /// instructions, and R14 is free.
-pub(super) fn call_routine() -> Option<i64> {
-    static ROUTINE: std::sync::OnceLock<Option<i64>> = std::sync::OnceLock::new();
-    *ROUTINE.get_or_init(|| {
-        let mut ops = Assembler::with_capacity(1024);
-        emit_call_routine(&mut ops);
-        let code = publish_with_frame(ops.finalize().ok()?, Prologue::Leaf, 0, 0)?;
-        let address = code.stub_entry() as i64;
-        // Bodies of all threads refer to it.
-        std::mem::forget(code);
-        Some(address)
-    })
-}
-
-fn emit_call_routine(ops: &mut Assembler) {
+pub(super) fn emit_call_routine(ops: &mut Assembler) {
     let closure_kind = HeapItemKind::ClosureObject as i8;
     let shape_kind = HeapItemKind::Shape as i8;
     let undefined = Value::undefined().as_raw_bits() as i64;
@@ -222,4 +209,56 @@ fn emit_call_routine(ops: &mut Assembler) {
         ; mov rax, QWORD [rdx+entry!(target)]
         ; mov edx, r14d
         ; jmp rax);
+}
+
+/// Return the value in RAX to the caller, whose frame and code address are on the native
+/// stack: the address at RSP, and above it a word with the code ID and slot of the
+/// caller. The top bit of the word marks a constructor call.
+///
+/// The callee's frame is popped before the caller goes on. The marks of the word must
+/// not get into `chain_last_slot`, which the next call would push again.
+pub(super) fn emit_return_routine(ops: &mut Assembler) {
+    let function_offset = CLOSURE_FUNCTION_OFFSET as i32;
+    let registers_offset = FUNCTION_NUM_REGISTERS_OFFSET as i32;
+    let depth = std::mem::offset_of!(JitHelperResult, chain_depth) as i32;
+    let shape_kind = HeapItemKind::Shape as i8;
+    dynasm!(ops ; .arch x64);
+    if crate::runtime::bytecode::p1::enabled() {
+        dynasm!(ops ; inc QWORD [r12+jit_bridge::chain_returns_offset()]);
+    }
+    dynasm!(ops
+        ; test BYTE [rsp+15], BYTE -128 ; jz >ready
+        // A constructor returns its receiver unless the value is an object.
+        ; mov r8, rax ; shr r8, BYTE 48 ; jnz >receiver
+        ; mov r8, QWORD [rax]
+        ; cmp BYTE [r8+16], shape_kind ; jb >ready
+        ; receiver:
+        ; mov rax, QWORD [rcx+64]
+        ; ready:
+        // The lowest bits of the address of the destination are flags.
+        ; mov r8, QWORD [rcx+16]
+        ; and r8, BYTE -8
+        ; mov QWORD [r8], rax
+        ; mov r8, QWORD [rcx+8]
+        ; mov QWORD [r12+jit_bridge::vm_published_pc_offset()], r8
+        ; mov rcx, QWORD [rcx]
+        ; mov rax, QWORD [rcx+48]
+        ; mov rax, QWORD [rax+function_offset]
+        ; mov eax, DWORD [rax+registers_offset]
+        ; shl rax, BYTE 3
+        ; mov r8, rcx
+        ; sub r8, rax
+        ; mov QWORD [r12+jit_bridge::vm_sp_offset()], r8
+        ; mov QWORD [r12+jit_bridge::vm_fp_offset()], rcx
+        ; dec DWORD [r13+depth]
+        ; pop r10
+        ; pop rax
+        ; btr rax, 63
+        ; mov r8, rax ; shr r8, BYTE 32
+        ; mov DWORD [r13+chain::last_slot_offset()], r8d
+        ; mov eax, eax
+        ; mov QWORD [r13+chain::code_id_offset()], rax
+        ; mov rbx, rcx
+        ; mov r14d, edx
+        ; jmp r10);
 }

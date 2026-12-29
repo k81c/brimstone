@@ -318,12 +318,8 @@ fn fill_ic(
         .iter()
         .any(|candidate| candidate.key == entry.key && candidate.shape != entry.shape);
     vm.jit.ic_table[slot] = entry;
-    // Repatching v2: rewrite the read prelude to the form for
-    // this entry (own/external/proto/primitive). Length and
-    // store-transition entries have no prelude form and keep
-    // the IC walk; store sites have no epoch site at their pc,
-    // so patch_epoch_variant declines and the patch-site path
-    // below still applies.
+    // Rewrite the inline cache in the code to the form for this entry. New external
+    // properties have none and keep the IC walk.
     use super::super::jit::EpochVariant;
     let variant = if entry.location >> 31 != 0 {
         // Primitive receiver method fetch: proto field holds
@@ -335,6 +331,16 @@ fn fill_ic(
             epoch,
             method_bits: entry.proto as u64,
         })
+    } else if entry.location >> 16 == 1 << 6 {
+        // A store to a new inline property.
+        Some(EpochVariant::Transition {
+            shape: entry.shape,
+            guard: entry.guard,
+            new_shape: entry.proto,
+            disp: (entry.location & 0xffff) as i32,
+        })
+    } else if matches!(entry.location >> 17, 1 | 3) {
+        Some(EpochVariant::Length { shape: entry.shape, is_array: entry.location >> 17 == 3 })
     } else if entry.location >> 17 != 0 {
         None
     } else if entry.guard != 0 && entry.proto != 0 {
@@ -355,29 +361,10 @@ fn fill_ic(
     } else {
         None
     };
-    let patched = variant
-        .map(|variant| {
-            vm.jit
-                .code
-                .patch_epoch_variant(code_id, pc, variant, polymorphic)
-        })
-        .unwrap_or(false);
-    if polymorphic
-        || (!patched && (entry.proto != 0 || entry.guard != 0 || entry.location >= (1 << 16)))
-    {
-        vm.jit.code.flip_guard_to_ic(code_id, pc);
-    }
-    // In-place guard repatching for own-inline stores (read
-    // sites took the epoch prelude above).
-    if !patched
-        && !polymorphic
-        && entry.proto == 0
-        && entry.guard == 0
-        && entry.location < (1 << 16)
-    {
+    if let Some(variant) = variant {
         vm.jit
             .code
-            .patch_guard(code_id, pc, entry.shape, entry.location as i32);
+            .patch_epoch_variant(code_id, pc, variant, polymorphic);
     }
 }
 
@@ -1409,7 +1396,7 @@ fn record_getter_at(
 }
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-unsafe extern "win64" fn jit_get_named_property<
+pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_get_named_property<
     const STATS: bool,
     const ARRAY_LENGTH: bool,
     const PROTO: bool,
@@ -2221,7 +2208,7 @@ unsafe extern "win64" fn jit_get_dense_index<const STATS: bool>(
 }
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-unsafe extern "win64" fn jit_strict_compare(
+pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_strict_compare(
     vm: *mut VM,
     dest: i32,
     operands: u64,
@@ -2252,7 +2239,7 @@ unsafe extern "win64" fn jit_strict_compare(
 }
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-unsafe extern "win64" fn jit_loose_compare<const STATS: bool>(
+pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_loose_compare<const STATS: bool>(
     vm: *mut VM,
     dest: i32,
     operands: u64,
@@ -10708,7 +10695,7 @@ impl VM {
                         super::super::p1::arg_rep_compile(eligible);
                     }
                     self.jit.spend_compile_credit();
-                    let Some(code) = super::super::jit::compile(
+                    let Some(mut code) = super::super::jit::compile(
                         function,
                         offset,
                         is_function,
@@ -10889,10 +10876,13 @@ impl VM {
                     } {
                         first_entry_start = Some(std::time::Instant::now());
                     }
-                    if self.cx().options.jit_read_tier.is_none() && !self.jit.stats_enabled {
-                        seed_ic_from_caches(self, function, code.id, &code.seeds);
-                    }
+                    let id = code.id;
+                    let seeds = std::mem::take(&mut code.seeds);
                     let victims = self.jit.code.insert(base, code, &mut self.jit.stats);
+                    // This also patches the reads in the code, which has to be known.
+                    if self.cx().options.jit_read_tier.is_none() && !self.jit.stats_enabled {
+                        seed_ic_from_caches(self, function, id, &seeds);
+                    }
                     let closure = self.stack_frame().closure();
                     self.publish_chain_target(closure);
                     if !victims.is_empty() {

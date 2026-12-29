@@ -244,13 +244,15 @@ fn promise_then_handler_enters_native_code() {
     });
 }
 
-/// The micro tests about calls that stay in native code, and about the state of an
-/// inlined array builtin when a collection runs in its callback.
+/// The micro tests about calls that stay in native code, about the state of an inlined
+/// array builtin when a collection runs in its callback, and about the code that all
+/// functions share.
 #[test]
-fn native_calls_and_inlined_builtins_survive_collections() {
+fn micro_tests_pass_with_and_without_collections() {
     let scripts = [
         include_str!("../../../jit-bench/micro/chain_table_correct.js"),
         include_str!("../../../jit-bench/micro/driver_refill_gc_correct.js"),
+        include_str!("../../../jit-bench/micro/shared_code_correct.js"),
     ];
     for script in scripts {
         for stress in [false, true] {
