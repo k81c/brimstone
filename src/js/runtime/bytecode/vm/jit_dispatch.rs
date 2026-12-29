@@ -160,9 +160,9 @@ impl Dispatch {
                 // additionally require that hot proof, since
                 // nominating per-element callbacks measured slower.
                 let hot_short = feedback.calls() >= 4096;
-                if (allow_calls && (function.bytecode().len() >= 40 || hot_short))
-                    || (!allow_calls && hot_short)
-                {
+                // A chained call can enter whatever has been compiled.
+                let long = function.bytecode().len() >= 40 || super::super::jit::chain_enabled();
+                if (allow_calls && (long || hot_short)) || (!allow_calls && hot_short) {
                     let (target, generation) = function.native_entry();
                     if target != 0 && generation == ((vm.jit.code_epoch + 1) & 0xffff) {
                         if vm.jit.stats_enabled {

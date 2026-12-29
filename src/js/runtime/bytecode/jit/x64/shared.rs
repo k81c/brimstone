@@ -12,7 +12,9 @@ use super::{
     JitHelperResult, JitNamedStoreResume, Prologue, assembler::VecAssembler, chain,
     emit_numeric_inline, inline_alloc_enabled, jit_bridge, jit_truthiness, publish_with_frame,
 };
-use crate::runtime::{HeapItemKind, Value, array_object, string_value};
+use crate::runtime::{
+    HeapItemKind, Value, array_object, bytecode::vm::jit_bridge::chain as chain_table, string_value,
+};
 
 type Assembler = VecAssembler<X64Relocation>;
 
@@ -167,10 +169,18 @@ pub(super) struct NamedSite {
     pub mega: u64,
 }
 
+/// Location bit of an inline cache entry whose property has a getter.
+const ACCESSOR: i32 = jit_bridge::ACCESSOR_LOCATION as i32;
+
 impl NamedSite {
+    pub const SIZE: i32 = 40;
+
     /// Distance from the return address of the call. After a read: `cmp al, imm8`, two
-    /// conditional jumps and a jump, all with four bytes of offset.
-    pub const GET_OFFSET: i32 = 2 + 6 + 6 + 5;
+    /// conditional jumps and a jump, all with four bytes of offset. A getter returns
+    /// behind that, to a jump like in `chain::emit_call`. Another one is for a getter
+    /// that is not compiled.
+    pub const GET_OFFSET: i32 = Self::GETTER_RETURN + 5 + 5;
+    pub const GETTER_RETURN: i32 = 2 + 6 + 6 + 5;
     /// After a store: `test eax, eax`, a conditional jump and a jump.
     pub const SET_OFFSET: i32 = 2 + 6 + 5;
 
@@ -234,12 +244,16 @@ fn emit_effect_call(ops: &mut Assembler, can_resume: bool) {
 
 /// A named property read that missed the shape in the code of its site. Returns the
 /// status of the helpers in EAX: 0 for a miss, 1 when done, 2 when done after a
-/// collection. The call is followed by code of fixed size and a `NamedSite`.
+/// collection. The call is followed by code of fixed size and a `NamedSite`. After that
+/// is what the call of a getter needs: the offset of the next instruction from the
+/// function, or zero if generated code cannot go on there, and the packed argument count
+/// of `chain::emit_call`.
 fn emit_get_named(ops: &mut Assembler) {
     let read_helper =
         jit_bridge::jit_get_named_property::<false, true, true, true> as *const () as i64;
     let mega_helper = jit_bridge::jit_get_named_property_mega as *const () as i64;
     let table = jit_bridge::ic_table_offset();
+    let getter = std::mem::offset_of!(crate::runtime::accessor::Accessor, get) as i32;
     let smi_bits = Value::raw_smi(0).as_raw_bits() as i64;
     let dense_kind = HeapItemKind::DenseArrayProperties as i8;
     dynasm!(ops
@@ -271,7 +285,7 @@ fn emit_get_named(ops: &mut Assembler) {
         ; cmp BYTE [r8+8], BYTE 0 ; je >helper
         ; mov rax, QWORD [r9+16]
         ; holder:
-        ; test r10d, 0x30000 ; jnz >not_inline
+        ; test r10d, 0x30000 | ACCESSOR ; jnz >not_inline
         ; inline_slot:
         ; movzx r10d, r10w
         ; mov rax, QWORD [rax+r10]
@@ -284,6 +298,7 @@ fn emit_get_named(ops: &mut Assembler) {
         ; mov r8, QWORD [r9+8]
         ; jmp <next_way
         ; not_inline:
+        ; test r10d, ACCESSOR ; jnz >accessor
         ; test r10d, 0x20000 ; jnz >length
         ; mov rax, QWORD [rax+8]
         ; jmp <inline_slot
@@ -299,6 +314,31 @@ fn emit_get_named(ops: &mut Assembler) {
         ; mov eax, DWORD [rax+8]
         ; smi:
         ; mov r10, QWORD smi_bits ; or rax, r10 ; jmp <found
+        // Call the getter like any other function, returning to code behind that for the
+        // other results. RAX is the object with the property.
+        ; accessor:
+        ; mov r8d, DWORD [r11+NamedSite::SIZE]
+        ; test r8d, r8d ; jz >accessor_miss
+        ; test r10d, 0x10000 ; jz >inline_accessor
+        ; mov rax, QWORD [rax+8]
+        ; inline_accessor:
+        ; movzx r10d, r10w
+        ; mov rax, QWORD [rax+r10]
+        ; mov r10, QWORD [rax+getter]
+        ; test r10, r10 ; jz >accessor_miss
+        ; mov DWORD [r13+chain_table::return_pc_offset()], r8d
+        ; mov r8d, DWORD [r11+NamedSite::SIZE+4]
+        ; mov DWORD [r13+chain_table::argc_offset()], r8d
+        ; mov r8d, DWORD [r11]
+        ; mov DWORD [r13+chain_table::dest_offset()], r8d
+        ; movsxd r8, DWORD [r11+4]
+        ; mov r11, QWORD [rcx+r8]
+        ; pop rax
+        ; add rax, BYTE NamedSite::GETTER_RETURN as i8
+        ; jmp ->chain_call
+        ; accessor_miss:
+        ; xor eax, eax
+        ; ret
         // A method of a number or a boolean (location bit 30): the entry has the
         // method itself and the guard of the prototype.
         ; tagged:
@@ -800,6 +840,9 @@ fn emit_builtin_call(ops: &mut Assembler, argc: usize) {
         let one_byte = string_value::STRING_KIND_ONE_BYTE as i8;
         let two_byte = string_value::STRING_KIND_TWO_BYTE as i8;
         let sliced = string_value::STRING_KIND_SLICED as i8;
+        let concat = string_value::STRING_KIND_CONCAT as i8;
+        let concat_left = string_value::CONCAT_LEFT_OFFSET as i32;
+        let concat_right = string_value::CONCAT_RIGHT_OFFSET as i32;
         let slice_offset = string_value::SLICED_OFFSET_OFFSET as i32;
         let slice_parent = string_value::SLICED_PARENT_OFFSET as i32;
         let units = jit_bridge::string_units_offset();
@@ -817,12 +860,18 @@ fn emit_builtin_call(ops: &mut Assembler, argc: usize) {
             // A negative index is out of range as an unsigned one.
             ; mov r8d, r8d
             ; cmp r8d, DWORD [rax+length] ; jae <miss
+            ; cmp BYTE [rax+kind], one_byte ; je >flat
+            ; cmp BYTE [rax+kind], concat ; je >concat
             ; cmp BYTE [rax+kind], sliced ; jne >flat
             // The offset is -1 if the slice is all of its parent.
             ; mov r10d, DWORD [rax+slice_offset]
             ; mov rax, QWORD [rax+slice_parent]
             ; cmp r10d, BYTE -1 ; je >flat
             ; add r8d, r10d
+            ; jmp >flat
+            ; concat:
+            ; cmp QWORD [rax+concat_right], BYTE 0 ; jne <miss
+            ; mov rax, QWORD [rax+concat_left]
             ; flat:
             ; cmp BYTE [rax+kind], one_byte ; jne >two_byte
             ; movzx eax, BYTE [rax+r8+data]

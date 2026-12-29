@@ -27,9 +27,7 @@ use crate::{
         },
         accessor::Accessor,
         arguments_object::{MappedArgumentsObject, UnmappedArgumentsObject},
-        array_object::{
-            ArrayObject, array_create, array_create_with_capacity, create_dense_data_property,
-        },
+        array_object::{ArrayObject, array_create, array_create_with_capacity},
         async_generator_object::{AsyncGeneratorObject, async_generator_complete_step},
         bound_function_object::BoundFunctionObject,
         boxed_value::BoxedValue,
@@ -6883,32 +6881,36 @@ impl VM {
         handle_scope_guard!(self.cx());
 
         let dest = instr.dest();
+        let rest_array = self.create_rest_array()?;
+        self.write_register(dest, *rest_array.as_value());
 
-        // The arguments between the number of formal parameters and the actual argc supplied will
-        // all be added to the rest array.
+        Ok(())
+    }
+
+    /// The array with the arguments between the number of formal parameters and the actual
+    /// argc supplied.
+    fn create_rest_array(
+        &mut self,
+    ) -> crate::runtime::alloc_error::AllocResult<Handle<ArrayObject>> {
         let num_parameters = self.closure().function_ptr().num_parameters() as usize;
         let num_rest_arguments = self.argc().saturating_sub(num_parameters);
 
-        // Allocates. Presized so that each argument can be stored directly.
-        let rest_array = array_create(self.cx(), num_rest_arguments as u64, None)?;
-
-        // Handle is shared between iterations
-        let mut value_handle = Value::uninit().to_handle(self.cx());
+        // Allocates. The arguments fit its capacity.
+        let rest_array = array_create_with_capacity(self.cx(), num_rest_arguments as u32)?;
 
         // No rest parameter needed if there was underapplication of arguments
-        if num_parameters <= self.argc() {
+        if num_rest_arguments > 0 {
+            let mut elements = rest_array.as_object().array_properties().as_dense();
             for (i, argument) in self.stack_frame().args()[num_parameters..]
                 .iter()
                 .enumerate()
             {
-                value_handle.replace(*argument);
-                create_dense_data_property(self.cx(), rest_array.into(), i as u64, value_handle)?;
+                let appended = elements.try_append(i as u32, *argument);
+                debug_assert!(appended);
             }
         }
 
-        self.write_register(dest, *rest_array.as_value());
-
-        Ok(())
+        Ok(rest_array)
     }
 
     #[inline(never)]

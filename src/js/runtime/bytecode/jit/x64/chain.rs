@@ -13,7 +13,10 @@ use crate::runtime::{
         },
         vm::jit_bridge::{
             self,
-            chain::{self, CHAIN_INLINABLE, CHAIN_SLOTS, CHAIN_STRICT, ChainEntry, NO_SLOT},
+            chain::{
+                self, CHAIN_APPLY, CHAIN_CALL, CHAIN_INLINABLE, CHAIN_SLOTS, CHAIN_STRICT,
+                ChainEntry, NO_SLOT,
+            },
         },
     },
 };
@@ -23,6 +26,10 @@ type Assembler = VecAssembler<X64Relocation>;
 /// Set in the packed argument count if the site no longer needs to record calls
 /// for an inline plan.
 pub(super) const SETTLED: i32 = 1 << 16;
+
+/// Set there by the shared code while the arguments are the elements of an array,
+/// which unlike registers are in ascending order.
+const ASCENDING: i32 = 1 << 17;
 
 macro_rules! entry {
     ($field:ident) => {
@@ -92,6 +99,9 @@ pub(super) fn emit_call_routine(ops: &mut Assembler) {
     let shape_kind = HeapItemKind::Shape as i8;
     let undefined = Value::undefined().as_raw_bits() as i64;
     let null = Value::null().as_raw_bits() as i64;
+    let empty = Value::empty().as_raw_bits() as i64;
+    let array_kind = HeapItemKind::ArrayObject as i8;
+    let dense_kind = HeapItemKind::DenseArrayProperties as i8;
     let mask = CHAIN_SLOTS as i32 - 1;
     let function_offset = CLOSURE_FUNCTION_OFFSET as i32;
     let scope_offset = CLOSURE_SCOPE_OFFSET as i32;
@@ -101,7 +111,9 @@ pub(super) fn emit_call_routine(ops: &mut Assembler) {
     let sp_offset = jit_bridge::vm_sp_offset();
     dynasm!(ops
         ; .arch x64
+        ; ->chain_call:
         ; mov r14d, edx
+        ; look_up:
         ; mov r9, r10 ; shr r9, BYTE 48 ; test r9d, r9d ; jnz >miss
         ; mov r9, QWORD [r10]
         ; cmp BYTE [r9+16], closure_kind ; jne >miss
@@ -117,6 +129,7 @@ pub(super) fn emit_call_routine(ops: &mut Assembler) {
         ; mov ebx, DWORD [r13+chain::depth_offset()]
         ; cmp ebx, DWORD [r13+chain::limit_offset()] ; jae >miss
         ; movzx ebx, WORD [rdx+entry!(flags)]
+        ; test bl, BYTE (CHAIN_CALL | CHAIN_APPLY) as i8 ; jnz >reflective
         ; test bl, BYTE CHAIN_INLINABLE as i8 ; jz >settled
         ; test DWORD [r13+chain::argc_offset()], SETTLED ; jz >miss
         ; settled:
@@ -189,6 +202,7 @@ pub(super) fn emit_call_routine(ops: &mut Assembler) {
         ; sub r11d, ebx
         ; lea r9, [rax+72]
         ; test ebx, ebx ; jz >arguments_done
+        ; test DWORD [r13+chain::argc_offset()], ASCENDING ; jnz >elements
         ; arguments:
         ; mov r10, QWORD [r8] ; mov QWORD [r9], r10
         ; sub r8, BYTE 8 ; add r9, BYTE 8
@@ -208,7 +222,43 @@ pub(super) fn emit_call_routine(ops: &mut Assembler) {
         ; mov rbx, rax
         ; mov rax, QWORD [rdx+entry!(target)]
         ; mov edx, r14d
-        ; jmp rax);
+        ; jmp rax
+        ; elements:
+        ; mov r10, QWORD [r8] ; mov QWORD [r9], r10
+        ; add r8, BYTE 8 ; add r9, BYTE 8
+        ; dec ebx ; jnz <elements
+        ; jmp <arguments_done
+        // The function is `call` or `apply`: go on with its receiver as the function
+        // and its first argument as the receiver.
+        ; reflective:
+        ; test DWORD [r13+chain::argc_offset()], ASCENDING ; jnz <miss
+        ; movzx edx, WORD [r13+chain::argc_offset()]
+        ; test edx, edx ; jz <miss
+        ; mov r10, r11
+        ; mov r11, QWORD [r8]
+        ; dec edx
+        ; mov WORD [r13+chain::argc_offset()], dx
+        ; jz <look_up
+        ; sub r8, BYTE 8
+        ; test bl, BYTE CHAIN_APPLY as i8 ; jz <look_up
+        // The arguments are the elements of a dense array without holes.
+        ; mov r8, QWORD [r8]
+        ; mov r9, r8 ; shr r9, BYTE 48 ; jnz <miss
+        ; mov r9, QWORD [r8]
+        ; cmp BYTE [r9+16], array_kind ; jne <miss
+        ; mov r8, QWORD [r8+16]
+        ; mov r9, QWORD [r8]
+        ; cmp BYTE [r9+16], dense_kind ; jne <miss
+        ; mov edx, DWORD [r8+8]
+        ; cmp edx, 255 ; ja <miss
+        ; add r8, BYTE 24
+        ; mov WORD [r13+chain::argc_offset()], dx
+        ; or DWORD [r13+chain::argc_offset()], ASCENDING
+        ; mov r9, QWORD empty
+        ; hole:
+        ; dec edx ; js <look_up
+        ; cmp QWORD [r8+rdx*8], r9 ; jne <hole
+        ; jmp <miss);
 }
 
 /// Return the value in RAX to the caller, whose frame and code address are on the native

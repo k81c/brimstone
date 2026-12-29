@@ -253,12 +253,52 @@ fn micro_tests_pass_with_and_without_collections() {
         include_str!("../../../jit-bench/micro/chain_table_correct.js"),
         include_str!("../../../jit-bench/micro/driver_refill_gc_correct.js"),
         include_str!("../../../jit-bench/micro/shared_code_correct.js"),
+        include_str!("../../../jit-bench/micro/call_through_correct.js"),
     ];
-    for script in scripts {
-        for stress in [false, true] {
-            with_test_context(OptionsBuilder::new().jit(true).jit_direct_gc_stress(stress), |cx| {
-                eval_checked(cx, script);
-            });
+    let run = move || {
+        for script in scripts {
+            for stress in [false, true] {
+                with_test_context(
+                    OptionsBuilder::new().jit(true).jit_direct_gc_stress(stress),
+                    |cx| {
+                        eval_checked(cx, script);
+                    },
+                );
+            }
         }
+    };
+    // Nested getters need more than a test thread has in a debug build.
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(run)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// The analysis for inlining read the first operand of every instruction, but
+/// `PopScope` has none. Only a script compiled at once got that far.
+#[test]
+fn inline_analysis_accepts_instructions_without_operands() {
+    const CHILD: &str = "BRIMSTONE_TEST_NO_OPERANDS_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "rust::jit::chain_call::inline_analysis_accepts_instructions_without_operands",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("BRIMSTONE_JIT_FUNCTION_THRESHOLD", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "child failed: {stdout}\n{stderr}");
+        assert!(stdout.contains("1 passed"), "child test did not run: {stdout}\n{stderr}");
+        return;
     }
+    with_test_context(OptionsBuilder::new().jit(true), |cx| {
+        eval_checked(cx, "if (false) { with ({}) let // ASI\n {} }");
+    });
 }

@@ -561,7 +561,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_get_named_property
         } else if receiver.is_bool() {
             (Intrinsic::BooleanPrototype, 1u32 << 30)
         } else {
-            return 0;
+            return read_uncached(vm, dest, receiver, key);
         };
         let cx = vm.cx();
         let mut prototype = cx.get_intrinsic(intrinsic);
@@ -614,10 +614,10 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_get_named_property
     // Lazy closure slots are unfilled; miss to the generic path, which
     // materializes before reading.
     if shape.is_map_mode() || shape.is_prototype_object() || shape.has_lazy_properties() {
-        return 0;
+        return read_uncached(vm, dest, receiver.into(), key);
     }
     let Some(def) = shape.lookup_own_property(key) else {
-        return 0;
+        return read_uncached(vm, dest, receiver.into(), key);
     };
     if def.attributes.is_accessor() {
         return 0;
@@ -647,6 +647,19 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_get_named_property
     );
     unsafe { *(fp.offset(dest as isize) as *mut Value) = value };
     1
+}
+
+/// Read a property that is inherited or missing, at a site with many shapes. Such an
+/// entry of the inline cache would need a guard for each shape.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn read_uncached(vm: &mut VM, dest: i32, receiver: Value, key: PropertyKey) -> u32 {
+    match GetNamedPropertyCache::read_data_property(vm.cx(), receiver, key) {
+        Some(value) => {
+            unsafe { *(vm.fp() as *mut u8).offset(dest as isize).cast::<Value>() = value };
+            1
+        }
+        None => 0,
+    }
 }
 
 /// Megamorphic own-property store, mirroring the read helper: derive
@@ -1328,20 +1341,86 @@ fn record_getter(
 ) {
     let code_id = packed >> 40;
     let pc = (packed >> 20) & 0xf_ffff;
+    let Some((shape, proto, guard, location)) = entry.and_then(getter_location) else {
+        return;
+    };
+    record_getter_at(vm, code_id, pc, receiver, getter, shape, proto, guard, location);
+}
+
+/// Create the array for a rest parameter. Returns 0 to leave it to the interpreter, 1
+/// when done, 2 when done after a collection.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_rest_parameter(
+    vm: *mut VM,
+    dest: i32,
+) -> u32 {
+    let vm = unsafe { &mut *vm };
+    let epoch = current_epoch(vm);
+    crate::handle_scope!(vm.cx(), {
+        match vm.create_rest_array() {
+            Ok(array) => {
+                let dest = unsafe { (vm.fp() as *mut u8).offset(dest as isize) };
+                unsafe { *dest.cast::<Value>() = *array.as_value() };
+                jit_done_status(vm, epoch)
+            }
+            Err(_) => 0,
+        }
+    })
+}
+
+/// Location bit of an inline cache entry whose property has a getter. The entry for the
+/// `typeof` of a value has only this bit.
+pub(in crate::runtime::bytecode) const ACCESSOR_LOCATION: u32 = 1 << 21;
+
+/// Let the shared code for reads find a getter, and call it if it is compiled.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn cache_getter(
+    vm: &mut VM,
+    packed: u64,
+    getter: HeapPtr<ObjectValue>,
+    entry: Option<GetNamedPropertyCache>,
+) {
+    let code_id = packed >> 40;
+    if code_id == 0xff_ffff || !super::super::jit::chain_enabled() {
+        return;
+    }
+    let Some(getter) = getter.as_opt::<ClosureObject>() else {
+        return;
+    };
+    let Some((shape, proto, guard, location)) = entry.and_then(getter_location) else {
+        return;
+    };
+    let pc = ((packed >> 20) & 0xf_ffff) as usize;
+    let entry = super::jit_state::IcEntry {
+        key: (code_id << 32) | pc as u64,
+        shape: shape.as_ptr().addr(),
+        proto,
+        guard,
+        location: location | ACCESSOR_LOCATION,
+        _pad: 0,
+    };
+    fill_ic(vm, code_id, pc, 8, entry, None);
+    vm.publish_chain_target(getter);
+}
+
+/// Shape, holder, guard and location of a getter in the cache of the interpreter, as in
+/// `IcEntry`.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn getter_location(entry: GetNamedPropertyCache) -> Option<(HeapPtr<Shape>, usize, usize, u32)> {
     let (shape, proto, guard, location) = match entry {
-        Some(GetNamedPropertyCache::Own { shape, location, is_accessor: true }) => {
+        GetNamedPropertyCache::Own { shape, location, is_accessor: true } => {
             (shape, 0, 0, location)
         }
-        Some(GetNamedPropertyCache::Proto { shape, guard, proto, location, is_accessor: true }) => {
+        GetNamedPropertyCache::Proto { shape, guard, proto, location, is_accessor: true } => {
             (shape, proto.as_ptr().addr(), guard.inner_ptr(), location)
         }
-        _ => return,
+        _ => return None,
     };
     let location = match location {
         CachedPropertyLocation::Inline { byte_offset } => u32::from(byte_offset),
         CachedPropertyLocation::External { byte_offset } => u32::from(byte_offset) | (1 << 16),
     };
-    record_getter_at(vm, code_id, pc, receiver, getter, shape, proto, guard, location);
+    Some((shape, proto, guard, location))
 }
 
 /// `guard` is the validity guard of the prototype chain, or the private name
@@ -1517,6 +1596,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_get_named_property
             let length = typed_array::try_length_getter(receiver, getter);
             if length.is_none() {
                 record_getter(vm, packed, receiver, getter, entry);
+                cache_getter(vm, packed, getter, entry);
             }
             length
         } else {
@@ -6947,10 +7027,16 @@ unsafe fn jit_execute_call_bytecode<W: Width>(
             let vm = unsafe { &mut *vm };
             vm.publish_pc(after);
             let handled = match BuiltinFastPath::for_callee(vm.read_register(instr.function())) {
-                BuiltinFastPath::None
-                | BuiltinFastPath::Fusion
-                | BuiltinFastPath::Reflective
-                | BuiltinFastPath::NumberGlobal => false,
+                BuiltinFastPath::None | BuiltinFastPath::Fusion | BuiltinFastPath::NumberGlobal => {
+                    false
+                }
+                BuiltinFastPath::Reflective => {
+                    vm.publish_reflective_call(
+                        vm.read_register(instr.function()),
+                        vm.read_register(instr.receiver()),
+                    );
+                    false
+                }
                 BuiltinFastPath::CharAtOrCode => {
                     jit_try_char_at_or_code(vm, &instr, code_id, pc)
                         || jit_try_builtin_op(vm, &instr, code_id, pc)

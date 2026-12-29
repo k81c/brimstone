@@ -3723,3 +3723,22 @@ See APP_GAP.md section 14 for sizes and timings.
 Tests: core 48/48, integration 185/185 in debug and release, all micros in all modes at
 thresholds 2, 8 and the default, the persistent cache, test262 with the JIT on without new
 failures at thresholds 1, 64 and the default. shared_code_correct.js is new.
+
+## Calls that left native code (2026-12-29)
+See APP_GAP.md section 15 for the effect.
+- An inline cache entry with ACCESSOR_LOCATION has a getter. The shared walk for reads
+  jumps to the call routine with it, and the getter returns to code behind the call of
+  the walk (NamedSite::GETTER_RETURN). A site cannot do so where it cannot resume.
+- The call routine sees through Function.prototype.call and apply (CHAIN_CALL,
+  CHAIN_APPLY). Stack traces then lack their lines, as on jit/perf and in V8.
+  BRIMSTONE_JIT_CHAIN_CALL=0 keeps them.
+- Reads that see too many shapes use GetNamedPropertyCache::read_data_property, which
+  neither allocates nor runs code. It returns inherited and missing properties too.
+- With chains, every function can be compiled, however short, also when it is only
+  called from Rust.
+- The interpreter creates arrays for rest parameters with the same new function.
+- Fixed: the analysis for inlining read an operand of PopScope, which has none. This
+  needed a script that is compiled at once, so it takes a threshold of 1.
+Tests: core 48/48, integration 186/186 in debug and release, all micros in all modes at
+thresholds 2, 8 and the default, the persistent cache, test262 with the JIT on without new
+failures at thresholds 1, 64 and the default. call_through_correct.js is new.

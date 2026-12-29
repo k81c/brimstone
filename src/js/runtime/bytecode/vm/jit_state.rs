@@ -1474,7 +1474,7 @@ fn repair_ic_entry(entry: &mut IcEntry, resolve: &dyn Fn(usize) -> Option<usize>
         addr(&mut entry.proto, resolve)
     } else if matches!(
         location & !0xffff,
-        0 | 0x1_0000 | 0x2_0000 | 0x6_0000 | 0x40_0000 | 0x41_0000
+        0 | 0x1_0000 | 0x2_0000 | 0x6_0000 | 0x20_0000 | 0x21_0000 | 0x40_0000 | 0x41_0000
     ) {
         // Named read/store: own (proto/guard zero), proto read
         // (proto object + guard), transition store (new shape in

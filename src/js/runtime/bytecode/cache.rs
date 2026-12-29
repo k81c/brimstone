@@ -9,6 +9,7 @@ use crate::{
         collections::ArrayInstance,
         gc::{HeapItem, HeapVisitor},
         global_object::GlobalProperty,
+        intrinsics::intrinsics::Intrinsic,
         object_value::{MapModeCachedLocation, ObjectValue},
         property::DEFAULT_DATA_PROPERTY_FLAGS,
         shape::{Shape, ValidityGuard},
@@ -361,7 +362,7 @@ impl GetNamedPropertyCache {
             }));
         }
 
-        match Self::lookup_prototype_chain(cx, shape.prototype_ptr(), key) {
+        match Self::lookup_prototype_chain(cx, shape.prototype_ptr(), *key) {
             PrototypeLookup::Uncacheable => Ok(None),
             PrototypeLookup::Found { proto, location, is_accessor } => {
                 let proto = proto.to_handle();
@@ -401,7 +402,7 @@ impl GetNamedPropertyCache {
             return Ok(None);
         }
 
-        match Self::lookup_prototype_chain(cx, receiver.shape_ptr().prototype_ptr(), key) {
+        match Self::lookup_prototype_chain(cx, receiver.shape_ptr().prototype_ptr(), *key) {
             PrototypeLookup::Uncacheable => Ok(None),
             PrototypeLookup::Found { proto, location, is_accessor } => {
                 // Accessors take the slow path since the coerced receiver is visible
@@ -450,23 +451,66 @@ impl GetNamedPropertyCache {
         receiver_value.is_string() || receiver_value.is_symbol() || receiver_value.is_bigint()
     }
 
+    /// The value of a named property if finding it runs no code and does not allocate,
+    /// for reads that see too many shapes to cache.
+    pub fn read_data_property(cx: Context, receiver: Value, key: PropertyKey) -> Option<Value> {
+        if key.is_array_index() || key == *cx.names.length() {
+            return None;
+        }
+        let prototype = if receiver.is_object() {
+            let object = receiver.as_object();
+            let shape = object.shape_ptr();
+            if !is_cacheable_named_property_receiver(cx, object, key) {
+                return None;
+            }
+            if shape.is_map_mode() {
+                match object.map_mode_cached_location(key) {
+                    MapModeCachedLocation::Found(location, flags) => {
+                        return (!flags.is_accessor())
+                            .then(|| object.lookup_cached_location_unchecked(location));
+                    }
+                    MapModeCachedLocation::Uncacheable => return None,
+                    MapModeCachedLocation::NotFound => {}
+                }
+            } else if let Some(def) = shape.lookup_own_property(key) {
+                return (!def.attributes.is_accessor()).then(|| {
+                    object.lookup_cached_location_unchecked(ObjectValue::cached_location(
+                        def.location,
+                    ))
+                });
+            }
+            shape.prototype_ptr()
+        } else if receiver.is_string() {
+            Some(*cx.get_intrinsic(Intrinsic::StringPrototype))
+        } else {
+            return None;
+        };
+        match Self::lookup_prototype_chain(cx, prototype, key) {
+            PrototypeLookup::Found { proto, location, is_accessor: false } => {
+                Some(proto.lookup_cached_location_unchecked(location))
+            }
+            PrototypeLookup::NotFound => Some(Value::undefined()),
+            _ => None,
+        }
+    }
+
     /// Walk a prototype chain looking for a property. Does not allocate.
     fn lookup_prototype_chain(
         cx: Context,
         mut next_proto: Option<HeapPtr<ObjectValue>>,
-        key: Handle<PropertyKey>,
+        key: PropertyKey,
     ) -> PrototypeLookup {
         while let Some(proto) = next_proto {
             let proto_shape = proto.shape_ptr();
 
             // Cannot cache exotic object behavior
-            if has_exotic_named_property_access(cx, proto, *key) {
+            if has_exotic_named_property_access(cx, proto, key) {
                 return PrototypeLookup::Uncacheable;
             }
 
             if proto_shape.is_map_mode() {
                 // Property is stored in the map mode prototype object's properties
-                match proto.map_mode_cached_location(*key) {
+                match proto.map_mode_cached_location(key) {
                     MapModeCachedLocation::Found(location, flags) => {
                         return PrototypeLookup::Found {
                             proto,
@@ -477,7 +521,7 @@ impl GetNamedPropertyCache {
                     MapModeCachedLocation::Uncacheable => return PrototypeLookup::Uncacheable,
                     MapModeCachedLocation::NotFound => {}
                 }
-            } else if let Some(def) = proto_shape.lookup_own_property(*key) {
+            } else if let Some(def) = proto_shape.lookup_own_property(key) {
                 // Property is stored in the prototype object's own properties
                 return PrototypeLookup::Found {
                     proto,

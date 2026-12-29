@@ -4817,7 +4817,12 @@ mod x64 {
             .collect();
         for (index, (instr, pc)) in raw.iter().enumerate() {
             let op = instr.opcode();
-            let reg = |n: usize, write: bool| loc(instr.get_raw_operand_signed(n), write);
+            // Instructions such as PopScope have no operands.
+            let reg = |n: usize, write: bool| {
+                (n < instr.num_operands())
+                    .then(|| loc(instr.get_raw_operand_signed(n), write))
+                    .flatten()
+            };
             if jump_target_indices.contains(&index) {
                 private_names.clear();
             }
@@ -5027,6 +5032,7 @@ mod x64 {
                         | OpCode::Ret
                         | OpCode::SetNamedProperty
                 )
+                && instr.num_operands() > 0
             {
                 compiled_regs.remove(&instr.get_raw_operand_signed(0));
             }
@@ -9523,9 +9529,11 @@ mod x64 {
         // cooldown plus native-entry clearing protect the segment
         // path; chain fill refuses a cooling site.
         let _ = (direct_link, link_short_functions, recursive_shape);
+        // A chained call costs little enough for any function.
+        let chains = super::chain_enabled() && !collect_stats && !direct_link;
         let function_entry = tier.is_none()
             && instructions.first().is_some_and(|(_, pc, _)| *pc == 0)
-            && prefix(0) != Prefix::Reject;
+            && (chains || prefix(0) != Prefix::Reject);
         let eligible = if is_function {
             entry == 0 && function_entry
         } else {
@@ -9583,6 +9591,7 @@ mod x64 {
                 jit_bridge::jit_string_add_chain as *const () as i64,
                 jit_bridge::jit_alloc_bytecode as *const () as i64,
                 jit_bridge::jit_call_bytecode as *const () as i64,
+                jit_bridge::jit_rest_parameter as *const () as i64,
             ];
             helpers.into_iter().chain(shared.addresses()).collect()
         };
@@ -9850,6 +9859,9 @@ mod x64 {
                 collected: dynasmrt::DynamicLabel,
                 miss: dynasmrt::DynamicLabel,
                 epoch_site: usize,
+                /// If the site can call a getter: the next instruction, its PC, and
+                /// whether that call needs no recording for an inline plan.
+                getter: Option<(dynasmrt::DynamicLabel, i32, bool)>,
                 site: shared::NamedSite,
             },
             NumberHelper {
@@ -11874,6 +11886,28 @@ mod x64 {
                             let cache_index = instr.get_raw_operand_unsigned(3);
                             let helper = read_helper as *const () as i64;
                             let read_miss = ops.new_dynamic_label();
+                            // Where to go on after a getter and the like. Leaving would
+                            // interpret the rest of the function as well.
+                            let resume = match instructions.get(index + 1) {
+                                Some(&(successor, successor_pc, successor_route))
+                                    if tier.is_none()
+                                        && !collect_stats
+                                        && !in_cache
+                                        && !double_loop.as_ref().is_some_and(
+                                            |(head, backedge, _, _)| {
+                                                (*head..=*backedge).contains(&index)
+                                            },
+                                        )
+                                        && can_resume_at(
+                                            successor,
+                                            successor_pc,
+                                            successor_route,
+                                        ) =>
+                                {
+                                    Some((labels[&successor_pc], i32::try_from(successor_pc).ok()?))
+                                }
+                                _ => None,
+                            };
                             // Packed helper argument: cache index | pc | code id.
                             // The code id keys the inline cache; 0xffffff
                             // disables filling when it cannot be represented.
@@ -11905,6 +11939,17 @@ mod x64 {
                                     collected: collected!(),
                                     miss: read_miss,
                                     epoch_site,
+                                    // An expanded getter that missed needs the helper, which
+                                    // patches its guards.
+                                    getter: resume
+                                        .filter(|_| {
+                                            chained && refund == 0 && noncanonical_global.is_empty()
+                                        })
+                                        .map(|(successor, after_pc)| {
+                                            let settled = chain_settled(pc)
+                                                && getter_plans(pc).next().is_none();
+                                            (successor, after_pc, settled)
+                                        }),
                                     site: shared::NamedSite {
                                         first: dest,
                                         second: object,
@@ -11925,33 +11970,17 @@ mod x64 {
                                 ; mov rcx, rbx ; mov edx, r14d
                                 ; test eax, eax ; jz =>read_miss);
                             }
-                            // Accessors and the like. Leaving here would interpret the
-                            // rest of the function as well.
-                            match instructions.get(index + 1) {
-                                Some((successor, successor_pc, successor_route))
-                                    if tier.is_none()
-                                        && !collect_stats
-                                        && !in_cache
-                                        && !double_loop.as_ref().is_some_and(
-                                            |(head, backedge, _, _)| {
-                                                (*head..=*backedge).contains(&index)
-                                            },
-                                        )
-                                        && can_resume_at(
-                                            *successor,
-                                            *successor_pc,
-                                            *successor_route,
-                                        ) =>
-                                {
-                                    cold.push(ColdBlock::NumericMiss {
-                                        label: read_miss,
-                                        pc,
-                                        refund,
-                                        successor: labels[successor_pc],
-                                        after_pc: i32::try_from(*successor_pc).ok()?,
-                                    });
+                            match resume {
+                                Some((successor, after_pc)) => cold.push(ColdBlock::NumericMiss {
+                                    label: read_miss,
+                                    pc,
+                                    refund,
+                                    successor,
+                                    after_pc,
+                                }),
+                                None => {
+                                    exits.push(Exit { label: read_miss, kind: 4, pc, refund: 0 })
                                 }
-                                _ => exits.push(Exit { label: read_miss, kind: 4, pc, refund: 0 }),
                             }
                         } else if matches!(
                             instr.opcode(),
@@ -12635,6 +12664,20 @@ mod x64 {
                         dynasm!(ops
                             ; mov rcx, rbx ; mov edx, r14d
                             ; test eax, eax ; jnz =>*successor);
+                    }
+                    if instr.opcode() == OpCode::RestParameter
+                        && tier.is_none()
+                        && !collect_stats
+                        && let Some((_, successor_pc, _)) = instructions.get(index + 1)
+                    {
+                        let dest = reg(0)?;
+                        let collected = collected!();
+                        dynasm!(ops ; mov r14d, edx ; mov rcx, r12 ; mov edx, dest);
+                        call_helper!(jit_bridge::jit_rest_parameter as *const () as i64);
+                        dynasm!(ops
+                            ; mov rcx, rbx ; mov edx, r14d
+                            ; cmp al, BYTE 1
+                            ; je =>labels[successor_pc] ; ja =>collected);
                     }
                     if instr.opcode() == OpCode::IteratorNext
                         && tier.is_none()
@@ -15253,7 +15296,7 @@ mod x64 {
                     assert_eq!(ops.offset().0 - returned, shared::NamedSite::SET_OFFSET as usize);
                     site.emit(&mut ops);
                 }
-                ColdBlock::GetNamed { label, done, collected, miss, epoch_site, site } => {
+                ColdBlock::GetNamed { label, done, collected, miss, epoch_site, getter, site } => {
                     dynasm!(ops ; =>label);
                     epoch_sites[epoch_site].slow = ops.offset().0 as u32;
                     call_helper!(shared.get_named);
@@ -15261,9 +15304,24 @@ mod x64 {
                     dynasm!(ops
                         ; cmp al, BYTE 1
                         ; je =>done ; ja =>collected
+                        ; jmp =>miss
+                        // A getter returns here.
+                        ; jmp =>getter.map_or(miss, |(successor, ..)| successor)
                         ; jmp =>miss);
                     assert_eq!(ops.offset().0 - returned, shared::NamedSite::GET_OFFSET as usize);
                     site.emit(&mut ops);
+                    let (return_pc, packed) = match getter {
+                        Some((_, after_pc, settled)) => (
+                            BytecodeFunction::BYTECODE_DATA_OFFSET as i32 + after_pc,
+                            if settled { chain::SETTLED } else { 0 },
+                        ),
+                        None => (0, 0),
+                    };
+                    ops.push_i32(return_pc);
+                    if getter.is_some() {
+                        chain_sites.push(((site.mega & 0xf_ffff) as usize, ops.offset().0));
+                    }
+                    ops.push_i32(packed);
                 }
                 ColdBlock::NumberHelper { label, fallback, dest, lhs, rhs, op, after } => {
                     let helper = jit_number_binary as *const () as i64;
@@ -15603,6 +15661,8 @@ mod x64 {
             code.seeds = seeds;
             code.patch_sites = patch_sites;
             code.epoch_sites = epoch_sites;
+            // Those of getters are in cold code.
+            chain_sites.sort_unstable();
             code.chain_sites = chain_sites;
             code.has_plans = !inline_plans.is_empty() || !fusion_plans.is_empty();
             // These refer to other code or data that a collection discards.

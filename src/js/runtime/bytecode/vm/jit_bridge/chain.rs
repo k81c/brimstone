@@ -30,6 +30,11 @@ pub(in crate::runtime::bytecode) const CHAIN_STRICT: u16 = 1;
 /// The callee is small enough to inline. A site that has not settled whether to
 /// do so must miss, because only the call helper records inline plans.
 pub(in crate::runtime::bytecode) const CHAIN_INLINABLE: u16 = 2;
+/// `Function.prototype.call`, whose receiver is the function to enter. Only the
+/// function and the flags of such an entry are set.
+pub(in crate::runtime::bytecode) const CHAIN_CALL: u16 = 4;
+/// The same for `Function.prototype.apply`.
+pub(in crate::runtime::bytecode) const CHAIN_APPLY: u16 = 8;
 
 /// What the routine needs to know to call a compiled function. The code is resident
 /// as long as the entry exists.
@@ -149,6 +154,13 @@ impl ChainState {
             .collect();
         self.clear();
         for mut entry in entries {
+            if entry.flags & (CHAIN_CALL | CHAIN_APPLY) != 0 {
+                if let Some(function) = resolve(entry.function) {
+                    entry.function = function;
+                    self.insert(entry);
+                }
+                continue;
+            }
             let (Some(function), Some(global_object)) =
                 (resolve(entry.function), resolve(entry.global_object as usize))
             else {
@@ -215,6 +227,39 @@ impl ChainState {
 }
 
 impl VM {
+    /// Let native code see through `Function.prototype.call` or `apply`, called on
+    /// `target`. Stack traces then lack the lines of these two, as in V8.
+    /// `BRIMSTONE_JIT_CHAIN_CALL=0` keeps them.
+    pub(super) fn publish_reflective_call(&mut self, builtin: Value, target: Value) {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ENABLED.get_or_init(|| std::env::var("BRIMSTONE_JIT_CHAIN_CALL").as_deref() != Ok("0"))
+            || self.jit.chain.table.is_empty()
+            || self.jit.stats_enabled
+            || self.jit.direct_link
+            || !super::super::super::jit::chain_enabled()
+        {
+            return;
+        }
+        let (Some(builtin), Some(target)) =
+            (builtin.as_opt::<ClosureObject>(), target.as_opt::<ClosureObject>())
+        else {
+            return;
+        };
+        let function = builtin.function_ptr();
+        let address = function.as_ptr().addr();
+        if self.jit.chain.find(address).is_none() {
+            let is_call = function.runtime_function_id()
+                == Some(RuntimeFunction::FunctionPrototype_call_intrinsic.to_id());
+            self.jit.chain.insert(ChainEntry {
+                function: address,
+                flags: if is_call { CHAIN_CALL } else { CHAIN_APPLY },
+                ..ChainEntry::default()
+            });
+        }
+        // Another function may have taken its place in the table.
+        self.publish_chain_target(target);
+    }
+
     /// Make a resident function callable from native code.
     pub(super) fn publish_chain_target(&mut self, closure: HeapPtr<ClosureObject>) {
         let function = closure.function_ptr();

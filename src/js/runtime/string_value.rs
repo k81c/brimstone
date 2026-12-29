@@ -59,7 +59,12 @@ enum StringKind {
 /// Layout constants for JIT generated code.
 pub(crate) const STRING_LEN_OFFSET: usize = std::mem::offset_of!(StringValue, len);
 pub(crate) const STRING_KIND_OFFSET: usize = std::mem::offset_of!(StringValue, kind);
+pub(crate) const STRING_KIND_CONCAT: u8 = StringKind::Concat as u8;
 pub(crate) const STRING_KIND_ONE_BYTE: u8 = StringKind::OneByte as u8;
+/// Once a concatenation has been flattened, the left string is the result and the right
+/// one is null.
+pub(crate) const CONCAT_LEFT_OFFSET: usize = std::mem::offset_of!(ConcatString, left);
+pub(crate) const CONCAT_RIGHT_OFFSET: usize = std::mem::offset_of!(ConcatString, right);
 pub(crate) const STRING_KIND_TWO_BYTE: u8 = StringKind::TwoByte as u8;
 pub(crate) const STRING_KIND_SLICED: u8 = StringKind::Sliced as u8;
 pub(crate) const SLICED_OFFSET_OFFSET: usize = std::mem::offset_of!(SlicedString, offset);
