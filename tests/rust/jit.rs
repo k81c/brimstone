@@ -9321,3 +9321,32 @@ fn inline_analysis_accepts_instructions_without_operands() {
     "#;
     with_test_context(OptionsBuilder::new().jit(true), |cx| eval_checked(cx, script));
 }
+
+/// The inline cache of the first instruction in the first body had the key of a free
+/// entry, and kept an address of the old heap.
+#[test]
+fn first_inline_cache_entry_moves_with_the_heap() {
+    with_test_context(OptionsBuilder::new().jit(true), |cx| {
+        eval_checked(
+            cx,
+            r#"
+            function first(x) {
+                if (typeof x === 'number') { let s = 0; for (let i = 0; i < 3; i++) s += x; return s; }
+                return -1;
+            }
+            function check(value) { if (value !== 21) throw Error('got ' + value); }
+        "#,
+        );
+        // No loop around the calls, which would be compiled before the function.
+        let calls = "check(first(7));".repeat(200);
+        eval_checked(cx, &calls);
+        for type_ in [
+            GcType::Grow { alloc_size: None },
+            GcType::Normal,
+            GcType::Normal,
+        ] {
+            Heap::run_gc(cx, type_);
+            eval_checked(cx, &calls);
+        }
+    });
+}

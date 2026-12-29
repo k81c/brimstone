@@ -3625,3 +3625,11 @@ collection, on both paths (relocating and BRIMSTONE_JIT_GC_SURVIVE=0).
 analyze_inline also expects instructions without operands now.
 Tests: core 45/45, integration 181/181 in debug and release; regex_override_correct.js
 is new; test262 with the JIT on fails the same tests as before.
+
+## Code IDs start at 1 (2026-12-29)
+Inline cache keys combine the code ID with a PC, and the repair after a collection
+skips entries with key 0 as free. The first body had ID 0, so an instruction at its
+start (typeof) had key 0 and kept the address of a string in the old heap: a crash
+once the heap grew. typedarray_sort_correct.js with --min-heap-size 2MB showed it.
+Tests: core 45/45, integration 182/182 in debug and release, all micros in all
+modes, test262 with the JIT on unchanged.

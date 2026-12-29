@@ -592,7 +592,8 @@ impl JitState {
             exit_profiles: Vec::new(),
             activation_exit_profiles: Vec::new(),
             method_call_profiles: Vec::new(),
-            next_code_id: 0,
+            // Keys of inline caches combine this with a PC, and 0 means a free entry.
+            next_code_id: 1,
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             named_store_helper_depth: 0,
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
