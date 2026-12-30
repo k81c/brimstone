@@ -7601,6 +7601,12 @@ mod x64 {
                     if jump_targets.contains(next_pc)
                         || osr_entries.binary_search(next_pc).is_ok()
                         || next_route.uses_helper()
+                        // An exception handler can read the slot.
+                        || function.exception_handlers_ptr().is_some()
+                            && !matches!(
+                                next_route,
+                                Route::Immediate | Route::Literal | Route::Mov
+                            )
                         || matches!(
                             next_route,
                             Route::Call

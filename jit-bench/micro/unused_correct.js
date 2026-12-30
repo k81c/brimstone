@@ -117,5 +117,22 @@ for (let i = 0; i < 4000; i++) {
 }
 check("far lastIndex", sum, 2400);
 
+// A handler reads what was written before the exception, although the write that
+// threw would have replaced it.
+let bad = 0;
+const boom = { valueOf() { throw new Error("v"); } };
+function addLate(o) { let r = 1, q = 0; try { r = 2; r = o + 1; } catch { q = r; } return q; }
+function useEarly(i) { let t = 5; try { t = 7; t = late; } catch { return t; } let late = i; return late; }
+function cmp(o) { let r = 1; try { r = 3; r = o < 1; } catch { return r; } return 0; }
+for (let i = 0; i < 6000; i++) {
+  const o = i % 3 === 2 ? boom : i;
+  if (addLate(o) !== (o === boom ? 2 : 0)) bad++;
+  if (useEarly(i) !== 7) bad++;
+  if (cmp(o) !== (o === boom ? 3 : 0)) bad++;
+}
+class D extends Object { constructor() { let t = 1; try { t = this; } catch {} if (t !== 1) bad++; super(); } }
+for (let i = 0; i < 6000; i++) new D();
+check("write before a throw", bad, 0);
+
 if (failures !== 0) throw new Error(failures + " failures");
 console.log("ok");
