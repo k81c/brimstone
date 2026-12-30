@@ -4219,13 +4219,15 @@ fn record_inline_target(
     // Polymorphic inline plans: up to four callee functions per
     // site, each with its own plan; emission tries them in
     // frequency order behind identity guards. A site matures
-    // when one entry reaches eight recordings; later entries
-    // join the compiled body after four helper misses (each
-    // miss is a segment exit, so the threshold is lower), via
-    // the same caller eviction. A fifth distinct callee marks
+    // when one entry reaches `plan_calls` recordings; later
+    // entries join the compiled body after as many, via the
+    // same caller eviction. A fifth distinct callee marks
     // the site megamorphic and recording stops.
     let mut just_matured = false;
     let entry_index;
+    let caller_len = caller_closure.function_ptr().bytecode().len();
+    let recompiles = vm.jit.plan_recompiles.get(&base).copied().unwrap_or(0);
+    let plan_calls = super::jit_state::plan_calls(caller_len, recompiles);
     {
         if !vm.jit.inline_sites.contains_key(&key) {
             if vm.jit.inline_sites.len() >= 1024 {
@@ -4239,10 +4241,17 @@ fn record_inline_target(
                     entries: Vec::new(),
                     mature: false,
                     megamorphic: false,
+                    plan_misses: 0,
                 },
             );
         }
         let site = vm.jit.inline_sites.get_mut(&key).unwrap();
+        if site.mature {
+            site.plan_misses = site.plan_misses.saturating_add(1);
+            if site.plan_misses >= super::jit_state::PLAN_GUARD_FILLS {
+                vm.jit.code.settle_chain_site(code_id, offset as usize);
+            }
+        }
         if let Some(index) = site.entries.iter().position(|entry| {
             entry.closure == closure_addr && entry.plan.as_ref().is_none_or(|plan| plan.via == via)
         }) {
@@ -4277,13 +4286,9 @@ fn record_inline_target(
                     just_matured = true;
                 }
             }
-            let mature_at = feedback_mature_at(
-                closure.function_ptr().feedback(),
-                closure.function_ptr().bytecode().len(),
-            );
             if !site.mature
                 && entry.plan.is_some()
-                && entry.count >= mature_at
+                && entry.count >= plan_calls
                 && vm.jit.inline_invalidations < 512
             {
                 site.mature = true;
@@ -4291,7 +4296,7 @@ fn record_inline_target(
             } else if site.mature
                 && !entry.compiled_in
                 && entry.plan.is_some()
-                && entry.count >= 4
+                && entry.count >= plan_calls
                 && vm.jit.inline_invalidations < 512
             {
                 just_matured = true;
@@ -4307,21 +4312,6 @@ fn record_inline_target(
         } else {
             let plan = analyze();
             entry_index = site.entries.len();
-            // Feedback-seeded formation can mature on first
-            // recording; once the callee body is resident the
-            // chain-call fill succeeds and this site would
-            // otherwise never be recorded again.
-            if !site.mature
-                && plan.is_some()
-                && feedback_mature_at(
-                    closure.function_ptr().feedback(),
-                    closure.function_ptr().bytecode().len(),
-                ) <= 1
-                && vm.jit.inline_invalidations < 512
-            {
-                site.mature = true;
-                just_matured = true;
-            }
             // Classifying a rejection walks and formats the bytecode.
             if super::super::p1::enabled() {
                 super::super::p1::record_plan_outcome(
@@ -6721,6 +6711,90 @@ fn jit_fill_construct_entry<W: Width>(
 }
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+fn record_call_operands(
+    vm: &mut VM,
+    offset: u32,
+    code_id: u64,
+    decoded: &super::super::instruction::DecodeInfo,
+    operands: *const u8,
+) {
+    use super::super::width::WidthEnum;
+    fn record_decoded<W: Width>(
+        vm: &mut VM,
+        offset: u32,
+        code_id: u64,
+        instr: &impl GenericCallInstruction<W>,
+    ) {
+        let callee = vm.read_register(instr.function());
+        let receiver = instr.receiver().map(|reg| vm.read_register(reg));
+        let args_rev = match instr.args() {
+            GenericCallArgs::Stack { argv, argc } if argc.value().to_usize() <= 8 => {
+                if argc.value().to_usize() == 0 {
+                    &[][..]
+                } else {
+                    vm.get_args_rev_slice(argv, argc)
+                }
+            }
+            _ => return,
+        };
+        let mut args = [Value::undefined(); 8];
+        for (index, arg) in args_rev.iter().rev().enumerate() {
+            args[index] = *arg;
+        }
+        record_inline_site(vm, offset, code_id, callee, receiver, &args[..args_rev.len()]);
+    }
+    unsafe {
+        match (decoded.width, decoded.opcode) {
+            (WidthEnum::Narrow, OpCode::Call) => record_decoded(
+                vm,
+                offset,
+                code_id,
+                &operands.cast::<CallInstruction<Narrow>>().read_unaligned(),
+            ),
+            (WidthEnum::Wide, OpCode::Call) => record_decoded(
+                vm,
+                offset,
+                code_id,
+                &operands.cast::<CallInstruction<Wide>>().read_unaligned(),
+            ),
+            (WidthEnum::ExtraWide, OpCode::Call) => record_decoded(
+                vm,
+                offset,
+                code_id,
+                &operands
+                    .cast::<CallInstruction<ExtraWide>>()
+                    .read_unaligned(),
+            ),
+            (WidthEnum::Narrow, OpCode::CallWithReceiver) => record_decoded(
+                vm,
+                offset,
+                code_id,
+                &operands
+                    .cast::<CallWithReceiverInstruction<Narrow>>()
+                    .read_unaligned(),
+            ),
+            (WidthEnum::Wide, OpCode::CallWithReceiver) => record_decoded(
+                vm,
+                offset,
+                code_id,
+                &operands
+                    .cast::<CallWithReceiverInstruction<Wide>>()
+                    .read_unaligned(),
+            ),
+            (WidthEnum::ExtraWide, OpCode::CallWithReceiver) => record_decoded(
+                vm,
+                offset,
+                code_id,
+                &operands
+                    .cast::<CallWithReceiverInstruction<ExtraWide>>()
+                    .read_unaligned(),
+            ),
+            _ => {}
+        }
+    }
+}
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_call_bytecode(
     vm: *mut VM,
     offset: u32,
@@ -6748,81 +6822,7 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_call_bytecode(
     let code_id = unsafe { &*result }.code_id;
     // Reuse the decoded call operands for inline-site recording
     // (perf 75909023) instead of decoding the instruction again.
-    if matches!(decoded.opcode, OpCode::Call | OpCode::CallWithReceiver) {
-        fn record_decoded<W: Width>(
-            vm: &mut VM,
-            offset: u32,
-            code_id: u64,
-            instr: &impl GenericCallInstruction<W>,
-        ) {
-            let callee = vm.read_register(instr.function());
-            let receiver = instr.receiver().map(|reg| vm.read_register(reg));
-            let args_rev = match instr.args() {
-                GenericCallArgs::Stack { argv, argc } if argc.value().to_usize() <= 8 => {
-                    if argc.value().to_usize() == 0 {
-                        &[][..]
-                    } else {
-                        vm.get_args_rev_slice(argv, argc)
-                    }
-                }
-                _ => return,
-            };
-            let mut args = [Value::undefined(); 8];
-            for (index, arg) in args_rev.iter().rev().enumerate() {
-                args[index] = *arg;
-            }
-            record_inline_site(vm, offset, code_id, callee, receiver, &args[..args_rev.len()]);
-        }
-        unsafe {
-            match (decoded.width, decoded.opcode) {
-                (WidthEnum::Narrow, OpCode::Call) => record_decoded(
-                    vm_ref,
-                    offset,
-                    code_id,
-                    &operands.cast::<CallInstruction<Narrow>>().read_unaligned(),
-                ),
-                (WidthEnum::Wide, OpCode::Call) => record_decoded(
-                    vm_ref,
-                    offset,
-                    code_id,
-                    &operands.cast::<CallInstruction<Wide>>().read_unaligned(),
-                ),
-                (WidthEnum::ExtraWide, OpCode::Call) => record_decoded(
-                    vm_ref,
-                    offset,
-                    code_id,
-                    &operands
-                        .cast::<CallInstruction<ExtraWide>>()
-                        .read_unaligned(),
-                ),
-                (WidthEnum::Narrow, OpCode::CallWithReceiver) => record_decoded(
-                    vm_ref,
-                    offset,
-                    code_id,
-                    &operands
-                        .cast::<CallWithReceiverInstruction<Narrow>>()
-                        .read_unaligned(),
-                ),
-                (WidthEnum::Wide, OpCode::CallWithReceiver) => record_decoded(
-                    vm_ref,
-                    offset,
-                    code_id,
-                    &operands
-                        .cast::<CallWithReceiverInstruction<Wide>>()
-                        .read_unaligned(),
-                ),
-                (WidthEnum::ExtraWide, OpCode::CallWithReceiver) => record_decoded(
-                    vm_ref,
-                    offset,
-                    code_id,
-                    &operands
-                        .cast::<CallWithReceiverInstruction<ExtraWide>>()
-                        .read_unaligned(),
-                ),
-                _ => {}
-            }
-        }
-    }
+    record_call_operands(vm_ref, offset, code_id, &decoded, operands);
     let completion = unsafe {
         match decoded.width {
             WidthEnum::Narrow => {
@@ -6905,6 +6905,32 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_call_bytecode(
     );
     vm.record_jit_effect_completion(decoded.opcode, outcome);
     outcome.status()
+}
+
+/// Record the call before `return_offset` in the function object for an inline plan, while native code makes it.
+/// Returns whether it may go on, which it may not if the caller has to be compiled
+/// again.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_record_chained_call(
+    vm: *mut VM,
+    return_offset: u32,
+    result: *mut JitHelperResult,
+) -> u32 {
+    use super::super::instruction::decode_width_and_opcode_at_index;
+    let vm = unsafe { &mut *vm };
+    let _scope = JitHelperHandleScope::new(vm.cx(), result);
+    let code_id = unsafe { &*result }.code_id;
+    let function = vm.stack_frame().closure().function_ptr();
+    let bytes = function.bytecode();
+    let after = return_offset as usize - BytecodeFunction::BYTECODE_DATA_OFFSET;
+    let Some(pc) = vm.jit.code.chain_site_before(code_id, after) else {
+        return 0;
+    };
+    let decoded = decode_width_and_opcode_at_index(bytes, pc);
+    let operands = unsafe { bytes.as_ptr().add(decoded.opcode_index + 1) };
+    let recompiled = vm.jit.inline_invalidations;
+    record_call_operands(vm, pc as u32, code_id, &decoded, operands);
+    u32::from(vm.jit.inline_invalidations == recompiled)
 }
 
 /// Classify the freshly installed callee without retaining managed pointers.
@@ -7762,7 +7788,8 @@ fn jit_regexp_last_index(cx: Context, object: Handle<ObjectValue>) -> Option<usi
     if value.is_number() {
         let number = value.as_number();
         if number >= 0.0 && number.fract() == 0.0 && number <= (1u64 << 53) as f64 {
-            return Some(number as usize);
+            // The callers use 32 bits. No string is that long.
+            return Some(number.min(f64::from(u32::MAX)) as usize);
         }
     }
     None
@@ -10697,6 +10724,14 @@ impl VM {
                         return None;
                     }
                 }
+                if !is_function
+                    && self.jit.code.skips_unused(base)
+                    && !self.jit.code.supports_entry(base, offset, false)
+                {
+                    // This loop had not run when the function was compiled.
+                    self.jit.unused_exits.entry(base).or_default().recompiles += 1;
+                    self.jit.evict_body(base);
+                }
                 if self.jit.code.contains_key(&base) {
                     if !self.jit.code.supports_entry(base, offset, is_function) {
                         self.jit.reject_entry(bytes, offset, is_function);
@@ -10938,6 +10973,7 @@ impl VM {
                             .collect::<Vec<_>>(),
                         !self.jit.typed_array_loops.contains(&base),
                         &|pc| self.jit.plan_site_settled(base, pc),
+                        self.jit.skips_unused(base),
                     ) else {
                         // Retry once if a later compiled caller demonstrates a
                         // repeated opportunity for a short function entry.
@@ -11371,7 +11407,11 @@ impl VM {
             }
         }
         record_activation(self, decoded.completed);
-        if helper_result.chain_depth > 0
+        if decoded.kind == JitExitKind::Unsupported
+            && self.record_unused_exit(decoded.offset as usize)
+        {
+            // The next version has the block.
+        } else if helper_result.chain_depth > 0
             && helper_result.chain_last_slot == chain::NO_SLOT
             && matches!(
                 decoded.kind,

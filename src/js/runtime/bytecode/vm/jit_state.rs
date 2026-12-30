@@ -255,6 +255,36 @@ pub(super) struct LinkTransition {
     pub(super) generation: u64,
 }
 
+/// Calls at a site before its caller is compiled again with the plan of the site.
+/// That takes time in proportion to the length of the caller, which more calls have
+/// to repay, and meanwhile other sites get plans to include.
+/// Four times as many after each time, so that a caller with many sites is not
+/// compiled again for every one.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(super) fn plan_calls(caller_len: usize, recompiles: u32) -> u32 {
+    let calls = (caller_len / 8).clamp(PLAN_CALLS_TOGETHER as usize, 512) as u32;
+    calls << (2 * recompiles).min(16)
+}
+/// Misses of a compiled plan that may fill in its guards. Then the site calls the
+/// function like any other.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(super) const PLAN_GUARD_FILLS: u32 = 8;
+/// Versions of a function that leave out what has not run, after the first one.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(super) const UNUSED_RECOMPILES: u32 = 2;
+/// Calls at another site of the same caller before its plan is included.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(super) const PLAN_CALLS_TOGETHER: u32 = 8;
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+#[derive(Default)]
+pub(super) struct UnusedExits {
+    /// Since the last version.
+    pub(super) exits: u32,
+    pub(super) last_pc: Option<usize>,
+    pub(super) recompiles: u32,
+}
+
 /// Speculative small-callee inline plan state for one call site,
 /// keyed by (caller bytecode base, call pc). `plan: None` records
 /// a rejected callee so analysis is not repeated per call. Caller
@@ -289,6 +319,9 @@ pub(super) struct InlineSite {
     pub(super) entries: Vec<InlineEntry>,
     pub(super) mature: bool,
     pub(super) megamorphic: bool,
+    /// Calls that missed the guards of the plans since they were compiled in. The first
+    /// ones fill the guards in.
+    pub(super) plan_misses: u32,
 }
 
 /// Callback fusion site state, keyed like InlineSite. `plan: None`
@@ -561,6 +594,13 @@ pub(super) struct JitState {
     /// inline plans; capped so plan churn cannot thrash the cache.
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) inline_invalidations: u32,
+    /// Times a function, by its bytecode, was compiled again to install or drop a plan.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) plan_recompiles: rustc_hash::FxHashMap<usize, u32>,
+    /// Exits of functions, by their bytecode, at blocks that their code leaves out, and
+    /// how often that led to another version.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) unused_exits: rustc_hash::FxHashMap<usize, UnusedExits>,
     /// Code ids evicted for plan maturation: in-flight segments
     /// of these bodies must not resume natively after a helper
     /// (they would finish in the old body and the plan would
@@ -711,6 +751,10 @@ impl JitState {
             fusion_sites: rustc_hash::FxHashMap::default(),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             inline_invalidations: 0,
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+            plan_recompiles: Default::default(),
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+            unused_exits: Default::default(),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             plan_invalidated: rustc_hash::FxHashSet::default(),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -1071,21 +1115,56 @@ impl JitState {
     /// and every other body/IC/warmup state survives.
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) fn evict_caller_for_plan(&mut self, base: usize) {
+        // Other plans of the body come along, to not compile it again for each.
+        for ((site_base, _), site) in &mut self.inline_sites {
+            if *site_base != base {
+                continue;
+            }
+            site.plan_misses = 0;
+            let is_ready =
+                |entry: &InlineEntry| entry.plan.is_some() && entry.count >= PLAN_CALLS_TOGETHER;
+            if site.mature || site.entries.iter().any(is_ready) {
+                site.mature = true;
+                for entry in &mut site.entries {
+                    entry.compiled_in = entry.plan.is_some();
+                }
+            }
+        }
         self.evict_body(base);
         self.inline_invalidations += 1;
+        *self.plan_recompiles.entry(base).or_default() += 1;
+    }
+
+    /// Whether to leave out what has not run when the function at `base` is compiled.
+    /// Some instructions look as if they never ran, so this ends at some point.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) fn skips_unused(&self, base: usize) -> bool {
+        self.unused_exits
+            .get(&base)
+            .is_none_or(|state| state.recompiles < UNUSED_RECOMPILES)
     }
 
     /// Whether the call site at `pc` in the function at `base` no longer waits for
     /// an inline plan.
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) fn plan_site_settled(&self, base: usize, pc: usize) -> bool {
+        let site = self.inline_sites.get(&(base, pc));
+        if let Some(site) = site
+            && site.mature
+        {
+            // Only the helper that records calls fills the guards in.
+            return site.entries.iter().all(|entry| {
+                entry.plan.as_ref().is_none_or(|plan| {
+                    plan.this_prop_names.is_empty() && plan.arg_prop_names.is_empty()
+                })
+            });
+        }
         if self.inline_invalidations >= 512 {
             return true;
         }
-        match self.inline_sites.get(&(base, pc)) {
+        match site {
             Some(site) => {
-                site.mature
-                    || site.megamorphic
+                site.megamorphic
                     || !site.entries.is_empty()
                         && site
                             .entries
@@ -1185,6 +1264,14 @@ impl JitState {
         self.function_hot = std::mem::take(&mut self.function_hot)
             .into_iter()
             .filter_map(|(base, warmup)| resolve_base(base).map(|base| (base, warmup)))
+            .collect();
+        self.plan_recompiles = std::mem::take(&mut self.plan_recompiles)
+            .into_iter()
+            .filter_map(|(base, count)| Some((resolve_base(base)?, count)))
+            .collect();
+        self.unused_exits = std::mem::take(&mut self.unused_exits)
+            .into_iter()
+            .filter_map(|(base, state)| Some((resolve_base(base)?, state)))
             .collect();
         self.typed_array_loops = std::mem::take(&mut self.typed_array_loops)
             .into_iter()
@@ -1403,6 +1490,8 @@ impl JitState {
         self.last_planless_inline_site = None;
         self.fusion_sites.clear();
         self.typed_array_loops.clear();
+        self.plan_recompiles.clear();
+        self.unused_exits.clear();
         self.strkey_table.fill(StrKeyEntry::default());
         self.regexp_flag_getters = None;
         self.plan_builtin_cache

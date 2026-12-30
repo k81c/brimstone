@@ -1728,6 +1728,8 @@ mod x64 {
         pub dense_loop: Option<(usize, i32)>,
         /// PC of each chained call and the offset of its packed argument count.
         chain_sites: Vec<(usize, usize)>,
+        /// Whether blocks that had not run yet are left out.
+        pub skips_unused: bool,
         /// Whether `is_movable`, once known.
         movable: std::cell::Cell<Option<bool>>,
         /// Whether some call of the function could be inlined, once known.
@@ -1738,6 +1740,13 @@ mod x64 {
         /// Entry address of a comparator stub body (offset 0).
         pub fn stub_entry(&self) -> *const u8 {
             self.buffer.ptr(dynasmrt::AssemblyOffset(0))
+        }
+
+        /// The instruction of the chained call that returns to `return_pc`. It is the
+        /// last one before it.
+        pub fn chain_site_before(&self, return_pc: usize) -> Option<usize> {
+            let next = self.chain_sites.partition_point(|site| site.0 < return_pc);
+            Some(self.chain_sites.get(next.checked_sub(1)?)?.0)
         }
 
         /// The call at `pc` will not be inlined: let it enter compiled functions.
@@ -9320,6 +9329,130 @@ mod x64 {
             ; =>miss);
     }
 
+    /// Whether an instruction that caches what it finds has not run yet. A few never
+    /// cache anything.
+    fn never_ran(function: HeapPtr<BytecodeFunction>, instr: &dyn Instruction) -> bool {
+        let operand = match instr.opcode() {
+            OpCode::GetNamedProperty | OpCode::SetNamedProperty | OpCode::DefineNamedProperty => 3,
+            OpCode::LoadGlobal | OpCode::LoadGlobalOrUnresolved | OpCode::StoreGlobal => 2,
+            _ => return false,
+        };
+        let is_length = instr.opcode() == OpCode::GetNamedProperty
+            && function.constant_table_ptr().is_some_and(|table| {
+                let name = table.get_constant(instr.get_raw_operand_unsigned(2));
+                name.is_string()
+                    && name
+                        .as_string()
+                        .as_flat_if_available()
+                        .is_some_and(|flat| flat.eq_str("length"))
+            });
+        if is_length {
+            // That of arrays is not cached.
+            return false;
+        }
+        let index = instr.get_raw_operand_unsigned(operand);
+        function.caches_ptr().is_some_and(|caches| {
+            index < caches.len()
+                && matches!(caches.get(index), super::super::cache::Cache::Uninitialized)
+        })
+    }
+
+    /// Whether the block at `pc` still looks as if it never ran.
+    pub fn block_never_ran(function: HeapPtr<BytecodeFunction>, pc: usize) -> bool {
+        InstructionIterator::new(function.bytecode())
+            .skip_while(|&(_, at)| at < pc)
+            .scan(false, |ended, (instr, _)| {
+                let last = get_jump_offset(function, instr).is_some()
+                    || matches!(instr.opcode(), OpCode::Ret | OpCode::Throw);
+                (!std::mem::replace(ended, last)).then_some(instr)
+            })
+            .any(|instr| never_ran(function, instr))
+    }
+
+    /// Reduce `instructions` to the blocks that have run, as far as the caches tell. An
+    /// exit to the interpreter takes the place of the others that these can reach.
+    /// Returns whether there are any.
+    fn leave_out_unused(
+        function: HeapPtr<BytecodeFunction>,
+        instructions: &mut Vec<(&dyn Instruction, usize, Route)>,
+        entry: usize,
+    ) -> bool {
+        let len = instructions.len();
+        let target = |index: usize| {
+            let (instr, pc, _) = instructions[index];
+            let target = pc.checked_add_signed(get_jump_offset(function, instr)?)?;
+            instructions
+                .binary_search_by_key(&target, |(_, pc, _)| *pc)
+                .ok()
+        };
+        let mut starts = vec![false; len + 1];
+        let mut targets = vec![None; len];
+        starts[0] = true;
+        for index in 0..len {
+            targets[index] = target(index);
+            if let Some(target) = targets[index] {
+                starts[target] = true;
+                starts[index + 1] = true;
+            }
+            if !instructions[index].2.falls_through() {
+                starts[index + 1] = true;
+            }
+        }
+        // By the first instruction of a block.
+        let end_of = |start: usize| (start + 1..len).find(|&i| starts[i]).unwrap_or(len);
+        let mut unused = vec![false; len];
+        let mut start = 0;
+        while start < len {
+            let end = end_of(start);
+            unused[start] = instructions[start..end]
+                .iter()
+                .any(|(instr, _, _)| never_ran(function, *instr));
+            start = end;
+        }
+        let Ok(entry) = instructions.binary_search_by_key(&entry, |(_, pc, _)| *pc) else {
+            return false;
+        };
+        if unused[0] || unused[entry] || !starts[entry] {
+            return false;
+        }
+        let mut reached = vec![false; len];
+        let mut work = vec![0, entry];
+        while let Some(start) = work.pop() {
+            if std::mem::replace(&mut reached[start], true) {
+                continue;
+            }
+            // The instruction in place of an unused block can be a jump itself.
+            let last = if unused[start] {
+                start
+            } else {
+                end_of(start) - 1
+            };
+            work.extend(targets[last]);
+            if !unused[start] && instructions[last].2.falls_through() && last + 1 < len {
+                work.push(last + 1);
+            }
+        }
+        let mut kept = Vec::with_capacity(len);
+        let mut start = 0;
+        while start < len {
+            let end = end_of(start);
+            if reached[start] {
+                if unused[start] {
+                    let (instr, pc, _) = instructions[start];
+                    kept.push((instr, pc, Route::Vm));
+                } else {
+                    kept.extend_from_slice(&instructions[start..end]);
+                }
+            }
+            start = end;
+        }
+        let skips = kept.len() < len;
+        if skips {
+            *instructions = kept;
+        }
+        skips
+    }
+
     pub fn compile(
         function: HeapPtr<BytecodeFunction>,
         entry: usize,
@@ -9361,6 +9494,8 @@ mod x64 {
         fusion_plans: &[(usize, std::rc::Rc<FusionPlan>)],
         dense_loops: bool,
         chain_settled: &dyn Fn(usize) -> bool,
+        // Leave out the blocks that have not run yet.
+        skip_unused: bool,
     ) -> Option<Code> {
         // Environment switches are read once; checking them per
         // compile would tax the startup path they measure.
@@ -9412,6 +9547,14 @@ mod x64 {
         if instructions.len() > 4096 {
             return None;
         }
+        let all_instructions = instructions;
+        let mut instructions = all_instructions.clone();
+        let skips_unused = skip_unused
+            && tier.is_none()
+            && !collect_stats
+            && !direct_link
+            && !persistent_cache::enabled()
+            && leave_out_unused(function, &mut instructions, entry);
         let seeds: Vec<(usize, usize, bool)> = instructions
             .iter()
             .filter_map(|(instr, pc, _)| match instr.opcode() {
@@ -9462,15 +9605,15 @@ mod x64 {
             Reject,
         }
         let ordinary_call = |index: usize| {
-            instructions[index].2 == Route::GeneralCall
+            all_instructions[index].2 == Route::GeneralCall
                 && matches!(
-                    instructions[index].0.opcode(),
+                    all_instructions[index].0.opcode(),
                     OpCode::Call | OpCode::CallWithReceiver | OpCode::CallVarargs
                 )
         };
         let prefix = |index: usize| {
             for i in index..index + 8 {
-                let Some((instr, pc, route)) = instructions.get(i) else {
+                let Some((instr, pc, route)) = all_instructions.get(i) else {
                     return Prefix::Reject;
                 };
                 match route {
@@ -9485,7 +9628,7 @@ mod x64 {
                         return if get_jump_offset(function, *instr)
                             .and_then(|delta| pc.checked_add_signed(delta))
                             .is_some_and(|target| {
-                                instructions
+                                all_instructions
                                     .binary_search_by_key(&target, |(_, p, _)| *p)
                                     .is_ok()
                             }) {
@@ -9511,7 +9654,7 @@ mod x64 {
         // self-recursive plan then executes the whole call
         // tree natively from the matured site. Plain short
         // wrappers stay rejected (segment entry cannot pay).
-        let recursive_shape = instructions.iter().any(|(instr, _, _)| {
+        let recursive_shape = all_instructions.iter().any(|(instr, _, _)| {
             matches!(
                 instr.opcode(),
                 OpCode::JumpTrue
@@ -9519,7 +9662,7 @@ mod x64 {
                     | OpCode::JumpToBooleanTrue
                     | OpCode::JumpToBooleanFalse
             )
-        }) && (0..instructions.len()).any(&ordinary_call);
+        }) && (0..all_instructions.len()).any(&ordinary_call);
         // Short Linkable bodies (a call or return within the first
         // eight instructions) are function entries too: a chain
         // call enters them without a segment boundary, so the
@@ -10096,6 +10239,12 @@ mod x64 {
                     if jump_targets.contains(next_pc)
                         || osr_entries.binary_search(next_pc).is_ok()
                         || next_route.uses_helper()
+                        // An exception handler can read the slot.
+                        || function.exception_handlers_ptr().is_some()
+                            && !matches!(
+                                next_route,
+                                Route::Immediate | Route::Literal | Route::Mov
+                            )
                         || matches!(
                             next_route,
                             Route::Call
@@ -11261,8 +11410,14 @@ mod x64 {
             let budget = ops.new_dynamic_label();
             let fallback = ops.new_dynamic_label();
             let unsupported = ops.new_dynamic_label();
-            if index > 0 && tier.is_none() && ordinary_call(index - 1) {
-                match prefix(index) {
+            if index > 0
+                && tier.is_none()
+                && let Ok(place) = all_instructions.binary_search_by_key(&pc, |(_, pc, _)| *pc)
+                && instructions[index - 1].1 == all_instructions[place - 1].1
+                && ordinary_call(place - 1)
+                && route != Route::Vm
+            {
+                match prefix(place) {
                     Prefix::Long => continuations.push((pc, ops.offset().0)),
                     Prefix::Linkable if direct_link => {
                         direct_continuations.push((pc, ops.offset().0))
@@ -15313,7 +15468,7 @@ mod x64 {
                     let (return_pc, packed) = match getter {
                         Some((_, after_pc, settled)) => (
                             BytecodeFunction::BYTECODE_DATA_OFFSET as i32 + after_pc,
-                            if settled { chain::SETTLED } else { 0 },
+                            chain::GETTER | if settled { chain::SETTLED } else { 0 },
                         ),
                         None => (0, 0),
                     };
@@ -15664,6 +15819,7 @@ mod x64 {
             // Those of getters are in cold code.
             chain_sites.sort_unstable();
             code.chain_sites = chain_sites;
+            code.skips_unused = skips_unused;
             code.has_plans = !inline_plans.is_empty() || !fusion_plans.is_empty();
             // These refer to other code or data that a collection discards.
             if !fusion_plans.is_empty()
@@ -15835,6 +15991,7 @@ mod x64 {
             has_plans: false,
             dense_loop: None,
             chain_sites: Vec::new(),
+            skips_unused: false,
             movable: Default::default(),
             inlinable: Default::default(),
         })
@@ -16768,6 +16925,6 @@ pub(super) use x64::{
     PLAN_BUILTIN_SPLIT_LIMIT, PLAN_BUILTIN_SPLIT_NOARG, PLAN_BUILTIN_TEST,
     PLAN_BUILTIN_TEST_COMPILED, PLAN_BUILTIN_TO_FIXED, PLAN_BUILTIN_TO_FIXED_NOARG,
     PLAN_BUILTIN_TO_STRING, PLAN_BUILTIN_TO_STRING_NOARG, PlanVia, RegExpCode, RegExpContext,
-    RegExpEntry, analyze_inline, analyze_inline_mutual, compile, compile_comparator_stub,
-    compile_for_each_stub, compile_regexp, repair_value_bits,
+    RegExpEntry, analyze_inline, analyze_inline_mutual, block_never_ran, compile,
+    compile_comparator_stub, compile_for_each_stub, compile_regexp, repair_value_bits,
 };

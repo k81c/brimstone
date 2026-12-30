@@ -31,6 +31,9 @@ pub(super) const SETTLED: i32 = 1 << 16;
 /// which unlike registers are in ascending order.
 const ASCENDING: i32 = 1 << 17;
 
+/// Set there if the site reads a getter. Its helper records it.
+pub(super) const GETTER: i32 = 1 << 18;
+
 macro_rules! entry {
     ($field:ident) => {
         std::mem::offset_of!(ChainEntry, $field) as i32
@@ -131,7 +134,7 @@ pub(super) fn emit_call_routine(ops: &mut Assembler) {
         ; movzx ebx, WORD [rdx+entry!(flags)]
         ; test bl, BYTE (CHAIN_CALL | CHAIN_APPLY) as i8 ; jnz >reflective
         ; test bl, BYTE CHAIN_INLINABLE as i8 ; jz >settled
-        ; test DWORD [r13+chain::argc_offset()], SETTLED ; jz >miss
+        ; test DWORD [r13+chain::argc_offset()], SETTLED ; jz >unsettled
         ; settled:
         // A sloppy function needs an object receiver.
         ; test bl, BYTE CHAIN_STRICT as i8 ; jnz >receiver
@@ -223,6 +226,33 @@ pub(super) fn emit_call_routine(ops: &mut Assembler) {
         ; mov rax, QWORD [rdx+entry!(target)]
         ; mov edx, r14d
         ; jmp rax
+        // The site may still get an inline plan. Record the call, then go on, unless
+        // the plan is due: then the caller has to be compiled again.
+        ; unsettled:
+        ; test DWORD [r13+chain::argc_offset()], GETTER ; jnz <miss
+        ; sub rsp, BYTE 80
+        ; mov QWORD [rsp+32], rcx
+        ; mov QWORD [rsp+40], r8
+        ; mov QWORD [rsp+48], r10
+        ; mov QWORD [rsp+56], r11
+        ; mov QWORD [rsp+64], rax
+        ; mov QWORD [rsp+72], rdx
+        ; mov rcx, r12
+        ; mov edx, DWORD [r13+chain::return_pc_offset()]
+        ; mov r8, r13
+        ; mov rax, QWORD jit_bridge::jit_record_chained_call as *const () as i64
+        ; call rax
+        ; mov r9d, eax
+        ; mov rcx, QWORD [rsp+32]
+        ; mov r8, QWORD [rsp+40]
+        ; mov r10, QWORD [rsp+48]
+        ; mov r11, QWORD [rsp+56]
+        ; mov rax, QWORD [rsp+64]
+        ; mov rdx, QWORD [rsp+72]
+        ; add rsp, BYTE 80
+        ; test r9d, r9d ; jz <miss
+        ; movzx ebx, WORD [rdx+entry!(flags)]
+        ; jmp <settled
         ; elements:
         ; mov r10, QWORD [r8] ; mov QWORD [r9], r10
         ; add r8, BYTE 8 ; add r9, BYTE 8

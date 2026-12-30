@@ -325,6 +325,35 @@ impl VM {
         });
     }
 
+    /// Native code left at a block that had not run when it was compiled. Compile the
+    /// function again once that has cost about as much. Returns whether the block was
+    /// left out for that reason.
+    pub(super) fn record_unused_exit(&mut self, pc: usize) -> bool {
+        let function = self.stack_frame().closure().function_ptr();
+        let bytecode = function.bytecode();
+        let base = bytecode.as_ptr().addr();
+        if !self.jit.code.skips_unused(base) {
+            return false;
+        }
+        let state = self.jit.unused_exits.entry(base).or_default();
+        state.exits += 1;
+        // After the first exit the block has run, unless it caches nothing. Then there
+        // is no telling what else has.
+        let is_uncached =
+            state.last_pc == Some(pc) && super::super::super::jit::block_never_ran(function, pc);
+        state.last_pc = Some(pc);
+        if is_uncached {
+            state.recompiles = super::super::jit_state::UNUSED_RECOMPILES;
+        }
+        if is_uncached || state.exits >= (bytecode.len() / 8).clamp(4, 256) as u32 {
+            state.exits = 0;
+            state.last_pc = None;
+            state.recompiles += 1;
+            self.jit.evict_body(base);
+        }
+        true
+    }
+
     /// The segment ended inside a chained callee for a reason that will probably
     /// recur, such as a failed type guard.
     pub(super) fn record_chain_exit(&mut self) {

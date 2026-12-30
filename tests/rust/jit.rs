@@ -9375,3 +9375,26 @@ fn matching_reads_slices_in_place() {
         });
     }
 }
+
+#[test]
+fn blocks_that_run_late_and_sites_that_wait_for_a_plan() {
+    let script = include_str!("../../jit-bench/micro/unused_correct.js");
+    // Debug builds need more than the stack of a test thread.
+    let run = move || {
+        for stress in [false, true] {
+            with_test_context(
+                OptionsBuilder::new()
+                    .jit(true)
+                    .jit_stats(false)
+                    .jit_gc_stress(stress),
+                |cx| eval_checked(cx, script),
+            );
+        }
+    };
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(run)
+        .unwrap()
+        .join()
+        .unwrap();
+}
