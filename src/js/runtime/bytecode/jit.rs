@@ -1726,6 +1726,9 @@ mod x64 {
         /// bridge recompiles without that assumption when the loop fails its
         /// guard on a typed array. Not kept in the persistent cache.
         pub dense_loop: Option<(usize, i32)>,
+        /// Head of the loop that keeps slots in registers, and how often a value of
+        /// another type than expected there ended the code.
+        pub cached_loop: Option<(usize, std::cell::Cell<u32>)>,
         /// PC of each chained call and the offset of its packed argument count.
         chain_sites: Vec<(usize, usize)>,
         /// Whether blocks that had not run yet are left out.
@@ -9493,6 +9496,8 @@ mod x64 {
         inline_plans: &[(usize, usize, std::rc::Rc<InlinePlan>)],
         fusion_plans: &[(usize, std::rc::Rc<FusionPlan>)],
         dense_loops: bool,
+        // Whether a loop may keep slots in registers.
+        cached_loops: bool,
         chain_settled: &dyn Fn(usize) -> bool,
         // Leave out the blocks that have not run yet.
         skip_unused: bool,
@@ -9767,6 +9772,7 @@ mod x64 {
                 codegen as u64,
                 u64::from(regcache_enabled),
                 u64::from(dense_loops),
+                u64::from(cached_loops),
                 // Generated-code ABI version (see history): 10 =
                 // helper status 2 (done, but a collection ran), 11 =
                 // shared routine for chained calls, 12 = more shared
@@ -10407,7 +10413,7 @@ mod x64 {
             }
         }
         let mut loop_cache: Option<LoopCache> = None;
-        if double_delay && regcache_enabled {
+        if double_delay && regcache_enabled && cached_loops {
             #[derive(Default)]
             struct SlotInfo {
                 reads: u32,
@@ -15829,6 +15835,9 @@ mod x64 {
             {
                 code.movable.set(Some(false));
             }
+            code.cached_loop = loop_cache
+                .as_ref()
+                .map(|cache| (cache.head_pc, Default::default()));
             code.dense_loop = loop_cache.as_ref().and_then(|cache| {
                 cache
                     .dense
@@ -15990,6 +15999,7 @@ mod x64 {
             epoch_sites: Vec::new(),
             has_plans: false,
             dense_loop: None,
+            cached_loop: None,
             chain_sites: Vec::new(),
             skips_unused: false,
             movable: Default::default(),

@@ -10972,6 +10972,7 @@ impl VM {
                             })
                             .collect::<Vec<_>>(),
                         !self.jit.typed_array_loops.contains(&base),
+                        !self.jit.uncached_loops.contains(&base),
                         &|pc| self.jit.plan_site_settled(base, pc),
                         self.jit.skips_unused(base),
                     ) else {
@@ -11647,6 +11648,18 @@ impl VM {
             && self.jit.typed_array_loops.insert(base)
         {
             self.jit.evict_body(base);
+        } else if decoded.kind == JitExitKind::Guard
+            && let Some((head, misses)) = &code.cached_loop
+            && *head == next
+            && helper_result.code_epoch == current_epoch(self)
+            && bytes.as_ptr().addr() == base
+        {
+            // A sum of fractions, for example, is an integer now and then. Without the
+            // registers the loop takes both.
+            misses.set(misses.get() + 1);
+            if misses.get() == 64 && self.jit.uncached_loops.insert(base) {
+                self.jit.evict_body(base);
+            }
         }
         if matches!(decoded.kind, JitExitKind::Guard | JitExitKind::Unsupported) {
             let is_guard = decoded.kind == JitExitKind::Guard;

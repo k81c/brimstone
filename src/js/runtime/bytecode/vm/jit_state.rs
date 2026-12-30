@@ -613,6 +613,10 @@ pub(super) struct JitState {
     /// compiled without the dense array assumption of the loop cache.
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) typed_array_loops: rustc_hash::FxHashSet<usize>,
+    /// Functions compiled without keeping slots of a loop in registers, because their
+    /// types there change.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) uncached_loops: rustc_hash::FxHashSet<usize>,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) strkey_table: Box<[StrKeyEntry]>,
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -759,6 +763,8 @@ impl JitState {
             plan_invalidated: rustc_hash::FxHashSet::default(),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             typed_array_loops: rustc_hash::FxHashSet::default(),
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+            uncached_loops: rustc_hash::FxHashSet::default(),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             strkey_table: zeroed_table(STRKEY_SLOTS),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -1273,6 +1279,10 @@ impl JitState {
             .into_iter()
             .filter_map(|(base, state)| Some((resolve_base(base)?, state)))
             .collect();
+        self.uncached_loops = std::mem::take(&mut self.uncached_loops)
+            .into_iter()
+            .filter_map(resolve_base)
+            .collect();
         self.typed_array_loops = std::mem::take(&mut self.typed_array_loops)
             .into_iter()
             .filter_map(resolve_base)
@@ -1490,6 +1500,7 @@ impl JitState {
         self.last_planless_inline_site = None;
         self.fusion_sites.clear();
         self.typed_array_loops.clear();
+        self.uncached_loops.clear();
         self.plan_recompiles.clear();
         self.unused_exits.clear();
         self.strkey_table.fill(StrKeyEntry::default());

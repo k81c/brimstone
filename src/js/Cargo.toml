@@ -56,6 +56,8 @@ default = ["jemalloc"]
 annex_b = []
 # Run the garbage collector in stress test mode
 gc_stress_test = []
+# Count dispatched opcodes for BRIMSTONE_JIT_P1
+opcode_histogram = []
 # Collect handle use statistics
 handle_stats = []
 # Use the jemalloc allocator

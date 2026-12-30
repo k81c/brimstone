@@ -9,11 +9,11 @@ use crate::{
         alloc_error::AllocResult,
         array_object::{ArrayObject, create_array_from_list},
         bound_function_object::BoundFunctionObject,
-        bytecode::function::ClosureObject,
+        bytecode::{cache::CachedPropertyLocation, function::ClosureObject},
         error::{err_cannot_set_property, range_error, type_error},
         eval::expression::eval_instanceof_expression,
         eval_result::EvalResult,
-        gc::{Handle, HeapPtr},
+        gc::{Handle, HeapItemKind, HeapPtr},
         intrinsics::intrinsics::Intrinsic,
         iterator::iter_iterator_values,
         object_value::ObjectValue,
@@ -385,6 +385,80 @@ pub fn ordinary_has_instance(
             }
         }
     }
+}
+
+/// The checks of `fast_instance_of` that depend only on the shape of the
+/// constructor. Returns where its `prototype` property is.
+pub(crate) fn constructor_prototype_location(
+    cx: Context,
+    constructor: HeapPtr<ObjectValue>,
+) -> Option<CachedPropertyLocation> {
+    let shape = constructor.shape_ptr();
+    if shape.kind() != HeapItemKind::ClosureObject
+        || shape.is_map_mode()
+        || shape.has_lazy_properties()
+        || constructor.has_named_property(cx.symbols.has_instance())
+        || BoundFunctionObject::is_bound_function(cx, constructor)
+    {
+        return None;
+    }
+    let def = shape.lookup_own_property(*cx.names.prototype())?;
+    if def.attributes.is_accessor() {
+        return None;
+    }
+    Some(ObjectValue::cached_location(def.location))
+}
+
+/// The rest of `fast_instance_of`, with the result of `constructor_prototype_location`.
+#[inline]
+pub(crate) fn function_instance_of(
+    cx: Context,
+    object: Value,
+    constructor: HeapPtr<ObjectValue>,
+    location: CachedPropertyLocation,
+) -> Option<bool> {
+    // Function.prototype[Symbol.hasInstance] cannot be changed, so it is
+    // enough that no function on the way there defines another one.
+    let function_prototype = cx.get_intrinsic_ptr(Intrinsic::FunctionPrototype);
+    let mut link = constructor.shape_ptr().prototype_ptr()?;
+    while !link.ptr_eq(&function_prototype) {
+        if link.shape_ptr().kind() != HeapItemKind::ClosureObject
+            || link.has_named_property(cx.symbols.has_instance())
+        {
+            return None;
+        }
+        link = link.shape_ptr().prototype_ptr()?;
+    }
+    if !object.is_object() {
+        return Some(false);
+    }
+    let target = constructor.lookup_cached_location_unchecked(location);
+    if !target.is_object() {
+        return None;
+    }
+    let target = target.as_object();
+    let mut shape = object.as_object().shape_ptr();
+    loop {
+        if shape.kind() == HeapItemKind::ProxyObject {
+            return None;
+        }
+        match shape.prototype_ptr() {
+            None => return Some(false),
+            Some(prototype) if prototype.ptr_eq(&target) => return Some(true),
+            Some(prototype) => shape = prototype.shape_ptr(),
+        }
+    }
+}
+
+/// `object instanceof constructor` where the constructor is a function that inherits the
+/// default Symbol.hasInstance. Does not allocate or run code. None if that is not enough.
+pub(crate) fn fast_instance_of(cx: Context, object: Value, constructor: Value) -> Option<bool> {
+    if !constructor.is_object() {
+        return None;
+    }
+    let constructor = constructor.as_object();
+    let location = constructor_prototype_location(cx, constructor)?;
+    function_instance_of(cx, object, constructor, location)
 }
 
 /// SpeciesConstructor (https://tc39.es/ecma262/#sec-speciesconstructor)

@@ -22,8 +22,8 @@ use crate::{
         PropertyKey, Realm, SymbolValue, Value,
         abstract_operations::{
             call, call_object, copy_data_properties, create_data_property_or_throw,
-            define_property_or_throw, get_method, get_v, has_property, private_get, private_set,
-            set,
+            define_property_or_throw, fast_instance_of, get_method, get_v, has_property,
+            private_get, private_set, set,
         },
         accessor::Accessor,
         arguments_object::{MappedArgumentsObject, UnmappedArgumentsObject},
@@ -951,8 +951,8 @@ impl VM {
 
         #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
         let mut jit = jit_dispatch::Dispatch::new(self);
-        // P1 opcode histogram gate, cached so the off path is one
-        // predictable branch per dispatched instruction.
+        // P1 opcode histogram. Even a predictable branch for each instruction shows.
+        #[cfg(feature = "opcode_histogram")]
         let p1_opcodes = super::p1::enabled();
 
         'dispatch: loop {
@@ -2370,6 +2370,7 @@ impl VM {
 
             // PC starts pointing to the next opcode to execute
             let prefix_or_opcode = unsafe { *local_pc.cast::<OpCode>() };
+            #[cfg(feature = "opcode_histogram")]
             if p1_opcodes {
                 let counted = match prefix_or_opcode {
                     OpCode::WidePrefix => unsafe {
@@ -5210,6 +5211,13 @@ impl VM {
         &mut self,
         instr: &InstanceOfInstruction<W>,
     ) -> EvalResult<()> {
+        let object = self.read_register(instr.object());
+        let constructor = self.read_register(instr.constructor());
+        if let Some(result) = fast_instance_of(self.cx(), object, constructor) {
+            self.write_register(instr.dest(), Value::bool(result));
+            return Ok(());
+        }
+
         handle_scope!(self.cx(), {
             let object = self.read_register_to_handle(instr.object());
             let constructor = self.read_register_to_handle(instr.constructor());

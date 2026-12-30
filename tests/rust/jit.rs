@@ -9398,3 +9398,26 @@ fn blocks_that_run_late_and_sites_that_wait_for_a_plan() {
         .join()
         .unwrap();
 }
+
+#[test]
+fn instanceof_deep_ropes_and_changing_number_types() {
+    let script = include_str!("../../jit-bench/micro/instanceof_correct.js");
+    // Debug builds need more than the stack of a test thread.
+    let run = move || {
+        for stress in [false, true] {
+            with_test_context(
+                OptionsBuilder::new()
+                    .jit(true)
+                    .jit_stats(false)
+                    .jit_gc_stress(stress),
+                |cx| eval_checked(cx, script),
+            );
+        }
+    };
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(run)
+        .unwrap()
+        .join()
+        .unwrap();
+}

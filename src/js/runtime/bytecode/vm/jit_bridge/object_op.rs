@@ -4,7 +4,9 @@
 
 use super::*;
 use crate::runtime::{
-    accessor::Accessor, bound_function_object::BoundFunctionObject, property::PropertyFlags,
+    abstract_operations::{constructor_prototype_location, function_instance_of},
+    accessor::Accessor,
+    property::PropertyFlags,
 };
 
 /// `IcEntry::location` of a private `in` site: the answer in the low bit.
@@ -144,28 +146,6 @@ fn record_private_getter(
     record_getter_at(vm, site >> 32, pc, object.into(), getter, shape, 0, name, location);
 }
 
-/// The checks of `ordinary_instance_of` that depend only on the shape of the
-/// constructor. Returns where its `prototype` property is.
-fn constructor_prototype_location(
-    cx: Context,
-    constructor: HeapPtr<ObjectValue>,
-) -> Option<CachedPropertyLocation> {
-    let shape = constructor.shape_ptr();
-    if shape.kind() != HeapItemKind::ClosureObject
-        || shape.is_map_mode()
-        || shape.has_lazy_properties()
-        || constructor.has_named_property(cx.symbols.has_instance())
-        || BoundFunctionObject::is_bound_function(cx, constructor)
-    {
-        return None;
-    }
-    let def = shape.lookup_own_property(*cx.names.prototype())?;
-    if def.attributes.is_accessor() {
-        return None;
-    }
-    Some(ObjectValue::cached_location(def.location))
-}
-
 /// `object instanceof constructor` where the constructor is a function that
 /// inherits the default Symbol.hasInstance. `site` keys the cache entry that
 /// holds the result of `constructor_prototype_location`.
@@ -200,41 +180,12 @@ fn ordinary_instance_of(vm: &mut VM, object: Value, constructor: Value, site: u6
         }
         location
     };
-    // Function.prototype[Symbol.hasInstance] cannot be changed, so it is
-    // enough that no function on the way there defines another one.
-    let function_prototype = cx.get_intrinsic_ptr(Intrinsic::FunctionPrototype);
-    let mut link = shape.prototype_ptr()?;
-    while !link.ptr_eq(&function_prototype) {
-        if link.shape_ptr().kind() != HeapItemKind::ClosureObject
-            || link.has_named_property(cx.symbols.has_instance())
-        {
-            return None;
-        }
-        link = link.shape_ptr().prototype_ptr()?;
-    }
-    if !object.is_object() {
-        return Some(false);
-    }
-    let target = constructor.lookup_cached_location_unchecked(if location & (1 << 16) == 0 {
+    let location = if location & (1 << 16) == 0 {
         CachedPropertyLocation::Inline { byte_offset: location as u16 }
     } else {
         CachedPropertyLocation::External { byte_offset: location as u16 }
-    });
-    if !target.is_object() {
-        return None;
-    }
-    let target = target.as_object();
-    let mut shape = object.as_object().shape_ptr();
-    loop {
-        if shape.kind() == HeapItemKind::ProxyObject {
-            return None;
-        }
-        match shape.prototype_ptr() {
-            None => return Some(false),
-            Some(prototype) if prototype.ptr_eq(&target) => return Some(true),
-            Some(prototype) => shape = prototype.shape_ptr(),
-        }
-    }
+    };
+    function_instance_of(cx, object, constructor, location)
 }
 
 /// `registers` holds the object offset in the low half and the constructor

@@ -346,7 +346,11 @@ impl Handle<StringValue> {
         // through the parent) read through the accessor without
         // copying.
         self.maybe_flatten_small_concat()?;
-        Ok(string_code_unit_at(**self, index))
+        if let Some(code_unit) = string_code_unit_near(**self, index) {
+            return Ok(code_unit);
+        }
+        // A string built piece by piece is as deep as it has pieces.
+        Ok(self.flatten()?.code_unit_at(index))
     }
 
     fn maybe_flatten_small_concat(&self) -> AllocResult<()> {
@@ -369,6 +373,9 @@ impl Handle<StringValue> {
     pub fn code_point_at(&self, index: u32) -> AllocResult<CodePoint> {
         if !self.is_flat() {
             self.maybe_flatten_small_concat()?;
+            if string_code_unit_near(**self, index).is_none() {
+                self.flatten()?;
+            }
         }
         // The second half of a surrogate pair may live in the next
         // rope segment, so read both units through the accessor.
@@ -1961,6 +1968,29 @@ impl Iterator for StringPieces {
             }
         }
     }
+}
+
+/// Concatenations to descend for one code unit before flattening pays.
+const MAX_CODE_UNIT_DEPTH: usize = 8;
+
+/// `string_code_unit_at`, or None if the code unit is too deep in a rope.
+#[inline]
+fn string_code_unit_near(string: HeapPtr<StringValue>, mut index: u32) -> Option<CodeUnit> {
+    let mut current = string;
+    for _ in 0..MAX_CODE_UNIT_DEPTH {
+        let Some(concat) = current.as_concat_opt() else {
+            return Some(string_code_unit_at(current, index));
+        };
+        match concat.right {
+            None => return Some(concat.left.as_flat().code_unit_at(index)),
+            Some(_) if index < concat.left.len() => current = concat.left,
+            Some(right) => {
+                index -= concat.left.len();
+                current = right;
+            }
+        }
+    }
+    None
 }
 
 /// Read one code unit through concat/sliced representation
