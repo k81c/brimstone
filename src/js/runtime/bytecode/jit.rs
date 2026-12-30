@@ -10162,14 +10162,13 @@ mod x64 {
         {
             let mut index = 0;
             while index < instructions.len() {
-                if !pure(instructions[index].2) {
-                    index += 1;
-                    continue;
-                }
+                // Pure instructions and whichever comes after them. That one has nothing
+                // left to refund, and what follows it starts a run, so any code can be
+                // entered there.
                 let mut end = index + 1;
                 while end < instructions.len()
                     && end - index < 32
-                    && pure(instructions[end].2)
+                    && pure(instructions[end - 1].2)
                     && !jump_targets.contains(&instructions[end].1)
                     && osr_entries.binary_search(&instructions[end].1).is_err()
                 {
@@ -10215,9 +10214,11 @@ mod x64 {
                     continue;
                 }
                 fused_branch.insert(index, (target_pc, branch.opcode() == OpCode::JumpTrue));
-                budget_plan[index].0 += 1;
-                budget_plan[index].1 += 1;
-                budget_plan[index + 1].0 = 0;
+                if budget_plan[index + 1].0 != 0 {
+                    budget_plan[index].0 += 1;
+                    budget_plan[index].1 += 1;
+                    budget_plan[index + 1].0 = 0;
+                }
             }
         }
         // Dead pure-write elimination (garuby comp-1/opt-6

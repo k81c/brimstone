@@ -594,6 +594,14 @@ pub(super) struct JitState {
     /// inline plans; capped so plan churn cannot thrash the cache.
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) inline_invalidations: u32,
+    /// Counts what `may_fill_ic` was asked.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    ic_fills: u32,
+    /// How native code ended that `VM::enter_native` ran, for the dispatch loop that it
+    /// starts next.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) left_native:
+        Option<crate::runtime::EvalResult<super::jit_bridge::JitDispatchOutcome>>,
     /// Times a function, by its bytecode, was compiled again to install or drop a plan.
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) plan_recompiles: rustc_hash::FxHashMap<usize, u32>,
@@ -755,6 +763,10 @@ impl JitState {
             fusion_sites: rustc_hash::FxHashMap::default(),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             inline_invalidations: 0,
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+            ic_fills: 0,
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+            left_native: None,
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             plan_recompiles: Default::default(),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -943,11 +955,7 @@ impl JitState {
             // With chained calls, any compiled function is worth more the more others
             // are, so only the cost of compiling counts. A large program has many
             // functions that are never called again.
-            if self.stats.compilations >= 128 {
-                256
-            } else {
-                64
-            }
+            self.chained_threshold()
         } else {
             self.estimated_admission_threshold(feedback, bytecode_len)
         };
@@ -1019,6 +1027,41 @@ impl JitState {
         threshold
     }
 
+    /// Whether a function has not been called often enough to be compiled for the first
+    /// time. Its other state does not matter until then.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) fn is_warming_up(&self, feedback: super::super::function::FunctionFeedback) -> bool {
+        let threshold = if self.function_threshold == u32::MAX {
+            self.chained_threshold()
+        } else {
+            self.function_threshold
+        };
+        threshold >= 64
+            && super::super::jit::chain_enabled()
+            && feedback.compiles() == 0
+            && feedback.calls() < threshold
+    }
+
+    /// Whether to add an entry for a site that sees many shapes. Once its ways are
+    /// taken, most of the entries would be replaced before they are used.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) fn may_fill_ic(&mut self, code_id: u64, pc: usize) -> bool {
+        let base = ic_slot(code_id, pc) & !7;
+        self.ic_fills = self.ic_fills.wrapping_add(1);
+        self.ic_fills & 7 == 0 || self.ic_table[base..base + 8].iter().any(|way| way.key == 0)
+    }
+
+    /// Calls before a function is compiled for the first time.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    #[inline]
+    fn chained_threshold(&self) -> u32 {
+        if self.stats.compilations >= 128 {
+            256
+        } else {
+            64
+        }
+    }
+
     /// Exact residency for re-earn pricing. The bloom filter is
     /// only a negative hint: in a large program it saturates and
     /// reports every evicted body as resident, which used to
@@ -1027,6 +1070,7 @@ impl JitState {
     /// pricing (resident hot bodies take the native-entry /
     /// last-callee fast paths before this).
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    #[inline]
     pub(super) fn body_resident(
         &self,
         feedback: super::super::function::FunctionFeedback,

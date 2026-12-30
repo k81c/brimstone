@@ -903,7 +903,7 @@ impl VM {
         self.nested_dispatch_depth += 1;
         let result = self
             .safepoint(0)
-            .and_then(|()| handle_scope!(self.cx(), self.dispatch_loop_inner()));
+            .and_then(|()| handle_scope!(self.cx(), self.enter_native_or_dispatch()));
         self.nested_dispatch_depth -= 1;
 
         match result {
@@ -931,7 +931,18 @@ impl VM {
         }
     }
 
+    /// Run the frame that was just pushed. A compiled function runs without setting up
+    /// the interpreter, which only continues what native code leaves unfinished.
     #[inline]
+    fn enter_native_or_dispatch(&mut self) -> EvalResult<()> {
+        #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+        if self.enter_native() {
+            return Ok(());
+        }
+        self.dispatch_loop_inner()
+    }
+
+    #[inline(never)]
     fn dispatch_loop_inner(&mut self) -> EvalResult<()> {
         // Keep the PC in a local where possible. This allows for efficient access instead of always
         // requiring volatile loads/stores to the published PC field in the VM.

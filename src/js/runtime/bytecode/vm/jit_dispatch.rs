@@ -63,6 +63,8 @@ enum Candidate {
     /// already checked it (function entries only): ready, after-cooldown.
     Enter(JitEntryOrigin, bool, Option<(bool, bool)>),
     SuppressedReturnCooldown,
+    /// `enter_native` was here before.
+    Left(EvalResult<JitDispatchOutcome>),
 }
 
 /// Keep the candidate off the VM so reentrant dispatch cannot consume it.
@@ -96,8 +98,50 @@ pub(super) struct Dispatch {
     call_samples: u32,
 }
 
+impl VM {
+    /// Run the function of the current frame if it is compiled. Returns whether it
+    /// returned to the Rust caller. Otherwise the next dispatch loop goes on from what
+    /// is in `left_native`, if anything ran.
+    pub(super) fn enter_native(&mut self) -> bool {
+        if !super::super::jit::chain_enabled() || self.jit.stats_enabled {
+            return false;
+        }
+        let function = self.stack_frame().closure().function_ptr();
+        let (target, generation) = function.native_entry();
+        let pc = self.published_pc();
+        if target == 0
+            || generation != ((self.jit.code_epoch + 1) & 0xffff)
+            || pc != function.bytecode().as_ptr()
+            || self.jit.function_threshold == 0
+            || !self.cx().options.jit
+            || self.cx().options.jit_read_tier.is_some()
+        {
+            return false;
+        }
+        match self.try_jit(pc, JitEntryOrigin::Function, false, Some((true, false))) {
+            Some(Ok(JitDispatchOutcome::Return)) => true,
+            left => {
+                self.jit.left_native = left;
+                false
+            }
+        }
+    }
+}
+
 impl Dispatch {
-    pub(super) fn new(vm: &VM) -> Self {
+    pub(super) fn new(vm: &mut VM) -> Self {
+        if let Some(left) = vm.jit.left_native.take() {
+            return Self {
+                candidate: Some(Candidate::Left(left)),
+                allow_calls: true,
+                enabled: true,
+                last_callee: [(0, 0, 0, 0); 8],
+                last_branch: (0, 0, 0, 0),
+                last_closure: (0, 0, 0, 0),
+                branch_samples: 0,
+                call_samples: 0,
+            };
+        }
         // Without chained calls, call/return candidates are gated on helper depth: a
         // nested dispatch (builtin invoking a JS callback from a JIT
         // helper) running on_call/on_return admission per bytecode
@@ -159,6 +203,18 @@ impl Dispatch {
                 // the segment entry does not pay). Nested entries
                 // additionally require that hot proof, since
                 // nominating per-element callbacks measured slower.
+                if vm.jit.is_warming_up(feedback) && !vm.jit.stats_enabled {
+                    return Self {
+                        candidate: None,
+                        allow_calls,
+                        enabled: true,
+                        last_callee: [(0, 0, 0, 0); 8],
+                        last_branch: (0, 0, 0, 0),
+                        last_closure: (0, 0, 0, 0),
+                        branch_samples: 0,
+                        call_samples: 0,
+                    };
+                }
                 let hot_short = feedback.calls() >= 4096;
                 // A chained call can enter whatever has been compiled.
                 let long = function.bytecode().len() >= 40 || super::super::jit::chain_enabled();
@@ -394,6 +450,19 @@ impl Dispatch {
             return;
         }
         let closure = vm.stack_frame().closure();
+        if !hot_link && !vm.jit.stats_enabled {
+            // Most functions never get past this.
+            let mut function = closure.function_ptr();
+            let feedback = function.feedback();
+            if vm.jit.is_warming_up(feedback) {
+                if feedback.calls() & 15 == 0 {
+                    record_feedback(vm, function, 1);
+                } else {
+                    function.set_feedback(feedback.count_call());
+                }
+                return;
+            }
+        }
         self.call_samples = self.call_samples.wrapping_add(1);
         if self.call_samples & 15 == 0 {
             record_feedback(vm, closure.function_ptr(), 16);
@@ -555,6 +624,7 @@ impl Dispatch {
     pub(super) fn try_enter(&mut self, vm: &mut VM, pc: *const u8) -> Option<EvalResult<Next>> {
         let (origin, hot_link, admission_ready) = match self.candidate.take()? {
             Candidate::Enter(origin, hot_link, ready) => (origin, hot_link, ready),
+            Candidate::Left(left) => return Some(left.map(|outcome| self.after_exit(vm, outcome))),
             Candidate::SuppressedReturnCooldown => {
                 if vm.jit.stats_enabled {
                     vm.jit.backoff_stats.return_suppressed += 1;

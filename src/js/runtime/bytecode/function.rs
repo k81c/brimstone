@@ -1101,6 +1101,13 @@ impl FunctionFeedback {
             && !self.receiver_varying()
     }
 
+    /// `record_call` without a sample.
+    #[inline]
+    pub fn count_call(self) -> Self {
+        let calls = (self.calls() + 1).min(0xf_ffff);
+        self.with_field(0, 0xf_ffff, u64::from(calls))
+    }
+
     /// Record one function entry. The call count advances every
     /// entry; the signature fields update only on sampled entries
     /// (`sample`), so the hot call path pays one saturating

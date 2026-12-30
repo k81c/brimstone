@@ -630,21 +630,23 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_get_named_property
         CachedPropertyLocation::Inline { byte_offset } => u32::from(byte_offset),
         CachedPropertyLocation::External { byte_offset } => u32::from(byte_offset) | (1 << 16),
     };
-    fill_ic(
-        vm,
-        code_id,
-        pc,
-        8,
-        super::jit_state::IcEntry {
-            key: (code_id << 32) | pc as u64,
-            shape: shape.as_ptr().addr(),
-            proto: 0,
-            guard: 0,
-            location,
-            _pad: 0,
-        },
-        None,
-    );
+    if vm.jit.may_fill_ic(code_id, pc) {
+        fill_ic(
+            vm,
+            code_id,
+            pc,
+            8,
+            super::jit_state::IcEntry {
+                key: (code_id << 32) | pc as u64,
+                shape: shape.as_ptr().addr(),
+                proto: 0,
+                guard: 0,
+                location,
+                _pad: 0,
+            },
+            None,
+        );
+    }
     unsafe { *(fp.offset(dest as isize) as *mut Value) = value };
     1
 }
