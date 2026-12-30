@@ -440,6 +440,7 @@ pub(super) fn publish_with_frame(
         seeds: Vec::new(),
         chain_entry: None,
         chain_sites: Vec::new(),
+        skips_unused: false,
         patch_sites: Vec::new(),
         heap_refs: Vec::new(),
         bytecode_refs: Vec::new(),

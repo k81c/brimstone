@@ -3296,7 +3296,7 @@ fn record_inline_site(
     via: PlanVia,
 ) {
     use super::jit_state::{
-        PLAN_RECOMPILE_LIMIT, PLAN_SITE_LIMIT, PLAN_TARGET_CHANGES, plan_calls,
+        PLAN_GUARD_FILLS, PLAN_RECOMPILE_LIMIT, PLAN_SITE_LIMIT, PLAN_TARGET_CHANGES, plan_calls,
     };
     let caller = vm.stack_frame().closure().function_ptr();
     let base = caller.bytecode().as_ptr().addr();
@@ -3395,6 +3395,15 @@ fn record_inline_site(
                 std::rc::Rc::new(plan)
             })
     };
+    if let Some(site) = vm.jit.inline_sites.get_mut(&key)
+        && site.mature
+    {
+        site.plan_misses = site.plan_misses.saturating_add(1);
+        if site.plan_misses >= PLAN_GUARD_FILLS {
+            vm.jit.code.settle_chain_site(code_id, offset as usize);
+        }
+    }
+    let recompiles = vm.jit.plan_recompiles.get(&base).copied().unwrap_or(0);
     let mut just_matured = false;
     match vm.jit.inline_sites.get_mut(&key) {
         Some(site)
@@ -3419,7 +3428,7 @@ fn record_inline_site(
             }
             if !site.mature
                 && site.plan.is_some()
-                && site.count >= plan_calls(caller_len)
+                && site.count >= plan_calls(caller_len, recompiles)
                 && vm.jit.inline_invalidations < PLAN_RECOMPILE_LIMIT
             {
                 site.mature = true;
@@ -3447,6 +3456,7 @@ fn record_inline_site(
             // The plan in code that survived a collection stays, although what led to
             // it is gone. The guard of the plan missed, so this is an ordinary call.
             if vm.jit.code.has_plan(code_id, offset as usize) {
+                vm.jit.code.settle_chain_site(code_id, offset as usize);
                 return;
             }
             if vm.jit.inline_sites.len() >= PLAN_SITE_LIMIT {
@@ -3462,6 +3472,7 @@ fn record_inline_site(
                     plan,
                     mature: false,
                     guard_misses: 0,
+                    plan_misses: 0,
                     target_changes: 0,
                 },
             );
@@ -5631,6 +5642,49 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_call_bytecode(
     outcome.status()
 }
 
+/// Record the call before `return_pc` for an inline plan, while native code makes it.
+/// Returns whether it may go on, which it may not if the caller has to be compiled
+/// again.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_record_chained_call(
+    vm: *mut VM,
+    return_pc: usize,
+    result: *mut JitHelperResult,
+) -> u32 {
+    use super::super::{instruction::decode_width_and_opcode_at_index, width::WidthEnum};
+    let vm = unsafe { &mut *vm };
+    let _scope = JitHelperHandleScope::new(vm.cx(), result);
+    let code_id = unsafe { &*result }.code_id;
+    let function = vm.stack_frame().closure().function_ptr();
+    let bytes = function.bytecode();
+    let after = return_pc - bytes.as_ptr().addr();
+    let Some(pc) = vm.jit.code.chain_site_before(code_id, after) else {
+        return 0;
+    };
+    let decoded = decode_width_and_opcode_at_index(bytes, pc);
+    let operands = unsafe { bytes.as_ptr().add(decoded.opcode_index + 1) };
+    macro_rules! record {
+        ($instr:ident) => {
+            match decoded.width {
+                WidthEnum::Narrow => record!($instr, Narrow),
+                WidthEnum::Wide => record!($instr, Wide),
+                WidthEnum::ExtraWide => record!($instr, ExtraWide),
+            }
+        };
+        ($instr:ident, $width:ident) => {{
+            let instr = unsafe { operands.cast::<$instr<$width>>().read_unaligned() };
+            record_call_site(vm, pc as u32, &instr, code_id);
+        }};
+    }
+    let recompiled = vm.jit.inline_invalidations;
+    match decoded.opcode {
+        OpCode::Call => record!(CallInstruction),
+        OpCode::CallWithReceiver => record!(CallWithReceiverInstruction),
+        _ => return 0,
+    }
+    u32::from(vm.jit.inline_invalidations == recompiled)
+}
+
 /// Classify the freshly installed callee without retaining managed pointers.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 fn jit_profile_call_frame(
@@ -6486,6 +6540,14 @@ impl VM {
                         return None;
                     }
                 }
+                if !is_function
+                    && self.jit.code.skips_unused(base)
+                    && !self.jit.code.supports_entry(base, offset, false)
+                {
+                    // This loop had not run when the function was compiled.
+                    self.jit.unused_exits.entry(base).or_default().recompiles += 1;
+                    self.jit.evict_to_recompile(base);
+                }
                 if self.jit.code.contains_key(&base) {
                     if !self.jit.code.supports_entry(base, offset, is_function) {
                         self.jit.reject_entry(bytes, offset, is_function);
@@ -6628,6 +6690,7 @@ impl VM {
                         self.jit
                             .chain_enabled
                             .then_some(&|pc| self.jit.plan_site_settled(base, pc)),
+                        self.jit.skips_unused(base),
                     ) else {
                         // Retry once if a later compiled caller demonstrates a
                         // repeated opportunity for a short function entry.
@@ -6988,7 +7051,11 @@ impl VM {
             }
         }
         record_activation(self, decoded.completed);
-        if helper_result.chain_depth > 0
+        if decoded.kind == JitExitKind::Unsupported
+            && self.record_unused_exit(decoded.offset as usize)
+        {
+            // The next version has the block.
+        } else if helper_result.chain_depth > 0
             && matches!(
                 decoded.kind,
                 JitExitKind::Guard | JitExitKind::Unsupported | JitExitKind::PropertyCacheMiss

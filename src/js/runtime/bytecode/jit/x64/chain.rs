@@ -9,8 +9,11 @@ use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, dynasm, x64::X64Relocati
 
 use crate::runtime::{
     HeapItemKind, Value,
-    bytecode::vm::jit_bridge::chain::{
-        self, CHAIN_APPLY, CHAIN_CALL, CHAIN_INLINABLE, CHAIN_SLOTS, CHAIN_STRICT, ChainEntry,
+    bytecode::vm::jit_bridge::{
+        self,
+        chain::{
+            self, CHAIN_APPLY, CHAIN_CALL, CHAIN_INLINABLE, CHAIN_SLOTS, CHAIN_STRICT, ChainEntry,
+        },
     },
 };
 
@@ -26,6 +29,9 @@ pub(super) const SETTLED: i32 = 1 << 16;
 /// Set there by the shared code while the arguments are the elements of an array,
 /// which unlike registers are in ascending order.
 const ASCENDING: i32 = 1 << 17;
+
+/// Set there if the site reads a getter. Its helper records it.
+const GETTER: i32 = 1 << 18;
 
 macro_rules! entry {
     ($field:ident) => {
@@ -70,7 +76,7 @@ pub(super) fn emit_getter_call(
     settled: bool,
     return_pc: usize,
 ) -> usize {
-    emit_site(ops, if settled { SETTLED } else { 0 }, dest, return_pc)
+    emit_site(ops, GETTER | if settled { SETTLED } else { 0 }, dest, return_pc)
 }
 
 fn emit_site(ops: &mut Assembler, packed: i32, dest: i32, return_pc: usize) -> usize {
@@ -149,7 +155,7 @@ pub(super) fn emit_stub(ops: &mut Assembler) {
         ; movzx eax, WORD [r9+entry!(flags)]
         ; test al, (CHAIN_CALL | CHAIN_APPLY) as i8 ; jnz >reflective
         ; test al, BYTE CHAIN_INLINABLE as i8 ; jz >settled
-        ; test DWORD [rsp+ARGC], SETTLED ; jz >miss
+        ; test DWORD [rsp+ARGC], SETTLED ; jz >unsettled
         ; settled:
         // A sloppy function needs an object receiver.
         ; test al, BYTE CHAIN_STRICT as i8 ; jnz >receiver
@@ -235,6 +241,31 @@ pub(super) fn emit_stub(ops: &mut Assembler) {
         ; mov rax, QWORD [r9+entry!(target)]
         ; mov r9, r10
         ; jmp rax
+        // The site may still get an inline plan. Record the call, then go on, unless
+        // the plan is due: then the caller has to be compiled again.
+        ; unsettled:
+        ; test DWORD [rsp+ARGC], GETTER ; jnz <miss
+        ; mov rdx, QWORD [rsp+RETURN_PC]
+        ; mov rax, QWORD [rsp+VM]
+        ; sub rsp, BYTE 72
+        ; mov QWORD [rsp+32], rcx
+        ; mov QWORD [rsp+40], r8
+        ; mov QWORD [rsp+48], r9
+        ; mov QWORD [rsp+56], r10
+        ; mov QWORD [rsp+64], r11
+        ; mov rcx, rax
+        ; mov r8, QWORD [rsp+RESULT+72]
+        ; mov rax, QWORD jit_bridge::jit_record_chained_call as *const () as i64
+        ; call rax
+        ; mov rcx, QWORD [rsp+32]
+        ; mov r8, QWORD [rsp+40]
+        ; mov r9, QWORD [rsp+48]
+        ; mov r10, QWORD [rsp+56]
+        ; mov r11, QWORD [rsp+64]
+        ; add rsp, BYTE 72
+        ; test eax, eax ; jz <miss
+        ; movzx eax, WORD [r9+entry!(flags)]
+        ; jmp <settled
         ; elements:
         ; mov r11, QWORD [r8] ; mov QWORD [r10], r11
         ; add r8, BYTE 8 ; add r10, BYTE 8

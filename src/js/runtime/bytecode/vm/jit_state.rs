@@ -88,13 +88,32 @@ pub(super) const PLAN_RECOMPILE_LIMIT: u32 = 512;
 /// Calls at a site before its caller is compiled again with the plan of the site.
 /// That takes time in proportion to the length of the caller, which more calls have
 /// to repay, and meanwhile other sites get plans to include.
+/// Four times as many after each time, so that a caller with many sites is not
+/// compiled again for every one.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-pub(super) fn plan_calls(caller_len: usize) -> u32 {
-    (caller_len / 32).clamp(PLAN_CALLS_TOGETHER as usize, 128) as u32
+pub(super) fn plan_calls(caller_len: usize, recompiles: u32) -> u32 {
+    let calls = (caller_len / 8).clamp(PLAN_CALLS_TOGETHER as usize, 512) as u32;
+    calls << (2 * recompiles).min(16)
 }
+/// Misses of a compiled plan that may fill in its guards. Then the site calls the
+/// function like any other.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(super) const PLAN_GUARD_FILLS: u32 = 8;
+/// Versions of a function that leave out what has not run, after the first one.
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+pub(super) const UNUSED_RECOMPILES: u32 = 2;
 /// Calls at another site of the same caller before its plan is included.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) const PLAN_CALLS_TOGETHER: u32 = 8;
+
+#[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+#[derive(Default)]
+pub(super) struct UnusedExits {
+    /// Since the last version.
+    pub(super) exits: u32,
+    pub(super) last_pc: Option<usize>,
+    pub(super) recompiles: u32,
+}
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 type RegExpFlagGetters = (usize, Vec<(CachedPropertyLocation, u64, usize)>);
@@ -204,6 +223,9 @@ pub(super) struct InlineSite {
     /// matures. Native hits do not enter the helper or reset this count.
     pub(super) guard_misses: u32,
     pub(super) target_changes: u8,
+    /// Calls that missed the guards of the plan since it was compiled in. The first
+    /// ones fill the guards in.
+    pub(super) plan_misses: u32,
 }
 
 /// Callback fusion site state, keyed like InlineSite. `plan: None`
@@ -403,6 +425,13 @@ pub(super) struct JitState {
     /// plan churn cannot thrash the cache.
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) inline_invalidations: u32,
+    /// Times a function, by its bytecode, was compiled again to install or drop a plan.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) plan_recompiles: rustc_hash::FxHashMap<usize, u32>,
+    /// Exits of functions, by their bytecode, at blocks that their code leaves out, and
+    /// how often that led to another version.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) unused_exits: rustc_hash::FxHashMap<usize, UnusedExits>,
     /// Code IDs of the bodies counted above. A segment still running one of
     /// them must leave at its next helper instead of resuming, or a long loop
     /// would never pick up the plan. All other bodies stay valid, so the code
@@ -513,6 +542,10 @@ impl JitState {
             fusion_sites: rustc_hash::FxHashMap::default(),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             inline_invalidations: 0,
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+            plan_recompiles: Default::default(),
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+            unused_exits: Default::default(),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
             plan_invalidated: rustc_hash::FxHashSet::default(),
             #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
@@ -655,13 +688,20 @@ impl JitState {
     /// an inline plan.
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) fn plan_site_settled(&self, base: usize, pc: usize) -> bool {
+        let site = self.inline_sites.get(&(base, pc));
+        if let Some(site) = site
+            && site.mature
+        {
+            // Only the helper that records calls fills the guards in.
+            return site.plan.as_ref().is_none_or(|plan| {
+                plan.this_prop_names.is_empty() && plan.arg_prop_names.is_empty()
+            });
+        }
         if self.inline_invalidations >= PLAN_RECOMPILE_LIMIT {
             return true;
         }
-        match self.inline_sites.get(&(base, pc)) {
-            Some(site) => {
-                site.mature || site.plan.is_none() || site.target_changes >= PLAN_TARGET_CHANGES
-            }
+        match site {
+            Some(site) => site.plan.is_none() || site.target_changes >= PLAN_TARGET_CHANGES,
             None => self.inline_sites.len() >= PLAN_SITE_LIMIT,
         }
     }
@@ -694,8 +734,7 @@ impl JitState {
     }
 
     /// A plan changed at a call site of the function at `base`. Evict only that
-    /// body, and let its next entry recompile it. The VM may have rejected it as
-    /// an entry of its own because it is only worth calling from native code.
+    /// body, and let its next entry recompile it.
     #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
     pub(super) fn evict_caller_for_plan(&mut self, base: usize) {
         // Other plans of the body come along, to not compile it again for each.
@@ -703,12 +742,34 @@ impl JitState {
             if *site_base == base && site.plan.is_some() && site.count >= PLAN_CALLS_TOGETHER {
                 site.mature = true;
             }
+            if *site_base == base {
+                site.plan_misses = 0;
+            }
         }
         for ((site_base, _), site) in &mut self.fusion_sites {
             if *site_base == base && site.plan.is_some() && site.count >= PLAN_CALLS_TOGETHER {
                 site.mature = true;
             }
         }
+        self.evict_to_recompile(base);
+        self.inline_invalidations += 1;
+        *self.plan_recompiles.entry(base).or_default() += 1;
+    }
+
+    /// Whether to leave out what has not run when the function at `base` is compiled.
+    /// Some instructions look as if they never ran, so this ends at some point.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) fn skips_unused(&self, base: usize) -> bool {
+        self.unused_exits
+            .get(&base)
+            .is_none_or(|state| state.recompiles < UNUSED_RECOMPILES)
+    }
+
+    /// Discard the body of the function at `base`, and let its next entry compile it.
+    /// The VM may have rejected it as an entry of its own because it is only worth
+    /// calling from native code.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(super) fn evict_to_recompile(&mut self, base: usize) {
         self.chain.forget(base);
         if let Some(id) = self.code.evict(base) {
             self.plan_invalidated.insert(id);
@@ -722,7 +783,6 @@ impl JitState {
         self.link_return_cache = None;
         self.link_recorded_entry = None;
         self.link_recorded_return = None;
-        self.inline_invalidations += 1;
     }
 
     /// Called at the start of a collection. Code in use moves along with the objects
@@ -802,6 +862,8 @@ impl JitState {
         self.string_units.fill(None);
         self.smi_strings.fill(None);
         self.inline_sites.clear();
+        self.plan_recompiles.clear();
+        self.unused_exits.clear();
         self.last_planless_inline_site = None;
         self.fusion_sites.clear();
         self.strkey_table.fill(StrKeyEntry::default());

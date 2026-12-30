@@ -8351,6 +8351,31 @@ fn short_receiver_predicate_preserves_coercions_and_short_circuiting() {
         );
     }
 }
+
+#[test]
+fn blocks_that_run_late_and_sites_that_wait_for_a_plan() {
+    let script = include_str!("../../jit-bench/micro/unused_correct.js");
+    // Debug builds need more than the stack of a test thread.
+    let run = move || {
+        for stress in [false, true] {
+            with_test_context(
+                OptionsBuilder::new()
+                    .jit(true)
+                    .jit_stats(false)
+                    .jit_gc_stress(stress),
+                |cx| eval_checked(cx, script),
+            );
+        }
+    };
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(run)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
 fn dynamic_store_miss_inside_nested_dispatch_is_not_dropped() {
     // Regression (V8 Web Tooling Benchmark prepack/lebab): a
     // dynamic string-key store whose transition needs external

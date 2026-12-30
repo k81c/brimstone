@@ -154,7 +154,8 @@ fn jit_regexp_last_index(cx: Context, object: Handle<ObjectValue>) -> Option<usi
     if value.is_number() {
         let number = value.as_number();
         if number >= 0.0 && number.fract() == 0.0 && number <= (1u64 << 53) as f64 {
-            return Some(number as usize);
+            // The callers use 32 bits. No string is that long.
+            return Some(number.min(f64::from(u32::MAX)) as usize);
         }
     }
     None

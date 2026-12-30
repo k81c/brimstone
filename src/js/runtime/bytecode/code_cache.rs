@@ -287,6 +287,16 @@ impl CodeCache {
         self.entries.get(self.by_id.get(&id)?).map(|body| &**body)
     }
 
+    pub fn skips_unused(&self, key: Key) -> bool {
+        self.entries
+            .get(&key)
+            .is_some_and(|body| body.code.skips_unused)
+    }
+
+    pub fn chain_site_before(&self, id: u64, return_pc: usize) -> Option<usize> {
+        self.body_by_id(id)?.code.chain_site_before(return_pc)
+    }
+
     pub fn settle_chain_site(&self, id: u64, pc: usize) {
         if let Some(body) = self.body_by_id(id) {
             body.code.settle_chain_site(pc);
