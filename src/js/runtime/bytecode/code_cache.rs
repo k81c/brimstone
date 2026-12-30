@@ -29,6 +29,8 @@ const MAX_LIMIT: usize = 16_384;
 const AUTO_LIMIT: usize = DEFAULT_LIMIT;
 const DEFAULT_BYTE_BUDGET: usize = 48 * 1024 * 1024;
 const LINK_SLOTS: usize = 256;
+/// Entries that need no lookup in a hash table.
+const LAST_ENTRIES: usize = 256;
 const AUTO_LINK_HITS: u8 = 8;
 
 #[derive(Default)]
@@ -229,7 +231,7 @@ pub(super) struct CodeCache {
     /// chance at the back, so victim choice is amortized O(1)
     /// instead of an O(n) priority scan per insert.
     clock_queue: VecDeque<(Key, u64)>,
-    last_entries: [Option<LastEntry>; 4],
+    last_entries: Box<[Option<LastEntry>; LAST_ENTRIES]>,
     link_hints: Option<Box<[Option<LinkHint>; LINK_SLOTS]>>,
     link_opportunities: Option<Box<[LinkOpportunity; LINK_SLOTS]>>,
     usage_shift: u32,
@@ -290,7 +292,7 @@ impl CodeCache {
             retired: Vec::new(),
             by_id: FxHashMap::default(),
             clock_queue: VecDeque::new(),
-            last_entries: [None, None, None, None],
+            last_entries: Box::new([const { None }; LAST_ENTRIES]),
             link_hints: None,
             link_opportunities: None,
             usage_shift: 8,
@@ -372,7 +374,7 @@ impl CodeCache {
         }
         self.bytes -= removed.code.size();
         self.retired.push(removed);
-        for last in &mut self.last_entries {
+        for last in self.last_entries.iter_mut() {
             if last.as_ref().is_some_and(|last| last.base == key) {
                 *last = None;
             }
@@ -439,7 +441,7 @@ impl CodeCache {
             let hash = key >> 3;
             self.function_filter[(hash >> 6) % FILTER_WORDS] |= 1 << (hash & 63);
         }
-        for last in &mut self.last_entries {
+        for last in self.last_entries.iter_mut() {
             if last.as_ref().is_some_and(|last| last.base == key) {
                 *last = None;
             }
@@ -473,7 +475,7 @@ impl CodeCache {
     // carrying the suppressed attempts remaining after this one.
     // Find the site and its target together, keeping the executable alive in the result.
     fn last_slot(base: usize, pc: usize, is_function: bool) -> usize {
-        ((base >> 4) ^ pc ^ is_function as usize) & 3
+        ((base >> 4) ^ (base >> 11) ^ pc ^ is_function as usize) & (LAST_ENTRIES - 1)
     }
 
     pub fn enter_site(
@@ -903,7 +905,7 @@ impl CodeCache {
                 self.returns.insert(new_owner + pc, site);
             }
         }
-        for last in &mut self.last_entries {
+        for last in self.last_entries.iter_mut() {
             if let Some(entry) = last {
                 match remap.get(&entry.base) {
                     Some(&new_base) => entry.base = new_base,
@@ -941,7 +943,7 @@ impl CodeCache {
             .extend(self.entries.drain().map(|(_, body)| body));
         self.by_id.clear();
         self.clock_queue.clear();
-        self.last_entries = [None, None, None, None];
+        self.last_entries.fill_with(|| None);
         if let Some(hints) = &mut self.link_hints {
             hints.fill_with(|| None);
         }

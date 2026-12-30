@@ -10584,7 +10584,10 @@ impl VM {
             // Fast admission: counting and rejected entries are suppressed
             // here without touching the warmup or code-cache hash maps.
             let admission_offset = if is_function { u32::MAX } else { offset as u32 };
-            let threshold = if is_function {
+            let threshold = if matches!(prechecked_admission, Some((true, _))) {
+                // Not needed any more.
+                0
+            } else if is_function {
                 self.jit.function_admission_threshold(
                     function.feedback(),
                     bytes.len(),
@@ -10923,7 +10926,9 @@ impl VM {
                         },
                         jit_strict_compare,
                         self.jit.direct_gc_stress,
-                        self.cx().options.jit_set_named_property_resume,
+                        // The counters of the option are for an exit after each miss.
+                        self.cx().options.jit_set_named_property_resume
+                            || (super::super::jit::chain_enabled() && !self.jit.stats_enabled),
                         self.cx().options.jit_set_named_property_combined,
                         jit_direct_gc,
                         if self.cx().options.jit_polymorphic_own_store {
