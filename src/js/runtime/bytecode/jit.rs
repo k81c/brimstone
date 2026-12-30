@@ -840,8 +840,10 @@ mod x64 {
     use super::super::vm::jit_bridge::object_op::{PRIVATE_WAYS, PrivateOp};
     mod assembler;
     mod chain;
+    mod pcs;
     mod regexp;
     mod shared;
+    use pcs::{PcMap, PcSet};
     pub use regexp::{BAIL, MATCH, RegExpCode, RegExpContext, RegExpEntry, compile_regexp};
 
     use super::super::{
@@ -1135,6 +1137,9 @@ mod x64 {
         #[cfg(target_os = "windows")]
         section: isize,
         bump: std::cell::Cell<usize>,
+        /// Bytes from the start whose pages have been touched.
+        #[cfg(target_os = "linux")]
+        populated: std::cell::Cell<usize>,
         free: std::cell::RefCell<Vec<(usize, usize)>>,
     }
 
@@ -1169,6 +1174,8 @@ mod x64 {
         ) -> *mut core::ffi::c_void;
         #[link_name = "munmap"]
         fn libc_munmap(addr: *mut core::ffi::c_void, len: usize) -> i32;
+        #[link_name = "madvise"]
+        fn libc_madvise(addr: *mut core::ffi::c_void, len: usize, advice: i32) -> i32;
         #[link_name = "memfd_create"]
         fn libc_memfd_create(name: *const u8, flags: u32) -> i32;
         #[link_name = "ftruncate"]
@@ -1202,8 +1209,47 @@ mod x64 {
         fn win32_close_handle(handle: isize) -> i32;
     }
 
+    /// Put the memory around tables that are used all the time on huge pages, now. Does
+    /// nothing where that is not possible.
+    #[cfg(target_os = "linux")]
+    pub fn use_huge_pages(tables: &[&[u8]]) {
+        const HUGE_PAGE: usize = 2 << 20;
+        const MADV_COLLAPSE: i32 = 25;
+        let mut blocks: Vec<usize> = tables
+            .iter()
+            .filter(|table| !table.is_empty())
+            .flat_map(|table| {
+                let start = table.as_ptr().addr() / HUGE_PAGE;
+                start..=(table.as_ptr().addr() + table.len() - 1) / HUGE_PAGE
+            })
+            .collect();
+        blocks.sort_unstable();
+        blocks.dedup();
+        for block in blocks {
+            // This changes neither what the memory holds nor who owns it.
+            let address = std::ptr::with_exposed_provenance_mut(block * HUGE_PAGE);
+            unsafe { libc_madvise(address, HUGE_PAGE, MADV_COLLAPSE) };
+        }
+    }
+
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     impl ArenaChunk {
+        /// Touch the pages up to `end` and some more at once, which takes less than half
+        /// the time of a page fault for each.
+        #[cfg(target_os = "linux")]
+        fn populate(&self, end: usize) {
+            const STEP: usize = 64 << 10;
+            const MADV_POPULATE_WRITE: i32 = 23;
+            let start = self.populated.get();
+            if end > start {
+                let end = end.next_multiple_of(STEP).min(self.capacity);
+                unsafe {
+                    libc_madvise(self.rw.add(start).cast(), end - start, MADV_POPULATE_WRITE)
+                };
+                self.populated.set(end);
+            }
+        }
+
         #[cfg(target_os = "linux")]
         fn new(min_capacity: usize) -> Option<std::rc::Rc<Self>> {
             const PROT_READ: i32 = 1;
@@ -1251,6 +1297,7 @@ mod x64 {
                     capacity,
                     fd,
                     bump: std::cell::Cell::new(0),
+                    populated: std::cell::Cell::new(0),
                     free: std::cell::RefCell::new(Vec::new()),
                 }))
             }
@@ -1336,6 +1383,8 @@ mod x64 {
                 return None;
             }
             self.bump.set(offset + aligned);
+            #[cfg(target_os = "linux")]
+            self.populate(offset + aligned);
             Some(CodeBuffer::Arena { chunk: self.clone(), offset, len })
         }
     }
@@ -9545,10 +9594,12 @@ mod x64 {
         if bytes.len() > 16 * 1024 || bytes.len() > (1usize << NAMED_STORE_PC_BITS) {
             return None;
         }
-        let instructions: Vec<_> = InstructionIterator::new(bytes)
-            .take(4097)
-            .map(|(instr, pc)| (instr, pc, route(instr, tier, pc, allowed_call_pc)))
-            .collect();
+        let mut instructions = Vec::with_capacity(bytes.len() / 3 + 1);
+        instructions.extend(
+            InstructionIterator::new(bytes)
+                .take(4097)
+                .map(|(instr, pc)| (instr, pc, route(instr, tier, pc, allowed_call_pc))),
+        );
         if instructions.len() > 4096 {
             return None;
         }
@@ -9585,22 +9636,38 @@ mod x64 {
         {
             return None;
         }
-        // Only backward jump targets with supported first instructions are OSR entries.
-        let mut osr_entries: Vec<usize> = instructions
+        // The PCs of the jumps that remain, and of their targets.
+        let jumps: Vec<(usize, usize)> = instructions
             .iter()
             .filter_map(|(instr, pc, _)| {
-                let delta = get_jump_offset(function, *instr)?;
-                let target = pc.checked_add_signed(delta)?;
-                (delta < 0
-                    && instructions
-                        .binary_search_by_key(&target, |(_, p, _)| *p)
-                        .ok()
-                        .is_some_and(|i| instructions[i].2 != Route::Vm))
-                .then_some(target)
+                Some((*pc, pc.checked_add_signed(get_jump_offset(function, *instr)?)?))
+            })
+            .collect();
+        let loops: Vec<_> = jumps
+            .iter()
+            .filter(|(pc, target)| target < pc)
+            .map(|&(pc, target)| target..=pc)
+            .collect();
+        // Only backward jump targets with supported first instructions are OSR entries.
+        let mut osr_entries: Vec<usize> = loops
+            .iter()
+            .map(|range| *range.start())
+            .filter(|target| {
+                instructions
+                    .binary_search_by_key(target, |(_, p, _)| *p)
+                    .is_ok_and(|i| instructions[i].2 != Route::Vm)
             })
             .collect();
         osr_entries.sort_unstable();
         osr_entries.dedup();
+        // Whether other code can get to an instruction than the one before it.
+        let is_entered = PcSet::new(
+            bytes.len(),
+            jumps
+                .iter()
+                .map(|(_, target)| *target)
+                .chain(osr_entries.iter().copied()),
+        );
         // Short wrappers pay off when the boundary is another direct transfer.
         // Keep them out of the ordinary VM return-site filter.
         #[derive(PartialEq)]
@@ -9936,10 +10003,12 @@ mod x64 {
             }};
         }
         let direct_link_stub = ops.new_dynamic_label();
-        let labels: HashMap<usize, _> = instructions
-            .iter()
-            .map(|(_, p, _)| (*p, ops.new_dynamic_label()))
-            .collect();
+        let labels = PcMap::new(
+            bytes.len(),
+            instructions
+                .iter()
+                .map(|(_, p, _)| (*p, ops.new_dynamic_label())),
+        );
         let can_resume_at = |instr: &dyn Instruction, pc: usize, route: Route| {
             route.falls_through()
                 || route == Route::Suspend
@@ -10111,22 +10180,6 @@ mod x64 {
         }
         let target = i32::try_from(std::mem::offset_of!(JitHelperResult, resume_target)).ok()?;
         dynasm!(ops ; .arch x64 ; mov rax, QWORD [r9+target] ; jmp rax);
-        // Backward jump targets are loop headers; align them to 16 bytes
-        // so the hot loop does not straddle fetch windows.
-        let backward_targets: HashSet<usize> = instructions
-            .iter()
-            .filter_map(|(instr, pc, _)| {
-                let delta = get_jump_offset(function, *instr)?;
-                (delta < 0).then(|| pc.checked_add_signed(delta)).flatten()
-            })
-            .collect();
-        let loops: Vec<_> = instructions
-            .iter()
-            .filter_map(|(instr, pc, _)| {
-                let delta = get_jump_offset(function, *instr)?;
-                (delta < 0).then_some(pc.checked_add_signed(delta)?..=*pc)
-            })
-            .collect();
         let is_in_loop = |pc: usize| loops.iter().any(|range| range.contains(&pc));
         // Budget strip-mining: a straight-line run of pure inline
         // instructions (no helper call, branch, or entry into the
@@ -10135,13 +10188,6 @@ mod x64 {
         // tail so completed accounting stays exact; a budget exit at
         // the head refunds the whole run. Run length is capped well
         // below the minimum entry budget (64), so re-entry progresses.
-        let jump_targets: HashSet<usize> = instructions
-            .iter()
-            .filter_map(|(instr, pc, _)| {
-                let delta = get_jump_offset(function, *instr)?;
-                pc.checked_add_signed(delta)
-            })
-            .collect();
         let pure = |route: Route| {
             matches!(
                 route,
@@ -10169,8 +10215,7 @@ mod x64 {
                 while end < instructions.len()
                     && end - index < 32
                     && pure(instructions[end - 1].2)
-                    && !jump_targets.contains(&instructions[end].1)
-                    && osr_entries.binary_search(&instructions[end].1).is_err()
+                    && !is_entered.contains(&instructions[end].1)
                 {
                     end += 1;
                 }
@@ -10199,8 +10244,7 @@ mod x64 {
                     || branch_route != Route::Branch
                     || !matches!(branch.opcode(), OpCode::JumpTrue | OpCode::JumpFalse)
                     || instr.get_raw_operand_signed(0) != branch.get_raw_operand_signed(0)
-                    || jump_targets.contains(&branch_pc)
-                    || osr_entries.binary_search(&branch_pc).is_ok()
+                    || is_entered.contains(&branch_pc)
                 {
                     continue;
                 }
@@ -10243,8 +10287,7 @@ mod x64 {
                 // Bound compile time on long runs of independent writes.
                 // If no overwrite is proved within the window, emit the write.
                 for (next, next_pc, next_route) in instructions[index + 1..].iter().take(16) {
-                    if jump_targets.contains(next_pc)
-                        || osr_entries.binary_search(next_pc).is_ok()
+                    if is_entered.contains(next_pc)
                         || next_route.uses_helper()
                         // An exception handler can read the slot.
                         || function.exception_handlers_ptr().is_some()
@@ -10414,7 +10457,7 @@ mod x64 {
             }
         }
         let mut loop_cache: Option<LoopCache> = None;
-        if double_delay && regcache_enabled && cached_loops {
+        if double_delay && regcache_enabled && cached_loops && !loops.is_empty() {
             #[derive(Default)]
             struct SlotInfo {
                 reads: u32,
@@ -10820,7 +10863,7 @@ mod x64 {
                 let mut sim_number: HashSet<i32> = Default::default();
                 let mut sim_const: HashSet<i32> = Default::default();
                 for (instr, pc, route) in body.iter() {
-                    if jump_targets.contains(pc) {
+                    if is_entered.contains(pc) {
                         sim_known = candidate_set.clone();
                         sim_number.clear();
                         sim_const.clear();
@@ -11281,11 +11324,7 @@ mod x64 {
             noncanonical_global = set.into_iter().collect();
             noncanonical_global.sort_unstable();
         }
-        let has_backward_jump = instructions.iter().any(|(instr, pc, _)| {
-            get_jump_offset(function, *instr)
-                .and_then(|delta| pc.checked_add_signed(delta))
-                .is_some_and(|target| target < *pc)
-        });
+        let has_backward_jump = !loops.is_empty();
         // Some instructions of a cache loop put all slots in canonical form
         // first. A double candidate with an integral value then holds a SMI, so
         // its slot is only known to hold a number. (The XMM registers and the
@@ -11368,7 +11407,12 @@ mod x64 {
         // consumers load the constant into XMM directly.
         let mut const_double_known: HashMap<i32, i64> = Default::default();
         let mut noncanonical: HashSet<i32> = Default::default();
+        // Index of the instruction among all those of the function.
+        let mut place = 0;
         for (index, &(instr, pc, route)) in instructions.iter().enumerate() {
+            while all_instructions[place].1 < pc {
+                place += 1;
+            }
             let label = labels[&pc];
             let in_cache = loop_cache
                 .as_ref()
@@ -11378,7 +11422,7 @@ mod x64 {
             // register, and the manual paths are the ones wired
             // to consume cache registers.
             let codegen = if in_cache { Codegen::A } else { codegen };
-            if index == 0 || jump_targets.contains(&pc) || osr_entries.binary_search(&pc).is_ok() {
+            if index == 0 || is_entered.contains(&pc) {
                 // Inside a cache loop the SMI slots stay SMI at
                 // every merge (entry guard + SMI-only writes +
                 // reload revalidation after cold helpers).
@@ -11408,7 +11452,7 @@ mod x64 {
                     _ => Default::default(),
                 };
             }
-            if osr_entries.binary_search(&pc).is_ok() {
+            if !loops.is_empty() && osr_entries.binary_search(&pc).is_ok() {
                 entries.push(EntrySite::new(pc, false, ops.offset().0));
             }
             if pc == 0 && function_entry {
@@ -11419,7 +11463,6 @@ mod x64 {
             let unsupported = ops.new_dynamic_label();
             if index > 0
                 && tier.is_none()
-                && let Ok(place) = all_instructions.binary_search_by_key(&pc, |(_, pc, _)| *pc)
                 && instructions[index - 1].1 == all_instructions[place - 1].1
                 && ordinary_call(place - 1)
                 && route != Route::Vm
@@ -11432,7 +11475,9 @@ mod x64 {
                     _ => {}
                 }
             }
-            if backward_targets.contains(&pc) {
+            // Loop headers are aligned, so that the hot loop does not straddle fetch
+            // windows.
+            if loops.iter().any(|range| *range.start() == pc) {
                 let pad = (16 - (ops.offset().0 % 16)) % 16;
                 if pad > 0 {
                     ops.extend(std::iter::repeat_n(0x90, pad));
@@ -15959,6 +16004,8 @@ mod x64 {
         }
         u32::try_from(code.len()).ok()?;
         let buffer = publish_code(&code)?;
+        #[cfg(not(target_os = "windows"))]
+        assembler::keep_code_buffer(code);
         #[cfg(target_os = "windows")]
         let mut table = {
             // Windows requires instruction-cache synchronization after publishing
@@ -16923,6 +16970,8 @@ mod x64 {
     }
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(super) use x64::use_huge_pages;
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) use x64::{
     BAIL, Code, EpochVariant, FusionMethod, FusionPlan, GETTER_IC_KEY, GETTER_PATCH_KEY,

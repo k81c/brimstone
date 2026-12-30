@@ -60,12 +60,36 @@ impl HeapAllocation {
         {
             let base = unsafe { std::alloc::alloc(layout) };
             let base = NonNull::new(base).unwrap_or_else(|| std::alloc::handle_alloc_error(layout));
+            #[cfg(target_os = "linux")]
+            use_huge_pages(base.as_ptr(), size);
             Self { base, layout }
         }
     }
 
     pub(super) fn as_ptr(&self) -> *mut u8 {
         self.base.as_ptr()
+    }
+}
+
+/// Back the heap with huge pages where it is used, except for the start of each semispace:
+/// a small script does not need more than that. Without them, a script that allocates a
+/// lot spends much of its time on page faults and address translation.
+#[cfg(target_os = "linux")]
+fn use_huge_pages(base: *mut u8, size: usize) {
+    const HUGE_PAGE: usize = 2 << 20;
+    /// Bytes at the start of a semispace that stay on small pages.
+    const SMALL: usize = 2 << 20;
+    const MADV_HUGEPAGE: i32 = 14;
+    unsafe extern "C" {
+        fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
+    }
+    for start in [0, size / 2] {
+        let from = (start + SMALL).next_multiple_of(HUGE_PAGE);
+        let to = (start + size / 2) / HUGE_PAGE * HUGE_PAGE;
+        if from < to {
+            // Only a hint. The heap works the same without it.
+            unsafe { madvise(base.add(from).cast(), to - from, MADV_HUGEPAGE) };
+        }
     }
 }
 

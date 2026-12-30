@@ -410,7 +410,7 @@ pub(crate) fn constructor_prototype_location(
 }
 
 /// The rest of `fast_instance_of`, with the result of `constructor_prototype_location`.
-#[inline]
+#[inline(always)]
 pub(crate) fn function_instance_of(
     cx: Context,
     object: Value,

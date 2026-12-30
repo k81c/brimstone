@@ -11037,6 +11037,11 @@ impl VM {
                     // invalidation still bump it.
                     self.jit.next_code_id = self.jit.next_code_id.saturating_add(1);
                     self.jit.stats.compilations += 1;
+                    // Not for a script that hardly needs the JIT.
+                    #[cfg(target_os = "linux")]
+                    if self.jit.stats.compilations == 32 {
+                        self.jit.use_huge_pages();
+                    }
                     self.jit.stats.function_compilations += u64::from(is_function);
                     new_osr = !is_function;
                 }
