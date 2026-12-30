@@ -451,6 +451,24 @@ pub(super) struct JitState {
 }
 
 impl JitState {
+    /// Generated code and its helpers go through these tables all the time, in no order.
+    /// They need more small pages than the processor has entries for.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(super) fn use_huge_pages(&self) {
+        fn bytes<T>(table: &[T]) -> &[u8] {
+            unsafe {
+                std::slice::from_raw_parts(table.as_ptr().cast(), std::mem::size_of_val(table))
+            }
+        }
+        super::super::jit::use_huge_pages(&[
+            bytes(&self.admission),
+            bytes(&self.ic_table),
+            bytes(&self.strkey_table),
+            bytes(&self.short_strings),
+            self.chain.table_bytes(),
+        ]);
+    }
+
     pub(super) fn new(options: &crate::common::options::Options) -> Self {
         let stats_enabled = options.jit_stats;
         #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]

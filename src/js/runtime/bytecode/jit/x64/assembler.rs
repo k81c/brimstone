@@ -17,6 +17,9 @@ const NONE: u32 = u32::MAX;
 const NAME_SLOTS: usize = 64;
 /// Buffers that grew beyond this many labels or references are not kept.
 const MAX_KEPT: usize = 1 << 16;
+/// Not kept if larger than this.
+#[cfg(not(target_os = "windows"))]
+const MAX_KEPT_CODE: usize = 1 << 20;
 
 #[derive(Debug)]
 pub enum AssemblyError {
@@ -81,6 +84,22 @@ impl Default for Buffers {
 
 thread_local! {
     static KEPT: RefCell<Option<Box<Buffers>>> = const { RefCell::new(None) };
+    static KEPT_CODE: RefCell<Vec<u8>> = const { RefCell::new(vec![]) };
+}
+
+/// Use the memory of finished code, once that is copied, for the next function. Fresh
+/// memory costs page faults.
+#[cfg(not(target_os = "windows"))]
+pub fn keep_code_buffer(mut code: Vec<u8>) {
+    if code.capacity() <= MAX_KEPT_CODE {
+        code.clear();
+        let _ = KEPT_CODE.try_with(|kept| {
+            let mut kept = kept.borrow_mut();
+            if kept.capacity() < code.capacity() {
+                *kept = code;
+            }
+        });
+    }
 }
 
 pub struct VecAssembler<R> {
@@ -94,8 +113,10 @@ pub struct VecAssembler<R> {
 impl<R> VecAssembler<R> {
     pub fn with_capacity(bytes: usize) -> Self {
         let buffers = KEPT.with(|kept| kept.borrow_mut().take());
+        let mut ops = KEPT_CODE.with(|kept| std::mem::take(&mut *kept.borrow_mut()));
+        ops.reserve(bytes);
         Self {
-            ops: Vec::with_capacity(bytes),
+            ops,
             buffers: Some(buffers.unwrap_or_default()),
             error: None,
             relocation: PhantomData,

@@ -111,6 +111,12 @@ impl ChainState {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(in crate::runtime::bytecode) fn table_bytes(&self) -> &[u8] {
+        let size = std::mem::size_of_val(&*self.table);
+        unsafe { std::slice::from_raw_parts(self.table.as_ptr().cast(), size) }
+    }
+
     /// Where the entry of a function is looked up first. Its other place differs in
     /// the lowest bit.
     fn slot(function: usize) -> usize {

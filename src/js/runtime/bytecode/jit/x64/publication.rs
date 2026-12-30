@@ -104,6 +104,9 @@ pub(super) struct ArenaChunk {
     #[cfg(target_os = "windows")]
     section: isize,
     bump: std::cell::Cell<usize>,
+    /// Bytes from the start whose pages have been touched.
+    #[cfg(target_os = "linux")]
+    populated: std::cell::Cell<usize>,
     free: std::cell::RefCell<Vec<(usize, usize)>>,
 }
 
@@ -138,6 +141,8 @@ unsafe extern "C" {
     ) -> *mut core::ffi::c_void;
     #[link_name = "munmap"]
     fn libc_munmap(addr: *mut core::ffi::c_void, len: usize) -> i32;
+    #[link_name = "madvise"]
+    fn libc_madvise(addr: *mut core::ffi::c_void, len: usize, advice: i32) -> i32;
     #[link_name = "memfd_create"]
     fn libc_memfd_create(name: *const u8, flags: u32) -> i32;
     #[link_name = "ftruncate"]
@@ -171,8 +176,45 @@ unsafe extern "system" {
     fn win32_close_handle(handle: isize) -> i32;
 }
 
+/// Put the memory around tables that are used all the time on huge pages, now. Does
+/// nothing where that is not possible.
+#[cfg(target_os = "linux")]
+pub fn use_huge_pages(tables: &[&[u8]]) {
+    const HUGE_PAGE: usize = 2 << 20;
+    const MADV_COLLAPSE: i32 = 25;
+    let mut blocks: Vec<usize> = tables
+        .iter()
+        .filter(|table| !table.is_empty())
+        .flat_map(|table| {
+            let start = table.as_ptr().addr() / HUGE_PAGE;
+            start..=(table.as_ptr().addr() + table.len() - 1) / HUGE_PAGE
+        })
+        .collect();
+    blocks.sort_unstable();
+    blocks.dedup();
+    for block in blocks {
+        // This changes neither what the memory holds nor who owns it.
+        let address = std::ptr::with_exposed_provenance_mut(block * HUGE_PAGE);
+        unsafe { libc_madvise(address, HUGE_PAGE, MADV_COLLAPSE) };
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 impl ArenaChunk {
+    /// Touch the pages up to `end` and some more at once, which takes less than half
+    /// the time of a page fault for each.
+    #[cfg(target_os = "linux")]
+    fn populate(&self, end: usize) {
+        const STEP: usize = 64 << 10;
+        const MADV_POPULATE_WRITE: i32 = 23;
+        let start = self.populated.get();
+        if end > start {
+            let end = end.next_multiple_of(STEP).min(self.capacity);
+            unsafe { libc_madvise(self.rw.add(start).cast(), end - start, MADV_POPULATE_WRITE) };
+            self.populated.set(end);
+        }
+    }
+
     #[cfg(target_os = "linux")]
     fn new(min_capacity: usize) -> Option<std::rc::Rc<Self>> {
         const PROT_READ: i32 = 1;
@@ -220,6 +262,7 @@ impl ArenaChunk {
                 capacity,
                 fd,
                 bump: std::cell::Cell::new(0),
+                populated: std::cell::Cell::new(0),
                 free: std::cell::RefCell::new(Vec::new()),
             }))
         }
@@ -300,6 +343,8 @@ impl ArenaChunk {
             return None;
         }
         self.bump.set(offset + aligned);
+        #[cfg(target_os = "linux")]
+        self.populate(offset + aligned);
         Some(CodeBuffer::Arena { chunk: self.clone(), offset, len })
     }
 }
@@ -401,6 +446,8 @@ pub(super) fn publish_with_frame(
     }
     u32::try_from(code.len()).ok()?;
     let buffer = publish_code(&code)?;
+    #[cfg(not(target_os = "windows"))]
+    super::assembler::keep_code_buffer(code);
     #[cfg(target_os = "windows")]
     let table = {
         // Windows requires instruction-cache synchronization after publishing

@@ -525,6 +525,8 @@ mod x64 {
         ops.extend(copy.iter().copied());
     }
 
+    use pcs::{PcMap, PcSet};
+
     use super::super::vm::jit_bridge::object_op::{PRIVATE_WAYS, PrivateOp};
     use super::super::{
         cache::{Cache, CachedPropertyLocation, GetNamedPropertyCache, SetNamedPropertyCache},
@@ -625,6 +627,8 @@ mod x64 {
     use publication::RuntimeFunction;
     #[cfg(test)]
     use publication::publish;
+    #[cfg(target_os = "linux")]
+    pub use publication::use_huge_pages;
     use publication::{CodeBuffer, publish_with_frame};
 
     pub(in crate::runtime::bytecode) struct EntrySite {
@@ -2171,6 +2175,7 @@ mod x64 {
     // adjust RSP. Emitter branches must preserve this contract across exits.
 
     mod chain;
+    mod pcs;
     mod persistent_cache;
     mod regexp;
     pub use regexp::{BAIL, MATCH, RegExpCode, RegExpContext, RegExpEntry, compile_regexp};
@@ -6986,10 +6991,12 @@ mod x64 {
         if bytes.len() > 16 * 1024 || bytes.len() > (1usize << NAMED_STORE_PC_BITS) {
             return None;
         }
-        let instructions: Vec<_> = InstructionIterator::new(bytes)
-            .take(4097)
-            .map(|(instr, pc)| (instr, pc, route(instr, tier, pc, allowed_call_pc)))
-            .collect();
+        let mut instructions = Vec::with_capacity(bytes.len() / 3 + 1);
+        instructions.extend(
+            InstructionIterator::new(bytes)
+                .take(4097)
+                .map(|(instr, pc)| (instr, pc, route(instr, tier, pc, allowed_call_pc))),
+        );
         if instructions.len() > 4096 {
             return None;
         }
@@ -7016,22 +7023,38 @@ mod x64 {
         {
             return None;
         }
-        // Only backward jump targets with supported first instructions are OSR entries.
-        let mut osr_entries: Vec<usize> = instructions
+        // The PCs of the jumps that remain, and of their targets.
+        let jumps: Vec<(usize, usize)> = instructions
             .iter()
             .filter_map(|(instr, pc, _)| {
-                let delta = get_jump_offset(function, *instr)?;
-                let target = pc.checked_add_signed(delta)?;
-                (delta < 0
-                    && instructions
-                        .binary_search_by_key(&target, |(_, p, _)| *p)
-                        .ok()
-                        .is_some_and(|i| instructions[i].2 != Route::Vm))
-                .then_some(target)
+                Some((*pc, pc.checked_add_signed(get_jump_offset(function, *instr)?)?))
+            })
+            .collect();
+        let loops: Vec<_> = jumps
+            .iter()
+            .filter(|(pc, target)| target < pc)
+            .map(|&(pc, target)| target..=pc)
+            .collect();
+        // Only backward jump targets with supported first instructions are OSR entries.
+        let mut osr_entries: Vec<usize> = loops
+            .iter()
+            .map(|range| *range.start())
+            .filter(|target| {
+                instructions
+                    .binary_search_by_key(target, |(_, p, _)| *p)
+                    .is_ok_and(|i| instructions[i].2 != Route::Vm)
             })
             .collect();
         osr_entries.sort_unstable();
         osr_entries.dedup();
+        // Whether other code can get to an instruction than the one before it.
+        let is_entered = PcSet::new(
+            bytes.len(),
+            jumps
+                .iter()
+                .map(|(_, target)| *target)
+                .chain(osr_entries.iter().copied()),
+        );
         // Short wrappers pay off when the boundary is another direct transfer.
         // Keep them out of the ordinary VM return-site filter.
         #[derive(PartialEq)]
@@ -7303,10 +7326,12 @@ mod x64 {
         let direct_link_stub = ops.new_dynamic_label();
         let mut has_chain_sites = false;
         let mut chain_sites = Vec::new();
-        let labels: HashMap<usize, _> = instructions
-            .iter()
-            .map(|(_, p, _)| (*p, ops.new_dynamic_label()))
-            .collect();
+        let labels = PcMap::new(
+            bytes.len(),
+            instructions
+                .iter()
+                .map(|(_, p, _)| (*p, ops.new_dynamic_label())),
+        );
         let can_resume_at = |instr: &dyn Instruction, pc: usize, route: Route| {
             route.falls_through()
                 || route == Route::Suspend
@@ -7477,13 +7502,6 @@ mod x64 {
                 in_loop[head..=index].fill(true);
             }
         }
-        let backward_targets: HashSet<usize> = instructions
-            .iter()
-            .filter_map(|(instr, pc, _)| {
-                let delta = get_jump_offset(function, *instr)?;
-                (delta < 0).then(|| pc.checked_add_signed(delta)).flatten()
-            })
-            .collect();
         // Budget strip-mining: a straight-line run of pure inline
         // instructions (no helper call, branch, or entry into the
         // middle) charges its whole length once at the head instead
@@ -7491,13 +7509,6 @@ mod x64 {
         // tail so completed accounting stays exact; a budget exit at
         // the head refunds the whole run. Run length is capped well
         // below the minimum entry budget (64), so re-entry progresses.
-        let jump_targets: HashSet<usize> = instructions
-            .iter()
-            .filter_map(|(instr, pc, _)| {
-                let delta = get_jump_offset(function, *instr)?;
-                pc.checked_add_signed(delta)
-            })
-            .collect();
         let pure = |route: Route| {
             matches!(
                 route,
@@ -7526,8 +7537,7 @@ mod x64 {
                 while end < instructions.len()
                     && end - index < 32
                     && pure(instructions[end].2)
-                    && !jump_targets.contains(&instructions[end].1)
-                    && osr_entries.binary_search(&instructions[end].1).is_err()
+                    && !is_entered.contains(&instructions[end].1)
                 {
                     end += 1;
                 }
@@ -7556,8 +7566,7 @@ mod x64 {
                     || branch_route != Route::Branch
                     || !matches!(branch.opcode(), OpCode::JumpTrue | OpCode::JumpFalse)
                     || instr.get_raw_operand_signed(0) != branch.get_raw_operand_signed(0)
-                    || jump_targets.contains(&branch_pc)
-                    || osr_entries.binary_search(&branch_pc).is_ok()
+                    || is_entered.contains(&branch_pc)
                 {
                     continue;
                 }
@@ -7598,8 +7607,7 @@ mod x64 {
                 // Bound compile time on long runs of independent writes.
                 // If no overwrite is proved within the window, emit the write.
                 for (next, next_pc, next_route) in instructions[index + 1..].iter().take(16) {
-                    if jump_targets.contains(next_pc)
-                        || osr_entries.binary_search(next_pc).is_ok()
+                    if is_entered.contains(next_pc)
                         || next_route.uses_helper()
                         // An exception handler can read the slot.
                         || function.exception_handlers_ptr().is_some()
@@ -8040,11 +8048,7 @@ mod x64 {
             noncanonical_global = set.into_iter().collect();
             noncanonical_global.sort_unstable();
         }
-        let has_backward_jump = instructions.iter().any(|(instr, pc, _)| {
-            get_jump_offset(function, *instr)
-                .and_then(|delta| pc.checked_add_signed(delta))
-                .is_some_and(|target| target < *pc)
-        });
+        let has_backward_jump = !loops.is_empty();
         let mut contract_body_label: Option<dynasmrt::DynamicLabel> = None;
         let mut double_body_label: Option<dynasmrt::DynamicLabel> = None;
         // Block-local known-type facts (lightweight LBBV): slots
@@ -8083,9 +8087,14 @@ mod x64 {
         // consumers load the constant into XMM directly.
         let mut const_double_known: HashMap<i32, i64> = Default::default();
         let mut noncanonical: HashSet<i32> = Default::default();
+        // Index of the instruction among all those of the function.
+        let mut place = 0;
         for (index, &(instr, pc, route)) in instructions.iter().enumerate() {
+            while all_instructions[place].1 < pc {
+                place += 1;
+            }
             let label = labels[&pc];
-            if index == 0 || jump_targets.contains(&pc) || osr_entries.binary_search(&pc).is_ok() {
+            if index == 0 || is_entered.contains(&pc) {
                 smi_known.clear();
                 bool_known.clear();
                 imm_known.clear();
@@ -8103,7 +8112,7 @@ mod x64 {
                     _ => Default::default(),
                 };
             }
-            if osr_entries.binary_search(&pc).is_ok() {
+            if !loops.is_empty() && osr_entries.binary_search(&pc).is_ok() {
                 entries.push(EntrySite::new(pc, false, ops.offset().0));
             }
             if pc == 0 && function_entry {
@@ -8114,7 +8123,6 @@ mod x64 {
             let unsupported = ops.new_dynamic_label();
             if index > 0
                 && tier.is_none()
-                && let Ok(place) = all_instructions.binary_search_by_key(&pc, |(_, pc, _)| *pc)
                 && instructions[index - 1].1 == all_instructions[place - 1].1
                 && ordinary_call(place - 1)
                 && route != Route::Vm
@@ -8127,7 +8135,9 @@ mod x64 {
                     _ => {}
                 }
             }
-            if backward_targets.contains(&pc) {
+            // Loop headers are aligned, so that the hot loop does not straddle fetch
+            // windows.
+            if loops.iter().any(|range| *range.start() == pc) {
                 let pad = (16 - (ops.offset().0 % 16)) % 16;
                 if pad > 0 {
                     ops.extend(std::iter::repeat_n(0x90, pad));
@@ -12262,6 +12272,8 @@ mod x64 {
     }
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(super) use x64::use_huge_pages;
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 pub(super) use x64::{
     BAIL, Code, FusionMethod, FusionPlan, GETTER_IC_KEY, GETTER_PATCH_KEY, InlineInstr, InlinePlan,
