@@ -9421,3 +9421,30 @@ fn instanceof_deep_ropes_and_changing_number_types() {
         .join()
         .unwrap();
 }
+
+#[test]
+fn new_allocation_sites_go_on_with_the_region() {
+    // Each site allocates its first object behind the region. What was left of the
+    // region must not be lost each time.
+    let script = "
+        let functions = [];
+        for (let i = 0; i < 300; i++) {
+            functions.push(new Function('x', `let o = { a${i}: x, b: x }; return o.b + ${i};`));
+        }
+        let sum = 0;
+        for (let r = 0; r < 300; r++) {
+            for (let i = 0; i < 300; i++) sum += functions[i](r);
+        }
+        if (sum !== 26910000) throw new Error(sum);
+        // Too large for the region.
+        function large() { return [LIST]; }
+        for (let i = 0; i < 300; i++) if (large().length !== 3000) throw new Error('length');
+    "
+    .replace("LIST", &"1,".repeat(3000));
+    with_test_context(OptionsBuilder::new().jit(true).jit_stats(false), |mut cx| {
+        eval_checked(cx, &script);
+        let stats = cx.vm().jit_stats();
+        assert!(stats.alloc_slow_fills > 200, "{stats:?}");
+        assert!(stats.alloc_region_reserves < 200, "{stats:?}");
+    });
+}

@@ -1276,7 +1276,7 @@ unsafe fn jit_string_add_inner(
     let fp = vm.fp().cast::<u8>();
     unsafe { *(fp.offset(dest as isize) as *mut Value) = result };
     if !prefer_rope {
-        jit_maybe_reserve_alloc_region(vm);
+        jit_maybe_reserve_alloc_region(vm, 256);
     }
     jit_done_status(vm, epoch)
 }
@@ -2808,13 +2808,13 @@ fn jit_reserve_alloc_region(vm: &mut VM) {
 }
 
 /// Reserve the allocation region when it is stale (a collection ran
-/// since it was carved) or nearly full. Called on segment entry and
+/// since it was carved) or has less than `needed` bytes left. Called on segment entry and
 /// from the string-concat helper, whose inline fast path has no
 /// alloc-cache slow helper of its own to refill the region.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-fn jit_maybe_reserve_alloc_region(vm: &mut VM) {
+fn jit_maybe_reserve_alloc_region(vm: &mut VM, needed: usize) {
     let stale = vm.alloc_epoch != vm.cx().gc_epoch;
-    let nearly_full = (vm.alloc_limit as usize) - (vm.alloc_current as usize) < 256;
+    let nearly_full = (vm.alloc_limit as usize) - (vm.alloc_current as usize) < needed;
     if stale || nearly_full {
         jit_reserve_alloc_region(vm);
     }
@@ -2822,9 +2822,8 @@ fn jit_maybe_reserve_alloc_region(vm: &mut VM) {
 
 /// Fill the alloc cache entry for one allocation site from the object
 /// the interpreter just created for it, validating that the shape is
-/// exactly the layout generated code will reproduce inline. Returns
-/// whether the entry is usable. No allocation happens here, so the
-/// raw pointers read from the frame stay valid.
+/// exactly the layout generated code will reproduce inline. No allocation happens here, so the
+/// raw pointers read from the frame stay valid. Returns the size of the allocation.
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
 fn jit_fill_alloc_entry<W: Width>(
     vm: &mut VM,
@@ -2832,7 +2831,7 @@ fn jit_fill_alloc_entry<W: Width>(
     pc: usize,
     opcode: OpCode,
     operands: *const u8,
-) -> bool {
+) -> Option<usize> {
     use super::jit_state::{
         ALLOC_KIND_ARRAY, ALLOC_KIND_CLOSURE, ALLOC_KIND_DUP_SCOPE, ALLOC_KIND_OBJECT,
         ALLOC_KIND_SCOPE, AllocEntry, alloc_slot,
@@ -2844,7 +2843,7 @@ fn jit_fill_alloc_entry<W: Width>(
             let num_properties = instr.num_properties().value().to_usize();
             let value = vm.read_register(instr.dest());
             if !value.is_object() {
-                return false;
+                return None;
             }
             let shape = value.as_object().shape_ptr();
             // Generated code writes the common header plus
@@ -2856,7 +2855,7 @@ fn jit_fill_alloc_entry<W: Width>(
                 || shape.object_byte_size()
                     != shape.inline_properties_offset() as usize + num_properties * 8
             {
-                return false;
+                return None;
             }
             AllocEntry {
                 key: (code_id << 32) | pc as u64,
@@ -2877,7 +2876,7 @@ fn jit_fill_alloc_entry<W: Width>(
             let instr = unsafe { operands.cast::<NewClosureInstruction<W>>().read_unaligned() };
             let value = vm.read_register(instr.dest());
             if !value.is_object() {
-                return false;
+                return None;
             }
             let closure = value.as_object().cast::<ClosureObject>();
             let shape = closure.shape_ptr();
@@ -2887,7 +2886,7 @@ fn jit_fill_alloc_entry<W: Width>(
                 || shape.inline_properties_capacity() != 0
                 || shape.object_byte_size() != size
             {
-                return false;
+                return None;
             }
             AllocEntry {
                 key: (code_id << 32) | pc as u64,
@@ -2907,7 +2906,7 @@ fn jit_fill_alloc_entry<W: Width>(
             let capacity = instr.capacity().value().to_usize();
             let value = vm.read_register(instr.dest());
             if !value.is_object() {
-                return false;
+                return None;
             }
             let object = value.as_object();
             let shape = object.shape_ptr();
@@ -2918,19 +2917,17 @@ fn jit_fill_alloc_entry<W: Width>(
                 || shape.object_byte_size() != object_size
                 || object.array_properties_length() != 0
             {
-                return false;
+                return None;
             }
             let (extra, size) = if capacity == 0 {
                 (0, object_size)
             } else {
-                let Some(dense) = object.array_properties().as_dense_opt() else {
-                    return false;
-                };
+                let dense = object.array_properties().as_dense_opt()?;
                 if dense.len() != 0
                     || crate::runtime::gc::HeapItem::byte_size(dense)
                         != crate::runtime::array_properties::DENSE_ARRAY_HEADER_SIZE + capacity * 8
                 {
-                    return false;
+                    return None;
                 }
                 (
                     dense.shape_ptr().as_ptr().addr(),
@@ -2939,6 +2936,10 @@ fn jit_fill_alloc_entry<W: Width>(
                         + capacity * 8,
                 )
             };
+            // Larger ones would leave too much of each region unused.
+            if size > alloc_region_size() / 8 {
+                return None;
+            }
             AllocEntry {
                 key: (code_id << 32) | pc as u64,
                 shape: shape.as_ptr().addr(),
@@ -2961,13 +2962,13 @@ fn jit_fill_alloc_entry<W: Width>(
                 _ => None,
             };
             if expected_kind.is_some_and(|kind| scope.kind() != kind) || scope.num_slots() > 255 {
-                return false;
+                return None;
             }
             let size = crate::runtime::scope::Scope::calculate_size_in_bytes(scope.num_slots());
             if size != crate::runtime::scope::SCOPE_SLOTS_DATA_OFFSET + scope.num_slots() * 8
                 || size > 0xffff
             {
-                return false;
+                return None;
             }
             AllocEntry {
                 key: (code_id << 32) | pc as u64,
@@ -2987,11 +2988,16 @@ fn jit_fill_alloc_entry<W: Width>(
                 _pad: 0,
             }
         }
-        _ => return false,
+        _ => return None,
     };
+    // Scopes have their number of slots in the high byte.
+    let size = match entry.meta as u8 as u32 {
+        ALLOC_KIND_SCOPE | ALLOC_KIND_DUP_SCOPE => (entry.meta >> 8) & 0xffff,
+        _ => entry.meta >> 8,
+    } as usize;
     vm.jit.alloc_table[alloc_slot(code_id, pc)] = entry;
     vm.jit.stats.alloc_slow_fills += 1;
-    true
+    Some(size)
 }
 
 /// Slow path for generated-code inline bump allocation: execute the
@@ -3066,8 +3072,10 @@ pub(in crate::runtime::bytecode) unsafe extern "win64" fn jit_alloc_bytecode(
                 operands,
             ),
         };
-        if filled {
-            jit_reserve_alloc_region(vm);
+        // What is left of a region is lost once something has been allocated behind it,
+        // so a new one is only taken when the next object would not fit.
+        if let Some(size) = filled {
+            jit_maybe_reserve_alloc_region(vm, size.max(256));
         }
     }
     let result = unsafe { &mut *result };
@@ -6613,7 +6621,7 @@ fn jit_fill_construct_entry<W: Width>(
     // already installed: re-carve before the keep/tombstone
     // checks below return, or the guard would miss forever
     // (the entry exists, so no later fill ever reserves).
-    jit_maybe_reserve_alloc_region(vm);
+    jit_maybe_reserve_alloc_region(vm, 256);
     let instr = unsafe { operands.cast::<ConstructInstruction<W>>().read_unaligned() };
     if instr.argc().value().to_usize() > 64
         || instr.dest().value().to_isize() == instr.function().value().to_isize()
@@ -6709,7 +6717,7 @@ fn jit_fill_construct_entry<W: Width>(
     vm.jit.backoff_stats.chain_fills += 1;
     // The nested dispatch may have collected and staled the
     // allocation region the inline receiver bump needs.
-    jit_maybe_reserve_alloc_region(vm);
+    jit_maybe_reserve_alloc_region(vm, 256);
 }
 
 #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
