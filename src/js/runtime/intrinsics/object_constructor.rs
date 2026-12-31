@@ -1,5 +1,5 @@
 use crate::{
-    intrinsic_methods, must,
+    handle_scope, intrinsic_methods, must,
     runtime::{
         Context, Handle, PropertyDescriptor, Value,
         abstract_operations::{
@@ -114,14 +114,17 @@ impl ObjectConstructor {
                 let keys = from.own_property_keys(cx)?;
 
                 for next_key in keys {
-                    property_key.replace(must!(PropertyKey::from_value(cx, next_key)));
-                    let property = from.get_own_property(cx, property_key)?;
-                    if let Some(property) = property {
-                        if property.is_enumerable() {
-                            let value = get(cx, from, property_key)?;
-                            set(cx, to, property_key, value, true)?;
+                    handle_scope!(cx, {
+                        property_key.replace(must!(PropertyKey::from_value(cx, next_key)));
+                        let property = from.get_own_property(cx, property_key)?;
+                        if let Some(property) = property {
+                            if property.is_enumerable() {
+                                let value = get(cx, from, property_key)?;
+                                set(cx, to, property_key, value, true)?;
+                            }
                         }
-                    }
+                        Ok(()) as EvalResult<()>
+                    })?;
                 }
             }
         }
@@ -192,7 +195,10 @@ impl ObjectConstructor {
         }
 
         for (key, desc) in descriptors {
-            define_property_or_throw(cx, object, key, desc)?;
+            handle_scope!(cx, {
+                define_property_or_throw(cx, object, key, desc)?;
+                Ok(()) as EvalResult<()>
+            })?;
         }
 
         Ok(object.as_value())
@@ -285,12 +291,15 @@ impl ObjectConstructor {
         let mut key = PropertyKey::uninit().to_handle(cx);
 
         for key_value in keys {
-            key.replace(must!(PropertyKey::from_value(cx, key_value)));
-            let property = object.get_own_property(cx, key)?;
-            if let Some(property) = property {
-                let desc_object = to_property_descriptor_object(cx, property)?;
-                must!(create_data_property_or_throw(cx, descriptors, key, desc_object.into()));
-            }
+            handle_scope!(cx, {
+                key.replace(must!(PropertyKey::from_value(cx, key_value)));
+                let property = object.get_own_property(cx, key)?;
+                if let Some(property) = property {
+                    let desc_object = to_property_descriptor_object(cx, property)?;
+                    must!(create_data_property_or_throw(cx, descriptors, key, desc_object.into()));
+                }
+                Ok(()) as EvalResult<()>
+            })?;
         }
 
         Ok(descriptors.as_value())
@@ -359,9 +368,12 @@ impl ObjectConstructor {
         let object = ordinary_object_create_without_proto(cx)?;
 
         for group in groups {
-            let property_key = group.key.cast::<PropertyKey>();
-            let items = create_array_from_list(cx, &group.items)?;
-            must!(create_data_property_or_throw(cx, object, property_key, items.into()));
+            handle_scope!(cx, {
+                let property_key = group.key.cast::<PropertyKey>();
+                let items = create_array_from_list(cx, &group.items)?;
+                must!(create_data_property_or_throw(cx, object, property_key, items.into()));
+                Ok(()) as EvalResult<()>
+            })?;
         }
 
         Ok(object.as_value())

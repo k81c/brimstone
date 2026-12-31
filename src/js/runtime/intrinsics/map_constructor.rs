@@ -1,5 +1,5 @@
 use crate::{
-    intrinsic_methods, must,
+    handle_scope, intrinsic_methods, must,
     runtime::{
         Context, Handle,
         abstract_operations::{GroupByKeyCoercion, call_object, construct, group_by},
@@ -85,9 +85,12 @@ impl MapConstructor {
         let map = must!(construct(cx, map_constructor, &[], None));
 
         for group in groups {
-            let items: Handle<Value> = create_array_from_list(cx, &group.items)?.into();
+            handle_scope!(cx, {
+                let items: Handle<Value> = create_array_from_list(cx, &group.items)?.into();
 
-            map.cast::<MapObject>().insert(cx, group.key, items)?;
+                map.cast::<MapObject>().insert(cx, group.key, items)?;
+                Ok(()) as EvalResult<()>
+            })?;
         }
 
         Ok(map.as_value())

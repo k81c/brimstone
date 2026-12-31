@@ -7,7 +7,7 @@ use crate::{
         unicode::{CodePoint, CodeUnit, is_ascii_lowercase_alphabetic, is_decimal_digit},
         wtf_8::Wtf8String,
     },
-    intrinsic_methods, must,
+    handle_scope, intrinsic_methods, must,
     runtime::{
         Context, EvalResult, Handle, PropertyKey, Realm, Value,
         abstract_operations::{
@@ -328,25 +328,28 @@ fn internalize_json_property(
             let length = length_of_array_like(cx, value)?;
 
             for i in 0..length {
-                key.replace(PropertyKey::from_u64(cx, i)?);
+                handle_scope!(cx, {
+                    key.replace(PropertyKey::from_u64(cx, i)?);
 
-                // Find the matching element record for this index, if in bounds
-                let element_record = element_records.get(i as usize);
+                    // Find the matching element record for this index, if in bounds
+                    let element_record = element_records.get(i as usize);
 
-                let new_element = internalize_json_property(
-                    cx,
-                    value,
-                    key,
-                    reviver,
-                    source_text,
-                    element_record,
-                )?;
+                    let new_element = internalize_json_property(
+                        cx,
+                        value,
+                        key,
+                        reviver,
+                        source_text,
+                        element_record,
+                    )?;
 
-                if new_element.is_undefined() {
-                    value.delete(cx, key)?;
-                } else {
-                    create_data_property(cx, value, key, new_element)?;
-                }
+                    if new_element.is_undefined() {
+                        value.delete(cx, key)?;
+                    } else {
+                        create_data_property(cx, value, key, new_element)?;
+                    }
+                    Ok(()) as EvalResult<()>
+                })?;
             }
         } else {
             // Find matching property records if present so they can be passed down
@@ -361,34 +364,37 @@ fn internalize_json_property(
 
             let key_values = enumerable_own_property_names(cx, value, KeyOrValue::Key)?;
             for key_value in key_values {
-                key.replace(PropertyKey::from_value(cx, key_value)?);
+                handle_scope!(cx, {
+                    key.replace(PropertyKey::from_value(cx, key_value)?);
 
-                // Find the matching property record value for this key, if one exists
-                let property_record =
-                    property_records
-                        .iter()
-                        .find_map(|(record_key, record_value)| {
-                            if *record_key == key {
-                                Some(record_value)
-                            } else {
-                                None
-                            }
-                        });
+                    // Find the matching property record value for this key, if one exists
+                    let property_record =
+                        property_records
+                            .iter()
+                            .find_map(|(record_key, record_value)| {
+                                if *record_key == key {
+                                    Some(record_value)
+                                } else {
+                                    None
+                                }
+                            });
 
-                let new_element = internalize_json_property(
-                    cx,
-                    value,
-                    key,
-                    reviver,
-                    source_text,
-                    property_record,
-                )?;
+                    let new_element = internalize_json_property(
+                        cx,
+                        value,
+                        key,
+                        reviver,
+                        source_text,
+                        property_record,
+                    )?;
 
-                if new_element.is_undefined() {
-                    value.delete(cx, key)?;
-                } else {
-                    create_data_property(cx, value, key, new_element)?;
-                }
+                    if new_element.is_undefined() {
+                        value.delete(cx, key)?;
+                    } else {
+                        create_data_property(cx, value, key, new_element)?;
+                    }
+                    Ok(()) as EvalResult<()>
+                })?;
             }
         }
     }

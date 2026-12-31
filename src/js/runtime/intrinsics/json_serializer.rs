@@ -5,7 +5,7 @@ use crate::runtime::intrinsics::raw_json_object::RawJSONObject;
 use crate::runtime::string_object::StringObject;
 use crate::{
     common::{string::StringWidth, unicode::is_surrogate_code_point, wtf_8::Wtf8String},
-    must,
+    handle_scope, must,
     runtime::{
         Context, EvalResult, Handle, HeapItemKind, HeapPtr, PropertyKey, Value,
         abstract_operations::{
@@ -220,40 +220,43 @@ impl JSONSerializer {
         let mut has_property = false;
 
         for key in keys {
-            let string_key = key.to_value(cx)?;
-            debug_assert!(string_key.is_string());
+            handle_scope!(cx, {
+                let string_key = key.to_value(cx)?;
+                debug_assert!(string_key.is_string());
 
-            // Mark the string position to revert to if this property should not be added
-            let undo_length = self.builder.len();
+                // Mark the string position to revert to if this property should not be added
+                let undo_length = self.builder.len();
 
-            // Insert a comma and indentations before all properties but the first
-            if has_property {
-                if self.gap.is_empty() {
-                    self.builder.push_char(',');
-                } else {
-                    self.builder.push_str(",\n");
+                // Insert a comma and indentations before all properties but the first
+                if has_property {
+                    if self.gap.is_empty() {
+                        self.builder.push_char(',');
+                    } else {
+                        self.builder.push_str(",\n");
+                        self.indent();
+                    }
+                } else if !self.gap.is_empty() {
+                    // There may be a newline before the first property
+                    self.builder.push_char('\n');
                     self.indent();
                 }
-            } else if !self.gap.is_empty() {
-                // There may be a newline before the first property
-                self.builder.push_char('\n');
-                self.indent();
-            }
 
-            // Serialize the key and value separated by a colon
-            self.serialize_json_string(string_key.as_string())?;
+                // Serialize the key and value separated by a colon
+                self.serialize_json_string(string_key.as_string())?;
 
-            self.builder.push_char(':');
-            if !self.gap.is_empty() {
-                self.builder.push_char(' ');
-            }
+                self.builder.push_char(':');
+                if !self.gap.is_empty() {
+                    self.builder.push_char(' ');
+                }
 
-            if self.serialize_json_property(cx, key, object)? {
-                has_property = true;
-            } else {
-                // If we cannot serialize property, undo back to before this property was added
-                self.builder.truncate(undo_length);
-            }
+                if self.serialize_json_property(cx, key, object)? {
+                    has_property = true;
+                } else {
+                    // If we cannot serialize property, undo back to before this property was added
+                    self.builder.truncate(undo_length);
+                }
+                Ok(()) as EvalResult<()>
+            })?;
         }
 
         self.indent -= 1;
@@ -284,26 +287,29 @@ impl JSONSerializer {
 
         let length = length_of_array_like(cx, array)?;
         for i in 0..length {
-            key.replace(PropertyKey::from_u64(cx, i)?);
+            handle_scope!(cx, {
+                key.replace(PropertyKey::from_u64(cx, i)?);
 
-            // Insert a comma and indentations before all elements but the first
-            if i != 0 {
-                if self.gap.is_empty() {
-                    self.builder.push_char(',');
-                } else {
-                    self.builder.push_str(",\n");
+                // Insert a comma and indentations before all elements but the first
+                if i != 0 {
+                    if self.gap.is_empty() {
+                        self.builder.push_char(',');
+                    } else {
+                        self.builder.push_str(",\n");
+                        self.indent();
+                    }
+                } else if !self.gap.is_empty() {
+                    // There may be a newline before the first element
+                    self.builder.push_char('\n');
                     self.indent();
                 }
-            } else if !self.gap.is_empty() {
-                // There may be a newline before the first element
-                self.builder.push_char('\n');
-                self.indent();
-            }
 
-            // Serialize each element, replacing with null if it cannot be serialized
-            if !self.serialize_json_property(cx, key, array)? {
-                self.builder.push_str("null");
-            }
+                // Serialize each element, replacing with null if it cannot be serialized
+                if !self.serialize_json_property(cx, key, array)? {
+                    self.builder.push_str("null");
+                }
+                Ok(()) as EvalResult<()>
+            })?;
         }
 
         self.indent -= 1;

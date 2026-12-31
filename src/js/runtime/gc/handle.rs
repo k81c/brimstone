@@ -511,6 +511,20 @@ impl Escapable for () {
     fn escape(&self, _: Context) -> Self {}
 }
 
+/// Values without pointers into the heap.
+macro_rules! impl_escapable_for_plain {
+    ($($type:ty),*) => {
+        $(impl Escapable for $type {
+            #[inline]
+            fn escape(&self, _: Context) -> Self {
+                *self
+            }
+        })*
+    };
+}
+
+impl_escapable_for_plain!(bool, std::cmp::Ordering);
+
 impl Escapable for u32 {
     #[inline]
     fn escape(&self, _: Context) -> Self {
@@ -567,5 +581,39 @@ impl<T: Escapable, U: Escapable> Escapable for (T, U) {
     #[inline]
     fn escape(&self, cx: Context) -> Self {
         (self.0.escape(cx), self.1.escape(cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use crate::{common::wtf_8::Wtf8String, parser::source::Source, runtime::ContextBuilder};
+
+    #[test]
+    fn callbacks_do_not_add_up_handles() {
+        for step in [
+            "a.forEach(f)",
+            "a.map(f)",
+            "a.reduce((x, y) => [y], 0)",
+            "a.sort((x, y) => x - y)",
+            "Array.prototype.join.call({ length: 20000 })",
+            "new Float64Array(a).filter((x) => false)",
+            "new Set(a).forEach(f)",
+            "a.values().every((x) => true)",
+            "'a'.repeat(20000).replaceAll('a', 'b')",
+        ] {
+            let cx = ContextBuilder::new().build().unwrap();
+            cx.execute_then_drop(|mut cx| {
+                let code =
+                    format!("let a = Array(20000).fill(1), f = (x) => [x]; for (let i = 0; i < 2; i++) {step};");
+                let source = Source::new_for_string("test.js", Wtf8String::from_str(&code));
+                assert!(cx.evaluate_script(Rc::new(source.unwrap())).is_ok());
+                // Blocks are not given back, so this is the most that was ever in use.
+                let blocks = cx.heap.info().handle_context().free_handle_block_count();
+                // A result that is collected first takes 20,000 handles, which is 40 blocks.
+                assert!(blocks < 100, "{step}: {blocks}");
+            });
+        }
     }
 }

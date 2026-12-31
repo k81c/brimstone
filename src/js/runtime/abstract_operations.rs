@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use crate::{
     common::numeric::MAX_SAFE_INTEGER_U64,
-    must, must_a,
+    handle_scope, must, must_a,
     runtime::{
         Context, SymbolValue, Value,
         accessor::Accessor,
@@ -15,7 +15,7 @@ use crate::{
         eval_result::EvalResult,
         gc::{Handle, HeapItemKind, HeapPtr},
         intrinsics::intrinsics::Intrinsic,
-        iterator::iter_iterator_values,
+        iterator::iter_unscoped_iterator_values,
         object_value::ObjectValue,
         property_descriptor::PropertyDescriptor,
         property_key::PropertyKey,
@@ -227,9 +227,12 @@ pub fn set_integrity_level(
             let mut key = PropertyKey::uninit().to_handle(cx);
 
             for key_value in keys {
-                key.replace(must!(PropertyKey::from_value(cx, key_value)));
-                let desc = PropertyDescriptor::attributes_only(None, None, Some(false));
-                define_property_or_throw(cx, object, key, desc)?;
+                handle_scope!(cx, {
+                    key.replace(must!(PropertyKey::from_value(cx, key_value)));
+                    let desc = PropertyDescriptor::attributes_only(None, None, Some(false));
+                    define_property_or_throw(cx, object, key, desc)?;
+                    Ok(()) as EvalResult<()>
+                })?;
             }
         }
         IntegrityLevel::Frozen => {
@@ -237,17 +240,20 @@ pub fn set_integrity_level(
             let mut key = PropertyKey::uninit().to_handle(cx);
 
             for key_value in keys {
-                key.replace(must!(PropertyKey::from_value(cx, key_value)));
-                let current_prop = object.get_own_property(cx, key)?;
-                if let Some(current_prop) = current_prop {
-                    let desc = if current_prop.is_accessor() {
-                        PropertyDescriptor::attributes_only(None, None, Some(false))
-                    } else {
-                        PropertyDescriptor::attributes_only(Some(false), None, Some(false))
-                    };
+                handle_scope!(cx, {
+                    key.replace(must!(PropertyKey::from_value(cx, key_value)));
+                    let current_prop = object.get_own_property(cx, key)?;
+                    if let Some(current_prop) = current_prop {
+                        let desc = if current_prop.is_accessor() {
+                            PropertyDescriptor::attributes_only(None, None, Some(false))
+                        } else {
+                            PropertyDescriptor::attributes_only(Some(false), None, Some(false))
+                        };
 
-                    define_property_or_throw(cx, object, key, desc)?;
-                }
+                        define_property_or_throw(cx, object, key, desc)?;
+                    }
+                    Ok(()) as EvalResult<()>
+                })?;
             }
         }
     }
@@ -271,18 +277,24 @@ pub fn test_integrity_level(
     let mut key = PropertyKey::uninit().to_handle(cx);
 
     for key_value in keys {
-        key.replace(must!(PropertyKey::from_value(cx, key_value)));
-        let current_prop = object.get_own_property(cx, key)?;
-        if let Some(current_prop) = current_prop {
-            if current_prop.is_configurable() {
-                return Ok(false);
-            }
+        let result = handle_scope!(cx, {
+            key.replace(must!(PropertyKey::from_value(cx, key_value)));
+            let current_prop = object.get_own_property(cx, key)?;
+            if let Some(current_prop) = current_prop {
+                if current_prop.is_configurable() {
+                    return Ok(Some(false));
+                }
 
-            if level == IntegrityLevel::Frozen && !current_prop.is_accessor() {
-                if current_prop.is_writable() {
-                    return Ok(false);
+                if level == IntegrityLevel::Frozen && !current_prop.is_accessor() {
+                    if current_prop.is_writable() {
+                        return Ok(Some(false));
+                    }
                 }
             }
+            Ok(None) as EvalResult<Option<bool>>
+        })?;
+        if let Some(result) = result {
+            return Ok(result);
         }
     }
 
@@ -326,8 +338,10 @@ pub fn create_list_from_array_like_arguments(
     let mut key = PropertyKey::uninit().to_handle(cx);
 
     for i in 0..length {
-        key.replace(PropertyKey::array_index(cx, i as u32)?);
-        let next = get(cx, object, key)?;
+        let next = handle_scope!(cx, {
+            key.replace(PropertyKey::array_index(cx, i as u32)?);
+            get(cx, object, key)
+        })?;
         vec.push(next);
     }
 
@@ -511,30 +525,34 @@ pub fn enumerable_own_property_names(
     let mut key = PropertyKey::uninit().to_handle(cx);
 
     for key_value in keys {
-        if key_value.is_symbol() {
-            continue;
-        }
+        let item = handle_scope!(cx, {
+            if key_value.is_symbol() {
+                return Ok(None);
+            }
 
-        key.replace(must!(PropertyKey::from_value(cx, key_value)));
-        let property = object.get_own_property(cx, key)?;
+            key.replace(must!(PropertyKey::from_value(cx, key_value)));
+            let property = object.get_own_property(cx, key)?;
 
-        if let Some(property) = property {
-            if property.is_enumerable() {
-                match kind {
-                    KeyOrValue::Key => properties.push(key_value),
-                    KeyOrValue::Value => {
-                        let value = get(cx, object, key)?;
-                        properties.push(value);
-                    }
-                    KeyOrValue::KeyAndValue => {
-                        let value = get(cx, object, key)?;
-                        let key_and_value = [key_value, value];
-                        let entry = create_array_from_list(cx, &key_and_value)?;
-                        properties.push(entry.into());
+            if let Some(property) = property {
+                if property.is_enumerable() {
+                    match kind {
+                        KeyOrValue::Key => return Ok(Some(key_value)),
+                        KeyOrValue::Value => {
+                            let value = get(cx, object, key)?;
+                            return Ok(Some(value));
+                        }
+                        KeyOrValue::KeyAndValue => {
+                            let value = get(cx, object, key)?;
+                            let key_and_value = [key_value, value];
+                            let entry = create_array_from_list(cx, &key_and_value)?;
+                            return Ok(Some(entry.into()));
+                        }
                     }
                 }
             }
-        }
+            Ok(None) as EvalResult<Option<Handle<Value>>>
+        })?;
+        properties.extend(item);
     }
 
     Ok(properties)
@@ -591,18 +609,21 @@ pub fn copy_data_properties(
     let mut next_key = PropertyKey::uninit().to_handle(cx);
 
     for next_key_value in keys {
-        next_key.replace(must!(PropertyKey::from_value(cx, next_key_value)));
+        handle_scope!(cx, {
+            next_key.replace(must!(PropertyKey::from_value(cx, next_key_value)));
 
-        if !excluded_items.contains(&next_key) {
-            let property = from.get_own_property(cx, next_key)?;
-            match property {
-                Some(property) if property.is_enumerable() => {
-                    let prop_value = get(cx, from, next_key)?;
-                    must!(create_data_property_or_throw(cx, target, next_key, prop_value));
+            if !excluded_items.contains(&next_key) {
+                let property = from.get_own_property(cx, next_key)?;
+                match property {
+                    Some(property) if property.is_enumerable() => {
+                        let prop_value = get(cx, from, next_key)?;
+                        must!(create_data_property_or_throw(cx, target, next_key, prop_value));
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
-        }
+            Ok(()) as EvalResult<()>
+        })?;
     }
 
     Ok(())
@@ -696,13 +717,14 @@ pub fn group_by(
     // Handle is shared between iterations
     let mut k_handle: Handle<Value> = Handle::empty(cx);
 
-    iter_iterator_values(cx, items, &mut |cx, item| {
+    iter_unscoped_iterator_values(cx, items, None, &mut |cx, item| {
         k_handle.replace(Value::number(k));
 
-        let key = match call_object(cx, callback, cx.undefined(), &[item, k_handle]) {
-            Ok(key) => key,
-            Err(error) => return Some(Err(error)),
-        };
+        let key =
+            match handle_scope!(cx, call_object(cx, callback, cx.undefined(), &[item, k_handle])) {
+                Ok(key) => key,
+                Err(error) => return Some(Err(error)),
+            };
 
         let key = match key_coercion {
             GroupByKeyCoercion::Property => match to_property_key(cx, key) {

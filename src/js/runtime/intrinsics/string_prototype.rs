@@ -8,7 +8,7 @@ use crate::{
         },
         wtf_8::Wtf8String,
     },
-    intrinsic_methods, must, must_a,
+    handle_scope, intrinsic_methods, must, must_a,
     parser::regexp::RegExpFlags,
     runtime::{
         Context, Handle, HeapPtr, PropertyKey,
@@ -749,37 +749,40 @@ impl StringPrototype {
             string_parts.push(preserved_substring);
 
             // Calculate the replacement string and add it
-            let replacement_string = match replace_value {
-                // If replace argument is a function, replacement is the result of calling that function
-                ReplaceValue::Function(replace_function) => {
-                    let matched_position_value = cx.number(matched_position);
-                    let replacement = call_object(
-                        cx,
-                        replace_function,
-                        cx.undefined(),
-                        &[
-                            search_string.into(),
-                            matched_position_value,
-                            target_string.into(),
-                        ],
-                    )?;
+            let replacement_string = handle_scope!(cx, {
+                let replacement_string = match replace_value {
+                    // If replace argument is a function, replacement is the result of calling that function
+                    ReplaceValue::Function(replace_function) => {
+                        let matched_position_value = cx.number(matched_position);
+                        let replacement = call_object(
+                            cx,
+                            replace_function,
+                            cx.undefined(),
+                            &[
+                                search_string.into(),
+                                matched_position_value,
+                                target_string.into(),
+                            ],
+                        )?;
 
-                    to_string(cx, replacement)?
-                }
-                // Otherwise replacement is the result of calling GetSubstitution
-                ReplaceValue::String(replace_string) => {
-                    let substitution_template =
-                        SubstitutionTemplateParser::new(false).parse(cx, replace_string)?;
-                    must!(substitution_template.get_substitution(
-                        cx,
-                        target_string,
-                        search_string,
-                        matched_position,
-                        &[],
-                        None
-                    ))
-                }
-            };
+                        to_string(cx, replacement)?
+                    }
+                    // Otherwise replacement is the result of calling GetSubstitution
+                    ReplaceValue::String(replace_string) => {
+                        let substitution_template =
+                            SubstitutionTemplateParser::new(false).parse(cx, replace_string)?;
+                        must!(substitution_template.get_substitution(
+                            cx,
+                            target_string,
+                            search_string,
+                            matched_position,
+                            &[],
+                            None
+                        ))
+                    }
+                };
+                Ok(replacement_string) as EvalResult<_>
+            })?;
 
             string_parts.push(replacement_string);
 

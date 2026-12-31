@@ -1,5 +1,5 @@
 use crate::{
-    extend_object,
+    extend_object, handle_scope,
     runtime::{
         Context, EvalResult, Handle, HeapPtr, Value,
         abstract_operations::{call, call_object},
@@ -359,18 +359,30 @@ impl Handle<IteratorHelperObject> {
             // If infinite then loop forever
             if limit.is_infinite() {
                 loop {
-                    let step_result = self.iterator_step(cx, &mut iterator)?;
-                    if step_result.is_none() {
-                        return Ok(None);
+                    let result = handle_scope!(cx, {
+                        let step_result = self.iterator_step(cx, &mut iterator)?;
+                        if step_result.is_none() {
+                            return Ok(Some(None));
+                        }
+                        Ok(None) as EvalResult<Option<Option<Handle<ObjectValue>>>>
+                    })?;
+                    if let Some(result) = result {
+                        return Ok(result);
                     }
                 }
             }
 
             // Otherwise finite number to drop
             for _ in 0..(limit as u64) {
-                let step_result = self.iterator_step(cx, &mut iterator)?;
-                if step_result.is_none() {
-                    return Ok(None);
+                let result = handle_scope!(cx, {
+                    let step_result = self.iterator_step(cx, &mut iterator)?;
+                    if step_result.is_none() {
+                        return Ok(Some(None));
+                    }
+                    Ok(None) as EvalResult<Option<Option<Handle<ObjectValue>>>>
+                })?;
+                if let Some(result) = result {
+                    return Ok(result);
                 }
             }
         }
@@ -424,33 +436,41 @@ impl Handle<IteratorHelperObject> {
         // Keep looping until we find a value from the underlying iterator which passes the
         // predicate function.
         loop {
-            // Get the next value from the underlying iterator
-            let value = match self.iterator_step_value(cx, &mut iterator)? {
-                None => return Ok(None),
-                Some(value) => value,
-            };
-
-            // Convert the counter to a value
-            let counter_number = self.as_filter_helper().unwrap().counter;
-            counter_value.replace(Value::number(counter_number));
-
-            // Run the predicate function on the value, closing the iterator on error
-            let is_selected =
-                match call_object(cx, predicate, cx.undefined(), &[value, counter_value]) {
-                    Err(error) => {
-                        iterator_close(cx, self.iterator_object().unwrap(), Err(error))?;
-                        return Ok(None);
-                    }
-                    Ok(is_selected) => to_boolean(*is_selected),
+            let result = handle_scope!(cx, {
+                // Get the next value from the underlying iterator
+                let value = match self.iterator_step_value(cx, &mut iterator)? {
+                    None => return Ok(Some(None)),
+                    Some(value) => value,
                 };
 
-            // Return the value as an iterator result if the predicate returns true
-            if is_selected {
-                return Ok(Some(create_iter_result_object(cx, value, false)?.as_object()));
-            }
+                // Convert the counter to a value
+                let counter_number = self.as_filter_helper().unwrap().counter;
+                counter_value.replace(Value::number(counter_number));
 
-            // Increment the counter for the next iteration
-            self.as_filter_helper_mut().unwrap().counter += 1;
+                // Run the predicate function on the value, closing the iterator on error
+                let is_selected =
+                    match call_object(cx, predicate, cx.undefined(), &[value, counter_value]) {
+                        Err(error) => {
+                            iterator_close(cx, self.iterator_object().unwrap(), Err(error))?;
+                            return Ok(Some(None));
+                        }
+                        Ok(is_selected) => to_boolean(*is_selected),
+                    };
+
+                // Return the value as an iterator result if the predicate returns true
+                if is_selected {
+                    return Ok(Some(Some(
+                        create_iter_result_object(cx, value, false)?.as_object(),
+                    )));
+                }
+
+                // Increment the counter for the next iteration
+                self.as_filter_helper_mut().unwrap().counter += 1;
+                Ok(None) as EvalResult<Option<Option<Handle<ObjectValue>>>>
+            })?;
+            if let Some(result) = result {
+                return Ok(result);
+            }
         }
     }
 

@@ -12,7 +12,7 @@ use crate::{
             error_constructor::install_error_cause, error_object::ErrorObject,
             intrinsics::Intrinsic, rust_runtime::RuntimeFunction,
         },
-        iterator::iter_iterator_values,
+        iterator::iter_unscoped_iterator_values,
         object_value::ObjectValue,
         property_descriptor::PropertyDescriptor,
         realm::Realm,
@@ -73,7 +73,7 @@ impl AggregateErrorConstructor {
 
         // Collect errors in iterable and create a new array containing all errors
         let mut errors_list = vec![];
-        iter_iterator_values(cx, errors, &mut |_, value| {
+        iter_unscoped_iterator_values(cx, errors, None, &mut |_, value| {
             errors_list.push(value);
             None
         })?;

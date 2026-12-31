@@ -1,5 +1,5 @@
 use crate::{
-    eval_err, intrinsic_methods, must,
+    eval_err, handle_scope, intrinsic_methods, must,
     runtime::{
         Context, EvalResult, Handle, Value,
         abstract_operations::{call_object, setter_that_ignores_prototype_properties},
@@ -109,23 +109,29 @@ impl IteratorPrototype {
         let mut counter_handle: Handle<Value> = Handle::empty(cx);
 
         loop {
-            // Get the next value from the iterator, returning true if done
-            let value = match iterator_step_value(cx, &mut iterated)? {
-                None => return Ok(cx.bool(true)),
-                Some(value) => value,
-            };
+            let result = handle_scope!(cx, {
+                // Get the next value from the iterator, returning true if done
+                let value = match iterator_step_value(cx, &mut iterated)? {
+                    None => return Ok(Some(cx.bool(true))),
+                    Some(value) => value,
+                };
 
-            // Pass value and counter to the predicate function
-            counter_handle.replace(Value::number(counter));
-            let result = call_object(cx, predicate, cx.undefined(), &[value, counter_handle]);
+                // Pass value and counter to the predicate function
+                counter_handle.replace(Value::number(counter));
+                let result = call_object(cx, predicate, cx.undefined(), &[value, counter_handle]);
 
-            // Finish iterating if predicate threw or returned false
-            match result {
-                Err(_) => return iterator_close(cx, iterated.iterator, result),
-                Ok(result) if !to_boolean(*result) => {
-                    return iterator_close(cx, iterated.iterator, Ok(cx.bool(false)));
+                // Finish iterating if predicate threw or returned false
+                match result {
+                    Err(_) => return iterator_close(cx, iterated.iterator, result).map(Some),
+                    Ok(result) if !to_boolean(*result) => {
+                        return iterator_close(cx, iterated.iterator, Ok(cx.bool(false))).map(Some);
+                    }
+                    Ok(_) => counter += 1,
                 }
-                Ok(_) => counter += 1,
+                Ok(None) as EvalResult<Option<Handle<Value>>>
+            })?;
+            if let Some(result) = result {
+                return Ok(result);
             }
         }
     }}
@@ -158,23 +164,29 @@ impl IteratorPrototype {
         let mut counter_handle: Handle<Value> = Handle::empty(cx);
 
         loop {
-            // Get the next value from the iterator, returning undefined if done
-            let value = match iterator_step_value(cx, &mut iterated)? {
-                None => return Ok(cx.undefined()),
-                Some(value) => value,
-            };
+            let result = handle_scope!(cx, {
+                // Get the next value from the iterator, returning undefined if done
+                let value = match iterator_step_value(cx, &mut iterated)? {
+                    None => return Ok(Some(cx.undefined())),
+                    Some(value) => value,
+                };
 
-            // Pass value and counter to the predicate function
-            counter_handle.replace(Value::number(counter));
-            let result = call_object(cx, predicate, cx.undefined(), &[value, counter_handle]);
+                // Pass value and counter to the predicate function
+                counter_handle.replace(Value::number(counter));
+                let result = call_object(cx, predicate, cx.undefined(), &[value, counter_handle]);
 
-            // Finish iterating if predicate threw or returned true
-            match result {
-                Err(_) => return iterator_close(cx, iterated.iterator, result),
-                Ok(result) if to_boolean(*result) => {
-                    return iterator_close(cx, iterated.iterator, Ok(value));
+                // Finish iterating if predicate threw or returned true
+                match result {
+                    Err(_) => return iterator_close(cx, iterated.iterator, result).map(Some),
+                    Ok(result) if to_boolean(*result) => {
+                        return iterator_close(cx, iterated.iterator, Ok(value)).map(Some);
+                    }
+                    Ok(_) => counter += 1,
                 }
-                Ok(_) => counter += 1,
+                Ok(None) as EvalResult<Option<Handle<Value>>>
+            })?;
+            if let Some(result) = result {
+                return Ok(result);
             }
         }
     }}
@@ -206,20 +218,26 @@ impl IteratorPrototype {
         let mut counter_handle: Handle<Value> = Handle::empty(cx);
 
         loop {
-            // Get the next value from the iterator, returning true if done
-            let value = match iterator_step_value(cx, &mut iterated)? {
-                None => return Ok(cx.undefined()),
-                Some(value) => value,
-            };
+            let result = handle_scope!(cx, {
+                // Get the next value from the iterator, returning true if done
+                let value = match iterator_step_value(cx, &mut iterated)? {
+                    None => return Ok(Some(cx.undefined())),
+                    Some(value) => value,
+                };
 
-            // Pass value and counter to the callback function
-            counter_handle.replace(Value::number(counter));
-            let result = call_object(cx, callback, cx.undefined(), &[value, counter_handle]);
+                // Pass value and counter to the callback function
+                counter_handle.replace(Value::number(counter));
+                let result = call_object(cx, callback, cx.undefined(), &[value, counter_handle]);
 
-            // Finish iterating if callback threw
-            match result {
-                Err(_) => return iterator_close(cx, iterated.iterator, result),
-                Ok(_) => counter += 1,
+                // Finish iterating if callback threw
+                match result {
+                    Err(_) => return iterator_close(cx, iterated.iterator, result).map(Some),
+                    Ok(_) => counter += 1,
+                }
+                Ok(None) as EvalResult<Option<Handle<Value>>>
+            })?;
+            if let Some(result) = result {
+                return Ok(result);
             }
         }
     }}
@@ -248,7 +266,7 @@ impl IteratorPrototype {
 
         let mut iterated = get_iterator_direct(cx, this_object)?;
 
-        let mut accumulator;
+        let accumulator;
         let mut counter: u64;
 
         if arguments.len() < 2 {
@@ -268,25 +286,37 @@ impl IteratorPrototype {
 
         let mut counter_handle: Handle<Value> = Handle::empty(cx);
 
+        // Shared between iterations
+        let mut accumulator = (*accumulator).to_handle(cx);
         loop {
-            // Get the next value from the iterator, returning the accumulator if done
-            let value = match iterator_step_value(cx, &mut iterated)? {
-                None => return Ok(accumulator),
-                Some(value) => value,
-            };
+            let result = handle_scope!(cx, {
+                // Get the next value from the iterator, returning the accumulator if done
+                let value = match iterator_step_value(cx, &mut iterated)? {
+                    None => return Ok(Some(accumulator)),
+                    Some(value) => value,
+                };
 
-            // Pass accumulator, value, and counter to the predicate function
-            counter_handle.replace(Value::number(counter));
-            let result =
-                call_object(cx, callback, cx.undefined(), &[accumulator, value, counter_handle]);
+                // Pass accumulator, value, and counter to the predicate function
+                counter_handle.replace(Value::number(counter));
+                let result = call_object(
+                    cx,
+                    callback,
+                    cx.undefined(),
+                    &[accumulator, value, counter_handle],
+                );
 
-            // Finish iterating if callback threw, otherwise update the accumulator
-            match result {
-                Err(_) => return iterator_close(cx, iterated.iterator, result),
-                Ok(value) => {
-                    accumulator = value;
-                    counter += 1;
+                // Finish iterating if callback threw, otherwise update the accumulator
+                match result {
+                    Err(_) => return iterator_close(cx, iterated.iterator, result).map(Some),
+                    Ok(value) => {
+                        accumulator.replace(*(value));
+                        counter += 1;
+                    }
                 }
+                Ok(None) as EvalResult<Option<Handle<Value>>>
+            })?;
+            if let Some(result) = result {
+                return Ok(result);
             }
         }
     }}
@@ -305,23 +335,29 @@ impl IteratorPrototype {
         let mut counter_handle: Handle<Value> = Handle::empty(cx);
 
         loop {
-            // Get the next value from the iterator, returning false if done
-            let value = match iterator_step_value(cx, &mut iterated)? {
-                None => return Ok(cx.bool(false)),
-                Some(value) => value,
-            };
+            let result = handle_scope!(cx, {
+                // Get the next value from the iterator, returning false if done
+                let value = match iterator_step_value(cx, &mut iterated)? {
+                    None => return Ok(Some(cx.bool(false))),
+                    Some(value) => value,
+                };
 
-            // Pass value and counter to the predicate function
-            counter_handle.replace(Value::number(counter));
-            let result = call_object(cx, predicate, cx.undefined(), &[value, counter_handle]);
+                // Pass value and counter to the predicate function
+                counter_handle.replace(Value::number(counter));
+                let result = call_object(cx, predicate, cx.undefined(), &[value, counter_handle]);
 
-            // Finish iterating if predicate threw or returned true
-            match result {
-                Err(_) => return iterator_close(cx, iterated.iterator, result),
-                Ok(result) if to_boolean(*result) => {
-                    return iterator_close(cx, iterated.iterator, Ok(cx.bool(true)));
+                // Finish iterating if predicate threw or returned true
+                match result {
+                    Err(_) => return iterator_close(cx, iterated.iterator, result).map(Some),
+                    Ok(result) if to_boolean(*result) => {
+                        return iterator_close(cx, iterated.iterator, Ok(cx.bool(true))).map(Some);
+                    }
+                    Ok(_) => counter += 1,
                 }
-                Ok(_) => counter += 1,
+                Ok(None) as EvalResult<Option<Handle<Value>>>
+            })?;
+            if let Some(result) = result {
+                return Ok(result);
             }
         }
     }}

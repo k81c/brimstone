@@ -9471,3 +9471,26 @@ fn functions_that_are_generated_when_called() {
         .join()
         .unwrap();
 }
+
+#[test]
+fn handle_scopes_of_steps() {
+    let script = include_str!("../../jit-bench/micro/handles_correct.js");
+    // Debug builds need more than the stack of a test thread.
+    let run = move || {
+        for stress in [false, true] {
+            with_test_context(
+                OptionsBuilder::new()
+                    .jit(true)
+                    .jit_stats(false)
+                    .jit_gc_stress(stress),
+                |cx| eval_checked(cx, script),
+            );
+        }
+    };
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(run)
+        .unwrap()
+        .join()
+        .unwrap();
+}

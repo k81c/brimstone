@@ -1,5 +1,5 @@
 use crate::{
-    must_a,
+    handle_scope, must_a,
     runtime::{
         Context, EvalResult, Handle, HeapPtr, Value,
         abstract_operations::{call, call_object, get_method},
@@ -270,6 +270,8 @@ pub fn create_iter_result_object(
 
 // Iterate over an object, executing a callback function against every value returned by the
 // iterator. Return a completion from the callback function to stop and close the iterator.
+//
+// Each iteration has its own handle scope, so the callback must not keep any handles.
 pub fn iter_iterator_values<
     F: FnMut(Context, Handle<Value>) -> Option<EvalResult<Handle<Value>>>,
 >(
@@ -277,25 +279,10 @@ pub fn iter_iterator_values<
     object: Handle<Value>,
     f: &mut F,
 ) -> EvalResult<Handle<Value>> {
-    let iterator = get_iterator(cx, object, IteratorHint::Sync, None)?;
-
-    loop {
-        let iter_result = iterator_step(cx, &iterator)?;
-        match iter_result {
-            None => return Ok(cx.empty()),
-            Some(iter_result) => {
-                let value = iterator_value(cx, iter_result)?;
-
-                let completion = f(cx, value);
-
-                if let Some(completion) = completion {
-                    return iterator_close(cx, iterator.iterator, completion);
-                }
-            }
-        }
-    }
+    iter_iterator_values_impl(cx, object, None, f)
 }
 
+/// Like `iter_iterator_values`, but with a method that returns the iterator.
 pub fn iter_iterator_method_values<
     F: FnMut(Context, Handle<Value>) -> Option<EvalResult<Handle<Value>>>,
 >(
@@ -304,21 +291,62 @@ pub fn iter_iterator_method_values<
     method: Handle<ObjectValue>,
     f: &mut F,
 ) -> EvalResult<Handle<Value>> {
-    let iterator = get_iterator(cx, object, IteratorHint::Sync, Some(method))?;
+    iter_iterator_values_impl(cx, object, Some(method), f)
+}
+
+fn iter_iterator_values_impl<
+    F: FnMut(Context, Handle<Value>) -> Option<EvalResult<Handle<Value>>>,
+>(
+    cx: Context,
+    object: Handle<Value>,
+    method: Option<Handle<ObjectValue>>,
+    f: &mut F,
+) -> EvalResult<Handle<Value>> {
+    let iterator = get_iterator(cx, object, IteratorHint::Sync, method)?;
 
     loop {
-        let iter_result = iterator_step(cx, &iterator)?;
-        match iter_result {
-            None => return Ok(cx.empty()),
-            Some(iter_result) => {
-                let value = iterator_value(cx, iter_result)?;
+        let result = handle_scope!(cx, {
+            let Some(iter_result) = iterator_step(cx, &iterator)? else {
+                return Ok(Some(cx.empty()));
+            };
+            let value = iterator_value(cx, iter_result)?;
 
-                let completion = f(cx, value);
-
-                if let Some(completion) = completion {
-                    return iterator_close(cx, iterator.iterator, completion);
-                }
+            match f(cx, value) {
+                Some(completion) => iterator_close(cx, iterator.iterator, completion).map(Some),
+                None => Ok(None),
             }
+        })?;
+
+        if let Some(result) = result {
+            return Ok(result);
+        }
+    }
+}
+
+/// Like `iter_iterator_values`, but the callback may keep its handles.
+pub fn iter_unscoped_iterator_values<
+    F: FnMut(Context, Handle<Value>) -> Option<EvalResult<Handle<Value>>>,
+>(
+    cx: Context,
+    object: Handle<Value>,
+    method: Option<Handle<ObjectValue>>,
+    f: &mut F,
+) -> EvalResult<Handle<Value>> {
+    let iterator = get_iterator(cx, object, IteratorHint::Sync, method)?;
+
+    loop {
+        let value = handle_scope!(cx, {
+            match iterator_step(cx, &iterator)? {
+                Some(iter_result) => iterator_value(cx, iter_result).map(Some),
+                None => Ok(None),
+            }
+        })?;
+        let Some(value) = value else {
+            return Ok(cx.empty());
+        };
+
+        if let Some(completion) = f(cx, value) {
+            return iterator_close(cx, iterator.iterator, completion);
         }
     }
 }

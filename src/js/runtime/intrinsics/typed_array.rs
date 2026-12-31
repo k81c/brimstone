@@ -24,7 +24,7 @@ use crate::{
                 typed_array_length,
             },
         },
-        iterator::iter_iterator_method_values,
+        iterator::iter_unscoped_iterator_values,
         object_value::{ObjectValue, VirtualObject},
         ordinary_object::{
             ObjectBuilder, OrdinaryObject, get_prototype_from_constructor,

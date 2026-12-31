@@ -128,13 +128,20 @@ pub fn create_stack_trace(
 
     let mut stack_trace = String::new();
     let mut first_source_file_line_col = None;
+    // Outlives the handle scopes of the loop
+    let mut first_source_file: Handle<SourceFile> = Handle::empty(cx);
 
-    for (i, stack_frame) in stack_frame_info.as_slice().iter().enumerate() {
+    for i in 0..stack_frame_info.len() {
+        // Formatting the name may allocate, e.g. for a getter, whose name is concatenated. So no
+        // reference into the array is kept, and the function is behind a handle.
+        handle_scope_guard!(cx);
+        let func = stack_frame_info.as_slice()[i].function.to_handle();
+        let bytecode_offset = stack_frame_info.as_slice()[i].bytecode_offset;
+
         // Each line of the stack trace starts indented
         stack_trace.push_str("  at ");
 
         // Followed by the name of the function
-        let func = stack_frame.function;
         if let Some(name) = func.name() {
             stack_trace.push_str(&name.format()?);
         } else {
@@ -154,7 +161,7 @@ pub fn create_stack_trace(
         if let Some(source_map) = func.source_map_ptr() {
             // Map that bytecode offset to a source position using the source map
             let source_position =
-                BytecodeSourceMap::get_source_position(source_map, stack_frame.bytecode_offset);
+                BytecodeSourceMap::get_source_position(source_map, bytecode_offset);
 
             if let Some(source_position) = source_position {
                 // Get the line and column number for the source position. Will not allocate since
@@ -172,8 +179,8 @@ pub fn create_stack_trace(
 
                 // Save the first source position that is found
                 if first_source_file_line_col.is_none() {
-                    let source_file = func.source_file_ptr().unwrap().to_handle();
-                    first_source_file_line_col = Some((source_file, line, column));
+                    first_source_file.replace(source_file);
+                    first_source_file_line_col = Some((line, column));
                 }
             }
         }
@@ -189,7 +196,7 @@ pub fn create_stack_trace(
     let frames = must_a!(cx.alloc_string_ptr(&stack_trace));
 
     let source_file_line_col =
-        first_source_file_line_col.map(|(file, line, col)| (*file, line, col));
+        first_source_file_line_col.map(|(line, col)| (*first_source_file, line, col));
 
     Ok(CachedStackTraceInfo { frames, source_file_line_col })
 }

@@ -3,7 +3,7 @@ use std::cmp::Ordering;
 use num_bigint::{BigUint, Sign};
 
 use crate::{
-    eval_err, intrinsic_getter_methods, intrinsic_methods, must,
+    eval_err, handle_scope, intrinsic_getter_methods, intrinsic_methods, must,
     runtime::{
         Context, EvalResult, Handle, PropertyKey, Realm, Value,
         abstract_operations::{
@@ -284,15 +284,21 @@ impl TypedArrayPrototype {
         let mut index_value = Value::uninit().to_handle(cx);
 
         for i in 0..length {
-            index_key.replace(PropertyKey::from_u64(cx, i)?);
-            let value = must!(get(cx, object, index_key));
+            let result = handle_scope!(cx, {
+                index_key.replace(PropertyKey::from_u64(cx, i)?);
+                let value = must!(get(cx, object, index_key));
 
-            index_value.replace(Value::number(i));
-            let arguments = [value, index_value, object.into()];
+                index_value.replace(Value::number(i));
+                let arguments = [value, index_value, object.into()];
 
-            let test_result = call_object(cx, callback_function, this_arg, &arguments)?;
-            if !to_boolean(*test_result) {
-                return Ok(cx.bool(false));
+                let test_result = call_object(cx, callback_function, this_arg, &arguments)?;
+                if !to_boolean(*test_result) {
+                    return Ok(Some(cx.bool(false)));
+                }
+                Ok(None) as EvalResult<Option<Handle<Value>>>
+            })?;
+            if let Some(result) = result {
+                return Ok(result);
             }
         }
 
@@ -335,8 +341,11 @@ impl TypedArrayPrototype {
         let mut key = PropertyKey::uninit().to_handle(cx);
 
         for i in start_index..end_index {
-            key.replace(PropertyKey::from_u64(cx, i)?);
-            must!(set(cx, object, key, value, true));
+            handle_scope!(cx, {
+                key.replace(PropertyKey::from_u64(cx, i)?);
+                must!(set(cx, object, key, value, true));
+                Ok(()) as EvalResult<()>
+            })?;
         }
 
         Ok(object.as_value())
@@ -367,17 +376,18 @@ impl TypedArrayPrototype {
 
         // First collect all values that pass the predicate
         for i in 0..length {
-            index_key.replace(PropertyKey::from_u64(cx, i)?);
-            let value = get(cx, object, index_key)?;
+            let kept_value = handle_scope!(cx, {
+                index_key.replace(PropertyKey::from_u64(cx, i)?);
+                let value = get(cx, object, index_key)?;
 
-            index_value.replace(Value::number(i));
-            let arguments = [value, index_value, object.into()];
+                index_value.replace(Value::number(i));
+                let arguments = [value, index_value, object.into()];
 
-            let is_selected = call_object(cx, callback_function, this_arg, &arguments)?;
+                let is_selected = call_object(cx, callback_function, this_arg, &arguments)?;
 
-            if to_boolean(*is_selected) {
-                kept_values.push(value)
-            }
+                Ok(to_boolean(*is_selected).then_some(value)) as EvalResult<Option<Handle<Value>>>
+            })?;
+            kept_values.extend(kept_value);
         }
 
         // Then create a new array that contains the kept values
@@ -390,8 +400,11 @@ impl TypedArrayPrototype {
         let mut index_key = PropertyKey::uninit().to_handle(cx);
 
         for (i, value) in kept_values.into_iter().enumerate() {
-            index_key.replace(PropertyKey::from_u64(cx, i as u64)?);
-            set(cx, array, index_key, value, true)?;
+            handle_scope!(cx, {
+                index_key.replace(PropertyKey::from_u64(cx, i as u64)?);
+                set(cx, array, index_key, value, true)?;
+                Ok(()) as EvalResult<()>
+            })?;
         }
 
         Ok(array.as_value())
@@ -524,13 +537,16 @@ impl TypedArrayPrototype {
         let mut index_value = Value::uninit().to_handle(cx);
 
         for i in 0..length {
-            index_key.replace(PropertyKey::from_u64(cx, i)?);
-            let value = must!(get(cx, object, index_key));
+            handle_scope!(cx, {
+                index_key.replace(PropertyKey::from_u64(cx, i)?);
+                let value = must!(get(cx, object, index_key));
 
-            index_value.replace(Value::number(i));
-            let arguments = [value, index_value, object.into()];
+                index_value.replace(Value::number(i));
+                let arguments = [value, index_value, object.into()];
 
-            call_object(cx, callback_function, this_arg, &arguments)?;
+                call_object(cx, callback_function, this_arg, &arguments)?;
+                Ok(()) as EvalResult<()>
+            })?;
         }
 
         Ok(cx.undefined())
@@ -558,11 +574,17 @@ impl TypedArrayPrototype {
         let mut key = PropertyKey::uninit().to_handle(cx);
 
         for i in start_index..length {
-            key.replace(PropertyKey::from_u64(cx, i)?);
-            let element = must!(get(cx, object, key));
+            let result = handle_scope!(cx, {
+                key.replace(PropertyKey::from_u64(cx, i)?);
+                let element = must!(get(cx, object, key));
 
-            if same_value_zero(search_element, element)? {
-                return Ok(cx.bool(true));
+                if same_value_zero(search_element, element)? {
+                    return Ok(Some(cx.bool(true)));
+                }
+                Ok(None) as EvalResult<Option<Handle<Value>>>
+            })?;
+            if let Some(result) = result {
+                return Ok(result);
             }
         }
 
@@ -591,12 +613,18 @@ impl TypedArrayPrototype {
         let mut key = PropertyKey::uninit().to_handle(cx);
 
         for i in start_index..length {
-            key.replace(PropertyKey::from_u64(cx, i)?);
-            if must!(has_property(cx, object, key)) {
-                let element = must!(get(cx, object, key));
-                if is_strictly_equal(cx, search_element, element)? {
-                    return Ok(cx.number(i));
+            let result = handle_scope!(cx, {
+                key.replace(PropertyKey::from_u64(cx, i)?);
+                if must!(has_property(cx, object, key)) {
+                    let element = must!(get(cx, object, key));
+                    if is_strictly_equal(cx, search_element, element)? {
+                        return Ok(Some(cx.number(i)));
+                    }
                 }
+                Ok(None) as EvalResult<Option<Handle<Value>>>
+            })?;
+            if let Some(result) = result {
+                return Ok(result);
             }
         }
 
@@ -619,23 +647,28 @@ impl TypedArrayPrototype {
             to_string(cx, separator)?
         };
 
-        let mut joined = cx.names.empty_string().as_string();
+        let joined = cx.names.empty_string().as_string();
 
         // Shared between iterations
         let mut key = PropertyKey::uninit().to_handle(cx);
 
+        // Shared between iterations
+        let mut joined = (*joined).to_handle();
         for i in 0..length {
-            if i > 0 {
-                joined = StringValue::concat(cx, joined, separator)?;
-            }
+            handle_scope!(cx, {
+                if i > 0 {
+                    joined.replace(*(StringValue::concat(cx, joined, separator)?));
+                }
 
-            key.replace(PropertyKey::from_u64(cx, i as u64)?);
-            let element = must!(get(cx, object, key));
+                key.replace(PropertyKey::from_u64(cx, i as u64)?);
+                let element = must!(get(cx, object, key));
 
-            if !element.is_undefined() {
-                let next = to_string(cx, element)?;
-                joined = StringValue::concat(cx, joined, next)?;
-            }
+                if !element.is_undefined() {
+                    let next = to_string(cx, element)?;
+                    joined.replace(*(StringValue::concat(cx, joined, next)?));
+                }
+                Ok(()) as EvalResult<()>
+            })?;
         }
 
         Ok(joined.into())
@@ -691,12 +724,18 @@ impl TypedArrayPrototype {
         let mut key = PropertyKey::uninit().to_handle(cx);
 
         for i in (0..=start_index).rev() {
-            key.replace(PropertyKey::from_u64(cx, i)?);
-            if must!(has_property(cx, object, key)) {
-                let element = must!(get(cx, object, key));
-                if is_strictly_equal(cx, search_element, element)? {
-                    return Ok(cx.number(i));
+            let result = handle_scope!(cx, {
+                key.replace(PropertyKey::from_u64(cx, i)?);
+                if must!(has_property(cx, object, key)) {
+                    let element = must!(get(cx, object, key));
+                    if is_strictly_equal(cx, search_element, element)? {
+                        return Ok(Some(cx.number(i)));
+                    }
                 }
+                Ok(None) as EvalResult<Option<Handle<Value>>>
+            })?;
+            if let Some(result) = result {
+                return Ok(result);
             }
         }
 
@@ -743,14 +782,17 @@ impl TypedArrayPrototype {
         let mut index_value = Value::uninit().to_handle(cx);
 
         for i in 0..length {
-            index_key.replace(PropertyKey::from_u64(cx, i as u64)?);
-            let value = must!(get(cx, object, index_key));
+            handle_scope!(cx, {
+                index_key.replace(PropertyKey::from_u64(cx, i as u64)?);
+                let value = must!(get(cx, object, index_key));
 
-            index_value.replace(Value::number(i));
-            let arguments = [value, index_value, object.into()];
+                index_value.replace(Value::number(i));
+                let arguments = [value, index_value, object.into()];
 
-            let mapped_value = call_object(cx, callback_function, this_arg, &arguments)?;
-            set(cx, array, index_key, mapped_value, true)?;
+                let mapped_value = call_object(cx, callback_function, this_arg, &arguments)?;
+                set(cx, array, index_key, mapped_value, true)?;
+                Ok(()) as EvalResult<()>
+            })?;
         }
 
         Ok(array.as_value())
@@ -773,7 +815,7 @@ impl TypedArrayPrototype {
         let callback_function = callback_function.as_object();
         let mut initial_index = 0;
 
-        let mut accumulator = if arguments.len() >= 2 {
+        let accumulator = if arguments.len() >= 2 {
             arguments.get(cx, 1)
         } else if length == 0 {
             return type_error(cx, "TypedArray.prototype.reduce does not have an initial value");
@@ -787,14 +829,20 @@ impl TypedArrayPrototype {
         let mut index_key = PropertyKey::uninit().to_handle(cx);
         let mut index_value = Value::uninit().to_handle(cx);
 
+        // Shared between iterations
+        let mut accumulator = (*accumulator).to_handle(cx);
         for i in initial_index..length {
-            index_key.replace(PropertyKey::from_u64(cx, i)?);
-            let value = must!(get(cx, object, index_key));
+            handle_scope!(cx, {
+                index_key.replace(PropertyKey::from_u64(cx, i)?);
+                let value = must!(get(cx, object, index_key));
 
-            index_value.replace(Value::number(i));
-            let arguments = [accumulator, value, index_value, object.into()];
+                index_value.replace(Value::number(i));
+                let arguments = [accumulator, value, index_value, object.into()];
 
-            accumulator = call_object(cx, callback_function, cx.undefined(), &arguments)?;
+                accumulator
+                    .replace(*(call_object(cx, callback_function, cx.undefined(), &arguments)?));
+                Ok(()) as EvalResult<()>
+            })?;
         }
 
         Ok(accumulator)
@@ -817,7 +865,7 @@ impl TypedArrayPrototype {
         let callback_function = callback_function.as_object();
         let mut initial_index = length as i64 - 1;
 
-        let mut accumulator = if arguments.len() >= 2 {
+        let accumulator = if arguments.len() >= 2 {
             arguments.get(cx, 1)
         } else if length == 0 {
             return type_error(
@@ -834,14 +882,20 @@ impl TypedArrayPrototype {
         let mut index_key = PropertyKey::uninit().to_handle(cx);
         let mut index_value = Value::uninit().to_handle(cx);
 
+        // Shared between iterations
+        let mut accumulator = (*accumulator).to_handle(cx);
         for i in (0..=initial_index).rev() {
-            index_key.replace(PropertyKey::from_u64(cx, i as u64)?);
-            let value = must!(get(cx, object, index_key));
+            handle_scope!(cx, {
+                index_key.replace(PropertyKey::from_u64(cx, i as u64)?);
+                let value = must!(get(cx, object, index_key));
 
-            index_value.replace(Value::number(i));
-            let arguments = [accumulator, value, index_value, object.into()];
+                index_value.replace(Value::number(i));
+                let arguments = [accumulator, value, index_value, object.into()];
 
-            accumulator = call_object(cx, callback_function, cx.undefined(), &arguments)?;
+                accumulator
+                    .replace(*(call_object(cx, callback_function, cx.undefined(), &arguments)?));
+                Ok(()) as EvalResult<()>
+            })?;
         }
 
         Ok(accumulator)
@@ -866,17 +920,20 @@ impl TypedArrayPrototype {
         let mut upper_key = PropertyKey::uninit().to_handle(cx);
 
         while lower != middle {
-            lower_key.replace(PropertyKey::from_u64(cx, lower)?);
-            upper_key.replace(PropertyKey::from_u64(cx, upper)?);
+            handle_scope!(cx, {
+                lower_key.replace(PropertyKey::from_u64(cx, lower)?);
+                upper_key.replace(PropertyKey::from_u64(cx, upper)?);
 
-            let lower_value = must!(get(cx, object, lower_key));
-            let upper_value = must!(get(cx, object, upper_key));
+                let lower_value = must!(get(cx, object, lower_key));
+                let upper_value = must!(get(cx, object, upper_key));
 
-            must!(set(cx, object, lower_key, upper_value, true));
-            must!(set(cx, object, upper_key, lower_value, true));
+                must!(set(cx, object, lower_key, upper_value, true));
+                must!(set(cx, object, upper_key, lower_value, true));
 
-            lower += 1;
-            upper -= 1;
+                lower += 1;
+                upper -= 1;
+                Ok(()) as EvalResult<()>
+            })?;
         }
 
         Ok(object.as_value())
@@ -974,14 +1031,17 @@ impl TypedArrayPrototype {
             let mut to_byte_index = target_byte_index;
 
             while to_byte_index < limit_index {
-                // Convert between types. May allocate but does not invoke user code.
-                let element_value =
-                    source.read_element_value(cx, *source_buffer, from_byte_index)?;
+                handle_scope!(cx, {
+                    // Convert between types. May allocate but does not invoke user code.
+                    let element_value =
+                        source.read_element_value(cx, *source_buffer, from_byte_index)?;
 
-                target.write_element_value(cx, to_byte_index, element_value)?;
+                    target.write_element_value(cx, to_byte_index, element_value)?;
 
-                from_byte_index += source_element_size;
-                to_byte_index += target_element_size;
+                    from_byte_index += source_element_size;
+                    to_byte_index += target_element_size;
+                    Ok(()) as EvalResult<()>
+                })?;
             }
         } else {
             // Otherwise copy bytes directly instead of performing any conversions
@@ -1020,12 +1080,15 @@ impl TypedArrayPrototype {
         let mut key = PropertyKey::uninit().to_handle(cx);
 
         for i in 0..source_length {
-            key.replace(PropertyKey::from_u64(cx, i)?);
-            let value = get(cx, source, key)?;
+            handle_scope!(cx, {
+                key.replace(PropertyKey::from_u64(cx, i)?);
+                let value = get(cx, source, key)?;
 
-            let target_index = offset + i;
+                let target_index = offset + i;
 
-            target.write_element_value_unchecked(cx, target_index, value)?;
+                target.write_element_value_unchecked(cx, target_index, value)?;
+                Ok(()) as EvalResult<()>
+            })?;
         }
 
         Ok(())
@@ -1185,13 +1248,16 @@ impl TypedArrayPrototype {
 
             let mut current_index = start_index;
             for i in 0..count {
-                from_key.replace(PropertyKey::from_u64(cx, current_index)?);
-                to_key.replace(PropertyKey::from_u64(cx, i)?);
+                handle_scope!(cx, {
+                    from_key.replace(PropertyKey::from_u64(cx, current_index)?);
+                    to_key.replace(PropertyKey::from_u64(cx, i)?);
 
-                let value = get(cx, object, from_key)?;
-                set(cx, array, to_key, value, true)?;
+                    let value = get(cx, object, from_key)?;
+                    set(cx, array, to_key, value, true)?;
 
-                current_index += 1;
+                    current_index += 1;
+                    Ok(()) as EvalResult<()>
+                })?;
             }
         } else {
             // Otherwise copy bytes directly instead of performing any conversions
@@ -1245,15 +1311,21 @@ impl TypedArrayPrototype {
         let mut index_value = Value::uninit().to_handle(cx);
 
         for i in 0..length {
-            index_key.replace(PropertyKey::from_u64(cx, i as u64)?);
-            let value = must!(get(cx, object, index_key));
+            let result = handle_scope!(cx, {
+                index_key.replace(PropertyKey::from_u64(cx, i as u64)?);
+                let value = must!(get(cx, object, index_key));
 
-            index_value.replace(Value::number(i));
-            let arguments = [value, index_value, object.into()];
+                index_value.replace(Value::number(i));
+                let arguments = [value, index_value, object.into()];
 
-            let test_result = call_object(cx, callback_function, this_arg, &arguments)?;
-            if to_boolean(*test_result) {
-                return Ok(cx.bool(true));
+                let test_result = call_object(cx, callback_function, this_arg, &arguments)?;
+                if to_boolean(*test_result) {
+                    return Ok(Some(cx.bool(true)));
+                }
+                Ok(None) as EvalResult<Option<Handle<Value>>>
+            })?;
+            if let Some(result) = result {
+                return Ok(result);
             }
         }
 
@@ -1294,8 +1366,11 @@ impl TypedArrayPrototype {
 
         // Copy sorted values into array
         for (i, value) in sorted_values.iter().enumerate() {
-            index_key.replace(PropertyKey::from_u64(cx, i as u64)?);
-            set(cx, object, index_key, *value, true)?;
+            handle_scope!(cx, {
+                index_key.replace(PropertyKey::from_u64(cx, i as u64)?);
+                set(cx, object, index_key, *value, true)?;
+                Ok(()) as EvalResult<()>
+            })?;
         }
 
         Ok(object.as_value())
@@ -1409,23 +1484,28 @@ impl TypedArrayPrototype {
         let object = typed_array.into_object_value();
         let length = typed_array_length(&typed_array_record);
 
-        let mut result = cx.names.empty_string().as_string();
+        let result = cx.names.empty_string().as_string();
         let separator = cx.names.comma().as_string();
 
+        // Shared between iterations
+        let mut result = (*result).to_handle();
         for i in 0..length {
-            if i > 0 {
-                result = StringValue::concat(cx, result, separator)?;
-            }
+            handle_scope!(cx, {
+                if i > 0 {
+                    result.replace(*(StringValue::concat(cx, result, separator)?));
+                }
 
-            let key = PropertyKey::from_u64(cx, i as u64)?.to_handle(cx);
-            let next_element = must!(get(cx, object, key));
+                let key = PropertyKey::from_u64(cx, i as u64)?.to_handle(cx);
+                let next_element = must!(get(cx, object, key));
 
-            if !next_element.is_nullish() {
-                let string_result = invoke(cx, next_element, cx.names.to_locale_string(), &[])?;
-                let string_result = to_string(cx, string_result)?;
+                if !next_element.is_nullish() {
+                    let string_result = invoke(cx, next_element, cx.names.to_locale_string(), &[])?;
+                    let string_result = to_string(cx, string_result)?;
 
-                result = StringValue::concat(cx, result, string_result)?;
-            }
+                    result.replace(*(StringValue::concat(cx, result, string_result)?));
+                }
+                Ok(()) as EvalResult<()>
+            })?;
         }
 
         Ok(result.into())
@@ -1447,11 +1527,14 @@ impl TypedArrayPrototype {
         let mut to_key = PropertyKey::uninit().to_handle(cx);
 
         for i in 0..length {
-            from_key.replace(PropertyKey::from_u64(cx, length - i - 1)?);
-            to_key.replace(PropertyKey::from_u64(cx, i)?);
+            handle_scope!(cx, {
+                from_key.replace(PropertyKey::from_u64(cx, length - i - 1)?);
+                to_key.replace(PropertyKey::from_u64(cx, i)?);
 
-            let value = must!(get(cx, object, from_key));
-            must!(set(cx, array, to_key, value, true));
+                let value = must!(get(cx, object, from_key));
+                must!(set(cx, array, to_key, value, true));
+                Ok(()) as EvalResult<()>
+            })?;
         }
 
         Ok(array.as_value())
@@ -1507,8 +1590,11 @@ impl TypedArrayPrototype {
 
         // Copy sorted values into array
         for (i, value) in sorted_values.iter().enumerate() {
-            index_key.replace(PropertyKey::from_u64(cx, i as u64)?);
-            set(cx, sorted_array, index_key, *value, true)?;
+            handle_scope!(cx, {
+                index_key.replace(PropertyKey::from_u64(cx, i as u64)?);
+                set(cx, sorted_array, index_key, *value, true)?;
+                Ok(()) as EvalResult<()>
+            })?;
         }
 
         Ok(sorted_array.as_value())
@@ -1577,16 +1663,19 @@ impl TypedArrayPrototype {
         let mut key = PropertyKey::uninit().to_handle(cx);
 
         for i in 0..(length as u64) {
-            key.replace(PropertyKey::from_u64(cx, i)?);
+            handle_scope!(cx, {
+                key.replace(PropertyKey::from_u64(cx, i)?);
 
-            // Replace the i'th value with the new value
-            let value = if i == actual_index {
-                new_value
-            } else {
-                get(cx, object, key)?
-            };
+                // Replace the i'th value with the new value
+                let value = if i == actual_index {
+                    new_value
+                } else {
+                    get(cx, object, key)?
+                };
 
-            set(cx, array, key, value, true)?;
+                set(cx, array, key, value, true)?;
+                Ok(()) as EvalResult<()>
+            })?;
         }
 
         Ok(array.as_value())

@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 
 use crate::{
     common::{numeric::MAX_SAFE_INTEGER_U64, string::StringWidth},
-    intrinsic_methods, must, must_a,
+    handle_scope, intrinsic_methods, must, must_a,
     runtime::{
         Arguments, Context, EvalResult, Handle, HeapPtr, PropertyFlags, Value,
         abstract_operations::{
@@ -150,8 +150,11 @@ impl ArrayPrototype {
         let mut argument_handle = Value::uninit().to_handle(cx);
 
         for argument in arguments.iter() {
-            argument_handle.replace(*argument);
-            Self::apply_concat_to_element(cx, argument_handle, array, &mut n)?;
+            handle_scope!(cx, {
+                argument_handle.replace(*argument);
+                Self::apply_concat_to_element(cx, argument_handle, array, &mut n)?;
+                Ok(()) as EvalResult<()>
+            })?;
         }
 
         let new_length_value = cx.number(n);
@@ -194,19 +197,22 @@ impl ArrayPrototype {
             let mut element_index_key = PropertyKey::uninit().to_handle(cx);
 
             for i in 0..length {
-                element_index_key.replace(PropertyKey::from_u64(cx, i)?);
+                handle_scope!(cx, {
+                    element_index_key.replace(PropertyKey::from_u64(cx, i)?);
 
-                if has_property(cx, element, element_index_key)? {
-                    let sub_element = get(cx, element, element_index_key)?;
+                    if has_property(cx, element, element_index_key)? {
+                        let sub_element = get(cx, element, element_index_key)?;
 
-                    // Share property key, since element_index_key is no longer used
-                    let mut array_index_key = element_index_key;
-                    array_index_key.replace(PropertyKey::from_u64(cx, *n)?);
+                        // Share property key, since element_index_key is no longer used
+                        let mut array_index_key = element_index_key;
+                        array_index_key.replace(PropertyKey::from_u64(cx, *n)?);
 
-                    create_data_property_or_throw(cx, array, array_index_key, sub_element)?
-                }
+                        create_data_property_or_throw(cx, array, array_index_key, sub_element)?
+                    }
 
-                *n += 1;
+                    *n += 1;
+                    Ok(()) as EvalResult<()>
+                })?;
             }
         } else {
             if *n >= MAX_SAFE_INTEGER_U64 {
@@ -269,35 +275,41 @@ impl ArrayPrototype {
             let mut to_index = (to_index + count - 1) as i64;
 
             while count > 0 {
-                from_key.replace(PropertyKey::from_u64(cx, from_index as u64)?);
-                to_key.replace(PropertyKey::from_u64(cx, to_index as u64)?);
+                handle_scope!(cx, {
+                    from_key.replace(PropertyKey::from_u64(cx, from_index as u64)?);
+                    to_key.replace(PropertyKey::from_u64(cx, to_index as u64)?);
 
-                if has_property(cx, object, from_key)? {
-                    let from_value = get(cx, object, from_key)?;
-                    set(cx, object, to_key, from_value, true)?;
-                } else {
-                    delete_property_or_throw(cx, object, to_key)?;
-                }
+                    if has_property(cx, object, from_key)? {
+                        let from_value = get(cx, object, from_key)?;
+                        set(cx, object, to_key, from_value, true)?;
+                    } else {
+                        delete_property_or_throw(cx, object, to_key)?;
+                    }
 
-                from_index -= 1;
-                to_index -= 1;
-                count -= 1;
+                    from_index -= 1;
+                    to_index -= 1;
+                    count -= 1;
+                    Ok(()) as EvalResult<()>
+                })?;
             }
         } else {
             while count > 0 {
-                from_key.replace(PropertyKey::from_u64(cx, from_index)?);
-                to_key.replace(PropertyKey::from_u64(cx, to_index)?);
+                handle_scope!(cx, {
+                    from_key.replace(PropertyKey::from_u64(cx, from_index)?);
+                    to_key.replace(PropertyKey::from_u64(cx, to_index)?);
 
-                if has_property(cx, object, from_key)? {
-                    let from_value = get(cx, object, from_key)?;
-                    set(cx, object, to_key, from_value, true)?;
-                } else {
-                    delete_property_or_throw(cx, object, to_key)?;
-                }
+                    if has_property(cx, object, from_key)? {
+                        let from_value = get(cx, object, from_key)?;
+                        set(cx, object, to_key, from_value, true)?;
+                    } else {
+                        delete_property_or_throw(cx, object, to_key)?;
+                    }
 
-                from_index += 1;
-                to_index += 1;
-                count -= 1;
+                    from_index += 1;
+                    to_index += 1;
+                    count -= 1;
+                    Ok(()) as EvalResult<()>
+                })?;
             }
         }
 
@@ -330,17 +342,23 @@ impl ArrayPrototype {
         let mut index_value = Value::uninit().to_handle(cx);
 
         for i in 0..length {
-            index_key.replace(PropertyKey::from_u64(cx, i)?);
-            if has_property(cx, object, index_key)? {
-                let value = get(cx, object, index_key)?;
+            let result = handle_scope!(cx, {
+                index_key.replace(PropertyKey::from_u64(cx, i)?);
+                if has_property(cx, object, index_key)? {
+                    let value = get(cx, object, index_key)?;
 
-                index_value.replace(Value::number(i));
-                let arguments = [value, index_value, object.into()];
+                    index_value.replace(Value::number(i));
+                    let arguments = [value, index_value, object.into()];
 
-                let test_result = call_object(cx, callback_function, this_arg, &arguments)?;
-                if !to_boolean(*test_result) {
-                    return Ok(cx.bool(false));
+                    let test_result = call_object(cx, callback_function, this_arg, &arguments)?;
+                    if !to_boolean(*test_result) {
+                        return Ok(Some(cx.bool(false)));
+                    }
                 }
+                Ok(None) as EvalResult<Option<Handle<Value>>>
+            })?;
+            if let Some(result) = result {
+                return Ok(result);
             }
         }
 
@@ -377,8 +395,11 @@ impl ArrayPrototype {
         let mut key = PropertyKey::uninit().to_handle(cx);
 
         for i in start_index..end_index {
-            key.replace(PropertyKey::from_u64(cx, i)?);
-            set(cx, object, key, value, true)?;
+            handle_scope!(cx, {
+                key.replace(PropertyKey::from_u64(cx, i)?);
+                set(cx, object, key, value, true)?;
+                Ok(()) as EvalResult<()>
+            })?;
         }
 
         Ok(object.as_value())
@@ -407,25 +428,28 @@ impl ArrayPrototype {
         let mut index_value = Value::uninit().to_handle(cx);
 
         for i in 0..length {
-            index_key.replace(PropertyKey::from_u64(cx, i)?);
-            if has_property(cx, object, index_key)? {
-                let value = get(cx, object, index_key)?;
+            handle_scope!(cx, {
+                index_key.replace(PropertyKey::from_u64(cx, i)?);
+                if has_property(cx, object, index_key)? {
+                    let value = get(cx, object, index_key)?;
 
-                index_value.replace(Value::number(i));
-                let arguments = [value, index_value, object.into()];
+                    index_value.replace(Value::number(i));
+                    let arguments = [value, index_value, object.into()];
 
-                let is_selected = call_object(cx, callback_function, this_arg, &arguments)?;
+                    let is_selected = call_object(cx, callback_function, this_arg, &arguments)?;
 
-                if to_boolean(*is_selected) {
-                    // Reuse index_key handle as it is never referenced again
-                    let mut result_index_key = index_key;
+                    if to_boolean(*is_selected) {
+                        // Reuse index_key handle as it is never referenced again
+                        let mut result_index_key = index_key;
 
-                    result_index_key.replace(PropertyKey::from_u64(cx, result_index)?);
-                    create_data_property_or_throw(cx, array, result_index_key, value)?;
+                        result_index_key.replace(PropertyKey::from_u64(cx, result_index)?);
+                        create_data_property_or_throw(cx, array, result_index_key, value)?;
 
-                    result_index += 1;
+                        result_index += 1;
+                    }
                 }
-            }
+                Ok(()) as EvalResult<()>
+            })?;
         }
 
         Ok(array.as_value())
@@ -571,57 +595,60 @@ impl ArrayPrototype {
         let mut target_key = PropertyKey::uninit().to_handle(cx);
 
         for i in 0..source_length {
-            source_key.replace(PropertyKey::from_u64(cx, i)?);
-            if has_property(cx, source, source_key)? {
-                let mut element = get(cx, source, source_key)?;
+            handle_scope!(cx, {
+                source_key.replace(PropertyKey::from_u64(cx, i)?);
+                if has_property(cx, source, source_key)? {
+                    let mut element = get(cx, source, source_key)?;
 
-                if let Some(mapper_function) = mapper_function {
-                    let index_value = cx.number(i);
-                    let arguments = [element, index_value, source.into()];
-                    element = call(cx, mapper_function, this_arg, &arguments)?;
-                }
-
-                let should_flatten = if depth > 0.0 {
-                    is_array(cx, element)?
-                } else {
-                    false
-                };
-
-                if should_flatten {
-                    let new_depth = if depth == f64::INFINITY {
-                        depth
-                    } else {
-                        depth - 1.0
-                    };
-
-                    let element_object = element.as_object();
-                    let element_length = length_of_array_like(cx, element_object)?;
-
-                    target_index = Self::flatten_into_array(
-                        cx,
-                        target,
-                        element_object,
-                        element_length,
-                        target_index,
-                        new_depth,
-                        None,
-                        this_arg,
-                        method_name,
-                    )?;
-                } else {
-                    if target_index >= MAX_SAFE_INTEGER_U64 {
-                        return type_error(
-                            cx,
-                            &format!("Array.prototype.{method_name} array is too large"),
-                        );
+                    if let Some(mapper_function) = mapper_function {
+                        let index_value = cx.number(i);
+                        let arguments = [element, index_value, source.into()];
+                        element = call(cx, mapper_function, this_arg, &arguments)?;
                     }
 
-                    target_key.replace(PropertyKey::from_u64(cx, target_index)?);
-                    create_data_property_or_throw(cx, target, target_key, element)?;
+                    let should_flatten = if depth > 0.0 {
+                        is_array(cx, element)?
+                    } else {
+                        false
+                    };
 
-                    target_index += 1;
+                    if should_flatten {
+                        let new_depth = if depth == f64::INFINITY {
+                            depth
+                        } else {
+                            depth - 1.0
+                        };
+
+                        let element_object = element.as_object();
+                        let element_length = length_of_array_like(cx, element_object)?;
+
+                        target_index = Self::flatten_into_array(
+                            cx,
+                            target,
+                            element_object,
+                            element_length,
+                            target_index,
+                            new_depth,
+                            None,
+                            this_arg,
+                            method_name,
+                        )?;
+                    } else {
+                        if target_index >= MAX_SAFE_INTEGER_U64 {
+                            return type_error(
+                                cx,
+                                &format!("Array.prototype.{method_name} array is too large"),
+                            );
+                        }
+
+                        target_key.replace(PropertyKey::from_u64(cx, target_index)?);
+                        create_data_property_or_throw(cx, target, target_key, element)?;
+
+                        target_index += 1;
+                    }
                 }
-            }
+                Ok(()) as EvalResult<()>
+            })?;
         }
 
         Ok(target_index)
@@ -676,15 +703,18 @@ impl ArrayPrototype {
         let mut index_value = Value::uninit().to_handle(cx);
 
         for i in 0..length {
-            index_key.replace(PropertyKey::from_u64(cx, i)?);
-            if has_property(cx, object, index_key)? {
-                let value = get(cx, object, index_key)?;
+            handle_scope!(cx, {
+                index_key.replace(PropertyKey::from_u64(cx, i)?);
+                if has_property(cx, object, index_key)? {
+                    let value = get(cx, object, index_key)?;
 
-                index_value.replace(Value::number(i));
-                let arguments = [value, index_value, object.into()];
+                    index_value.replace(Value::number(i));
+                    let arguments = [value, index_value, object.into()];
 
-                call_object(cx, callback_function, this_arg, &arguments)?;
-            }
+                    call_object(cx, callback_function, this_arg, &arguments)?;
+                }
+                Ok(()) as EvalResult<()>
+            })?;
         }
 
         Ok(cx.undefined())
@@ -717,11 +747,17 @@ impl ArrayPrototype {
         let mut key = PropertyKey::uninit().to_handle(cx);
 
         for i in start_index..length {
-            key.replace(PropertyKey::from_u64(cx, i)?);
-            let element = get(cx, object, key)?;
+            let result = handle_scope!(cx, {
+                key.replace(PropertyKey::from_u64(cx, i)?);
+                let element = get(cx, object, key)?;
 
-            if same_value_zero(search_element, element)? {
-                return Ok(cx.bool(true));
+                if same_value_zero(search_element, element)? {
+                    return Ok(Some(cx.bool(true)));
+                }
+                Ok(None) as EvalResult<Option<Handle<Value>>>
+            })?;
+            if let Some(result) = result {
+                return Ok(result);
             }
         }
 
@@ -758,12 +794,18 @@ impl ArrayPrototype {
         let mut key = PropertyKey::uninit().to_handle(cx);
 
         for i in start_index..length {
-            key.replace(PropertyKey::from_u64(cx, i)?);
-            if has_property(cx, object, key)? {
-                let element = get(cx, object, key)?;
-                if is_strictly_equal(cx, search_element, element)? {
-                    return Ok(cx.number(i));
+            let result = handle_scope!(cx, {
+                key.replace(PropertyKey::from_u64(cx, i)?);
+                if has_property(cx, object, key)? {
+                    let element = get(cx, object, key)?;
+                    if is_strictly_equal(cx, search_element, element)? {
+                        return Ok(Some(cx.number(i)));
+                    }
                 }
+                Ok(None) as EvalResult<Option<Handle<Value>>>
+            })?;
+            if let Some(result) = result {
+                return Ok(result);
             }
         }
 
@@ -848,11 +890,18 @@ impl ArrayPrototype {
                 push_segment(&mut segments, &mut total, separator)?;
             }
 
-            key.replace(PropertyKey::from_u64(cx, i)?);
-            let element = get(cx, object, key)?;
+            let next = handle_scope!(cx, {
+                key.replace(PropertyKey::from_u64(cx, i)?);
+                let element = get(cx, object, key)?;
 
-            if !element.is_nullish() {
-                let next = to_string(cx, element)?;
+                if element.is_nullish() {
+                    Ok(None) as EvalResult<_>
+                } else {
+                    Ok(Some(to_string(cx, element)?))
+                }
+            })?;
+
+            if let Some(next) = next {
                 push_segment(&mut segments, &mut total, next)?;
             }
         }
@@ -916,12 +965,18 @@ impl ArrayPrototype {
         let mut key = PropertyKey::uninit().to_handle(cx);
 
         for i in (0..=start_index).rev() {
-            key.replace(PropertyKey::from_u64(cx, i)?);
-            if has_property(cx, object, key)? {
-                let element = get(cx, object, key)?;
-                if is_strictly_equal(cx, search_element, element)? {
-                    return Ok(cx.number(i));
+            let result = handle_scope!(cx, {
+                key.replace(PropertyKey::from_u64(cx, i)?);
+                if has_property(cx, object, key)? {
+                    let element = get(cx, object, key)?;
+                    if is_strictly_equal(cx, search_element, element)? {
+                        return Ok(Some(cx.number(i)));
+                    }
                 }
+                Ok(None) as EvalResult<Option<Handle<Value>>>
+            })?;
+            if let Some(result) = result {
+                return Ok(result);
             }
         }
 
@@ -949,16 +1004,19 @@ impl ArrayPrototype {
         let mut index_value = Value::uninit().to_handle(cx);
 
         for i in 0..length {
-            index_key.replace(PropertyKey::from_u64(cx, i)?);
-            if has_property(cx, object, index_key)? {
-                let value = get(cx, object, index_key)?;
+            handle_scope!(cx, {
+                index_key.replace(PropertyKey::from_u64(cx, i)?);
+                if has_property(cx, object, index_key)? {
+                    let value = get(cx, object, index_key)?;
 
-                index_value.replace(Value::number(i));
-                let arguments = [value, index_value, object.into()];
+                    index_value.replace(Value::number(i));
+                    let arguments = [value, index_value, object.into()];
 
-                let mapped_value = call_object(cx, callback_function, this_arg, &arguments)?;
-                create_data_property_or_throw(cx, array, index_key, mapped_value)?;
-            }
+                    let mapped_value = call_object(cx, callback_function, this_arg, &arguments)?;
+                    create_data_property_or_throw(cx, array, index_key, mapped_value)?;
+                }
+                Ok(()) as EvalResult<()>
+            })?;
         }
 
         Ok(array.as_value())
@@ -1090,10 +1148,13 @@ impl ArrayPrototype {
         let mut argument_handle = Value::uninit().to_handle(cx);
 
         for (i, argument) in arguments.iter().enumerate() {
-            key.replace(PropertyKey::from_u64(cx, length + i as u64)?);
-            argument_handle.replace(*argument);
+            handle_scope!(cx, {
+                key.replace(PropertyKey::from_u64(cx, length + i as u64)?);
+                argument_handle.replace(*argument);
 
-            set(cx, object, key, argument_handle, true)?;
+                set(cx, object, key, argument_handle, true)?;
+                Ok(()) as EvalResult<()>
+            })?;
         }
 
         let new_length_value = cx.number(new_length);
@@ -1116,7 +1177,7 @@ impl ArrayPrototype {
         let callback_function = callback_function.as_object();
         let mut initial_index = 0;
 
-        let mut accumulator = if arguments.len() >= 2 {
+        let accumulator = if arguments.len() >= 2 {
             arguments.get(cx, 1)
         } else if length == 0 {
             return type_error(cx, "Array.prototype.reduce does not have an initial value");
@@ -1146,16 +1207,23 @@ impl ArrayPrototype {
         let mut index_key = PropertyKey::uninit().to_handle(cx);
         let mut index_value = Value::uninit().to_handle(cx);
 
+        // Shared between iterations
+        let mut accumulator = (*accumulator).to_handle(cx);
         for i in initial_index..length {
-            index_key.replace(PropertyKey::from_u64(cx, i)?);
-            if has_property(cx, object, index_key)? {
-                let value = get(cx, object, index_key)?;
+            handle_scope!(cx, {
+                index_key.replace(PropertyKey::from_u64(cx, i)?);
+                if has_property(cx, object, index_key)? {
+                    let value = get(cx, object, index_key)?;
 
-                index_value.replace(Value::number(i));
-                let arguments = [accumulator, value, index_value, object.into()];
+                    index_value.replace(Value::number(i));
+                    let arguments = [accumulator, value, index_value, object.into()];
 
-                accumulator = call_object(cx, callback_function, cx.undefined(), &arguments)?;
-            }
+                    accumulator.replace(
+                        *(call_object(cx, callback_function, cx.undefined(), &arguments)?),
+                    );
+                }
+                Ok(()) as EvalResult<()>
+            })?;
         }
 
         Ok(accumulator)
@@ -1175,7 +1243,7 @@ impl ArrayPrototype {
         let callback_function = callback_function.as_object();
         let mut initial_index = length as i64 - 1;
 
-        let mut accumulator = if arguments.len() >= 2 {
+        let accumulator = if arguments.len() >= 2 {
             arguments.get(cx, 1)
         } else if length == 0 {
             return type_error(cx, "Array.prototype.reduceRight does not have an initial value");
@@ -1204,16 +1272,23 @@ impl ArrayPrototype {
         let mut index_key = PropertyKey::uninit().to_handle(cx);
         let mut index_value = Value::uninit().to_handle(cx);
 
+        // Shared between iterations
+        let mut accumulator = (*accumulator).to_handle(cx);
         for i in (0..=initial_index).rev() {
-            index_key.replace(PropertyKey::from_u64(cx, i as u64)?);
-            if has_property(cx, object, index_key)? {
-                let value = get(cx, object, index_key)?;
+            handle_scope!(cx, {
+                index_key.replace(PropertyKey::from_u64(cx, i as u64)?);
+                if has_property(cx, object, index_key)? {
+                    let value = get(cx, object, index_key)?;
 
-                index_value.replace(Value::number(i));
-                let arguments = [accumulator, value, index_value, object.into()];
+                    index_value.replace(Value::number(i));
+                    let arguments = [accumulator, value, index_value, object.into()];
 
-                accumulator = call_object(cx, callback_function, cx.undefined(), &arguments)?;
-            }
+                    accumulator.replace(
+                        *(call_object(cx, callback_function, cx.undefined(), &arguments)?),
+                    );
+                }
+                Ok(()) as EvalResult<()>
+            })?;
         }
 
         Ok(accumulator)
@@ -1240,39 +1315,42 @@ impl ArrayPrototype {
         let mut upper_key = PropertyKey::uninit().to_handle(cx);
 
         while lower != middle {
-            lower_key.replace(PropertyKey::from_u64(cx, lower)?);
-            upper_key.replace(PropertyKey::from_u64(cx, upper)?);
+            handle_scope!(cx, {
+                lower_key.replace(PropertyKey::from_u64(cx, lower)?);
+                upper_key.replace(PropertyKey::from_u64(cx, upper)?);
 
-            let lower_value = if has_property(cx, object, lower_key)? {
-                Some(get(cx, object, lower_key)?)
-            } else {
-                None
-            };
+                let lower_value = if has_property(cx, object, lower_key)? {
+                    Some(get(cx, object, lower_key)?)
+                } else {
+                    None
+                };
 
-            let upper_value = if has_property(cx, object, upper_key)? {
-                Some(get(cx, object, upper_key)?)
-            } else {
-                None
-            };
+                let upper_value = if has_property(cx, object, upper_key)? {
+                    Some(get(cx, object, upper_key)?)
+                } else {
+                    None
+                };
 
-            match (lower_value, upper_value) {
-                (Some(lower_value), Some(upper_value)) => {
-                    set(cx, object, lower_key, upper_value, true)?;
-                    set(cx, object, upper_key, lower_value, true)?;
+                match (lower_value, upper_value) {
+                    (Some(lower_value), Some(upper_value)) => {
+                        set(cx, object, lower_key, upper_value, true)?;
+                        set(cx, object, upper_key, lower_value, true)?;
+                    }
+                    (Some(lower_value), None) => {
+                        delete_property_or_throw(cx, object, lower_key)?;
+                        set(cx, object, upper_key, lower_value, true)?;
+                    }
+                    (None, Some(upper_value)) => {
+                        set(cx, object, lower_key, upper_value, true)?;
+                        delete_property_or_throw(cx, object, upper_key)?;
+                    }
+                    (None, None) => {}
                 }
-                (Some(lower_value), None) => {
-                    delete_property_or_throw(cx, object, lower_key)?;
-                    set(cx, object, upper_key, lower_value, true)?;
-                }
-                (None, Some(upper_value)) => {
-                    set(cx, object, lower_key, upper_value, true)?;
-                    delete_property_or_throw(cx, object, upper_key)?;
-                }
-                (None, None) => {}
-            }
 
-            lower += 1;
-            upper -= 1;
+                lower += 1;
+                upper -= 1;
+                Ok(()) as EvalResult<()>
+            })?;
         }
 
         Ok(object.as_value())
@@ -1323,15 +1401,18 @@ impl ArrayPrototype {
         let mut to_key = PropertyKey::uninit().to_handle(cx);
 
         for i in 1..length {
-            from_key.replace(PropertyKey::from_u64(cx, i)?);
-            to_key.replace(PropertyKey::from_u64(cx, i - 1)?);
+            handle_scope!(cx, {
+                from_key.replace(PropertyKey::from_u64(cx, i)?);
+                to_key.replace(PropertyKey::from_u64(cx, i - 1)?);
 
-            if has_property(cx, object, from_key)? {
-                let from_value = get(cx, object, from_key)?;
-                set(cx, object, to_key, from_value, true)?;
-            } else {
-                delete_property_or_throw(cx, object, to_key)?;
-            }
+                if has_property(cx, object, from_key)? {
+                    let from_value = get(cx, object, from_key)?;
+                    set(cx, object, to_key, from_value, true)?;
+                } else {
+                    delete_property_or_throw(cx, object, to_key)?;
+                }
+                Ok(()) as EvalResult<()>
+            })?;
         }
 
         let last_key = PropertyKey::from_u64_handle(cx, length - 1)?;
@@ -1433,18 +1514,21 @@ impl ArrayPrototype {
         let mut from_key = PropertyKey::uninit().to_handle(cx);
 
         for i in start_index..end_index {
-            from_key.replace(PropertyKey::from_u64(cx, i)?);
-            if has_property(cx, object, from_key)? {
-                let value = get(cx, object, from_key)?;
+            handle_scope!(cx, {
+                from_key.replace(PropertyKey::from_u64(cx, i)?);
+                if has_property(cx, object, from_key)? {
+                    let value = get(cx, object, from_key)?;
 
-                // Reuse from_key handle since it is no longer referenced
-                let mut to_key = from_key;
-                to_key.replace(PropertyKey::from_u64(cx, to_index)?);
+                    // Reuse from_key handle since it is no longer referenced
+                    let mut to_key = from_key;
+                    to_key.replace(PropertyKey::from_u64(cx, to_index)?);
 
-                create_data_property_or_throw(cx, result_array, to_key, value)?;
-            }
+                    create_data_property_or_throw(cx, result_array, to_key, value)?;
+                }
 
-            to_index += 1;
+                to_index += 1;
+                Ok(()) as EvalResult<()>
+            })?;
         }
 
         let to_index_value = cx.number(to_index);
@@ -1472,17 +1556,23 @@ impl ArrayPrototype {
         let mut index_value = Value::uninit().to_handle(cx);
 
         for i in 0..length {
-            index_key.replace(PropertyKey::from_u64(cx, i)?);
-            if has_property(cx, object, index_key)? {
-                let value = get(cx, object, index_key)?;
+            let result = handle_scope!(cx, {
+                index_key.replace(PropertyKey::from_u64(cx, i)?);
+                if has_property(cx, object, index_key)? {
+                    let value = get(cx, object, index_key)?;
 
-                index_value.replace(Value::number(i));
-                let arguments = [value, index_value, object.into()];
+                    index_value.replace(Value::number(i));
+                    let arguments = [value, index_value, object.into()];
 
-                let test_result = call_object(cx, callback_function, this_arg, &arguments)?;
-                if to_boolean(*test_result) {
-                    return Ok(cx.bool(true));
+                    let test_result = call_object(cx, callback_function, this_arg, &arguments)?;
+                    if to_boolean(*test_result) {
+                        return Ok(Some(cx.bool(true)));
+                    }
                 }
+                Ok(None) as EvalResult<Option<Handle<Value>>>
+            })?;
+            if let Some(result) = result {
+                return Ok(result);
             }
         }
 
@@ -1534,14 +1624,20 @@ impl ArrayPrototype {
 
         // Copy sorted values into start of array
         for (i, value) in sorted_values.iter().enumerate() {
-            index_key.replace(PropertyKey::from_u64(cx, i as u64)?);
-            set(cx, object, index_key, *value, true)?;
+            handle_scope!(cx, {
+                index_key.replace(PropertyKey::from_u64(cx, i as u64)?);
+                set(cx, object, index_key, *value, true)?;
+                Ok(()) as EvalResult<()>
+            })?;
         }
 
         // If there were holes then delete that number of holes from the end of the array
         for i in (sorted_values.len() as u64)..length {
-            index_key.replace(PropertyKey::from_u64(cx, i)?);
-            delete_property_or_throw(cx, object, index_key)?;
+            handle_scope!(cx, {
+                index_key.replace(PropertyKey::from_u64(cx, i)?);
+                delete_property_or_throw(cx, object, index_key)?;
+                Ok(()) as EvalResult<()>
+            })?;
         }
 
         Ok(object.as_value())
@@ -1707,12 +1803,15 @@ impl ArrayPrototype {
 
         // Move deleted elements to the result array, excluding holes
         for i in 0..delete_count {
-            from_key.replace(PropertyKey::from_u64(cx, start_index + i)?);
-            if has_property(cx, object, from_key)? {
-                let from_value = get(cx, object, from_key)?;
-                to_key.replace(PropertyKey::from_u64(cx, i)?);
-                create_data_property_or_throw(cx, result_array, to_key, from_value)?;
-            }
+            handle_scope!(cx, {
+                from_key.replace(PropertyKey::from_u64(cx, start_index + i)?);
+                if has_property(cx, object, from_key)? {
+                    let from_value = get(cx, object, from_key)?;
+                    to_key.replace(PropertyKey::from_u64(cx, i)?);
+                    create_data_property_or_throw(cx, result_array, to_key, from_value)?;
+                }
+                Ok(()) as EvalResult<()>
+            })?;
         }
 
         let delete_count_value = cx.number(delete_count);
@@ -1721,41 +1820,53 @@ impl ArrayPrototype {
         // Move existing items in array to make space for inserted items
         if insert_count < delete_count {
             for i in start_index..(old_length - delete_count) {
-                from_key.replace(PropertyKey::from_u64(cx, i + delete_count)?);
-                to_key.replace(PropertyKey::from_u64(cx, i + insert_count)?);
+                handle_scope!(cx, {
+                    from_key.replace(PropertyKey::from_u64(cx, i + delete_count)?);
+                    to_key.replace(PropertyKey::from_u64(cx, i + insert_count)?);
 
-                if has_property(cx, object, from_key)? {
-                    let from_value = get(cx, object, from_key)?;
-                    set(cx, object, to_key, from_value, true)?;
-                } else {
-                    delete_property_or_throw(cx, object, to_key)?;
-                }
+                    if has_property(cx, object, from_key)? {
+                        let from_value = get(cx, object, from_key)?;
+                        set(cx, object, to_key, from_value, true)?;
+                    } else {
+                        delete_property_or_throw(cx, object, to_key)?;
+                    }
+                    Ok(()) as EvalResult<()>
+                })?;
             }
 
             for i in (new_length..old_length).rev() {
-                from_key.replace(PropertyKey::from_u64(cx, i)?);
-                delete_property_or_throw(cx, object, from_key)?;
+                handle_scope!(cx, {
+                    from_key.replace(PropertyKey::from_u64(cx, i)?);
+                    delete_property_or_throw(cx, object, from_key)?;
+                    Ok(()) as EvalResult<()>
+                })?;
             }
         } else if insert_count > delete_count {
             for i in (start_index..(old_length - delete_count)).rev() {
-                from_key.replace(PropertyKey::from_u64(cx, i + delete_count)?);
-                to_key.replace(PropertyKey::from_u64(cx, i + insert_count)?);
+                handle_scope!(cx, {
+                    from_key.replace(PropertyKey::from_u64(cx, i + delete_count)?);
+                    to_key.replace(PropertyKey::from_u64(cx, i + insert_count)?);
 
-                if has_property(cx, object, from_key)? {
-                    let from_value = get(cx, object, from_key)?;
-                    set(cx, object, to_key, from_value, true)?;
-                } else {
-                    delete_property_or_throw(cx, object, to_key)?;
-                }
+                    if has_property(cx, object, from_key)? {
+                        let from_value = get(cx, object, from_key)?;
+                        set(cx, object, to_key, from_value, true)?;
+                    } else {
+                        delete_property_or_throw(cx, object, to_key)?;
+                    }
+                    Ok(()) as EvalResult<()>
+                })?;
             }
         }
 
         // Insert new items into array
         for (i, argument) in arguments.iter().skip(2).enumerate() {
-            to_key.replace(PropertyKey::from_u64(cx, start_index + i as u64)?);
-            argument_handle.replace(*argument);
+            handle_scope!(cx, {
+                to_key.replace(PropertyKey::from_u64(cx, start_index + i as u64)?);
+                argument_handle.replace(*argument);
 
-            set(cx, object, to_key, argument_handle, true)?;
+                set(cx, object, to_key, argument_handle, true)?;
+                Ok(()) as EvalResult<()>
+            })?;
         }
 
         let new_length_value = cx.number(new_length);
@@ -1770,26 +1881,31 @@ impl ArrayPrototype {
         let object = to_object(cx, this_value)?;
         let length = length_of_array_like(cx, object)?;
 
-        let mut result = cx.names.empty_string().as_string();
+        let result = cx.names.empty_string().as_string();
         let separator = cx.names.comma().as_string();
 
         // Shared between iterations
         let mut key = PropertyKey::uninit().to_handle(cx);
 
+        // Shared between iterations
+        let mut result = (*result).to_handle();
         for i in 0..length {
-            if i > 0 {
-                result = StringValue::concat(cx, result, separator)?;
-            }
+            handle_scope!(cx, {
+                if i > 0 {
+                    result.replace(*(StringValue::concat(cx, result, separator)?));
+                }
 
-            key.replace(PropertyKey::from_u64(cx, i)?);
-            let next_element = get(cx, object, key)?;
+                key.replace(PropertyKey::from_u64(cx, i)?);
+                let next_element = get(cx, object, key)?;
 
-            if !next_element.is_nullish() {
-                let string_result = invoke(cx, next_element, cx.names.to_locale_string(), &[])?;
-                let string_result = to_string(cx, string_result)?;
+                if !next_element.is_nullish() {
+                    let string_result = invoke(cx, next_element, cx.names.to_locale_string(), &[])?;
+                    let string_result = to_string(cx, string_result)?;
 
-                result = StringValue::concat(cx, result, string_result)?;
-            }
+                    result.replace(*(StringValue::concat(cx, result, string_result)?));
+                }
+                Ok(()) as EvalResult<()>
+            })?;
         }
 
         Ok(result.as_value())
@@ -1829,10 +1945,13 @@ impl ArrayPrototype {
         let mut from_key = PropertyKey::uninit().to_handle(cx);
 
         for i in 0..length {
-            from_key.replace(PropertyKey::from_u64(cx, length - i - 1)?);
+            handle_scope!(cx, {
+                from_key.replace(PropertyKey::from_u64(cx, length - i - 1)?);
 
-            let value = get(cx, object, from_key)?;
-            create_dense_data_property(cx, array.into(), i, value)?;
+                let value = get(cx, object, from_key)?;
+                create_dense_data_property(cx, array.into(), i, value)?;
+                Ok(()) as EvalResult<()>
+            })?;
         }
 
         Ok(array.as_value())
@@ -1889,7 +2008,10 @@ impl ArrayPrototype {
 
         // Copy sorted values into array
         for (i, value) in sorted_values.iter().enumerate() {
-            create_dense_data_property(cx, sorted_array.into(), i as u64, *value)?;
+            handle_scope!(cx, {
+                create_dense_data_property(cx, sorted_array.into(), i as u64, *value)?;
+                Ok(()) as EvalResult<()>
+            })?;
         }
 
         Ok(sorted_array.as_value())
@@ -1910,25 +2032,34 @@ impl ArrayPrototype {
 
         // Elements before the start index are unchanged and can be copied
         for i in 0..start_index {
-            from_key.replace(PropertyKey::from_u64(cx, i)?);
-            let value = get(cx, object, from_key)?;
-            create_dense_data_property(cx, array.into(), i, value)?;
+            handle_scope!(cx, {
+                from_key.replace(PropertyKey::from_u64(cx, i)?);
+                let value = get(cx, object, from_key)?;
+                create_dense_data_property(cx, array.into(), i, value)?;
+                Ok(()) as EvalResult<()>
+            })?;
         }
 
         // Insert every element of provided items
         for (i, argument) in arguments.iter().skip(2).enumerate() {
-            argument_handle.replace(*argument);
+            handle_scope!(cx, {
+                argument_handle.replace(*argument);
 
-            let index = start_index + i as u64;
-            create_dense_data_property(cx, array.into(), index, argument_handle)?;
+                let index = start_index + i as u64;
+                create_dense_data_property(cx, array.into(), index, argument_handle)?;
+                Ok(()) as EvalResult<()>
+            })?;
         }
 
         // All remaining elements after the skip/delete count are copied
         for i in (start_index + insert_count)..new_length {
-            from_key.replace(PropertyKey::from_u64(cx, i - insert_count + delete_count)?);
+            handle_scope!(cx, {
+                from_key.replace(PropertyKey::from_u64(cx, i - insert_count + delete_count)?);
 
-            let value = get(cx, object, from_key)?;
-            create_dense_data_property(cx, array.into(), i, value)?;
+                let value = get(cx, object, from_key)?;
+                create_dense_data_property(cx, array.into(), i, value)?;
+                Ok(()) as EvalResult<()>
+            })?;
         }
 
         Ok(array.as_value())
@@ -1967,22 +2098,28 @@ impl ArrayPrototype {
             let mut argument_handle = Value::empty().to_handle(cx);
 
             for i in (0..length).rev() {
-                from_key.replace(PropertyKey::from_u64(cx, i)?);
-                to_key.replace(PropertyKey::from_u64(cx, i + num_arguments)?);
+                handle_scope!(cx, {
+                    from_key.replace(PropertyKey::from_u64(cx, i)?);
+                    to_key.replace(PropertyKey::from_u64(cx, i + num_arguments)?);
 
-                if has_property(cx, object, from_key)? {
-                    let from_value = get(cx, object, from_key)?;
-                    set(cx, object, to_key, from_value, true)?;
-                } else {
-                    delete_property_or_throw(cx, object, to_key)?;
-                }
+                    if has_property(cx, object, from_key)? {
+                        let from_value = get(cx, object, from_key)?;
+                        set(cx, object, to_key, from_value, true)?;
+                    } else {
+                        delete_property_or_throw(cx, object, to_key)?;
+                    }
+                    Ok(()) as EvalResult<()>
+                })?;
             }
 
             for (i, argument) in arguments.iter().enumerate() {
-                to_key.replace(PropertyKey::from_u64(cx, i as u64)?);
-                argument_handle.replace(*argument);
+                handle_scope!(cx, {
+                    to_key.replace(PropertyKey::from_u64(cx, i as u64)?);
+                    argument_handle.replace(*argument);
 
-                set(cx, object, to_key, argument_handle, true)?;
+                    set(cx, object, to_key, argument_handle, true)?;
+                    Ok(()) as EvalResult<()>
+                })?;
             }
         }
 
@@ -2031,16 +2168,19 @@ impl ArrayPrototype {
         let mut key = PropertyKey::uninit().to_handle(cx);
 
         for i in 0..length {
-            key.replace(PropertyKey::from_u64(cx, i)?);
+            handle_scope!(cx, {
+                key.replace(PropertyKey::from_u64(cx, i)?);
 
-            // Replace the i'th value with the new value
-            let value = if i == actual_index {
-                new_value
-            } else {
-                get(cx, object, key)?
-            };
+                // Replace the i'th value with the new value
+                let value = if i == actual_index {
+                    new_value
+                } else {
+                    get(cx, object, key)?
+                };
 
-            create_dense_data_property(cx, array.into(), i, value)?;
+                create_dense_data_property(cx, array.into(), i, value)?;
+                Ok(()) as EvalResult<()>
+            })?;
         }
 
         Ok(array.as_value())
@@ -2087,15 +2227,21 @@ pub fn find_via_predicate(
     let mut index_value = Value::uninit().to_handle(cx);
 
     for i in indices_iter {
-        index_key.replace(PropertyKey::from_u64(cx, i)?);
-        let value = get(cx, object, index_key)?;
+        let result = handle_scope!(cx, {
+            index_key.replace(PropertyKey::from_u64(cx, i)?);
+            let value = get(cx, object, index_key)?;
 
-        index_value.replace(Value::number(i));
-        let arguments = [value, index_value, object.into()];
+            index_value.replace(Value::number(i));
+            let arguments = [value, index_value, object.into()];
 
-        let test_result = call_object(cx, predicate, this_arg, &arguments)?;
-        if to_boolean(*test_result) {
-            return Ok(Some((value, index_value)));
+            let test_result = call_object(cx, predicate, this_arg, &arguments)?;
+            if to_boolean(*test_result) {
+                return Ok(Some(Some((value, index_value))));
+            }
+            Ok(None) as EvalResult<Option<Option<(Handle<Value>, Handle<Value>)>>>
+        })?;
+        if let Some(result) = result {
+            return Ok(result);
         }
     }
 
@@ -2240,11 +2386,15 @@ pub fn sort_indexed_properties<const IGNORE_HOLES: bool, const IS_TYPED_ARRAY: b
     let mut values = vec![];
 
     for i in 0..length {
-        index_key.replace(PropertyKey::from_u64(cx, i)?);
-        if !IGNORE_HOLES || has_property(cx, object, index_key)? {
-            let value = get(cx, object, index_key)?;
-            values.push(value);
-        }
+        let value = handle_scope!(cx, {
+            index_key.replace(PropertyKey::from_u64(cx, i)?);
+            if !IGNORE_HOLES || has_property(cx, object, index_key)? {
+                Ok(Some(get(cx, object, index_key)?))
+            } else {
+                Ok(None) as EvalResult<_>
+            }
+        })?;
+        values.extend(value);
     }
 
     merge_sort(cx, &values, &mut |cx, v1, v2| {
@@ -2332,7 +2482,7 @@ where
         let v1 = merged_first_half[i];
         let v2 = merged_second_half[j];
 
-        let ordering = f(cx, v1, v2)?;
+        let ordering = handle_scope!(cx, f(cx, v1, v2))?;
 
         if ordering.is_gt() {
             result.push(v2);

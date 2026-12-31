@@ -4,7 +4,7 @@ use crate::{
     common::unicode::{
         CodePoint, is_high_surrogate_code_unit, is_low_surrogate_code_unit, needs_surrogate_pair,
     },
-    intrinsic_getter_methods, intrinsic_methods, must,
+    handle_scope, intrinsic_getter_methods, intrinsic_methods, must,
     parser::regexp::RegExpFlags,
     runtime::{
         Context, Handle, PropertyKey, Value,
@@ -228,47 +228,55 @@ impl RegExpPrototype {
         let mut n = 0;
 
         loop {
-            let exec_result =
-                regexp_exec(cx, regexp_object, string_value, "RegExp.prototype[@@match]")?;
+            let result = handle_scope!(cx, {
+                let exec_result =
+                    regexp_exec(cx, regexp_object, string_value, "RegExp.prototype[@@match]")?;
 
-            let match_string = match exec_result {
-                // Found the last match - return collected matches if any exit
-                ExecResult::NoMatch => {
-                    if n == 0 {
-                        return Ok(cx.null());
-                    } else {
-                        return Ok(result_array.as_value());
+                let match_string = match exec_result {
+                    // Found the last match - return collected matches if any exit
+                    ExecResult::NoMatch => {
+                        if n == 0 {
+                            return Ok(Some(cx.null()));
+                        } else {
+                            return Ok(Some(result_array.as_value()));
+                        }
                     }
-                }
-                // Collect the matched string
-                ExecResult::Match(_, match_) => {
-                    let match_bounds = match_.full_capture();
-                    string_value.substring(cx, match_bounds.start, match_bounds.end)?
-                }
-                ExecResult::Object(exec_result) => {
-                    let zero_key = PropertyKey::array_index_handle(cx, 0)?;
-                    let match_string = get(cx, exec_result, zero_key)?;
-                    to_string(cx, match_string)?
-                }
-            };
+                    // Collect the matched string
+                    ExecResult::Match(_, match_) => {
+                        let match_bounds = match_.full_capture();
+                        string_value.substring(cx, match_bounds.start, match_bounds.end)?
+                    }
+                    ExecResult::Object(exec_result) => {
+                        let zero_key = PropertyKey::array_index_handle(cx, 0)?;
+                        let match_string = get(cx, exec_result, zero_key)?;
+                        to_string(cx, match_string)?
+                    }
+                };
 
-            let n_key = PropertyKey::array_index_handle(cx, n)?;
-            must!(create_data_property_or_throw(
-                cx,
-                result_array.into(),
-                n_key,
-                match_string.into()
-            ));
+                let n_key = PropertyKey::array_index_handle(cx, n)?;
+                must!(create_data_property_or_throw(
+                    cx,
+                    result_array.into(),
+                    n_key,
+                    match_string.into()
+                ));
 
-            if match_string.is_empty() {
-                let last_index = RegExpObject::maybe_fast_last_index_as_length(cx, regexp_object)?;
+                if match_string.is_empty() {
+                    let last_index =
+                        RegExpObject::maybe_fast_last_index_as_length(cx, regexp_object)?;
 
-                let next_index = advance_u64_string_index(string_value, last_index, is_unicode)?;
-                let next_index_value = cx.number(next_index);
-                RegExpObject::maybe_fast_set_last_index(cx, regexp_object, next_index_value)?;
+                    let next_index =
+                        advance_u64_string_index(string_value, last_index, is_unicode)?;
+                    let next_index_value = cx.number(next_index);
+                    RegExpObject::maybe_fast_set_last_index(cx, regexp_object, next_index_value)?;
+                }
+
+                n += 1;
+                Ok(None) as EvalResult<Option<Handle<Value>>>
+            })?;
+            if let Some(result) = result {
+                return Ok(result);
             }
-
-            n += 1;
         }
     }}
 
@@ -485,195 +493,204 @@ impl RegExpPrototype {
     }}
 
     runtime_fn! {
-    /// RegExp.prototype [ @@split ] (https://tc39.es/ecma262/#sec-regexp.prototype-%symbol.split%)
-    fn split(cx, this_value, arguments) {
-        let regexp_object = this_object(cx, this_value, "RegExp.prototype[@@split]")?;
+        /// RegExp.prototype [ @@split ] (https://tc39.es/ecma262/#sec-regexp.prototype-%symbol.split%)
+        fn split(cx, this_value, arguments) {
+            let regexp_object = this_object(cx, this_value, "RegExp.prototype[@@split]")?;
 
-        let string_arg = arguments.get(cx, 0);
-        let string_value = to_string(cx, string_arg)?;
+            let string_arg = arguments.get(cx, 0);
+            let string_value = to_string(cx, string_arg)?;
 
-        let constructor = species_constructor(cx, regexp_object, Intrinsic::RegExpConstructor)?;
+            let constructor = species_constructor(cx, regexp_object, Intrinsic::RegExpConstructor)?;
 
-        // Get flags, determining if a unicode flag is set
-        let flags = GenericFlags::new(cx, regexp_object)?;
-        let is_unicode = flags.has_any_unicode_flag()?;
+            // Get flags, determining if a unicode flag is set
+            let flags = GenericFlags::new(cx, regexp_object)?;
+            let is_unicode = flags.has_any_unicode_flag()?;
 
-        // Make sure the sticky flag is included in the flags string
-        let flags_with_sticky = flags.with_sticky_flag(cx)?;
-        let flags_string = flags_with_sticky.to_flags_string(cx)?;
+            // Make sure the sticky flag is included in the flags string
+            let flags_with_sticky = flags.with_sticky_flag(cx)?;
+            let flags_string = flags_with_sticky.to_flags_string(cx)?;
 
-        let splitter =
-            construct(cx, constructor, &[regexp_object.into(), flags_string.into()], None)?;
+            let splitter =
+                construct(cx, constructor, &[regexp_object.into(), flags_string.into()], None)?;
 
-        let result_array = array_create(cx, 0, None)?.as_object();
+            let result_array = array_create(cx, 0, None)?.as_object();
 
-        // Calculate optional limit argument
-        let limit_arg = arguments.get(cx, 1);
-        let limit = if limit_arg.is_undefined() {
-            u32::MAX
-        } else {
-            to_uint32(cx, limit_arg)?
-        };
-
-        if limit == 0 {
-            return Ok(result_array.as_value());
-        }
-
-        // Handle the empty string case
-        if string_value.is_empty() {
-            let exec_result = regexp_exec(cx, splitter, string_value, "RegExp.prototype[@@split]")?;
-            if exec_result.is_match() {
-                return Ok(result_array.as_value());
-            }
-
-            let zero_key = PropertyKey::from_u8(0).to_handle(cx);
-            create_data_property_or_throw(cx, result_array, zero_key, string_value.into())?;
-
-            return Ok(result_array.as_value());
-        }
-
-        // Fast path for the splitter if it is a RegExpObject that uses the builtin `exec` method,
-        // meaning we can run the matcher directly.
-        //
-        // Note that we also check that the splitter was created by the intrinsic RegExp constructor
-        // so that we know it is not observable and does not need to have `lastIndex` updated.
-        let fast_splitter = if cx.is_intrinsic(*constructor, Intrinsic::RegExpConstructor)
-            && FastRegExpProtoGuard::has_fast_builtin_exec(cx, splitter)?
-        {
-            Some(splitter.cast::<RegExpObject>().compiled_regexp())
-        } else {
-            None
-        };
-
-        // Property keys are shared between iterations
-        let mut key = PropertyKey::uninit().to_handle(cx);
-
-        let size = string_value.len();
-        let mut array_length = 0;
-        let mut p = 0;
-        let mut q = 0;
-
-        // Keep executing RegExp until there are no more matches or the entire string has been
-        // searched.
-        while q < size {
-            enum MatchKind {
-                Raw(Match),
-                Object(Handle<ObjectValue>),
-            }
-
-            // Find the next match at or after the current index, moving the current index to the
-            // start of that match.
-            let (e, captures) = if let Some(compiled_regexp) = fast_splitter {
-                let Some(match_) =
-                    run_matcher(cx, compiled_regexp, string_value, q, MatchSearch::Leftmost)?
-                else {
-                    break;
-                };
-
-                // Ignore matches starting at the end of the string since no split can occur at that
-                // position.
-                let match_bounds = match_.full_capture();
-                if match_bounds.start >= size {
-                    break;
-                }
-
-                q = match_bounds.start;
-
-                (match_bounds.end, MatchKind::Raw(match_))
+            // Calculate optional limit argument
+            let limit_arg = arguments.get(cx, 1);
+            let limit = if limit_arg.is_undefined() {
+                u32::MAX
             } else {
-                let q_value = cx.number(q);
-                RegExpObject::maybe_fast_set_last_index(cx, splitter, q_value)?;
-
-                // Execute RegExp at current index, advancing to next index if there is no match
-                let exec_result =
-                    regexp_exec(cx, splitter, string_value, "RegExp.prototype[@@split]")?;
-
-                let captures = match exec_result {
-                    ExecResult::NoMatch => {
-                        q = advance_string_index(string_value, q, is_unicode)?;
-                        continue;
-                    }
-                    ExecResult::Match(_, match_) => MatchKind::Raw(match_),
-                    ExecResult::Object(exec_result) => MatchKind::Object(exec_result),
-                };
-
-                // Otherwise there was a match so determine end of match
-                let e = RegExpObject::maybe_fast_last_index_as_length(cx, splitter)?;
-
-                (u64::min(e, size as u64) as u32, captures)
+                to_uint32(cx, limit_arg)?
             };
 
-            // If there was a match but it is empty then advance to next index
-            if e == p {
-                q = advance_string_index(string_value, q, is_unicode)?;
-                continue;
-            }
-
-            // Add portion of the string since the last match to the result array
-            let match_slice = string_value.substring(cx, p, q)?;
-
-            key.replace(PropertyKey::array_index(cx, array_length)?);
-            create_data_property_or_throw(cx, result_array, key, match_slice.into())?;
-
-            // Check if we have hit split limit
-            array_length += 1;
-            if array_length == limit {
+            if limit == 0 {
                 return Ok(result_array.as_value());
             }
 
-            p = e;
-
-            macro_rules! set_capture {
-                ($capture_string:expr) => {
-                    key.replace(PropertyKey::array_index(cx, array_length)?);
-                    create_data_property_or_throw(cx, result_array, key, $capture_string)?;
-
-                    // Check if we have hit split limit
-                    array_length += 1;
-                    if array_length == limit {
-                        return Ok(result_array.as_value());
-                    }
+            // Handle the empty string case
+            if string_value.is_empty() {
+                let exec_result = regexp_exec(cx, splitter, string_value, "RegExp.prototype[@@split]")?;
+                if exec_result.is_match() {
+                    return Ok(result_array.as_value());
                 }
+
+                let zero_key = PropertyKey::from_u8(0).to_handle(cx);
+                create_data_property_or_throw(cx, result_array, zero_key, string_value.into())?;
+
+                return Ok(result_array.as_value());
             }
 
-            // Add capture groups to the result array
-            match captures {
-                MatchKind::Raw(match_) => {
-                    for capture in &match_.capture_groups[1..] {
-                        // Extract captured substring from the original string
-                        let next_capture = match capture {
-                            None => cx.undefined(),
-                            Some(capture) => string_value
-                                .substring(cx, capture.start, capture.end)?
-                                .into(),
-                        };
+            // Fast path for the splitter if it is a RegExpObject that uses the builtin `exec` method,
+            // meaning we can run the matcher directly.
+            //
+            // Note that we also check that the splitter was created by the intrinsic RegExp constructor
+            // so that we know it is not observable and does not need to have `lastIndex` updated.
+            let fast_splitter = if cx.is_intrinsic(*constructor, Intrinsic::RegExpConstructor)
+                && FastRegExpProtoGuard::has_fast_builtin_exec(cx, splitter)?
+            {
+                Some(splitter.cast::<RegExpObject>().compiled_regexp())
+            } else {
+                None
+            };
 
-                        set_capture!(next_capture);
+            // Property keys are shared between iterations
+            let mut key = PropertyKey::uninit().to_handle(cx);
+
+            let size = string_value.len();
+            let mut array_length = 0;
+            let mut p = 0;
+            let mut q = 0;
+
+            // Keep executing RegExp until there are no more matches or the entire string has been
+            // searched.
+            while q < size {
+    // The inner option is None if there is no other match.
+    let result = handle_scope!(cx, {
+                enum MatchKind {
+                    Raw(Match),
+                    Object(Handle<ObjectValue>),
+                }
+
+                // Find the next match at or after the current index, moving the current index to the
+                // start of that match.
+                let (e, captures) = if let Some(compiled_regexp) = fast_splitter {
+                    let Some(match_) =
+                        run_matcher(cx, compiled_regexp, string_value, q, MatchSearch::Leftmost)?
+                    else {
+                        return Ok(Some(None));
+                    };
+
+                    // Ignore matches starting at the end of the string since no split can occur at that
+                    // position.
+                    let match_bounds = match_.full_capture();
+                    if match_bounds.start >= size {
+                        return Ok(Some(None));
+                    }
+
+                    q = match_bounds.start;
+
+                    (match_bounds.end, MatchKind::Raw(match_))
+                } else {
+                    let q_value = cx.number(q);
+                    RegExpObject::maybe_fast_set_last_index(cx, splitter, q_value)?;
+
+                    // Execute RegExp at current index, advancing to next index if there is no match
+                    let exec_result =
+                        regexp_exec(cx, splitter, string_value, "RegExp.prototype[@@split]")?;
+
+                    let captures = match exec_result {
+                        ExecResult::NoMatch => {
+                            q = advance_string_index(string_value, q, is_unicode)?;
+                            return Ok(None);
+                        }
+                        ExecResult::Match(_, match_) => MatchKind::Raw(match_),
+                        ExecResult::Object(exec_result) => MatchKind::Object(exec_result),
+                    };
+
+                    // Otherwise there was a match so determine end of match
+                    let e = RegExpObject::maybe_fast_last_index_as_length(cx, splitter)?;
+
+                    (u64::min(e, size as u64) as u32, captures)
+                };
+
+                // If there was a match but it is empty then advance to next index
+                if e == p {
+                    q = advance_string_index(string_value, q, is_unicode)?;
+                    return Ok(None);
+                }
+
+                // Add portion of the string since the last match to the result array
+                let match_slice = string_value.substring(cx, p, q)?;
+
+                key.replace(PropertyKey::array_index(cx, array_length)?);
+                create_data_property_or_throw(cx, result_array, key, match_slice.into())?;
+
+                // Check if we have hit split limit
+                array_length += 1;
+                if array_length == limit {
+                    return Ok(Some(Some(result_array.as_value())));
+                }
+
+                p = e;
+
+                macro_rules! set_capture {
+                    ($capture_string:expr) => {
+                        key.replace(PropertyKey::array_index(cx, array_length)?);
+                        create_data_property_or_throw(cx, result_array, key, $capture_string)?;
+
+                        // Check if we have hit split limit
+                        array_length += 1;
+                        if array_length == limit {
+                            return Ok(Some(Some(result_array.as_value())));
+                        }
                     }
                 }
-                MatchKind::Object(exec_result) => {
-                    let number_of_captures = length_of_array_like(cx, exec_result)?;
-                    let number_of_captures = number_of_captures.saturating_sub(1);
 
-                    for i in 1..=number_of_captures {
-                        key.replace(PropertyKey::from_u64(cx, i)?);
-                        let next_capture = get(cx, exec_result, key)?;
+                // Add capture groups to the result array
+                match captures {
+                    MatchKind::Raw(match_) => {
+                        for capture in &match_.capture_groups[1..] {
+                            // Extract captured substring from the original string
+                            let next_capture = match capture {
+                                None => cx.undefined(),
+                                Some(capture) => string_value
+                                    .substring(cx, capture.start, capture.end)?
+                                    .into(),
+                            };
 
-                        set_capture!(next_capture);
+                            set_capture!(next_capture);
+                        }
+                    }
+                    MatchKind::Object(exec_result) => {
+                        let number_of_captures = length_of_array_like(cx, exec_result)?;
+                        let number_of_captures = number_of_captures.saturating_sub(1);
+
+                        for i in 1..=number_of_captures {
+                            key.replace(PropertyKey::from_u64(cx, i)?);
+                            let next_capture = get(cx, exec_result, key)?;
+
+                            set_capture!(next_capture);
+                        }
                     }
                 }
+
+                q = p;
+    Ok(None) as EvalResult<Option<Option<Handle<Value>>>>
+    })?;
+    match result {
+    None => {}
+    Some(None) => break,
+    Some(Some(result)) => return Ok(result),
+    }
             }
 
-            q = p;
-        }
+            // Add remaining portion of the original string to the result array
+            let remaining_string = string_value.substring(cx, p, size)?;
+            key.replace(PropertyKey::array_index(cx, array_length)?);
+            create_data_property_or_throw(cx, result_array, key, remaining_string.into())?;
 
-        // Add remaining portion of the original string to the result array
-        let remaining_string = string_value.substring(cx, p, size)?;
-        key.replace(PropertyKey::array_index(cx, array_length)?);
-        create_data_property_or_throw(cx, result_array, key, remaining_string.into())?;
-
-        Ok(result_array.as_value())
-    }}
+            Ok(result_array.as_value())
+        }}
 
     runtime_fn! {
     /// get RegExp.prototype.sticky (https://tc39.es/ecma262/#sec-get-regexp.prototype.sticky)
@@ -929,29 +946,31 @@ fn replacement_for_raw_match(
 
     let replacement_string = match replace_value {
         ReplaceValue::Function(replacer_function) => {
-            // Construct arguments for replacer function. Matched substrings can be reconstructed
-            // from capture bounds.
-            let mut replacer_args = vec![matched_string.into()];
-            for capture in captures {
-                let capture_value = match capture {
-                    None => cx.undefined(),
-                    Some(capture) => target_string
-                        .substring(cx, capture.start, capture.end)?
-                        .into(),
-                };
-                replacer_args.push(capture_value);
-            }
+            handle_scope!(cx, {
+                // Construct arguments for replacer function. Matched substrings can be reconstructed
+                // from capture bounds.
+                let mut replacer_args = vec![matched_string.into()];
+                for capture in captures {
+                    let capture_value = match capture {
+                        None => cx.undefined(),
+                        Some(capture) => target_string
+                            .substring(cx, capture.start, capture.end)?
+                            .into(),
+                    };
+                    replacer_args.push(capture_value);
+                }
 
-            replacer_args.push(cx.number(matched_position));
-            replacer_args.push(target_string.into());
+                replacer_args.push(cx.number(matched_position));
+                replacer_args.push(target_string.into());
 
-            // No named capture groups can appear, so always exclude the `groups` argument
+                // No named capture groups can appear, so always exclude the `groups` argument
 
-            // Call replacer function and return string
-            let replacement_value =
-                call_object(cx, replacer_function, cx.undefined(), &replacer_args)?;
+                // Call replacer function and return string
+                let replacement_value =
+                    call_object(cx, replacer_function, cx.undefined(), &replacer_args)?;
 
-            to_string(cx, replacement_value)?
+                to_string(cx, replacement_value)
+            })?
         }
         ReplaceValue::String(replace_string) => {
             // Named captures are not allowed since there are no named groups
@@ -1026,27 +1045,29 @@ fn replacement_for_match_object(
 
     let replacement_string = match replace_value {
         ReplaceValue::Function(replacer_function) => {
-            // Construct arguments for replacer function
-            let mut replacer_args = vec![matched_string.into()];
-            replacer_args.extend(indexed_captures.into_iter().map(|capture| {
-                if let Some(capture) = capture {
-                    capture.into()
-                } else {
-                    cx.undefined()
+            handle_scope!(cx, {
+                // Construct arguments for replacer function
+                let mut replacer_args = vec![matched_string.into()];
+                replacer_args.extend(indexed_captures.into_iter().map(|capture| {
+                    if let Some(capture) = capture {
+                        capture.into()
+                    } else {
+                        cx.undefined()
+                    }
+                }));
+                replacer_args.push(cx.number(matched_position));
+                replacer_args.push(target_string.into());
+
+                if !named_captures.is_undefined() {
+                    replacer_args.push(named_captures);
                 }
-            }));
-            replacer_args.push(cx.number(matched_position));
-            replacer_args.push(target_string.into());
 
-            if !named_captures.is_undefined() {
-                replacer_args.push(named_captures);
-            }
+                // Call replacer function and return string
+                let replacement_value =
+                    call_object(cx, replacer_function, cx.undefined(), &replacer_args)?;
 
-            // Call replacer function and return string
-            let replacement_value =
-                call_object(cx, replacer_function, cx.undefined(), &replacer_args)?;
-
-            to_string(cx, replacement_value)?
+                to_string(cx, replacement_value)
+            })?
         }
         ReplaceValue::String(replace_string) => {
             let named_captures = if named_captures.is_undefined() {

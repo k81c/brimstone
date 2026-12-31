@@ -1,8 +1,8 @@
 use crate::{
     common::numeric::MAX_SAFE_INTEGER_U64,
-    intrinsic_methods, must,
+    handle_scope, intrinsic_methods, must,
     runtime::{
-        Context, Handle, Realm, Value,
+        Context, EvalResult, Handle, Realm, Value,
         abstract_operations::{
             call_object, construct, create_data_property_or_throw, get_method,
             length_of_array_like, set,
@@ -90,8 +90,11 @@ impl ArrayConstructor {
             let array = array_create(cx, arguments.len() as u64, Some(proto))?;
 
             for index in 0..arguments.len() {
-                let value = arguments.get(cx, index);
-                create_dense_data_property(cx, array.into(), index as u64, value)?;
+                handle_scope!(cx, {
+                    let value = arguments.get(cx, index);
+                    create_dense_data_property(cx, array.into(), index as u64, value)?;
+                    Ok(()) as EvalResult<()>
+                })?;
             }
 
             Ok(array.as_value())
@@ -188,17 +191,20 @@ impl ArrayConstructor {
 
         // Copy elements from items array
         for i in 0..length {
-            key.replace(PropertyKey::from_u64(cx, i)?);
+            handle_scope!(cx, {
+                key.replace(PropertyKey::from_u64(cx, i)?);
 
-            let mut value = get(cx, array_like, key)?;
+                let mut value = get(cx, array_like, key)?;
 
-            // Apply map function if present
-            if let Some(map_function) = map_function {
-                index_value.replace(Value::number(i));
-                value = call_object(cx, map_function, this_arg, &[value, index_value])?;
-            }
+                // Apply map function if present
+                if let Some(map_function) = map_function {
+                    index_value.replace(Value::number(i));
+                    value = call_object(cx, map_function, this_arg, &[value, index_value])?;
+                }
 
-            create_data_property_or_throw(cx, array, key, value)?;
+                create_data_property_or_throw(cx, array, key, value)?;
+                Ok(()) as EvalResult<()>
+            })?;
         }
 
         set(cx, array, cx.names.length(), length_value, true)?;
@@ -235,10 +241,13 @@ impl ArrayConstructor {
         let mut key = PropertyKey::uninit().to_handle(cx);
 
         for index in 0..length {
-            key.replace(PropertyKey::array_index(cx, index as u32)?);
-            let value = arguments.get(cx, index);
+            handle_scope!(cx, {
+                key.replace(PropertyKey::array_index(cx, index as u32)?);
+                let value = arguments.get(cx, index);
 
-            create_data_property_or_throw(cx, array, key, value)?;
+                create_data_property_or_throw(cx, array, key, value)?;
+                Ok(()) as EvalResult<()>
+            })?;
         }
 
         set(cx, array, cx.names.length(), length_value, true)?;

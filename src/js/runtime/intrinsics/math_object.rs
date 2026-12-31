@@ -6,9 +6,9 @@ use crate::{
         math::{f64_to_f16, is_negative_zero},
         numeric::{MAX_I32_PLUS_ONE_AS_F64, MAX_SAFE_INTEGER_U64},
     },
-    intrinsic_methods,
+    handle_scope, intrinsic_methods,
     runtime::{
-        Context, Handle,
+        Context, EvalResult, Handle,
         alloc_error::AllocResult,
         error::{range_error, type_error},
         intrinsic_builder::IntrinsicBuilder,
@@ -531,45 +531,56 @@ impl MathObject {
         let mut count: u64 = 0;
         let mut state = SumPreciseState::NegativeZero;
 
-        while let Some(next_value) = iterator_step_value(cx, &mut iterator)? {
-            if count >= MAX_SAFE_INTEGER_U64 {
-                let error =
-                    range_error(cx, "Math.sumPrecise iterator exceeded maximum safe integer");
-                return iterator_close(cx, iterator.iterator, error);
-            }
-
-            count += 1;
-
-            if !next_value.is_number() {
-                let error = type_error(cx, "Math.sumPrecise iterator value must be a number");
-                return iterator_close(cx, iterator.iterator, error);
-            }
-
-            let next_number = next_value.as_number();
-
-            if state == SumPreciseState::NaN {
-                continue;
-            }
-
-            if next_number.is_nan() {
-                state = SumPreciseState::NaN;
-            } else if next_number == f64::INFINITY {
-                if state == SumPreciseState::NegativeInfinity {
-                    state = SumPreciseState::NaN;
-                } else {
-                    state = SumPreciseState::PositiveInfinity;
+        let mut is_done = false;
+        while !is_done {
+            let result = handle_scope!(cx, {
+                let Some(next_value) = iterator_step_value(cx, &mut iterator)? else {
+                    is_done = true;
+                    return Ok(None);
+                };
+                if count >= MAX_SAFE_INTEGER_U64 {
+                    let error =
+                        range_error(cx, "Math.sumPrecise iterator exceeded maximum safe integer");
+                    return iterator_close(cx, iterator.iterator, error).map(Some);
                 }
-            } else if next_number == f64::NEG_INFINITY {
-                if state == SumPreciseState::PositiveInfinity {
-                    state = SumPreciseState::NaN;
-                } else {
-                    state = SumPreciseState::NegativeInfinity;
+
+                count += 1;
+
+                if !next_value.is_number() {
+                    let error = type_error(cx, "Math.sumPrecise iterator value must be a number");
+                    return iterator_close(cx, iterator.iterator, error).map(Some);
                 }
-            } else if !is_negative_zero(next_number)
-                && (state == SumPreciseState::NegativeZero || state == SumPreciseState::Finite)
-            {
-                state = SumPreciseState::Finite;
-                sum.add(next_number);
+
+                let next_number = next_value.as_number();
+
+                if state == SumPreciseState::NaN {
+                    return Ok(None);
+                }
+
+                if next_number.is_nan() {
+                    state = SumPreciseState::NaN;
+                } else if next_number == f64::INFINITY {
+                    if state == SumPreciseState::NegativeInfinity {
+                        state = SumPreciseState::NaN;
+                    } else {
+                        state = SumPreciseState::PositiveInfinity;
+                    }
+                } else if next_number == f64::NEG_INFINITY {
+                    if state == SumPreciseState::PositiveInfinity {
+                        state = SumPreciseState::NaN;
+                    } else {
+                        state = SumPreciseState::NegativeInfinity;
+                    }
+                } else if !is_negative_zero(next_number)
+                    && (state == SumPreciseState::NegativeZero || state == SumPreciseState::Finite)
+                {
+                    state = SumPreciseState::Finite;
+                    sum.add(next_number);
+                }
+                Ok(None) as EvalResult<Option<Handle<Value>>>
+            })?;
+            if let Some(result) = result {
+                return Ok(result);
             }
         }
 

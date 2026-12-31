@@ -1,5 +1,5 @@
 use crate::{
-    intrinsic_methods,
+    handle_scope, intrinsic_methods,
     runtime::{
         Context, Handle,
         abstract_operations::{call, call_object},
@@ -108,11 +108,14 @@ impl MapPrototype {
         // Must use gc and invalidation safe iteration since arbitrary code can be executed between
         // iterations.
         for (key, value) in map.map_data_inner().iter_gc_safe() {
-            key_handle.replace(key.into());
-            value_handle.replace(value);
+            handle_scope!(cx, {
+                key_handle.replace(key.into());
+                value_handle.replace(value);
 
-            let arguments = [value_handle, key_handle, this_value];
-            call_object(cx, callback_function, this_arg, &arguments)?;
+                let arguments = [value_handle, key_handle, this_value];
+                call_object(cx, callback_function, this_arg, &arguments)?;
+                Ok(()) as EvalResult<()>
+            })?;
         }
 
         Ok(cx.undefined())

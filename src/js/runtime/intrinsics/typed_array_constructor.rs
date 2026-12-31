@@ -1,5 +1,5 @@
 use crate::{
-    eval_err, intrinsic_methods, must,
+    eval_err, handle_scope, intrinsic_methods, must,
     runtime::{
         Context, Handle, PropertyKey, Realm,
         abstract_operations::{call_object, get_method, length_of_array_like, set},
@@ -20,7 +20,7 @@ use crate::{
                 typed_array_create_from_constructor, typed_array_create_from_constructor_object,
             },
         },
-        iterator::iter_iterator_method_values,
+        iterator::iter_unscoped_iterator_values,
         object_value::ObjectValue,
         type_utilities::{is_callable, is_constructor_value, to_object},
         value::Value,
@@ -105,7 +105,7 @@ impl TypedArrayConstructor {
         if let Some(iterator) = iterator {
             // Collect all values from iterator
             let mut values = vec![];
-            iter_iterator_method_values(cx, source, iterator, &mut |_, value| {
+            iter_unscoped_iterator_values(cx, source, Some(iterator), &mut |_, value| {
                 values.push(value);
                 None
             })?;
@@ -125,16 +125,19 @@ impl TypedArrayConstructor {
             let mut index_value = Value::uninit().to_handle(cx);
 
             for (i, value) in values.into_iter().enumerate() {
-                index_key.replace(PropertyKey::from_u64(cx, i as u64)?);
+                handle_scope!(cx, {
+                    index_key.replace(PropertyKey::from_u64(cx, i as u64)?);
 
-                let value = if let Some(map_function) = map_function {
-                    index_value.replace(Value::number(i));
-                    call_object(cx, map_function, this_argument, &[value, index_value])?
-                } else {
-                    value
-                };
+                    let value = if let Some(map_function) = map_function {
+                        index_value.replace(Value::number(i));
+                        call_object(cx, map_function, this_argument, &[value, index_value])?
+                    } else {
+                        value
+                    };
 
-                set(cx, target_object, index_key, value, true)?;
+                    set(cx, target_object, index_key, value, true)?;
+                    Ok(()) as EvalResult<()>
+                })?;
             }
 
             return Ok(target_object.as_value());
@@ -157,18 +160,21 @@ impl TypedArrayConstructor {
         let mut index_value = Value::uninit().to_handle(cx);
 
         for i in 0..length {
-            index_key.replace(PropertyKey::from_u64(cx, i as u64)?);
+            handle_scope!(cx, {
+                index_key.replace(PropertyKey::from_u64(cx, i as u64)?);
 
-            let value = get(cx, array_like, index_key)?;
+                let value = get(cx, array_like, index_key)?;
 
-            let value = if let Some(map_function) = map_function {
-                index_value.replace(Value::number(i));
-                call_object(cx, map_function, this_argument, &[value, index_value])?
-            } else {
-                value
-            };
+                let value = if let Some(map_function) = map_function {
+                    index_value.replace(Value::number(i));
+                    call_object(cx, map_function, this_argument, &[value, index_value])?
+                } else {
+                    value
+                };
 
-            set(cx, target_object, index_key, value, true)?;
+                set(cx, target_object, index_key, value, true)?;
+                Ok(()) as EvalResult<()>
+            })?;
         }
 
         Ok(target_object.as_value())
@@ -263,10 +269,13 @@ impl TypedArrayConstructor {
         let mut value_handle = Handle::<Value>::empty(cx);
 
         for (i, value) in arguments.iter().enumerate() {
-            key_handle.replace(PropertyKey::from_u64(cx, i as u64)?);
-            value_handle.replace(*value);
+            handle_scope!(cx, {
+                key_handle.replace(PropertyKey::from_u64(cx, i as u64)?);
+                value_handle.replace(*value);
 
-            set(cx, object, key_handle, value_handle, true)?;
+                set(cx, object, key_handle, value_handle, true)?;
+                Ok(()) as EvalResult<()>
+            })?;
         }
 
         Ok(object.as_value())
@@ -470,20 +479,23 @@ macro_rules! create_typed_array_constructor {
                     let mut target_byte_index = 0;
 
                     for _ in 0..source_array_length {
-                        let value = source_typed_array.read_element_value(
-                            cx,
-                            *source_data,
-                            source_byte_index,
-                        )?;
+                        $crate::handle_scope!(cx, {
+                            let value = source_typed_array.read_element_value(
+                                cx,
+                                *source_data,
+                                source_byte_index,
+                            )?;
 
-                        // Convert element to target type. May allocate but may does not invoke
-                        // user code.
-                        let element_value = $to_element(cx, value)?;
+                            // Convert element to target type. May allocate but may does not invoke
+                            // user code.
+                            let element_value = $to_element(cx, value)?;
 
-                        $typed_array::write_element(*data, target_byte_index, element_value);
+                            $typed_array::write_element(*data, target_byte_index, element_value);
 
-                        source_byte_index += source_element_size;
-                        target_byte_index += target_element_size;
+                            source_byte_index += source_element_size;
+                            target_byte_index += target_element_size;
+                            Ok(()) as EvalResult<()>
+                        })?;
                     }
 
                     let typed_array = $typed_array::new_with_proto(
@@ -621,7 +633,7 @@ macro_rules! create_typed_array_constructor {
             ) -> EvalResult<Handle<Value>> {
                 // Collect all values from iterator
                 let mut values = vec![];
-                iter_iterator_method_values(cx, iterable, iterator, &mut |_, value| {
+                iter_unscoped_iterator_values(cx, iterable, Some(iterator), &mut |_, value| {
                     values.push(value);
                     None
                 })?;
@@ -635,8 +647,11 @@ macro_rules! create_typed_array_constructor {
 
                 // Add each value from iterator into typed array
                 for (i, value) in values.into_iter().enumerate() {
-                    key.replace(PropertyKey::from_u64(cx, i as u64)?);
-                    set(cx, typed_array_object, key, value, true)?;
+                    $crate::handle_scope!(cx, {
+                        key.replace(PropertyKey::from_u64(cx, i as u64)?);
+                        set(cx, typed_array_object, key, value, true)?;
+                        Ok(()) as EvalResult<()>
+                    })?;
                 }
 
                 Ok(typed_array_object.as_value())
@@ -658,9 +673,12 @@ macro_rules! create_typed_array_constructor {
 
                 // Add each value from array into typed array
                 for i in 0..length {
-                    key.replace(PropertyKey::from_u64(cx, i)?);
-                    let value = get(cx, array_like, key)?;
-                    set(cx, typed_array_object, key, value, true)?;
+                    $crate::handle_scope!(cx, {
+                        key.replace(PropertyKey::from_u64(cx, i)?);
+                        let value = get(cx, array_like, key)?;
+                        set(cx, typed_array_object, key, value, true)?;
+                        Ok(()) as EvalResult<()>
+                    })?;
                 }
 
                 Ok(typed_array_object.as_value())

@@ -1,5 +1,5 @@
 use crate::{
-    intrinsic_methods, must,
+    handle_scope, intrinsic_methods, must,
     runtime::{
         Context, Handle,
         abstract_operations::{call_object, canonicalize_keyed_collection_key},
@@ -126,20 +126,23 @@ impl SetPrototype {
             let mut item_handle = Handle::<Value>::empty(cx);
 
             for (item, _) in new_set.set_data_inner().iter_gc_safe() {
-                item_handle.replace(item.get());
+                handle_scope!(cx, {
+                    item_handle.replace(item.get());
 
-                let in_other = call_object(
-                    cx,
-                    other_set_record.has_method,
-                    other_set_record.set_object.into(),
-                    &[item_handle],
-                )?;
+                    let in_other = call_object(
+                        cx,
+                        other_set_record.has_method,
+                        other_set_record.set_object.into(),
+                        &[item_handle],
+                    )?;
 
-                if in_other.is_true() {
-                    // May allocate
-                    let set_key = ValueCollectionKey::from(item_handle)?;
-                    new_set.set_data_ptr().remove(&set_key);
-                }
+                    if in_other.is_true() {
+                        // May allocate
+                        let set_key = ValueCollectionKey::from(item_handle)?;
+                        new_set.set_data_ptr().remove(&set_key);
+                    }
+                    Ok(()) as EvalResult<()>
+                })?;
             }
         } else {
             // Otherwise iterate through other set's keys and remove them from the new set
@@ -194,10 +197,13 @@ impl SetPrototype {
         // Must use gc and invalidation safe iteration since arbitrary code can be executed between
         // iterations.
         for (value, _) in set.set_data_inner().iter_gc_safe() {
-            value_handle.replace(value.into());
+            handle_scope!(cx, {
+                value_handle.replace(value.into());
 
-            let arguments = [value_handle, value_handle, this_value];
-            call_object(cx, callback_function, this_arg, &arguments)?;
+                let arguments = [value_handle, value_handle, this_value];
+                call_object(cx, callback_function, this_arg, &arguments)?;
+                Ok(()) as EvalResult<()>
+            })?;
         }
 
         Ok(cx.undefined())
@@ -237,18 +243,21 @@ impl SetPrototype {
             let mut item_handle = Handle::<Value>::empty(cx);
 
             for (item, _) in this_set.set_data_inner().iter_gc_safe() {
-                item_handle.replace(item.get());
+                handle_scope!(cx, {
+                    item_handle.replace(item.get());
 
-                let in_other = call_object(
-                    cx,
-                    other_set_record.has_method,
-                    other_set_record.set_object.into(),
-                    &[item_handle],
-                )?;
+                    let in_other = call_object(
+                        cx,
+                        other_set_record.has_method,
+                        other_set_record.set_object.into(),
+                        &[item_handle],
+                    )?;
 
-                if in_other.is_true() {
-                    new_set.insert(cx, item_handle)?;
-                }
+                    if in_other.is_true() {
+                        new_set.insert(cx, item_handle)?;
+                    }
+                    Ok(()) as EvalResult<()>
+                })?;
             }
         } else {
             // Otherwise iterate through other set's keys and add them to the new set if they are
@@ -297,18 +306,24 @@ impl SetPrototype {
             let mut item_handle = Handle::<Value>::empty(cx);
 
             for (item, _) in this_set.set_data_inner().iter_gc_safe() {
-                item_handle.replace(item.get());
+                let result = handle_scope!(cx, {
+                    item_handle.replace(item.get());
 
-                let in_other = call_object(
-                    cx,
-                    other_set_record.has_method,
-                    other_set_record.set_object.into(),
-                    &[item_handle],
-                )?;
+                    let in_other = call_object(
+                        cx,
+                        other_set_record.has_method,
+                        other_set_record.set_object.into(),
+                        &[item_handle],
+                    )?;
 
-                // Return as soon as we find an element of this set that is in the other set
-                if in_other.is_true() {
-                    return Ok(cx.bool(false));
+                    // Return as soon as we find an element of this set that is in the other set
+                    if in_other.is_true() {
+                        return Ok(Some(cx.bool(false)));
+                    }
+                    Ok(None) as EvalResult<Option<Handle<Value>>>
+                })?;
+                if let Some(result) = result {
+                    return Ok(result);
                 }
             }
         } else {
@@ -320,18 +335,27 @@ impl SetPrototype {
                 Some(other_set_record.keys_method),
             )?;
 
-            while let Some(iter_result) = iterator_step(cx, &iterator)? {
-                let item = iterator_value(cx, iter_result)?;
+            loop {
+                let result = handle_scope!(cx, {
+                    let Some(iter_result) = iterator_step(cx, &iterator)? else {
+                        return Ok(Some(cx.bool(true)));
+                    };
+                    let item = iterator_value(cx, iter_result)?;
 
-                // May allocate
-                let set_key = ValueCollectionKey::from(item)?;
+                    // May allocate
+                    let set_key = ValueCollectionKey::from(item)?;
 
-                // Return as soon as we find an element of the other set that is in this set
-                if this_set.set_data_ptr().contains(&set_key) {
-                    // Manually close iterator in path where iterator is not fully consumed
-                    iterator_close(cx, iterator.iterator, Ok(cx.empty()))?;
+                    // Return as soon as we find an element of the other set that is in this set
+                    if this_set.set_data_ptr().contains(&set_key) {
+                        // Manually close iterator in path where iterator is not fully consumed
+                        iterator_close(cx, iterator.iterator, Ok(cx.empty()))?;
 
-                    return Ok(cx.bool(false));
+                        return Ok(Some(cx.bool(false)));
+                    }
+                    Ok(None) as EvalResult<Option<Handle<Value>>>
+                })?;
+                if let Some(result) = result {
+                    return Ok(result);
                 }
             }
         }
@@ -359,17 +383,23 @@ impl SetPrototype {
         let mut item_handle = Handle::<Value>::empty(cx);
 
         for (item, _) in this_set.set_data_inner().iter_gc_safe() {
-            item_handle.replace(item.get());
+            let result = handle_scope!(cx, {
+                item_handle.replace(item.get());
 
-            let in_other = call_object(
-                cx,
-                other_set_record.has_method,
-                other_set_record.set_object.into(),
-                &[item_handle],
-            )?;
+                let in_other = call_object(
+                    cx,
+                    other_set_record.has_method,
+                    other_set_record.set_object.into(),
+                    &[item_handle],
+                )?;
 
-            if !in_other.is_true() {
-                return Ok(cx.bool(false));
+                if !in_other.is_true() {
+                    return Ok(Some(cx.bool(false)));
+                }
+                Ok(None) as EvalResult<Option<Handle<Value>>>
+            })?;
+            if let Some(result) = result {
+                return Ok(result);
             }
         }
 
@@ -397,22 +427,29 @@ impl SetPrototype {
             Some(other_set_record.keys_method),
         )?;
 
-        while let Some(iter_result) = iterator_step(cx, &iterator)? {
-            let item = iterator_value(cx, iter_result)?;
+        loop {
+            let result = handle_scope!(cx, {
+                let Some(iter_result) = iterator_step(cx, &iterator)? else {
+                    return Ok(Some(cx.bool(true)));
+                };
+                let item = iterator_value(cx, iter_result)?;
 
-            // May allocate
-            let set_key = ValueCollectionKey::from(item)?;
+                // May allocate
+                let set_key = ValueCollectionKey::from(item)?;
 
-            // Return as soon as we find an element of the other set that is not in this set
-            if !this_set.set_data_ptr().contains(&set_key) {
-                // Manually close iterator in path where iterator is not fully consumed
-                iterator_close(cx, iterator.iterator, Ok(cx.empty()))?;
+                // Return as soon as we find an element of the other set that is not in this set
+                if !this_set.set_data_ptr().contains(&set_key) {
+                    // Manually close iterator in path where iterator is not fully consumed
+                    iterator_close(cx, iterator.iterator, Ok(cx.empty()))?;
 
-                return Ok(cx.bool(false));
+                    return Ok(Some(cx.bool(false)));
+                }
+                Ok(None) as EvalResult<Option<Handle<Value>>>
+            })?;
+            if let Some(result) = result {
+                return Ok(result);
             }
         }
-
-        Ok(cx.bool(true))
     }}
 
     runtime_fn! {

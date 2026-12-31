@@ -1,6 +1,7 @@
 use crate::{
+    handle_scope,
     runtime::{
-        Context, Handle,
+        Context, EvalResult, Handle, Value,
         abstract_operations::{call_object, get},
         alloc_error::AllocResult,
         error::type_error,
@@ -59,19 +60,25 @@ impl WeakSetConstructor {
         let iterator = get_iterator(cx, iterable, IteratorHint::Sync, None)?;
 
         loop {
-            let next = iterator_step(cx, &iterator)?;
-            match next {
-                None => return Ok(weak_set.as_value()),
-                Some(next) => {
-                    let next_value = iterator_value(cx, next)?;
+            let result = handle_scope!(cx, {
+                let next = iterator_step(cx, &iterator)?;
+                match next {
+                    None => return Ok(Some(weak_set.as_value())),
+                    Some(next) => {
+                        let next_value = iterator_value(cx, next)?;
 
-                    let add_result =
-                        call_object(cx, adder.as_object(), weak_set.into(), &[next_value]);
+                        let add_result =
+                            call_object(cx, adder.as_object(), weak_set.into(), &[next_value]);
 
-                    if add_result.is_err() {
-                        return iterator_close(cx, iterator.iterator, add_result);
+                        if add_result.is_err() {
+                            return iterator_close(cx, iterator.iterator, add_result).map(Some);
+                        }
                     }
                 }
+                Ok(None) as EvalResult<Option<Handle<Value>>>
+            })?;
+            if let Some(result) = result {
+                return Ok(result);
             }
         }
     }}

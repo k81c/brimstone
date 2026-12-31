@@ -1,5 +1,5 @@
 use crate::{
-    completion_value, intrinsic_methods, must,
+    completion_value, handle_scope, intrinsic_methods, must,
     runtime::{
         Context, Handle, PropertyKey, Value,
         abstract_operations::{call, call_object, create_data_property_or_throw, invoke},
@@ -241,50 +241,61 @@ impl PromiseConstructor {
         let mut index = 0;
 
         loop {
-            let next_value = iterator_step_value(cx, iterator)?;
-            let next_value = match next_value {
-                None => {
-                    // Increment number of remaining elements
-                    let num_remaining = remaining_elements.number_data();
-                    remaining_elements.set_number_data(num_remaining - 1.0);
+            let result = handle_scope!(cx, {
+                let next_value = iterator_step_value(cx, iterator)?;
+                let next_value = match next_value {
+                    None => {
+                        // Increment number of remaining elements
+                        let num_remaining = remaining_elements.number_data();
+                        remaining_elements.set_number_data(num_remaining - 1.0);
 
-                    // Resolve the outer promise if all promises have resolved
-                    if remaining_elements.number_data() == 0.0 {
-                        call_object(cx, capability.resolve(), cx.undefined(), &[values.into()])?;
+                        // Resolve the outer promise if all promises have resolved
+                        if remaining_elements.number_data() == 0.0 {
+                            call_object(
+                                cx,
+                                capability.resolve(),
+                                cx.undefined(),
+                                &[values.into()],
+                            )?;
+                        }
+
+                        return Ok(Some(capability.promise().as_value()));
                     }
+                    Some(next_value) => next_value,
+                };
 
-                    return Ok(capability.promise().as_value());
-                }
-                Some(next_value) => next_value,
-            };
+                // Create a resolve function for each of the promises
+                let promise_all_resolve = BuiltinFunction::create(
+                    cx,
+                    RuntimeFunction::PromiseConstructor_promise_all_resolve,
+                    1,
+                    cx.names.empty_string(),
+                    cx.current_realm(),
+                    None,
+                )?;
 
-            // Create a resolve function for each of the promises
-            let promise_all_resolve = BuiltinFunction::create(
-                cx,
-                RuntimeFunction::PromiseConstructor_promise_all_resolve,
-                1,
-                cx.names.empty_string(),
-                cx.current_realm(),
-                None,
-            )?;
+                // Attach various private properties to the resolve function
+                Self::set_index(cx, promise_all_resolve, Value::number(index))?;
+                Self::set_values(cx, promise_all_resolve, values)?;
+                Self::set_capability(cx, promise_all_resolve, capability)?;
+                Self::set_remaining_elements(cx, promise_all_resolve, remaining_elements)?;
 
-            // Attach various private properties to the resolve function
-            Self::set_index(cx, promise_all_resolve, Value::number(index))?;
-            Self::set_values(cx, promise_all_resolve, values)?;
-            Self::set_capability(cx, promise_all_resolve, capability)?;
-            Self::set_remaining_elements(cx, promise_all_resolve, remaining_elements)?;
+                // Increment number of remaining elements
+                let num_remaining = remaining_elements.number_data();
+                remaining_elements.set_number_data(num_remaining + 1.0);
 
-            // Increment number of remaining elements
-            let num_remaining = remaining_elements.number_data();
-            remaining_elements.set_number_data(num_remaining + 1.0);
+                // Call the promise's `then` with the custom resolve and default reject functions
+                let next_promise = call_object(cx, resolve, constructor.into(), &[next_value])?;
 
-            // Call the promise's `then` with the custom resolve and default reject functions
-            let next_promise = call_object(cx, resolve, constructor.into(), &[next_value])?;
+                let arguments = &[promise_all_resolve.into(), capability.reject().into()];
+                invoke(cx, next_promise, cx.names.then(), arguments)?;
 
-            let arguments = &[promise_all_resolve.into(), capability.reject().into()];
-            invoke(cx, next_promise, cx.names.then(), arguments)?;
-
-            index += 1;
+                index += 1;
+                Ok(None) as EvalResult<Option<Handle<Value>>>
+            })?;
+            if let Some(result) = result {
+                return Ok(result);
+            }
         }
     }
 
@@ -348,74 +359,85 @@ impl PromiseConstructor {
         let mut index = 0;
 
         loop {
-            let next_value = iterator_step_value(cx, iterator)?;
-            let next_value = match next_value {
-                None => {
-                    // Increment number of remaining elements
-                    let num_remaining = remaining_elements.number_data();
-                    remaining_elements.set_number_data(num_remaining - 1.0);
+            let result = handle_scope!(cx, {
+                let next_value = iterator_step_value(cx, iterator)?;
+                let next_value = match next_value {
+                    None => {
+                        // Increment number of remaining elements
+                        let num_remaining = remaining_elements.number_data();
+                        remaining_elements.set_number_data(num_remaining - 1.0);
 
-                    // Resolve the outer promise if all promises have resolved
-                    if remaining_elements.number_data() == 0.0 {
-                        call_object(cx, capability.resolve(), cx.undefined(), &[values.into()])?;
+                        // Resolve the outer promise if all promises have resolved
+                        if remaining_elements.number_data() == 0.0 {
+                            call_object(
+                                cx,
+                                capability.resolve(),
+                                cx.undefined(),
+                                &[values.into()],
+                            )?;
+                        }
+
+                        return Ok(Some(capability.promise().as_value()));
                     }
+                    Some(next_value) => next_value,
+                };
 
-                    return Ok(capability.promise().as_value());
-                }
-                Some(next_value) => next_value,
-            };
+                // AlreadyCalled is a boolean object so it can be shared between resolve/reject
+                let already_called = BooleanObject::new(cx, cx.current_realm(), false)?;
 
-            // AlreadyCalled is a boolean object so it can be shared between resolve/reject
-            let already_called = BooleanObject::new(cx, cx.current_realm(), false)?;
+                // Create a resolve function for each of the promises
+                let promise_all_settled_resolve = BuiltinFunction::create(
+                    cx,
+                    RuntimeFunction::PromiseConstructor_promise_all_settled_resolve,
+                    1,
+                    cx.names.empty_string(),
+                    cx.current_realm(),
+                    None,
+                )?;
 
-            // Create a resolve function for each of the promises
-            let promise_all_settled_resolve = BuiltinFunction::create(
-                cx,
-                RuntimeFunction::PromiseConstructor_promise_all_settled_resolve,
-                1,
-                cx.names.empty_string(),
-                cx.current_realm(),
-                None,
-            )?;
+                // Attach various private properties to the resolve function
+                Self::set_already_called(cx, promise_all_settled_resolve, already_called.into())?;
+                Self::set_index(cx, promise_all_settled_resolve, Value::number(index))?;
+                Self::set_values(cx, promise_all_settled_resolve, values)?;
+                Self::set_capability(cx, promise_all_settled_resolve, capability)?;
+                Self::set_remaining_elements(cx, promise_all_settled_resolve, remaining_elements)?;
 
-            // Attach various private properties to the resolve function
-            Self::set_already_called(cx, promise_all_settled_resolve, already_called.into())?;
-            Self::set_index(cx, promise_all_settled_resolve, Value::number(index))?;
-            Self::set_values(cx, promise_all_settled_resolve, values)?;
-            Self::set_capability(cx, promise_all_settled_resolve, capability)?;
-            Self::set_remaining_elements(cx, promise_all_settled_resolve, remaining_elements)?;
+                // Create a reject function for each of the promises
+                let promise_all_settled_reject = BuiltinFunction::create(
+                    cx,
+                    RuntimeFunction::PromiseConstructor_promise_all_settled_reject,
+                    1,
+                    cx.names.empty_string(),
+                    cx.current_realm(),
+                    None,
+                )?;
 
-            // Create a reject function for each of the promises
-            let promise_all_settled_reject = BuiltinFunction::create(
-                cx,
-                RuntimeFunction::PromiseConstructor_promise_all_settled_reject,
-                1,
-                cx.names.empty_string(),
-                cx.current_realm(),
-                None,
-            )?;
+                // Attach various private properties to the reject function
+                Self::set_already_called(cx, promise_all_settled_reject, already_called.into())?;
+                Self::set_index(cx, promise_all_settled_reject, Value::number(index))?;
+                Self::set_values(cx, promise_all_settled_reject, values)?;
+                Self::set_capability(cx, promise_all_settled_reject, capability)?;
+                Self::set_remaining_elements(cx, promise_all_settled_reject, remaining_elements)?;
 
-            // Attach various private properties to the reject function
-            Self::set_already_called(cx, promise_all_settled_reject, already_called.into())?;
-            Self::set_index(cx, promise_all_settled_reject, Value::number(index))?;
-            Self::set_values(cx, promise_all_settled_reject, values)?;
-            Self::set_capability(cx, promise_all_settled_reject, capability)?;
-            Self::set_remaining_elements(cx, promise_all_settled_reject, remaining_elements)?;
+                // Increment number of remaining elements
+                let num_remaining = remaining_elements.number_data();
+                remaining_elements.set_number_data(num_remaining + 1.0);
 
-            // Increment number of remaining elements
-            let num_remaining = remaining_elements.number_data();
-            remaining_elements.set_number_data(num_remaining + 1.0);
+                // Call the promise's `then` with the custom resolve and reject functions
+                let next_promise = call_object(cx, resolve, constructor.into(), &[next_value])?;
 
-            // Call the promise's `then` with the custom resolve and reject functions
-            let next_promise = call_object(cx, resolve, constructor.into(), &[next_value])?;
+                let arguments = &[
+                    promise_all_settled_resolve.into(),
+                    promise_all_settled_reject.into(),
+                ];
+                invoke(cx, next_promise, cx.names.then(), arguments)?;
 
-            let arguments = &[
-                promise_all_settled_resolve.into(),
-                promise_all_settled_reject.into(),
-            ];
-            invoke(cx, next_promise, cx.names.then(), arguments)?;
-
-            index += 1;
+                index += 1;
+                Ok(None) as EvalResult<Option<Handle<Value>>>
+            })?;
+            if let Some(result) = result {
+                return Ok(result);
+            }
         }
     }
 
@@ -539,52 +561,58 @@ impl PromiseConstructor {
         let mut index = 0;
 
         loop {
-            let next_value = iterator_step_value(cx, iterator)?;
-            let next_value = match next_value {
-                None => {
-                    // Increment number of remaining elements
-                    let num_remaining = remaining_elements.number_data();
-                    remaining_elements.set_number_data(num_remaining - 1.0);
+            let result = handle_scope!(cx, {
+                let next_value = iterator_step_value(cx, iterator)?;
+                let next_value = match next_value {
+                    None => {
+                        // Increment number of remaining elements
+                        let num_remaining = remaining_elements.number_data();
+                        remaining_elements.set_number_data(num_remaining - 1.0);
 
-                    // Throw an aggregate error to reject the outer promise if all promises have
-                    // rejected.
-                    if remaining_elements.number_data() == 0.0 {
-                        let error = ErrorObject::new_aggregate(cx, errors.into())?;
-                        call_object(cx, capability.reject(), cx.undefined(), &[error.into()])?;
+                        // Throw an aggregate error to reject the outer promise if all promises have
+                        // rejected.
+                        if remaining_elements.number_data() == 0.0 {
+                            let error = ErrorObject::new_aggregate(cx, errors.into())?;
+                            call_object(cx, capability.reject(), cx.undefined(), &[error.into()])?;
+                        }
+
+                        return Ok(Some(capability.promise().as_value()));
                     }
+                    Some(next_value) => next_value,
+                };
 
-                    return Ok(capability.promise().as_value());
-                }
-                Some(next_value) => next_value,
-            };
+                // Create a reject function for each of the promises
+                let promise_any_reject = BuiltinFunction::create(
+                    cx,
+                    RuntimeFunction::PromiseConstructor_promise_any_reject,
+                    1,
+                    cx.names.empty_string(),
+                    cx.current_realm(),
+                    None,
+                )?;
 
-            // Create a reject function for each of the promises
-            let promise_any_reject = BuiltinFunction::create(
-                cx,
-                RuntimeFunction::PromiseConstructor_promise_any_reject,
-                1,
-                cx.names.empty_string(),
-                cx.current_realm(),
-                None,
-            )?;
+                // Attach various private properties to the resolve function
+                Self::set_index(cx, promise_any_reject, Value::number(index))?;
+                Self::set_values(cx, promise_any_reject, errors)?;
+                Self::set_capability(cx, promise_any_reject, capability)?;
+                Self::set_remaining_elements(cx, promise_any_reject, remaining_elements)?;
 
-            // Attach various private properties to the resolve function
-            Self::set_index(cx, promise_any_reject, Value::number(index))?;
-            Self::set_values(cx, promise_any_reject, errors)?;
-            Self::set_capability(cx, promise_any_reject, capability)?;
-            Self::set_remaining_elements(cx, promise_any_reject, remaining_elements)?;
+                // Increment number of remaining elements
+                let num_remaining = remaining_elements.number_data();
+                remaining_elements.set_number_data(num_remaining + 1.0);
 
-            // Increment number of remaining elements
-            let num_remaining = remaining_elements.number_data();
-            remaining_elements.set_number_data(num_remaining + 1.0);
+                // Call the promise's `then` with the default resolve and custom reject functions
+                let next_promise = call_object(cx, resolve, constructor.into(), &[next_value])?;
 
-            // Call the promise's `then` with the default resolve and custom reject functions
-            let next_promise = call_object(cx, resolve, constructor.into(), &[next_value])?;
+                let arguments = &[capability.resolve().into(), promise_any_reject.into()];
+                invoke(cx, next_promise, cx.names.then(), arguments)?;
 
-            let arguments = &[capability.resolve().into(), promise_any_reject.into()];
-            invoke(cx, next_promise, cx.names.then(), arguments)?;
-
-            index += 1;
+                index += 1;
+                Ok(None) as EvalResult<Option<Handle<Value>>>
+            })?;
+            if let Some(result) = result {
+                return Ok(result);
+            }
         }
     }
 
@@ -645,15 +673,22 @@ impl PromiseConstructor {
         resolve: Handle<ObjectValue>,
     ) -> EvalResult<Handle<Value>> {
         loop {
-            let next_value = iterator_step_value(cx, iterator)?;
-            match next_value {
-                None => return Ok(capability.promise().as_value()),
-                Some(next_value) => {
-                    let next_promise = call_object(cx, resolve, constructor.into(), &[next_value])?;
+            let result = handle_scope!(cx, {
+                let next_value = iterator_step_value(cx, iterator)?;
+                match next_value {
+                    None => return Ok(Some(capability.promise().as_value())),
+                    Some(next_value) => {
+                        let next_promise =
+                            call_object(cx, resolve, constructor.into(), &[next_value])?;
 
-                    let arguments = &[capability.resolve().into(), capability.reject().into()];
-                    invoke(cx, next_promise, cx.names.then(), arguments)?;
+                        let arguments = &[capability.resolve().into(), capability.reject().into()];
+                        invoke(cx, next_promise, cx.names.then(), arguments)?;
+                    }
                 }
+                Ok(None) as EvalResult<Option<Handle<Value>>>
+            })?;
+            if let Some(result) = result {
+                return Ok(result);
             }
         }
     }
