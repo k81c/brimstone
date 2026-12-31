@@ -2888,6 +2888,10 @@ fn jit_fill_alloc_entry<W: Width>(
             {
                 return None;
             }
+            let mut function = closure.function_ptr();
+            if !function.is_generated() {
+                function.set_is_stub_in_code();
+            }
             AllocEntry {
                 key: (code_id << 32) | pc as u64,
                 shape: shape.as_ptr().addr(),
@@ -4061,7 +4065,10 @@ fn record_inline_site(
         .filter(|method| *method != FusionMethod::Sort || argc == 1);
         if let Some(method) = method {
             let callback = args[0];
-            if let Some(callback_closure) = callback.as_opt::<ClosureObject>() {
+            if let Some(callback_closure) = callback
+                .as_opt::<ClosureObject>()
+                .filter(|callback| callback.function_ptr().is_generated())
+            {
                 let callback_addr = callback_closure.function_ptr().as_ptr().addr();
                 let mut just_matured = false;
                 match vm.jit.fusion_sites.get_mut(&key) {
@@ -4205,6 +4212,10 @@ fn record_inline_target(
     args: &[Value],
     via: PlanVia,
 ) {
+    // This call replaces the function of the closure.
+    if !closure.function_ptr().is_generated() {
+        return;
+    }
     let caller_closure = vm.stack_frame().closure();
     let base = caller_closure.function_ptr().bytecode().as_ptr().addr();
     let closure_addr = closure.function_ptr().as_ptr().addr();
@@ -10526,6 +10537,9 @@ impl VM {
         let mut first_entry_start = None;
         let mut new_osr = false;
         let function = self.stack_frame().closure().function_ptr();
+        if !function.is_generated() {
+            return None;
+        }
         let bytes = function.bytecode();
         let base = bytes.as_ptr() as usize;
         let offset = (pc as usize).checked_sub(base)?;
@@ -11166,6 +11180,20 @@ impl VM {
             );
         }
         self.finish_segment::<false>(&mut helper_result, result)
+    }
+
+    /// Have generated code ask for the function of new closures again, now that `stub` is
+    /// generated.
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
+    pub(in crate::runtime::bytecode) fn forget_closures_of(
+        &mut self,
+        stub: HeapPtr<super::super::function::BytecodeFunction>,
+    ) {
+        for entry in self.jit.alloc_table.iter_mut() {
+            if entry.extra == stub.as_ptr().addr() {
+                *entry = Default::default();
+            }
+        }
     }
 
     /// Fast finish for a linked boundary (continuation-linked call

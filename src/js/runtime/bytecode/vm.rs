@@ -55,16 +55,16 @@ use crate::{
                 DeleteBindingInstruction, DeletePropertyInstruction, DivImmInstruction,
                 DivInstruction, DupScopeInstruction, DynamicImportInstruction,
                 ErrorConstInstruction, EvalFlags, ExpInstruction, ForInNextInstruction,
-                GeneratorStartInstruction, GetAsyncIteratorInstruction, GetIteratorInstruction,
-                GetMethodInstruction, GetNamedPropertyInstruction,
-                GetNamedSuperPropertyInstruction, GetPrivatePropertyInstruction,
-                GetPropertyInstruction, GetSuperConstructorInstruction,
-                GetSuperPropertyInstruction, GreaterThanInstruction, GreaterThanOrEqualInstruction,
-                ImportMetaInstruction, InInstruction, IncInstruction, InstanceOfInstruction,
-                Instruction, IteratorCloseInstruction, IteratorNextInstruction,
-                IteratorUnpackResultInstruction, JumpConstantInstruction,
-                JumpFalseConstantInstruction, JumpFalseInstruction, JumpInstruction,
-                JumpNotNullishConstantInstruction, JumpNotNullishInstruction,
+                GenerateFunctionInstruction, GeneratorStartInstruction,
+                GetAsyncIteratorInstruction, GetIteratorInstruction, GetMethodInstruction,
+                GetNamedPropertyInstruction, GetNamedSuperPropertyInstruction,
+                GetPrivatePropertyInstruction, GetPropertyInstruction,
+                GetSuperConstructorInstruction, GetSuperPropertyInstruction,
+                GreaterThanInstruction, GreaterThanOrEqualInstruction, ImportMetaInstruction,
+                InInstruction, IncInstruction, InstanceOfInstruction, Instruction,
+                IteratorCloseInstruction, IteratorNextInstruction, IteratorUnpackResultInstruction,
+                JumpConstantInstruction, JumpFalseConstantInstruction, JumpFalseInstruction,
+                JumpInstruction, JumpNotNullishConstantInstruction, JumpNotNullishInstruction,
                 JumpNotUndefinedConstantInstruction, JumpNotUndefinedInstruction,
                 JumpNullishConstantInstruction, JumpNullishInstruction,
                 JumpToBooleanFalseConstantInstruction, JumpToBooleanFalseInstruction,
@@ -105,6 +105,7 @@ use crate::{
                 GenericJumpToBooleanConstantInstruction, GenericJumpToBooleanInstruction,
                 GenericJumpUndefinedConstantInstruction, GenericJumpUndefinedInstruction,
             },
+            lazy::{ensure_generated, generated_function},
             operand::{CacheIndex, ConstantIndex, Register, SInt, UInt},
             stack_frame::{FIRST_ARGUMENT_SLOT_INDEX, NUM_STACK_SLOTS, StackFrame, StackSlotValue},
             width::{ExtraWide, Narrow, SignedWidthRepr, UnsignedWidthRepr, Wide, Width},
@@ -2334,6 +2335,20 @@ impl VM {
                         }
                         OpCode::GeneratorStart => execute_generator_start!($width, $opcode_pc),
                         OpCode::Yield => execute_yield!($width, $opcode_pc),
+                        OpCode::GenerateFunction => {
+                            dispatch_or_throw!(
+                                GenerateFunctionInstruction,
+                                execute_generate_function,
+                                $width,
+                                $opcode_pc
+                            );
+                            // The call was one of a stub so far.
+                            #[cfg(all(
+                                any(target_os = "windows", target_os = "linux"),
+                                target_arch = "x86_64"
+                            ))]
+                            jit.on_generated_call(self);
+                        }
                         OpCode::NewPromise => {
                             dispatch_or_throw!(
                                 NewPromiseInstruction,
@@ -2934,8 +2949,9 @@ impl VM {
                 Ok(return_value.as_object())
             } else {
                 // Otherwise this is a call to a JS function in the VM.
-                // Create the receiver to use. Allocates.
-                let is_base = function_ptr.is_base_constructor();
+                // Create the receiver to use, which depends on the body of the function. Allocates.
+                ensure_generated(self.cx(), closure_handle)?;
+                let is_base = closure_handle.function_ptr().is_base_constructor();
                 let receiver = self.generate_constructor_receiver(new_target, is_base)?;
 
                 // Reuse function handle for receiver
@@ -3522,16 +3538,19 @@ impl VM {
             } else {
                 // Otherwise this is a call to a JS function in the VM.
                 let closure_handle = closure_ptr.to_handle();
-                let function_handle = function_ptr.to_handle();
                 let new_target = new_target.to_handle();
+                let cache_index = instr.cache_index();
+
+                // The receiver depends on the body of the function. Allocates, so the instruction
+                // cannot be used after this.
+                ensure_generated(self.cx(), closure_handle)?;
+                let function_ptr = closure_handle.function_ptr();
+                let function_handle = function_ptr.to_handle();
 
                 // Create the receiver to use. Allocates.
                 let is_base = function_ptr.is_base_constructor();
-                let receiver = self.generate_cached_constructor_receiver(
-                    new_target,
-                    is_base,
-                    instr.cache_index(),
-                )?;
+                let receiver =
+                    self.generate_cached_constructor_receiver(new_target, is_base, cache_index)?;
 
                 let closure_ptr = *closure_handle;
                 let mut receiver_handle = closure_handle.cast::<Value>();
@@ -5360,10 +5379,18 @@ impl VM {
         dest: Register<W>,
         function_index: ConstantIndex<W>,
     ) -> EvalResult<()> {
-        let func = self
+        let mut func = self
             .get_constant(function_index)
             .as_pointer()
             .cast::<BytecodeFunction>();
+        if !func.is_generated()
+            && let Some(generated) = func.generated_ptr()
+        {
+            func = generated;
+            self.stack_frame()
+                .constant_table()
+                .set_constant(function_index.value().to_usize(), Value::heap_item(func.as_any()));
+        }
         let common_shape = ClosureObject::common_shape_for(func);
 
         if let Some(shape) = self.cx().current_realm_ptr().common_shape_ptr(common_shape) {
@@ -7246,6 +7273,27 @@ impl VM {
             return type_error(self.cx(), "Iterator `return` method must return an object");
         }
 
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn execute_generate_function<W: Width>(
+        &mut self,
+        _: &GenerateFunctionInstruction<W>,
+    ) -> EvalResult<()> {
+        let function = {
+            handle_scope_guard!(self.cx());
+            *generated_function(self.cx(), self.closure().function())?
+        };
+
+        // The frame has the arguments, but no registers so far.
+        let num_registers = function.num_registers();
+        self.stack_depth_check(num_registers as usize)?;
+        self.closure().set_function(function);
+        let mut frame = self.stack_frame();
+        frame.set_code(function.caches_ptr(), function.constant_table_ptr());
+        self.allocate_local_registers(num_registers);
+        self.publish_pc(function.bytecode().as_ptr());
         Ok(())
     }
 

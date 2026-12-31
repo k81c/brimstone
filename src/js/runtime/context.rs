@@ -31,6 +31,7 @@ use crate::{
         builtin_names::{BuiltinNames, BuiltinSymbols},
         bytecode::{
             generator::{BytecodeProgramGenerator, BytecodeScript},
+            lazy::{LazyFunctions, ParsedProgram},
             vm::VM,
         },
         collections::{
@@ -173,6 +174,9 @@ pub struct ContextCell {
     /// serialization.
     pub for_in_enum_cache: Vec<ForInEnumCacheEntry>,
 
+    /// Functions that are generated when they are called.
+    pub lazy_functions: LazyFunctions,
+
     /// Canonical single-code-unit strings for Latin-1 code units,
     /// filled lazily by charAt/at. Lexer-style code materializes a
     /// fresh one-char string per character otherwise; string
@@ -241,6 +245,7 @@ impl Context {
             regexp_match_engine_cache: MatchEngineCache::default(),
             regexp_compile_cache: Vec::new(),
             for_in_enum_cache: Vec::new(),
+            lazy_functions: Default::default(),
             single_char_strings: [None; 256],
             mocked_unix_time_nanos: None,
             temporal_provider: CompiledTzdbProvider::default(),
@@ -349,22 +354,24 @@ impl Context {
 
         // Parse script and perform semantic analysis
         let pcx = ParseContext::new(source);
-        let parse_result = parse_script(&pcx, self.options.clone())?;
+        let program = ParsedProgram::new(pcx, |pcx| {
+            let parse_result = parse_script(pcx, self.options.clone())?;
 
-        if self.options.print_ast {
-            println!("{}", print_program(&parse_result));
-        }
+            if self.options.print_ast {
+                println!("{}", print_program(&parse_result));
+            }
 
-        if self.options.parse_stats {
-            println!("{:#?}", pcx.stats());
-        }
+            if self.options.parse_stats {
+                println!("{:#?}", pcx.stats());
+            }
 
-        let analyzed_result = analyze(parse_result)?;
+            Ok(analyze(parse_result)?) as BsResult<_>
+        })?;
 
         // Generate bytecode for the program
-        let bytecode_script = BytecodeProgramGenerator::generate_from_parse_script_result(
+        let bytecode_script = BytecodeProgramGenerator::generate_script_lazily(
             *self,
-            &analyzed_result,
+            &program,
             self.initial_realm(),
         )?;
 
@@ -377,22 +384,24 @@ impl Context {
     pub fn evaluate_module(&mut self, source: Rc<Source>) -> BsResult<()> {
         // Parse module and perform semantic analysis
         let pcx = ParseContext::new(source);
-        let parse_result = parse_module(&pcx, self.options.clone())?;
+        let program = ParsedProgram::new(pcx, |pcx| {
+            let parse_result = parse_module(pcx, self.options.clone())?;
 
-        if self.options.print_ast {
-            println!("{}", print_program(&parse_result));
-        }
+            if self.options.print_ast {
+                println!("{}", print_program(&parse_result));
+            }
 
-        if self.options.parse_stats {
-            println!("{:#?}", pcx.stats());
-        }
+            if self.options.parse_stats {
+                println!("{:#?}", pcx.stats());
+            }
 
-        let analyzed_result = analyze(parse_result)?;
+            Ok(analyze(parse_result)?) as BsResult<_>
+        })?;
 
         // Generate bytecode for the program
-        let module = BytecodeProgramGenerator::generate_from_parse_module_result(
+        let module = BytecodeProgramGenerator::generate_module_lazily(
             *self,
-            &analyzed_result,
+            &program,
             self.initial_realm(),
         )?;
 

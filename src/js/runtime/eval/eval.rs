@@ -15,6 +15,7 @@ use crate::{
         abstract_operations::call_object,
         bytecode::{
             function::ClosureObject, generator::BytecodeProgramGenerator, instruction::EvalFlags,
+            lazy::ParsedProgram,
         },
         error::{syntax_error, syntax_parse_error, type_error},
         global_names::{
@@ -309,25 +310,21 @@ pub fn evaluate_script(
     source: Rc<Source>,
 ) -> EvalResult<Handle<Value>> {
     let pcx = ParseContext::new(source);
-    let parse_result = match parse_script(&pcx, cx.options.clone()) {
-        Ok(parse_result) => parse_result,
+    let program = ParsedProgram::new(pcx, |pcx| match parse_script(pcx, cx.options.clone()) {
+        // Return the first analysis error
+        Ok(parse_result) => analyze(parse_result).map_err(|mut errors| errors.errors.remove(0)),
+        Err(error) => Err(error),
+    });
+    let program = match program {
+        Ok(program) => program,
         Err(error) => return syntax_parse_error(cx, &error),
     };
 
-    let analyzed_result = match analyze(parse_result) {
-        Ok(analyzed_result) => analyzed_result,
-        // Return the first analysis error
-        Err(errors) => return syntax_parse_error(cx, &errors.errors[0]),
-    };
-
-    let bytecode_script = match BytecodeProgramGenerator::generate_from_parse_script_result(
-        cx,
-        &analyzed_result,
-        realm,
-    ) {
-        Ok(bytecode_script) => bytecode_script,
-        Err(error) => return syntax_error(cx, &error.to_string()),
-    };
+    let bytecode_script =
+        match BytecodeProgramGenerator::generate_script_lazily(cx, &program, realm) {
+            Ok(bytecode_script) => bytecode_script,
+            Err(error) => return syntax_error(cx, &error.to_string()),
+        };
 
     cx.vm().execute_script(bytecode_script)
 }

@@ -2482,7 +2482,7 @@ mod x64 {
             | JumpToBooleanFalse
             | JumpToBooleanTrueConstant
             | JumpToBooleanFalseConstant => Route::TruthinessBranch,
-            WidePrefix | ExtraWidePrefix => Route::Vm,
+            GenerateFunction | WidePrefix | ExtraWidePrefix => Route::Vm,
         }
     }
 

@@ -2096,6 +2096,16 @@ define_instructions!(
             [2] options: Register,
         }
     }
+
+    /// The only instruction of a function whose bytecode has not been generated. Generates that and
+    /// goes on with it in the same frame.
+    GenerateFunction {
+        camel_case: GenerateFunctionInstruction,
+        snake_case: generate_function_instruction,
+        operands: {
+            [0] id: UInt,
+        }
+    }
 );
 
 bitflags! {

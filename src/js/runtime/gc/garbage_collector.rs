@@ -469,6 +469,12 @@ impl GarbageCollector {
         self.fix_weak_vecs();
         self.fix_finalization_registries(cx);
 
+        cx.lazy_functions
+            .update_after_gc(|function| match self.resolve_weak(function.as_any()) {
+                WeakResolution::Live(function) => Some(function.cast()),
+                WeakResolution::Dead => None,
+            });
+
         // Repair the JIT's weak tables (code cache, admission, inline
         // caches, inline/fusion plans) against forwarding pointers so
         // compiled code and warmup state survive the collection. This

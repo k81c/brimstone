@@ -9448,3 +9448,26 @@ fn new_allocation_sites_go_on_with_the_region() {
         assert!(stats.alloc_region_reserves < 200, "{stats:?}");
     });
 }
+
+#[test]
+fn functions_that_are_generated_when_called() {
+    let script = include_str!("../../jit-bench/micro/lazy_correct.js");
+    // Debug builds need more than the stack of a test thread.
+    let run = move || {
+        for stress in [false, true] {
+            with_test_context(
+                OptionsBuilder::new()
+                    .jit(true)
+                    .jit_stats(false)
+                    .jit_gc_stress(stress),
+                |cx| eval_checked(cx, script),
+            );
+        }
+    };
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(run)
+        .unwrap()
+        .join()
+        .unwrap();
+}

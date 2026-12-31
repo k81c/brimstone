@@ -228,6 +228,19 @@ impl StackFrame {
         self.slot_mut(CACHES_SLOT_INDEX)
     }
 
+    /// Change the caches and the constant table to those of another function.
+    pub fn set_code(
+        &mut self,
+        caches: Option<HeapPtr<CacheArray>>,
+        constant_table: Option<HeapPtr<ConstantTable>>,
+    ) {
+        self.set_slot(CACHES_SLOT_INDEX, caches.map_or(0, |ptr| ptr.as_ptr().addr()));
+        self.set_slot(
+            CONSTANT_TABLE_SLOT_INDEX,
+            constant_table.map_or(0, |ptr| ptr.as_ptr().addr()),
+        );
+    }
+
     /// The callee function in this stack frame.
     #[inline]
     pub fn closure(&self) -> HeapPtr<ClosureObject> {

@@ -42,6 +42,7 @@ use crate::{
                 DecodeInfo, DefinePrivatePropertyFlags, DefinePropertyFlags, EvalFlags, OpCode,
                 ThrowNewErrorKind,
             },
+            lazy::ParsedProgram,
             operand::{
                 CacheIndex, ConstantIndex, Operand, Register, SInt, UInt, min_width_for_signed,
             },
@@ -95,6 +96,10 @@ pub struct BytecodeProgramGenerator<'a> {
     /// This may be used for debugging purposes, to dump all functions in the order they were
     /// generated. Functions are only added here if the option is not None.
     all_functions: Option<Handle<FunctionVec>>,
+
+    /// Set if functions are only generated once they are called. It has the program that
+    /// is being generated.
+    lazy_program: Option<Rc<ParsedProgram>>,
 }
 
 pub struct BytecodeScript {
@@ -135,6 +140,7 @@ impl<'a> BytecodeProgramGenerator<'a> {
             module: None,
             pending_functions_queue: VecDeque::new(),
             all_functions,
+            lazy_program: None,
         })
     }
 
@@ -181,11 +187,42 @@ impl<'a> BytecodeProgramGenerator<'a> {
         parse_result: &'a AnalyzedProgramResult<'a>,
         realm: Handle<Realm>,
     ) -> EmitResult<BytecodeScript> {
+        Self::generate_script(cx, parse_result, realm, None)
+    }
+
+    /// Like `generate_from_parse_script_result`, but functions are generated when they are first
+    /// called.
+    pub fn generate_script_lazily(
+        cx: Context,
+        program: &Rc<ParsedProgram>,
+        realm: Handle<Realm>,
+    ) -> EmitResult<BytecodeScript> {
+        BytecodeProgramGenerator::generate_script(
+            cx,
+            program.program(),
+            realm,
+            Self::lazy_program(cx, program),
+        )
+    }
+
+    /// The program if its functions are to be generated lazily. That is not the case when all of
+    /// them are to be printed.
+    fn lazy_program(cx: Context, program: &Rc<ParsedProgram>) -> Option<Rc<ParsedProgram>> {
+        (!cx.options.print_bytecode).then(|| program.clone())
+    }
+
+    fn generate_script(
+        cx: Context,
+        parse_result: &'a AnalyzedProgramResult<'a>,
+        realm: Handle<Realm>,
+        lazy_program: Option<Rc<ParsedProgram>>,
+    ) -> EmitResult<BytecodeScript> {
         debug_assert!(parse_result.program.kind == ProgramKind::Script);
 
         handle_scope!(cx, {
             let source = parse_result.source.clone();
             let mut generator = Self::new(cx, &parse_result.scope_tree, realm, source)?;
+            generator.lazy_program = lazy_program;
             let script = generator.generate_script_program(&parse_result.program)?;
 
             generator.dump_bytecode_functions();
@@ -247,11 +284,36 @@ impl<'a> BytecodeProgramGenerator<'a> {
         parse_result: &'a AnalyzedProgramResult<'a>,
         realm: Handle<Realm>,
     ) -> EmitResult<Handle<SourceTextModule>> {
+        Self::generate_module(cx, parse_result, realm, None)
+    }
+
+    /// Like `generate_from_parse_module_result`, but functions are generated when they are first
+    /// called.
+    pub fn generate_module_lazily(
+        cx: Context,
+        program: &Rc<ParsedProgram>,
+        realm: Handle<Realm>,
+    ) -> EmitResult<Handle<SourceTextModule>> {
+        BytecodeProgramGenerator::generate_module(
+            cx,
+            program.program(),
+            realm,
+            Self::lazy_program(cx, program),
+        )
+    }
+
+    fn generate_module(
+        cx: Context,
+        parse_result: &'a AnalyzedProgramResult<'a>,
+        realm: Handle<Realm>,
+        lazy_program: Option<Rc<ParsedProgram>>,
+    ) -> EmitResult<Handle<SourceTextModule>> {
         debug_assert!(parse_result.program.kind == ProgramKind::Module);
 
         handle_scope!(cx, {
             let source = parse_result.source.clone();
             let mut generator = Self::new(cx, &parse_result.scope_tree, realm, source)?;
+            generator.lazy_program = lazy_program;
             let module = generator.generate_module_program(&parse_result.program)?;
 
             generator.dump_bytecode_functions();
@@ -803,6 +865,15 @@ impl<'a> BytecodeProgramGenerator<'a> {
 
     fn gen_enqueued_function(&mut self, pending_function: PendingFunction<'a>) -> EmitResult<()> {
         let PendingFunction { func_node, scope, patch } = pending_function;
+        let is_export = matches!(patch, Patch::ModuleScope { is_export: true, .. });
+
+        if let Some(program) = &self.lazy_program
+            && func_node.can_be_lazy()
+        {
+            let program = program.clone();
+            let stub = self.gen_lazy_function(program, func_node, scope, is_export)?;
+            return self.patch_function(stub, patch);
+        }
 
         let mut emit_result = EmitFunctionResult::empty();
 
@@ -871,62 +942,7 @@ impl<'a> BytecodeProgramGenerator<'a> {
                 emit_result =
                     generator.generate_class_static_initializer(elements, init_func_scope)?;
             } else {
-                let func_ptr = func_node.ast_ptr();
-                let func = func_ptr.as_arena_ref();
-
-                let is_constructor = func_node.is_constructor();
-                let is_class_constructor;
-                let is_base_constructor;
-                let fields_info;
-                let source_range;
-
-                if let PendingFunctionNode::Constructor {
-                    is_base,
-                    fields_info: fields_info_,
-                    source_range: source_range_,
-                    ..
-                } = &func_node
-                {
-                    is_class_constructor = true;
-                    is_base_constructor = *is_base;
-                    fields_info = fields_info_.clone();
-                    source_range = source_range_.clone();
-                } else {
-                    is_class_constructor = false;
-                    is_base_constructor = is_constructor;
-                    fields_info = None;
-                    source_range = func.loc.to_range();
-                }
-
-                let default_name = func_node.default_name();
-
-                // If the generated function is an exported anonymous function
-                let anonymous_default_name = if default_name.is_none()
-                    && matches!(patch, Patch::ModuleScope { is_export: true, .. })
-                {
-                    Some(Wtf8Str::from_str("default"))
-                } else {
-                    None
-                };
-
-                let default_name = default_name.or(anonymous_default_name);
-
-                let generator = BytecodeFunctionGenerator::new_for_function(
-                    self.cx,
-                    func,
-                    self.scope_tree,
-                    scope,
-                    self.realm,
-                    default_name,
-                    self.source_file,
-                    source_range,
-                    is_constructor,
-                    is_class_constructor,
-                    is_base_constructor,
-                    fields_info,
-                )?;
-
-                emit_result = generator.generate(func)?;
+                emit_result = self.gen_function(&func_node, scope, is_export)?;
             }
 
             Ok(()) as EmitResult<()>
@@ -941,14 +957,152 @@ impl<'a> BytecodeProgramGenerator<'a> {
             emit_result.pending_functions,
         );
 
+        self.patch_function(emit_result.bytecode_function, patch)
+    }
+
+    fn function_generator(
+        &self,
+        func_node: &PendingFunctionNode<'a>,
+        scope: Rc<ScopeStackNode>,
+        is_export: bool,
+    ) -> EmitResult<BytecodeFunctionGenerator<'a>> {
+        let func_ptr = func_node.ast_ptr();
+        let func = func_ptr.as_arena_ref();
+
+        let is_constructor = func_node.is_constructor();
+        let is_class_constructor;
+        let is_base_constructor;
+        let fields_info;
+        let source_range;
+
+        if let PendingFunctionNode::Constructor {
+            is_base,
+            fields_info: fields_info_,
+            source_range: source_range_,
+            ..
+        } = func_node
+        {
+            is_class_constructor = true;
+            is_base_constructor = *is_base;
+            fields_info = fields_info_.clone();
+            source_range = source_range_.clone();
+        } else {
+            is_class_constructor = false;
+            is_base_constructor = is_constructor;
+            fields_info = None;
+            source_range = func.loc.to_range();
+        }
+
+        let default_name = func_node.default_name();
+
+        // If the generated function is an exported anonymous function
+        let anonymous_default_name = if default_name.is_none() && is_export {
+            Some(Wtf8Str::from_str("default"))
+        } else {
+            None
+        };
+
+        let default_name = default_name.or(anonymous_default_name);
+
+        BytecodeFunctionGenerator::new_for_function(
+            self.cx,
+            func,
+            self.scope_tree,
+            scope,
+            self.realm,
+            default_name,
+            self.source_file,
+            source_range,
+            is_constructor,
+            is_class_constructor,
+            is_base_constructor,
+            fields_info,
+        )
+    }
+
+    /// Generate a function that has an AST node.
+    fn gen_function(
+        &mut self,
+        func_node: &PendingFunctionNode<'a>,
+        scope: Rc<ScopeStackNode>,
+        is_export: bool,
+    ) -> EmitResult<EmitFunctionResult<'a>> {
+        let generator = self.function_generator(func_node, scope, is_export)?;
+        generator.generate(func_node.ast_ptr().as_arena_ref())
+    }
+
+    /// Create a function that is generated when it is called.
+    fn gen_lazy_function(
+        &mut self,
+        program: Rc<ParsedProgram>,
+        node: PendingFunctionNode<'a>,
+        scope: Rc<ScopeStackNode>,
+        is_export: bool,
+    ) -> EmitResult<Handle<BytecodeFunction>> {
+        let mut cx = self.cx;
+        let mut stub = Handle::dangling();
+        let is_generator = node.ast_ptr().as_arena_ref().is_generator();
+        handle_scope!(cx, {
+            let generator = self.function_generator(&node, scope.clone(), is_export)?;
+            stub = generator.finish_lazy(cx.lazy_functions.next_id(), is_generator)?;
+            Ok(()) as EmitResult<()>
+        })?;
+        let stub = stub.escape(cx);
+
+        // The program that the node refers to is kept along with it.
+        let node = unsafe {
+            std::mem::transmute::<PendingFunctionNode<'a>, PendingFunctionNode<'static>>(node)
+        };
+        cx.lazy_functions
+            .add(*stub, UngeneratedFunction { node, scope, is_export, program });
+        Ok(stub)
+    }
+
+    /// Generate a function that was created by `gen_lazy_function`.
+    pub(super) fn generate_lazy_function(
+        cx: Context,
+        stub: Handle<BytecodeFunction>,
+        function: &UngeneratedFunction,
+    ) -> EmitResult<Handle<BytecodeFunction>> {
+        handle_scope!(cx, {
+            // Nothing that refers to the program outlives `function`, except for the entries of
+            // inner functions, which keep the program.
+            let program = unsafe { function.program.program_unbound() };
+            let mut generator = BytecodeProgramGenerator {
+                cx,
+                scope_tree: &program.scope_tree,
+                realm: stub.realm(),
+                source_file: stub.source_file_ptr().unwrap().to_handle(),
+                module: None,
+                pending_functions_queue: VecDeque::new(),
+                all_functions: None,
+                lazy_program: Some(function.program.clone()),
+            };
+            let result = generator.gen_function(
+                &function.node,
+                function.scope.clone(),
+                function.is_export,
+            )?;
+            generator.process_generated_function(result.bytecode_function)?;
+            generator.enqueue_pending_functions(result.bytecode_function, result.pending_functions);
+            while let Some(pending_function) = generator.pending_functions_queue.pop_front() {
+                generator.gen_enqueued_function(pending_function)?;
+            }
+            Ok(result.bytecode_function)
+        })
+    }
+
+    fn patch_function(
+        &mut self,
+        function: Handle<BytecodeFunction>,
+        patch: Patch,
+    ) -> EmitResult<()> {
         match patch {
             // Patch function into parent function's constant table
             Patch::ParentFunction { parent_function, constant_index } => {
                 let mut parent_constant_table = parent_function.constant_table_ptr().unwrap();
-                parent_constant_table.set_constant(
-                    constant_index as usize,
-                    Value::heap_item(emit_result.bytecode_function.as_any()),
-                );
+                parent_constant_table
+                    .set_constant(constant_index as usize, Value::heap_item(function.as_any()));
             }
             // Patch module function declaration into the module scope
             Patch::ModuleScope { slot_index, is_export } => {
@@ -956,8 +1110,7 @@ impl<'a> BytecodeProgramGenerator<'a> {
                 let mut module_scope = self.module.unwrap().module_scope();
                 let realm = self.module.unwrap().program_function_ptr().realm();
 
-                let closure =
-                    self.new_closure_object(emit_result.bytecode_function, module_scope, realm)?;
+                let closure = self.new_closure_object(function, module_scope, realm)?;
 
                 // Exported bindings are stored in a BoxedValue in the module scope, while other
                 // bindings are stored directly in the module scope.
@@ -2226,6 +2379,43 @@ impl<'a> BytecodeFunctionGenerator<'a> {
             bytecode_function,
             pending_functions: self.pending_functions_queue,
         })
+    }
+
+    /// Finish without the body of the function: the bytecode has it generated and is replaced then.
+    fn finish_lazy(mut self, id: u32, is_generator: bool) -> AllocResult<Handle<BytecodeFunction>> {
+        let name = self
+            .name
+            .as_ref()
+            .map(|name| InternedStrings::get_generator_cache_wtf8_str(self.cx, name.as_str()))
+            .transpose()?;
+        self.writer.generate_function_instruction(GenUInt::new(id));
+        let (bytecode, source_positions) = self.writer.finish();
+        let source_positions = BytecodeSourceMap::new(self.cx, &source_positions)?;
+
+        let mut function = BytecodeFunction::new(
+            self.cx,
+            bytecode,
+            /* constant_table */ None,
+            /* exception_handlers */ None,
+            /* caches */ None,
+            self.realm,
+            /* num_registers */ 0,
+            self.num_parameters,
+            self.function_length,
+            /* estimated_num_properties */ 0,
+            self.is_strict,
+            self.is_constructor,
+            self.is_class_constructor,
+            self.is_base_constructor,
+            self.is_async,
+            is_generator,
+            /* new_target_index */ None,
+            name,
+            self.source_file,
+            source_positions,
+        )?;
+        function.set_is_stub();
+        Ok(function)
     }
 
     /// Generate the bytecode for a default constructor.
@@ -10380,6 +10570,16 @@ impl<'a> PendingFunctionNode<'a> {
         }
     }
 
+    /// Whether the function can be generated when it is called. The others are small.
+    fn can_be_lazy(&self) -> bool {
+        !matches!(
+            self,
+            PendingFunctionNode::Constructor { node: None, .. }
+                | PendingFunctionNode::ClassFieldsInitializer { .. }
+                | PendingFunctionNode::ClassStaticInitializer { .. }
+        )
+    }
+
     fn is_constructor(&self) -> bool {
         match self {
             PendingFunctionNode::Declaration(node)
@@ -10435,6 +10635,16 @@ enum Patch {
         /// function instead of the slot holding the function directly.
         is_export: bool,
     },
+}
+
+/// What is needed to generate a function later.
+pub(super) struct UngeneratedFunction {
+    // This refers to the program, so it must be dropped first.
+    node: PendingFunctionNode<'static>,
+    scope: Rc<ScopeStackNode>,
+    /// Whether the function is an exported declaration.
+    is_export: bool,
+    program: Rc<ParsedProgram>,
 }
 
 struct PendingFunction<'a> {

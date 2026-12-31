@@ -7,7 +7,7 @@ use crate::{
         Context, Handle, Realm, Value,
         abstract_operations::call_object,
         alloc_error::AllocResult,
-        bytecode::generator::BytecodeProgramGenerator,
+        bytecode::{generator::BytecodeProgramGenerator, lazy::ParsedProgram},
         context::ModuleCacheKey,
         error::{syntax_error, syntax_parse_error},
         eval_result::EvalResult,
@@ -222,27 +222,23 @@ pub fn host_load_imported_module(
 
     // Parse the source, returning AST
     let pcx = ParseContext::new(source);
-    let parse_result = match parse_module(&pcx, cx.options.clone()) {
-        Ok(parse_result) => parse_result,
+    let program = ParsedProgram::new(pcx, |pcx| {
+        let parse_result = parse_module(pcx, cx.options.clone())?;
+
+        if cx.options.print_ast {
+            println!("{}", print_program(&parse_result));
+        }
+
+        // Analyze AST
+        analyze(parse_result).map_err(|mut errors| errors.errors.remove(0))
+    });
+    let program = match program {
+        Ok(program) => program,
         Err(error) => return syntax_parse_error(cx, &error),
     };
 
-    if cx.options.print_ast {
-        println!("{}", print_program(&parse_result));
-    }
-
-    // Analyze AST
-    let analyzed_result = match analyze(parse_result) {
-        Ok(analyzed_result) => analyzed_result,
-        Err(parse_errors) => return syntax_parse_error(cx, &parse_errors.errors[0]),
-    };
-
     // Finally generate the SourceTextModule for the parsed module
-    let bytecode_result = BytecodeProgramGenerator::generate_from_parse_module_result(
-        cx,
-        &Rc::new(analyzed_result),
-        realm,
-    );
+    let bytecode_result = BytecodeProgramGenerator::generate_module_lazily(cx, &program, realm);
 
     let module = match bytecode_result {
         Ok(module) => module,

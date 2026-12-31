@@ -439,6 +439,14 @@ impl Dispatch {
         self.last_callee[(addr >> 4) & 7] = (addr, verdict, epoch, remaining);
     }
 
+    /// `on_call` for a function that was generated in its call. Not part of the interpreter
+    /// loop, which is slower with more code in it.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn on_generated_call(&mut self, vm: &VM) {
+        self.on_call(vm);
+    }
+
     #[inline(always)]
     pub(super) fn on_call(&mut self, vm: &VM) {
         self.on_call_with_link(vm, false);

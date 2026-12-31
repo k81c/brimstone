@@ -12,9 +12,12 @@ use crate::{
         abstract_operations::define_property_or_throw,
         alloc_error::AllocResult,
         bytecode::{
-            cache::CacheArray, constant_table::ConstantTable,
-            exception_handlers::ExceptionHandlers, graphviz::bytecode_function_to_dot_graph,
-            instruction::debug_format_instructions, source_map::BytecodeSourceMap,
+            cache::CacheArray,
+            constant_table::ConstantTable,
+            exception_handlers::ExceptionHandlers,
+            graphviz::bytecode_function_to_dot_graph,
+            instruction::{InstructionIterator, debug_format_instructions},
+            source_map::BytecodeSourceMap,
         },
         collections::{InlineArray, VecInstance, array::ByteArray},
         common_shapes::CommonShape,
@@ -208,6 +211,10 @@ impl ClosureObject {
     #[inline]
     pub fn function_ptr(&self) -> HeapPtr<BytecodeFunction> {
         self.function
+    }
+
+    pub fn set_function(&mut self, function: HeapPtr<BytecodeFunction>) {
+        self.function = function;
     }
 
     #[inline]
@@ -625,6 +632,10 @@ bitflags! {
         const IS_ASYNC = 1 << 4;
         /// Whether this function is a generator (either a generator or async generator function).
         const IS_GENERATOR = 1 << 5;
+        /// Whether the bytecode of this function is only to be generated, see `bytecode::lazy`.
+        const IS_STUB = 1 << 6;
+        /// Whether generated code may create closures of this stub.
+        const IS_STUB_IN_CODE = 1 << 7;
     }
 }
 
@@ -879,6 +890,43 @@ impl BytecodeFunction {
     #[inline]
     pub fn function_length(&self) -> u32 {
         self.function_length
+    }
+
+    #[inline]
+    pub fn is_generated(&self) -> bool {
+        !self.flags.contains(BytecodeFunctionFlags::IS_STUB)
+    }
+
+    pub fn set_is_stub(&mut self) {
+        self.flags.insert(BytecodeFunctionFlags::IS_STUB);
+    }
+
+    pub fn is_stub_in_code(&self) -> bool {
+        self.flags.contains(BytecodeFunctionFlags::IS_STUB_IN_CODE)
+    }
+
+    pub fn set_is_stub_in_code(&mut self) {
+        self.flags.insert(BytecodeFunctionFlags::IS_STUB_IN_CODE);
+    }
+
+    /// The function that replaces this stub. The table is not needed for anything else.
+    pub fn generated_ptr(&self) -> Option<HeapPtr<BytecodeFunction>> {
+        debug_assert!(!self.is_generated());
+        Some(self.constant_table?.get_constant(0).as_pointer().cast())
+    }
+
+    pub fn set_generated(&mut self, table: HeapPtr<ConstantTable>) {
+        debug_assert!(!self.is_generated());
+        self.constant_table = Some(table);
+    }
+
+    /// The ID of this stub, which is the operand of its only instruction.
+    pub fn lazy_id(&self) -> u32 {
+        debug_assert!(!self.is_generated());
+        let (instr, _) = InstructionIterator::new(self.bytecode())
+            .next()
+            .expect("a stub has an instruction");
+        instr.get_raw_operand_unsigned(0) as u32
     }
 
     #[inline]

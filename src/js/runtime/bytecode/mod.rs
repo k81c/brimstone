@@ -10,6 +10,7 @@ pub mod graphviz;
 pub mod instruction;
 mod instruction_traits;
 pub mod jit;
+pub mod lazy;
 mod operand;
 pub mod p1;
 mod register_allocator;
