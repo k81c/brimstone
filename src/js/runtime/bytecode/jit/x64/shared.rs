@@ -246,8 +246,8 @@ fn emit_effect_call(ops: &mut Assembler, can_resume: bool) {
 /// status of the helpers in EAX: 0 for a miss, 1 when done, 2 when done after a
 /// collection. The call is followed by code of fixed size and a `NamedSite`. After that
 /// is what the call of a getter needs: the offset of the next instruction from the
-/// function, or zero if generated code cannot go on there, and the packed argument count
-/// of `chain::emit_call`.
+/// function, or zero if generated code cannot go on there, the packed argument count of
+/// `chain::emit_call`, and what the budget was charged for instructions after this one.
 fn emit_get_named(ops: &mut Assembler) {
     let read_helper =
         jit_bridge::jit_get_named_property::<false, true, true, true> as *const () as i64;
@@ -334,6 +334,7 @@ fn emit_get_named(ops: &mut Assembler) {
         ; movsxd r8, DWORD [r11+4]
         ; mov r11, QWORD [rcx+r8]
         ; pop rax
+        ; add edx, DWORD [rax+NamedSite::GET_OFFSET+NamedSite::SIZE+8]
         ; add rax, BYTE NamedSite::GETTER_RETURN as i8
         ; jmp ->chain_call
         ; accessor_miss:

@@ -10080,6 +10080,8 @@ mod x64 {
                 /// If the site can call a getter: the next instruction, its PC, and
                 /// whether that call needs no recording for an inline plan.
                 getter: Option<(dynasmrt::DynamicLabel, i32, bool)>,
+                /// What to refund while a getter runs.
+                refund: i32,
                 site: shared::NamedSite,
             },
             NumberHelper {
@@ -10134,6 +10136,8 @@ mod x64 {
                 after_pc: i32,
                 pc: usize,
                 effectful: i64,
+                /// See `NumericMiss`.
+                refund: i32,
             },
             /// Non-numeric operand of a numeric binary op: execute
             /// the single bytecode via the effectful helper and
@@ -10203,18 +10207,48 @@ mod x64 {
                     | Route::CheckEmpty
             )
         };
+        // Also instructions with a helper can have the next ones charged along with them: their
+        // cold code refunds these before it leaves or lets a helper account for the work, and
+        // a getter is entered with the budget refunded. Not calls: generated code may be
+        // entered after them, which has to charge what follows. Nor expanded getters, whose
+        // code accounts for its own work.
+        let refunds = tier.is_none() && !direct_link && !combined_named_store;
+        let charges_on = |&(instr, pc, route): &(&dyn Instruction, usize, Route)| {
+            let helper = match route {
+                Route::SlotAccess
+                | Route::ScopeOp
+                | Route::Compare
+                | Route::StrictCompare
+                | Route::NumberBinary
+                | Route::Numeric
+                | Route::BitNot
+                | Route::Store
+                | Route::DenseStore => true,
+                Route::Effectful => !matches!(
+                    instr.opcode(),
+                    OpCode::Construct | OpCode::ConstructVarargs | OpCode::DefaultSuperCall
+                ),
+                _ => false,
+            };
+            let expands_getter = || {
+                inline_plans
+                    .iter()
+                    .any(|(plan_pc, _, plan)| *plan_pc == pc && plan.via == PlanVia::Getter)
+            };
+            pure(route) || refunds && helper && !expands_getter()
+        };
         // Per instruction: (charge at head, refund on guard exit).
         let mut budget_plan: Vec<(i32, i32)> = vec![(1, 0); instructions.len()];
         {
             let mut index = 0;
             while index < instructions.len() {
-                // Pure instructions and whichever comes after them. That one has nothing
+                // These instructions and whichever comes after them. That one has nothing
                 // left to refund, and what follows it starts a run, so any code can be
                 // entered there.
                 let mut end = index + 1;
                 while end < instructions.len()
                     && end - index < 32
-                    && pure(instructions[end - 1].2)
+                    && charges_on(&instructions[end - 1])
                     && !is_entered.contains(&instructions[end].1)
                 {
                     end += 1;
@@ -12149,14 +12183,13 @@ mod x64 {
                                     // An expanded getter that missed needs the helper, which
                                     // patches its guards.
                                     getter: resume
-                                        .filter(|_| {
-                                            chained && refund == 0 && noncanonical_global.is_empty()
-                                        })
+                                        .filter(|_| chained && noncanonical_global.is_empty())
                                         .map(|(successor, after_pc)| {
                                             let settled = chain_settled(pc)
                                                 && getter_plans(pc).next().is_none();
                                             (successor, after_pc, settled)
                                         }),
+                                    refund,
                                     site: shared::NamedSite {
                                         first: dest,
                                         second: object,
@@ -12185,9 +12218,7 @@ mod x64 {
                                     successor,
                                     after_pc,
                                 }),
-                                None => {
-                                    exits.push(Exit { label: read_miss, kind: 4, pc, refund: 0 })
-                                }
+                                None => exits.push(Exit { label: read_miss, kind: 4, pc, refund }),
                             }
                         } else if matches!(
                             instr.opcode(),
@@ -12294,7 +12325,7 @@ mod x64 {
                                 ; mov rcx, rbx ; mov edx, r14d
                                 ; test eax, eax ; jz =>read_miss);
                             }
-                            exits.push(Exit { label: read_miss, kind: 4, pc, refund: 0 });
+                            exits.push(Exit { label: read_miss, kind: 4, pc, refund });
                         } else if matches!(
                             instr.opcode(),
                             OpCode::LoadFromScope | OpCode::StoreToScope | OpCode::LoadConstant
@@ -12480,7 +12511,7 @@ mod x64 {
                                     after_pc: i32::try_from(successor_pc).ok()?,
                                 });
                             } else {
-                                exits.push(Exit { label: read_miss, kind: 4, pc, refund: 0 });
+                                exits.push(Exit { label: read_miss, kind: 4, pc, refund });
                             }
                         } else {
                             let (object, key, helper) = match instr.opcode() {
@@ -12546,7 +12577,7 @@ mod x64 {
                                 let collected = collected!();
                                 dynasm!(ops ; cmp eax, BYTE 1 ; ja =>collected);
                             }
-                            exits.push(Exit { label: read_miss, kind: 4, pc, refund: 0 });
+                            exits.push(Exit { label: read_miss, kind: 4, pc, refund });
                         }
                     }
                 }
@@ -13452,6 +13483,7 @@ mod x64 {
                             after_pc,
                             pc,
                             effectful: call,
+                            refund,
                         });
                     } else {
                         dynasm!(ops ; mov r14d, edx);
@@ -13618,6 +13650,7 @@ mod x64 {
                         after_pc: i32::try_from(successor_pc).ok()?,
                         pc,
                         effectful: jit_bridge::jit_effectful_bytecode as *const () as i64,
+                        refund,
                     });
                 }
                 Route::Store => {
@@ -13729,6 +13762,7 @@ mod x64 {
                         after_pc,
                         pc,
                         effectful,
+                        refund,
                     });
                 }
                 Route::Mov => {
@@ -15503,18 +15537,36 @@ mod x64 {
                     assert_eq!(ops.offset().0 - returned, shared::NamedSite::SET_OFFSET as usize);
                     site.emit(&mut ops);
                 }
-                ColdBlock::GetNamed { label, done, collected, miss, epoch_site, getter, site } => {
+                ColdBlock::GetNamed {
+                    label,
+                    done,
+                    collected,
+                    miss,
+                    epoch_site,
+                    getter,
+                    refund,
+                    site,
+                } => {
                     dynasm!(ops ; =>label);
                     epoch_sites[epoch_site].slow = ops.offset().0 as u32;
                     call_helper!(shared.get_named);
+                    let recharge = getter
+                        .filter(|_| refund > 0)
+                        .map(|(successor, after_pc, _)| {
+                            (ops.new_dynamic_label(), ops.new_dynamic_label(), successor, after_pc)
+                        });
+                    let (on_return, not_compiled) = match recharge {
+                        Some((on_return, not_compiled, ..)) => (on_return, not_compiled),
+                        None => (getter.map_or(miss, |(successor, ..)| successor), miss),
+                    };
                     let returned = ops.offset().0;
                     dynasm!(ops
                         ; cmp al, BYTE 1
                         ; je =>done ; ja =>collected
                         ; jmp =>miss
                         // A getter returns here.
-                        ; jmp =>getter.map_or(miss, |(successor, ..)| successor)
-                        ; jmp =>miss);
+                        ; jmp =>on_return
+                        ; jmp =>not_compiled);
                     assert_eq!(ops.offset().0 - returned, shared::NamedSite::GET_OFFSET as usize);
                     site.emit(&mut ops);
                     let (return_pc, packed) = match getter {
@@ -15529,6 +15581,20 @@ mod x64 {
                         chain_sites.push(((site.mega & 0xf_ffff) as usize, ops.offset().0));
                     }
                     ops.push_i32(packed);
+                    ops.push_i32(refund);
+                    if let Some((on_return, not_compiled, successor, after_pc)) = recharge {
+                        // The getter may have left less than the instructions to come need.
+                        let budget = ops.new_dynamic_label();
+                        dynasm!(ops
+                            ; =>on_return
+                            ; sub edx, refund
+                            ; jns =>successor
+                            ; jmp =>budget
+                            ; =>not_compiled
+                            ; sub edx, refund
+                            ; jmp =>miss);
+                        exits.push(Exit { label: budget, kind: 2, pc: after_pc as usize, refund });
+                    }
                 }
                 ColdBlock::NumberHelper { label, fallback, dest, lhs, rhs, op, after } => {
                     let helper = jit_number_binary as *const () as i64;
@@ -15606,7 +15672,15 @@ mod x64 {
                     dynasm!(ops
                         ; test eax, eax ; jz =>false_value ; jmp =>truthy);
                 }
-                ColdBlock::Effect { label, combined, successor, after_pc, pc, effectful } => {
+                ColdBlock::Effect {
+                    label,
+                    combined,
+                    successor,
+                    after_pc,
+                    pc,
+                    effectful,
+                    refund,
+                } => {
                     dynasm!(ops ; =>label);
                     if combined {
                         // The helper has run. A miss before the store retries it in
@@ -15620,11 +15694,20 @@ mod x64 {
                             None,
                         );
                     } else {
-                        effect_call!(effectful, pc, after_pc, successor.is_some());
-                        if let Some(successor) = successor {
-                            dynasm!(ops ; je =>successor);
+                        if refund > 0 {
+                            dynasm!(ops ; add edx, refund);
                         }
-                        dynasm!(ops ; jmp =>effect_exit);
+                        effect_call!(effectful, pc, after_pc, successor.is_some());
+                        match successor {
+                            Some(successor) if refund > 0 => dynasm!(ops
+                                ; jne =>effect_exit
+                                ; sub edx, refund
+                                ; jmp =>successor),
+                            Some(successor) => {
+                                dynasm!(ops ; je =>successor ; jmp =>effect_exit)
+                            }
+                            None => dynasm!(ops ; jmp =>effect_exit),
+                        }
                     }
                 }
                 ColdBlock::NumericMiss { label, pc, refund, successor, after_pc } => {
@@ -15688,6 +15771,12 @@ mod x64 {
                 }
                 dynasm!(ops ; jmp =>*successor ; =>exit);
                 emit_canonicalize_slots(&mut ops, &noncanonical_global);
+                // The successor may have been charged along with the instruction before it.
+                let index = instructions.binary_search_by_key(successor_pc, |(_, pc, _)| *pc);
+                let (charge, refund) = budget_plan[index.ok()?];
+                if charge == 0 && refund > 0 {
+                    dynasm!(ops ; add edx, refund);
+                }
                 let successor_pc = *successor_pc as i32;
                 dynasm!(ops ; mov eax, successor_pc ; jmp =>shared);
             }
