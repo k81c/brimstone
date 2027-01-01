@@ -3081,10 +3081,14 @@ fn named_store_resume_accounts_for_last_budget_slot_and_backoff() {
         function write(obj, n) {
             let total = 0;
             for (let i = 0; i < n; i++) {
-                total += i;
-                obj.value = i;
                 // Padding aligns the store with the last unit of an
                 // 8192-bytecode activation (see the resume assertion).
+                PADDING
+                total += i;
+                obj.value = i;
+                // The budget of the store is not charged along with that of the instructions
+                // after it, because this loop starts there.
+                do { total += 0; } while (total < 0);
                 total += 1; total -= 1; total += 1; total -= 1;
                 total += 1; total -= 1; total += 1; total -= 1;
                 total += 1; total -= 1; total += 1; total -= 1;
@@ -3100,6 +3104,36 @@ fn named_store_resume_accounts_for_last_budget_slot_and_backoff() {
         if (write(receiver, 1800) !== 1619100 || calls !== 1800)
             throw Error('missing sum or store');
     "#;
+    // The length of the iteration is a power of two with one of these.
+    let mut budget_exits = [0; 2];
+    for padding in 0..16 {
+        let script = script.replace("PADDING", &"total += 1; ".repeat(padding));
+        let script = script.replace("1619100", &(1619100 + 1800 * padding).to_string());
+        for combined in [false, true] {
+            with_test_context(
+                OptionsBuilder::new()
+                    .jit(true)
+                    .jit_stats(true)
+                    .jit_set_named_property_resume(true)
+                    .jit_set_named_property_combined(combined),
+                |mut cx| {
+                    eval_checked(cx, &script);
+                    let backoff = cx.vm().jit_backoff_stats();
+                    budget_exits[combined as usize] +=
+                        backoff.set_named_property_resume_budget_exits;
+                    for row in cx.vm().jit_exit_profiles() {
+                        if row.reason == 6 && row.opcode == "SetNamedProperty" {
+                            assert!(row.exit_pc > row.instruction_pc, "{row:?}");
+                            assert_eq!(row.completed_bytecodes, 8192 * row.exits, "{row:?}");
+                        }
+                    }
+                },
+            );
+        }
+    }
+    assert!(budget_exits.iter().all(|exits| *exits > 0), "{budget_exits:?}");
+
+    let script = script.replace("PADDING", "");
     for (resume, combined) in [(false, false), (true, false), (true, true)] {
         with_test_context(
             OptionsBuilder::new()
@@ -3108,27 +3142,14 @@ fn named_store_resume_accounts_for_last_budget_slot_and_backoff() {
                 .jit_set_named_property_resume(resume)
                 .jit_set_named_property_combined(combined),
             |mut cx| {
-                eval_checked(cx, script);
+                eval_checked(cx, &script);
                 let jit = cx.vm().jit_stats();
                 let backoff = cx.vm().jit_backoff_stats();
                 if resume {
-                    // The store is the fourth native opcode per iteration and
-                    // the padding aligns it with the last budget unit.
-                    assert!(backoff.set_named_property_resume_budget_exits > 0, "{backoff:?}");
                     assert!(backoff.set_named_property_resumes > 1000, "{backoff:?}");
                     assert!(jit.native_instructions > 9000, "{jit:?}");
                     assert_eq!(backoff.suppressed_entries, 0, "{backoff:?}");
                     assert_eq!(backoff.retries, 0, "{backoff:?}");
-                    let exits = cx.vm().jit_exit_profiles();
-                    assert!(
-                        exits.iter().any(|row| {
-                            row.reason == 6
-                                && row.opcode == "SetNamedProperty"
-                                && row.exit_pc > row.instruction_pc
-                                && row.completed_bytecodes == 8192 * row.exits
-                        }),
-                        "{exits:?}"
-                    );
                 } else {
                     assert_eq!(backoff.set_named_property_resumes, 0);
                     assert_eq!(backoff.set_named_property_resume_budget_exits, 0);

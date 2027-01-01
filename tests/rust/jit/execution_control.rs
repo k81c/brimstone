@@ -155,3 +155,134 @@ fn linked_native_loop_obeys_host_budget_and_skips_handlers() {
         );
     });
 }
+
+/// The work of a loop that never ends, in iterations, until a budget of `budget` stops it.
+fn iterations_until_stop(jit: bool, body: &str, budget: u64) -> i32 {
+    with_test_context(OptionsBuilder::new().jit(jit), |mut cx| {
+        eval_checked(
+            cx,
+            &format!(
+                r#"
+                const state = {{ count: 0, sum: 0, text: "", plain: 7, v: 0, w: 0 }};
+                const source = {{
+                    set stored(x) {{ state.v = x; }},
+                    get direct() {{ return state.plain; }},
+                    get storing() {{
+                        // A loop, so that it is not expanded at its caller.
+                        let t = 0;
+                        for (let i = 2; i; i--) t += i;
+                        this.stored = t;
+                        return t;
+                    }},
+                }};
+                const array = [1, 2, 3, 4];
+                class Hidden {{
+                    get #tagged() {{ return this.tag + this.plain; }}
+                    get plain() {{ return 1; }}
+                    get tag() {{ state.v = 1; return 2; }}
+                    read() {{ let a = 1, b = 2; a = this.#tagged; source.stored = a; a = a ^ b; return a ^ b; }}
+                }}
+                const hidden = new Hidden();
+                class Point {{ constructor(x) {{ this.x = x; }} get twice() {{ return this.x * 2; }} }}
+                function add(a, b) {{ return a + b; }}
+                function __main__() {{ return state.count; }}
+                // A numeric truthiness test avoids the interpreter's comparison +
+                // conditional-jump dispatch fusion.
+                function spin(n) {{
+                    let a = 1, b = 2, c = 3;
+                    while (n) {{ state.count = n; {body} --n; }}
+                }}
+                for (let i = 0; i < 50; i++) spin(2000);
+                "#
+            ),
+        );
+        cx.capture_main().unwrap_or_else(|_| panic!("capture main"));
+        let control = ExecutionControl::new(1);
+        control.set_dispatch_budget(Some(budget));
+        cx.vm().set_control(control.clone());
+        let source =
+            Source::new_for_string("<stop>", Wtf8String::from_str("spin(100000000);")).unwrap();
+        assert!(matches!(
+            cx.evaluate_script(Rc::new(source)),
+            Err(BsError::Eval(EvalError::Terminated))
+        ));
+        assert_eq!(control.termination_reason(), TerminationReason::BudgetExceeded);
+        control.set_dispatch_budget(None);
+        let count = cx
+            .with_initial_realm_stack_frame(cx.initial_realm_ptr(), |mut cx| {
+                let argument = cx.undefined();
+                cx.call_main(argument)
+            })
+            .unwrap_or_else(|_| panic!("call after termination"))
+            .as_smi();
+        100000000 - count
+    })
+}
+
+#[test]
+fn native_code_stops_within_an_interval_of_the_interpreter() {
+    const INTERVALS: u64 = 64;
+    let pure = "a = b ^ c; b = c ^ a; c = a ^ b; a = b ^ c; b = c ^ a; c = a ^ b;";
+    for body in [
+        "",
+        pure,
+        "state.v = state.plain; state.w = state.v; state.v = array[1]; array[2] = state.w;",
+        "state.v = source.direct; state.w = state.v;",
+        // The getter has a helper account for its work, and then so does the store after it.
+        "source.stored = source.storing; PURE",
+        "a = source.storing; PURE source.stored = a;",
+        "a = new Point(n & 7).twice; PURE",
+        "a = hidden.read(); PURE source.stored = a;",
+        "a = add(b, c); PURE b = add(a, c) & 15;",
+        "state.v = 'x' + (n & 1); a = state.v === 'x1'; PURE",
+        "state.v = (n & 7) * 0.5; a = state.v < 2; PURE",
+        "for (const x of array) state.v = x; PURE",
+    ] {
+        let body = body.replace("PURE", pure);
+        let budget = INTERVALS * 2048;
+        let expected = iterations_until_stop(false, &body, budget);
+        let actual = iterations_until_stop(true, &body, budget);
+        let interval = expected / INTERVALS as i32 + 1;
+        // Native code does not count the instructions of expanded calls and of the steps of an
+        // array iterator. They are less than the rest of these loops.
+        let expands = ["add(", "twice", "read()", " of "]
+            .iter()
+            .any(|part| body.contains(part));
+        let expanded = if expands { expected } else { 0 };
+        assert!(
+            (expected - interval..=expected + interval + expanded).contains(&actual),
+            "{expected} {actual} {interval}: {body}"
+        );
+    }
+}
+
+#[test]
+fn a_stop_from_another_thread_ends_native_loops() {
+    for body in ["", "state.v = state.plain;", "add(n, 1);", "source.direct;"] {
+        with_test_context(OptionsBuilder::new().jit(true), |mut cx| {
+            let control = ExecutionControl::new(1);
+            cx.vm().set_control(control.clone());
+            let script = format!(
+                r#"
+                const state = {{ plain: 7, v: 0 }};
+                const source = {{ get direct() {{ return state.plain; }} }};
+                function add(a, b) {{ return a + b; }}
+                let n = 1;
+                while (true) {{ {body} n ^= 1; }}
+                "#
+            );
+            let stopper = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                control.stop(1);
+                std::time::Instant::now()
+            });
+            let source = Source::new_for_string("<stop>", Wtf8String::from_str(&script)).unwrap();
+            assert!(matches!(
+                cx.evaluate_script(Rc::new(source)),
+                Err(BsError::Eval(EvalError::Terminated))
+            ));
+            // An interval takes microseconds. The rest is for a busy machine.
+            assert!(stopper.join().unwrap().elapsed() < std::time::Duration::from_secs(5));
+        });
+    }
+}
